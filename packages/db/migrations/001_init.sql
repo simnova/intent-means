@@ -1,0 +1,213 @@
+-- 14 compact Postgres tables (Neon prod; PGLite local dev/CI only). Composite (project_id, id) PKs enforce tenant isolation.
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE projects (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  intent_version INTEGER NOT NULL DEFAULT 0,   -- atomic CAS counter
+  profile        JSONB NOT NULL                -- validated Domain Profile
+);
+CREATE TABLE project_repos (
+  id                 TEXT PRIMARY KEY,
+  project_id         TEXT NOT NULL REFERENCES projects(id),
+  github_repo_id     BIGINT NOT NULL,
+  installation_id    BIGINT NOT NULL,
+  repo_full_name     TEXT NOT NULL,            -- derived from GitHub API; refreshed on repository.renamed/transferred
+  default_branch     TEXT NOT NULL,            -- derived from GitHub API; refreshed on repository.edited
+  enforcement_status TEXT NOT NULL DEFAULT 'notify_only' CHECK (enforcement_status IN ('notify_only','enforced','unprotected')),
+  archived_at        TIMESTAMPTZ,
+  UNIQUE (project_id, github_repo_id)
+);
+CREATE UNIQUE INDEX project_repos_active_github_id ON project_repos(github_repo_id) WHERE archived_at IS NULL;
+CREATE UNIQUE INDEX project_repos_active_full_name ON project_repos(repo_full_name) WHERE archived_at IS NULL;
+CREATE TABLE principals (
+  project_id     TEXT NOT NULL REFERENCES projects(id),
+  id             TEXT NOT NULL,
+  role           TEXT NOT NULL CHECK (role IN ('owner','worker','delegated_closer')),
+  github_user_id BIGINT NOT NULL,              -- immutable numeric GitHub user ID
+  closer_scope   JSONB,                        -- delegated_closer only: {constraint_ids[], surfaces[]}
+  frozen_at      TIMESTAMPTZ,                  -- durable STOP_BUDGET freeze; cleared ONLY by owner /im unfreeze
+  unfrozen_at    TIMESTAMPTZ,                  -- prevents self-re-freeze on same head_sha after unfreeze
+  freeze_reason  TEXT,
+  revoked_at     TIMESTAMPTZ,
+  PRIMARY KEY (project_id, id)
+);
+CREATE UNIQUE INDEX principals_active_closer_gh ON principals(project_id, github_user_id) WHERE role IN ('owner','delegated_closer') AND revoked_at IS NULL;
+CREATE TABLE tokens (
+  id           TEXT PRIMARY KEY,
+  project_id   TEXT NOT NULL REFERENCES projects(id),
+  principal_id TEXT NOT NULL,
+  token_hash   TEXT NOT NULL UNIQUE,
+  expires_at   TIMESTAMPTZ NOT NULL,           -- default +90d
+  revoked_at   TIMESTAMPTZ,
+  FOREIGN KEY (project_id, principal_id) REFERENCES principals(project_id, id)
+);
+CREATE TABLE intent_versions (
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  version     INTEGER NOT NULL,
+  purpose     TEXT NOT NULL,
+  end_state   TEXT NOT NULL,
+  outcomes    JSONB NOT NULL,                  -- immutable IDs; server-computed RFC 8785 definition_sha256
+  constraints JSONB NOT NULL,                  -- immutable IDs; server-computed RFC 8785 definition_sha256
+  forbidden   JSONB NOT NULL,                  -- string[], max 7 (capsule-advisory)
+  unlocked    JSONB NOT NULL,                  -- string[], max 10 (capsule-advisory)
+  actor_id    TEXT NOT NULL,
+  at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (project_id, version),
+  FOREIGN KEY (project_id, actor_id) REFERENCES principals(project_id, id)
+);
+CREATE TABLE decisions (
+  project_id               TEXT NOT NULL REFERENCES projects(id),
+  id                       TEXT NOT NULL,
+  outcome_id               TEXT NOT NULL,
+  surface                  TEXT NOT NULL,      -- must exist in projects.profile.surfaces[]
+  constraint_ids           JSONB NOT NULL DEFAULT '[]', -- owner-assigned or auto-derived from active constraints on surface
+  status                   TEXT NOT NULL CHECK (status IN ('open','awaiting_real_surface','certified','revisit_flagged','retired')),
+  question                 TEXT NOT NULL,
+  budget                   JSONB,              -- {max_rounds: int >= 1} hard per-contender evidence cap (required for 2+ contenders)
+  contenders               JSONB NOT NULL DEFAULT '[]', -- [{id:'<id>:opt-N', label, github_repo_id, ref, ref_verified, launch_handle?}]
+  provisional_contender_id TEXT,               -- badge only while awaiting_real_surface; never waives proof
+  verdict                  JSONB,              -- {winner_id?, github_repo_id?, head_sha?, certified_tree_sha?, result, rationale, assumptions[], tier, actor_id, at}
+  triggers                 JSONB NOT NULL DEFAULT '[]',
+  supersedes_id            TEXT,
+  external_ref             TEXT,               -- optional informational correlation tag (never provenance)
+  version                  INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (project_id, id),
+  FOREIGN KEY (project_id, supersedes_id) REFERENCES decisions(project_id, id)
+);
+CREATE TABLE exceptions (
+  project_id                TEXT NOT NULL REFERENCES projects(id),
+  id                        TEXT NOT NULL,
+  github_repo_id            BIGINT,
+  owner_id                  TEXT NOT NULL,
+  scope_type                TEXT NOT NULL CHECK (scope_type IN ('pr_override','paths','outcome')),
+  scope_value               JSONB NOT NULL,    -- pr_override:{pr_number, files_fingerprint_sha256}; paths:{paths[]}; outcome:{outcome_id}
+  allow_protected_deletions BOOLEAN NOT NULL DEFAULT false, -- allowed ONLY when scope_type = 'pr_override'
+  waive_proof               BOOLEAN NOT NULL DEFAULT false, -- allowed ONLY when scope_type = 'pr_override'
+  reason                    TEXT NOT NULL,
+  created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at                TIMESTAMPTZ NOT NULL,
+  revoked_at                TIMESTAMPTZ,
+  PRIMARY KEY (project_id, id),
+  CHECK (scope_type = 'pr_override' OR (allow_protected_deletions = false AND waive_proof = false)),
+  FOREIGN KEY (project_id, owner_id) REFERENCES principals(project_id, id),
+  FOREIGN KEY (project_id, github_repo_id) REFERENCES project_repos(project_id, github_repo_id)
+);
+CREATE TABLE branch_scopes (
+  project_id     TEXT NOT NULL REFERENCES projects(id),
+  id             TEXT NOT NULL,
+  github_repo_id BIGINT NOT NULL,
+  branch         TEXT NOT NULL,
+  holder_id      TEXT NOT NULL,
+  outcome_id     TEXT NOT NULL,                -- active Outcome provenance (standing exceptions widen budgets, not provenance)
+  decision_id    TEXT,
+  contender_id   TEXT,                         -- '<decision_id>:opt-N' (required when decision_id set)
+  external_ref   TEXT,                         -- optional informational correlation tag (never provenance)
+  paths          JSONB NOT NULL,               -- normalized prefixes; subset of Outcome watch_paths for github_repo_id
+  closed_at      TIMESTAMPTZ,                  -- closed on non-fork PR close (no other open in-repo PR on branch), delete branch, or release
+  PRIMARY KEY (project_id, id),
+  FOREIGN KEY (project_id, github_repo_id) REFERENCES project_repos(project_id, github_repo_id),
+  FOREIGN KEY (project_id, holder_id) REFERENCES principals(project_id, id),
+  FOREIGN KEY (project_id, decision_id) REFERENCES decisions(project_id, id)
+);
+CREATE UNIQUE INDEX branch_scopes_open_uniq ON branch_scopes(project_id, github_repo_id, branch) WHERE closed_at IS NULL;
+CREATE TABLE evidence (
+  seq               BIGSERIAL UNIQUE NOT NULL, -- monotonic recency ordering
+  project_id        TEXT NOT NULL REFERENCES projects(id),
+  id                TEXT NOT NULL,
+  definition_sha256 TEXT,                      -- server-stamped RFC 8785 hash of target constraint/outcome
+  github_repo_id    BIGINT,                    -- NULL only for pathless non-code evidence
+  head_sha          TEXT,                      -- NULL only for pathless non-code evidence
+  watch_tree_sha    TEXT,                      -- path_tree_sha(github_repo_id, head_sha, watch_paths)
+  target_type       TEXT NOT NULL CHECK (target_type IN ('outcome','constraint','decision','contender')),
+  target_id         TEXT NOT NULL,             -- '<decision_id>:opt-N' for contenders
+  tier              TEXT NOT NULL CHECK (tier IN ('agent_harness','real_surface_verdict')),
+  kind              TEXT NOT NULL,
+  uri               TEXT NOT NULL,
+  content_sha256    TEXT,                      -- optional artifact digest of external URI
+  metrics           JSONB NOT NULL DEFAULT '{}',
+  result            TEXT NOT NULL CHECK (result IN ('pass','fail','partial','info')),
+  actor_id          TEXT NOT NULL,
+  at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (project_id, id),
+  FOREIGN KEY (project_id, github_repo_id) REFERENCES project_repos(project_id, github_repo_id),
+  FOREIGN KEY (project_id, actor_id) REFERENCES principals(project_id, id)
+);
+CREATE INDEX evidence_constraint_lookup ON evidence(project_id, target_type, target_id, definition_sha256, github_repo_id, watch_tree_sha, tier, seq DESC);
+CREATE TABLE pr_evaluations (
+  github_repo_id      BIGINT NOT NULL,
+  pr_number           INTEGER NOT NULL,
+  project_id          TEXT NOT NULL REFERENCES projects(id),
+  head_repo_id        BIGINT NOT NULL,         -- distinguishes in-repo vs fork PRs
+  head_sha            TEXT NOT NULL,
+  head_pushed_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  head_branch         TEXT NOT NULL,
+  base_branch         TEXT NOT NULL,
+  pr_author_gh_id     BIGINT NOT NULL,         -- pull_request.user.id
+  last_sender_gh_id   BIGINT NOT NULL,         -- webhook sender.id on last push/sync
+  pr_state            TEXT NOT NULL CHECK (pr_state IN ('open','closed','merged')),
+  scope_status        TEXT CHECK (scope_status IN ('ok','spill','fault')),       -- NULL until first eval
+  proof_status        TEXT CHECK (proof_status IN ('verified','pending')),       -- NULL until first eval
+  exception_id        TEXT,
+  outcome_id          TEXT,
+  check_run_id        BIGINT,                  -- updated in place post-CAS
+  touched_constraints JSONB NOT NULL DEFAULT '[]',
+  needs_eval          BOOLEAN NOT NULL DEFAULT true,
+  eval_generation     BIGINT NOT NULL DEFAULT 1,
+  lease_owner         TEXT,
+  leased_until        TIMESTAMPTZ,
+  attempts            INTEGER NOT NULL DEFAULT 0,
+  next_run_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_error          TEXT,
+  details             JSONB NOT NULL DEFAULT '{}',
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  evaluated_at        TIMESTAMPTZ,
+  PRIMARY KEY (github_repo_id, pr_number),
+  FOREIGN KEY (project_id, github_repo_id) REFERENCES project_repos(project_id, github_repo_id),
+  FOREIGN KEY (project_id, exception_id) REFERENCES exceptions(project_id, id)
+);
+CREATE INDEX pr_evaluations_queue ON pr_evaluations(needs_eval, next_run_at, leased_until) WHERE pr_state = 'open' AND needs_eval = true;
+CREATE INDEX pr_evaluations_touched_gin ON pr_evaluations USING GIN (touched_constraints);
+CREATE TABLE merge_group_evaluations (
+  github_repo_id      BIGINT NOT NULL,
+  head_sha            TEXT NOT NULL,
+  project_id          TEXT NOT NULL REFERENCES projects(id),
+  base_branch         TEXT NOT NULL,
+  proof_status        TEXT CHECK (proof_status IN ('verified','pending')),
+  check_run_id        BIGINT,
+  touched_constraints JSONB NOT NULL DEFAULT '[]',
+  needs_eval          BOOLEAN NOT NULL DEFAULT true,
+  eval_generation     BIGINT NOT NULL DEFAULT 1,
+  lease_owner         TEXT,
+  leased_until        TIMESTAMPTZ,
+  attempts            INTEGER NOT NULL DEFAULT 0,
+  next_run_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  details             JSONB NOT NULL DEFAULT '{}',
+  evaluated_at        TIMESTAMPTZ,
+  PRIMARY KEY (github_repo_id, head_sha),
+  FOREIGN KEY (project_id, github_repo_id) REFERENCES project_repos(project_id, github_repo_id)
+);
+CREATE TABLE webhook_deliveries (
+  delivery_id TEXT PRIMARY KEY,                -- X-GitHub-Delivery atomic dedupe; 7-day cron retention
+  received_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE unregistered_deliveries (
+  delivery_id     TEXT PRIMARY KEY,
+  github_repo_id  BIGINT,
+  installation_id BIGINT,
+  event_type      TEXT NOT NULL,
+  received_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE events (
+  id           BIGSERIAL PRIMARY KEY,
+  project_id   TEXT NOT NULL REFERENCES projects(id),
+  kind         TEXT NOT NULL,                  -- pr_evaluated|merge_group_evaluated|scope_claimed|scope_released|principal_frozen|principal_unfrozen|evidence_recorded|decision_changed|exception_changed|intent_updated|profile_updated|enforcement_changed|direct_push_fault|unattributed_fault|dead_letter|note
+  ref_id       TEXT,
+  principal_id TEXT,
+  payload      JSONB NOT NULL DEFAULT '{}',
+  at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX events_project_at ON events(project_id, at DESC);

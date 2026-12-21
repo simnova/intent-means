@@ -1,0 +1,194 @@
+import { IntentMeansError } from './errors';
+import { normalizePrefix, type RepoPath, sortRepoPaths } from './paths';
+import { rfc8785Sha256 } from './rfc8785';
+import type { DomainProfile, HardConstraint, Outcome } from './types';
+
+function parseWatchPaths(value: unknown, field: string, required: boolean): RepoPath[] {
+  if (value === undefined) {
+    if (required) {
+      throw new IntentMeansError('VALIDATION_ERROR', `${field} is required`);
+    }
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new IntentMeansError('VALIDATION_ERROR', `${field} must be an array`);
+  }
+  return value.map((entry, index) => {
+    if (!entry || typeof entry !== 'object') {
+      throw new IntentMeansError('VALIDATION_ERROR', `${field}[${index}] must be an object`);
+    }
+    const row = entry as Record<string, unknown>;
+    if (typeof row.github_repo_id !== 'number' || typeof row.prefix !== 'string') {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `${field}[${index}] requires github_repo_id and prefix`,
+      );
+    }
+    return { github_repo_id: row.github_repo_id, prefix: normalizePrefix(row.prefix) };
+  });
+}
+
+export function outcomeDefinitionSha256(outcome: {
+  id: string;
+  observable: string;
+  proof: string;
+  watch_paths?: RepoPath[];
+  surface?: string;
+}): string {
+  const payload: Record<string, unknown> = {
+    id: outcome.id,
+    observable: outcome.observable,
+    proof: outcome.proof,
+    watch_paths: sortRepoPaths(outcome.watch_paths ?? []),
+  };
+  if (outcome.surface !== undefined) {
+    payload.surface = outcome.surface;
+  }
+  return rfc8785Sha256(payload);
+}
+
+export function constraintDefinitionSha256(constraint: {
+  id: string;
+  invariant: string;
+  watch_paths: RepoPath[];
+  surface: string | null;
+  blocks_merge: boolean;
+}): string {
+  return rfc8785Sha256({
+    id: constraint.id,
+    invariant: constraint.invariant,
+    watch_paths: sortRepoPaths(constraint.watch_paths),
+    surface: constraint.surface,
+    blocks_merge: constraint.blocks_merge,
+  });
+}
+
+export function parseOutcomes(input: unknown, profile: DomainProfile): Outcome[] {
+  if (!Array.isArray(input)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'outcomes must be an array');
+  }
+  const ids = new Set<string>();
+  return input.map((entry, index) => {
+    if (!entry || typeof entry !== 'object') {
+      throw new IntentMeansError('VALIDATION_ERROR', `outcomes[${index}] must be an object`);
+    }
+    const row = entry as Record<string, unknown>;
+    if (
+      typeof row.id !== 'string' ||
+      typeof row.observable !== 'string' ||
+      typeof row.proof !== 'string'
+    ) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `outcomes[${index}] requires id, observable, proof`,
+      );
+    }
+    if (ids.has(row.id)) {
+      throw new IntentMeansError('VALIDATION_ERROR', `duplicate outcome id ${row.id}`);
+    }
+    ids.add(row.id);
+    const status = row.status ?? 'active';
+    if (status !== 'active' && status !== 'achieved' && status !== 'retired') {
+      throw new IntentMeansError('VALIDATION_ERROR', `outcomes[${index}].status is invalid`);
+    }
+    const watchPaths = parseWatchPaths(row.watch_paths, `outcomes[${index}].watch_paths`, false);
+    if (
+      typeof row.surface === 'string' &&
+      !profile.surfaces.some((surface) => surface.id === row.surface)
+    ) {
+      throw new IntentMeansError('VALIDATION_ERROR', `outcomes[${index}].surface is unknown`);
+    }
+    const outcome: Outcome = {
+      id: row.id,
+      definition_sha256: '',
+      observable: row.observable,
+      proof: row.proof,
+      status,
+    };
+    if (watchPaths.length > 0) {
+      outcome.watch_paths = watchPaths;
+    }
+    if (typeof row.surface === 'string') {
+      outcome.surface = row.surface;
+    }
+    if (typeof row.rationale === 'string') {
+      outcome.rationale = row.rationale;
+    }
+    outcome.definition_sha256 = outcomeDefinitionSha256(outcome);
+    return outcome;
+  });
+}
+
+export function parseConstraints(input: unknown, profile: DomainProfile): HardConstraint[] {
+  if (!Array.isArray(input)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'constraints must be an array');
+  }
+  const ids = new Set<string>();
+  return input.map((entry, index) => {
+    if (!entry || typeof entry !== 'object') {
+      throw new IntentMeansError('VALIDATION_ERROR', `constraints[${index}] must be an object`);
+    }
+    const row = entry as Record<string, unknown>;
+    if (typeof row.id !== 'string' || typeof row.invariant !== 'string') {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `constraints[${index}] requires id and invariant`,
+      );
+    }
+    if (ids.has(row.id)) {
+      throw new IntentMeansError('VALIDATION_ERROR', `duplicate constraint id ${row.id}`);
+    }
+    ids.add(row.id);
+    const status = row.status ?? 'active';
+    if (status !== 'active' && status !== 'retired') {
+      throw new IntentMeansError('VALIDATION_ERROR', `constraints[${index}].status is invalid`);
+    }
+    const watchPaths = parseWatchPaths(row.watch_paths, `constraints[${index}].watch_paths`, true);
+    const surface = row.surface === undefined ? null : row.surface;
+    if (surface !== null && typeof surface !== 'string') {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `constraints[${index}].surface must be string or null`,
+      );
+    }
+    if (typeof surface === 'string' && !profile.surfaces.some((item) => item.id === surface)) {
+      throw new IntentMeansError('VALIDATION_ERROR', `constraints[${index}].surface is unknown`);
+    }
+    if (typeof row.blocks_merge !== 'boolean') {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `constraints[${index}].blocks_merge must be boolean`,
+      );
+    }
+    if (row.blocks_merge && watchPaths.length === 0 && surface === null) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'blocks_merge: true with empty watch_paths requires surface != null',
+      );
+    }
+    const constraint: HardConstraint = {
+      id: row.id,
+      definition_sha256: '',
+      invariant: row.invariant,
+      watch_paths: watchPaths,
+      surface,
+      blocks_merge: row.blocks_merge,
+      status,
+    };
+    if (typeof row.rationale === 'string') {
+      constraint.rationale = row.rationale;
+    }
+    constraint.definition_sha256 = constraintDefinitionSha256(constraint);
+    return constraint;
+  });
+}
+
+export function parseAdvisoryList(input: unknown, field: string, max: number): string[] {
+  if (!Array.isArray(input) || input.some((entry) => typeof entry !== 'string')) {
+    throw new IntentMeansError('VALIDATION_ERROR', `${field} must be a string array`);
+  }
+  if (input.length > max) {
+    throw new IntentMeansError('VALIDATION_ERROR', `${field} exceeds max ${max}`);
+  }
+  return input;
+}

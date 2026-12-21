@@ -1,0 +1,14 @@
+node_modules
+.pnpm-store
+.next
+dist
+coverage
+.turbo
+.data
+*.log
+.env
+.env.local
+.env.*.local
+.DS_Store
+apps/api/.next
+*.tsbuildinfo

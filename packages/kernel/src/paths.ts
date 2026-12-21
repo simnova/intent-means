@@ -1,0 +1,115 @@
+import { IntentMeansError } from './errors';
+
+export type RepoPath = {
+  github_repo_id: number;
+  prefix: string;
+};
+
+const INVALID_PATH = /(?:^\/|\/\/|\\|\0|\n|\r|:)/;
+
+export function normalizePrefix(prefix: string): string {
+  if (prefix === '') {
+    return '';
+  }
+  if (prefix.startsWith('./') || prefix.includes('..') || INVALID_PATH.test(prefix)) {
+    throw new IntentMeansError('VALIDATION_ERROR', `Invalid path prefix: ${prefix}`);
+  }
+  return prefix;
+}
+
+export function stripTrailingSlash(prefix: string): string {
+  if (prefix === '') {
+    return '';
+  }
+  return prefix.endsWith('/') ? prefix.slice(0, -1) : prefix;
+}
+
+export function isDirectoryPrefix(prefix: string): boolean {
+  return prefix === '' || prefix.endsWith('/');
+}
+
+export function pathMatchesPrefix(path: string, prefix: string): boolean {
+  const normalizedPath = path.replace(/\/+$/, '');
+  if (prefix === '') {
+    return true;
+  }
+  const base = stripTrailingSlash(prefix);
+  if (isDirectoryPrefix(prefix)) {
+    return normalizedPath === base || normalizedPath.startsWith(`${base}/`);
+  }
+  return normalizedPath === prefix;
+}
+
+export function prefixesOverlap(a: string, b: string): boolean {
+  return (
+    pathMatchesPrefix(stripTrailingSlash(a) || a, b) ||
+    pathMatchesPrefix(stripTrailingSlash(b) || b, a)
+  );
+}
+
+export function anyPathMatches(paths: string[], prefixes: string[]): boolean {
+  if (prefixes.length === 0) {
+    return false;
+  }
+  return paths.some((path) => prefixes.some((prefix) => pathMatchesPrefix(path, prefix)));
+}
+
+export function pathCoveredByPrefixes(path: string, prefixes: string[]): boolean {
+  return prefixes.some((prefix) => pathMatchesPrefix(path, prefix));
+}
+
+export function filterRepoPrefixes(
+  watchPaths: RepoPath[] | undefined,
+  githubRepoId: number,
+): string[] {
+  return (watchPaths ?? [])
+    .filter((entry) => entry.github_repo_id === githubRepoId)
+    .map((entry) => entry.prefix);
+}
+
+export function sortRepoPaths(watchPaths: RepoPath[]): RepoPath[] {
+  return [...watchPaths].sort((left, right) => {
+    if (left.github_repo_id !== right.github_repo_id) {
+      return left.github_repo_id - right.github_repo_id;
+    }
+    return left.prefix.localeCompare(right.prefix);
+  });
+}
+
+function globToRegExp(glob: string): RegExp {
+  let pattern = '';
+  for (let i = 0; i < glob.length; i += 1) {
+    const char = glob[i];
+    if (char === '*' && glob[i + 1] === '*') {
+      pattern += '.*';
+      i += 1;
+      if (glob[i + 1] === '/') {
+        i += 1;
+      }
+      continue;
+    }
+    if (char === '*') {
+      pattern += '[^/]*';
+      continue;
+    }
+    if (char && ['.', '+', '?', '^', '$', '{', '}', '(', ')', '|', '[', ']', '\\'].includes(char)) {
+      pattern += `\\${char}`;
+      continue;
+    }
+    pattern += char ?? '';
+  }
+  return new RegExp(`^${pattern}$`);
+}
+
+export function globMatch(path: string, glob: string): boolean {
+  return globToRegExp(glob).test(path);
+}
+
+export function pathGroupFor(path: string, pathGroups: string[]): string {
+  for (const group of pathGroups) {
+    if (globMatch(path, group) || globMatch(`${path}/`, group)) {
+      return group;
+    }
+  }
+  return '_ungrouped';
+}

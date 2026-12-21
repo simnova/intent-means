@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "installCommand": "pnpm install",
+  "buildCommand": "pnpm --filter @intentmeans/api build",
+  "outputDirectory": "apps/api/.next",
+  "crons": [
+    {
+      "path": "/api/cron/reconcile",
+      "schedule": "*/2 * * * *"
+    }
+  ]
+}
