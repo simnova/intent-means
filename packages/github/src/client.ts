@@ -1,0 +1,388 @@
+import { createPrivateKey, createSign } from 'node:crypto';
+import type { PathTreeLookup } from '@intentmeans/kernel';
+
+export type GithubUser = {
+  id: number;
+  login: string;
+};
+
+export type GithubRepo = {
+  id: number;
+  full_name: string;
+  default_branch: string;
+  archived: boolean;
+};
+
+export type PullRequestFile = {
+  filename: string;
+  status: 'added' | 'removed' | 'modified' | 'renamed' | 'copied' | 'changed' | 'unchanged';
+  previous_filename?: string;
+};
+
+export type CheckRunInput = {
+  owner: string;
+  repo: string;
+  headSha: string;
+  conclusion: 'success' | 'failure' | 'action_required';
+  summary: string;
+  checkRunId?: number | null;
+};
+
+export type BranchProtectionAudit = {
+  ok: boolean;
+  reasons: string[];
+};
+
+export interface GithubClient extends PathTreeLookup {
+  getAuthenticatedUser(oauthToken: string): Promise<GithubUser>;
+  getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo>;
+  userIsAdmin(oauthToken: string, githubRepoId: number): Promise<boolean>;
+  installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean>;
+  listPullRequestFiles(
+    installationId: number,
+    repoFullName: string,
+    prNumber: number,
+  ): Promise<PullRequestFile[]>;
+  upsertCheckRun(installationId: number, input: CheckRunInput): Promise<number>;
+  auditBranchProtection(
+    installationId: number,
+    repoFullName: string,
+    defaultBranch: string,
+    appId: number,
+  ): Promise<BranchProtectionAudit>;
+  findMergedPullBySha(installationId: number, repoFullName: string, sha: string): Promise<boolean>;
+}
+
+function base64url(input: Buffer | string): string {
+  return Buffer.from(input).toString('base64url');
+}
+
+export function createGithubAppJwt(
+  appId: string,
+  privateKeyPem: string,
+  now = Math.floor(Date.now() / 1000),
+): string {
+  const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const payload = base64url(
+    JSON.stringify({
+      iat: now - 30,
+      exp: now + 540,
+      iss: appId,
+    }),
+  );
+  const signer = createSign('RSA-SHA256');
+  signer.update(`${header}.${payload}`);
+  const signature = signer.sign(createPrivateKey(privateKeyPem));
+  return `${header}.${payload}.${base64url(signature)}`;
+}
+
+async function githubFetch(url: string, token: string, init?: RequestInit): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+      ...(init?.headers ?? {}),
+    },
+  });
+}
+
+export class LiveGithubClient implements GithubClient {
+  constructor(
+    private readonly appId: string,
+    private readonly privateKeyPem: string,
+  ) {}
+
+  private jwt(): string {
+    return createGithubAppJwt(this.appId, this.privateKeyPem);
+  }
+
+  private async installationToken(installationId: number): Promise<string> {
+    const response = await githubFetch(
+      `https://api.github.com/app/installations/${installationId}/access_tokens`,
+      this.jwt(),
+      { method: 'POST' },
+    );
+    if (!response.ok) {
+      throw new Error(`GitHub installation token failed: ${response.status}`);
+    }
+    const body = (await response.json()) as { token: string };
+    return body.token;
+  }
+
+  async getAuthenticatedUser(oauthToken: string): Promise<GithubUser> {
+    const response = await githubFetch('https://api.github.com/user', oauthToken);
+    if (!response.ok) {
+      throw new Error(`GitHub OAuth user lookup failed: ${response.status}`);
+    }
+    const body = (await response.json()) as { id: number; login: string };
+    return { id: body.id, login: body.login };
+  }
+
+  async getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo> {
+    const response = await githubFetch(
+      `https://api.github.com/repositories/${githubRepoId}`,
+      oauthToken,
+    );
+    if (!response.ok) {
+      throw new Error(`GitHub repo lookup failed: ${response.status}`);
+    }
+    const body = (await response.json()) as {
+      id: number;
+      full_name: string;
+      default_branch: string;
+      archived: boolean;
+    };
+    return {
+      id: body.id,
+      full_name: body.full_name,
+      default_branch: body.default_branch,
+      archived: body.archived,
+    };
+  }
+
+  async userIsAdmin(oauthToken: string, githubRepoId: number): Promise<boolean> {
+    const repo = await this.getRepo(oauthToken, githubRepoId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repo.full_name}`,
+      oauthToken,
+    );
+    if (!response.ok) {
+      return false;
+    }
+    const body = (await response.json()) as { permissions?: { admin?: boolean } };
+    return body.permissions?.admin === true;
+  }
+
+  async installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/installation/repositories?per_page=100`,
+      token,
+    );
+    if (!response.ok) {
+      return false;
+    }
+    const body = (await response.json()) as { repositories: Array<{ id: number }> };
+    return body.repositories.some((repo) => repo.id === githubRepoId);
+  }
+
+  async getCommitTreeOid(githubRepoId: number, headSha: string): Promise<string> {
+    throw new Error(
+      `LiveGithubClient.getCommitTreeOid requires installation context for repo ${githubRepoId} ${headSha}`,
+    );
+  }
+
+  async getObject(
+    githubRepoId: number,
+    expression: string,
+  ): Promise<{ oid: string; typename: string } | null> {
+    throw new Error(
+      `LiveGithubClient.getObject requires installation context for repo ${githubRepoId} ${expression}`,
+    );
+  }
+
+  async getCommitTreeOidForRepo(
+    installationId: number,
+    repoFullName: string,
+    headSha: string,
+  ): Promise<string> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/git/commits/${headSha}`,
+      token,
+    );
+    if (!response.ok) {
+      throw new Error(`GitHub commit lookup failed: ${response.status}`);
+    }
+    const body = (await response.json()) as { tree: { sha: string } };
+    return body.tree.sha;
+  }
+
+  async getObjectForRepo(
+    installationId: number,
+    repoFullName: string,
+    expression: string,
+  ): Promise<{ oid: string; typename: string } | null> {
+    const token = await this.installationToken(installationId);
+    const [owner, name] = repoFullName.split('/');
+    const response = await githubFetch('https://api.github.com/graphql', token, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: `query($owner:String!, $name:String!, $expression:String!) {
+          repository(owner:$owner, name:$name) {
+            object(expression:$expression) { oid __typename }
+          }
+        }`,
+        variables: { owner, name, expression },
+      }),
+    });
+    if (!response.ok) {
+      throw new Error(`GitHub GraphQL failed: ${response.status}`);
+    }
+    const body = (await response.json()) as {
+      errors?: unknown;
+      data?: { repository?: { object?: { oid: string; __typename: string } | null } };
+    };
+    if (body.errors) {
+      throw new Error('GitHub GraphQL returned errors');
+    }
+    const object = body.data?.repository?.object;
+    if (!object) {
+      return null;
+    }
+    return { oid: object.oid, typename: object.__typename };
+  }
+
+  async listPullRequestFiles(
+    installationId: number,
+    repoFullName: string,
+    prNumber: number,
+  ): Promise<PullRequestFile[]> {
+    const token = await this.installationToken(installationId);
+    const files: PullRequestFile[] = [];
+    for (let page = 1; page <= 30; page += 1) {
+      const response = await githubFetch(
+        `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+        token,
+      );
+      if (!response.ok) {
+        throw new Error(`GitHub PR files failed: ${response.status}`);
+      }
+      const batch = (await response.json()) as Array<{
+        filename: string;
+        status: PullRequestFile['status'];
+        previous_filename?: string;
+      }>;
+      files.push(
+        ...batch.map((file) => ({
+          filename: file.filename,
+          status: file.status,
+          ...(file.previous_filename ? { previous_filename: file.previous_filename } : {}),
+        })),
+      );
+      if (batch.length < 100) {
+        break;
+      }
+      if (files.length >= 3000) {
+        break;
+      }
+    }
+    return files;
+  }
+
+  async upsertCheckRun(installationId: number, input: CheckRunInput): Promise<number> {
+    const token = await this.installationToken(installationId);
+    const payload = {
+      name: 'IntentMeans / Scope Gate',
+      head_sha: input.headSha,
+      status: 'completed',
+      conclusion: input.conclusion,
+      output: {
+        title: 'IntentMeans / Scope Gate',
+        summary: input.summary,
+      },
+    };
+    if (input.checkRunId) {
+      const response = await githubFetch(
+        `https://api.github.com/repos/${input.owner}/${input.repo}/check-runs/${input.checkRunId}`,
+        token,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`GitHub check run update failed: ${response.status}`);
+      }
+      return input.checkRunId;
+    }
+    const response = await githubFetch(
+      `https://api.github.com/repos/${input.owner}/${input.repo}/check-runs`,
+      token,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(`GitHub check run create failed: ${response.status}`);
+    }
+    const body = (await response.json()) as { id: number };
+    return body.id;
+  }
+
+  async auditBranchProtection(
+    installationId: number,
+    repoFullName: string,
+    defaultBranch: string,
+    appId: number,
+  ): Promise<BranchProtectionAudit> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/branches/${encodeURIComponent(defaultBranch)}/protection`,
+      token,
+    );
+    if (!response.ok) {
+      return { ok: false, reasons: [`branch protection missing (${response.status})`] };
+    }
+    const body = (await response.json()) as {
+      required_status_checks?: {
+        strict?: boolean;
+        checks?: Array<{ context: string; app_id?: number }>;
+      };
+      enforce_admins?: { enabled?: boolean };
+      allow_force_pushes?: { enabled?: boolean };
+      allow_deletions?: { enabled?: boolean };
+    };
+    const reasons: string[] = [];
+    const checks = body.required_status_checks?.checks ?? [];
+    const pinned = checks.some(
+      (check) => check.context === 'IntentMeans / Scope Gate' && check.app_id === appId,
+    );
+    if (!pinned) {
+      reasons.push('required check IntentMeans / Scope Gate is not pinned to this app_id');
+    }
+    if (body.required_status_checks?.strict !== true) {
+      reasons.push('branches must be up to date');
+    }
+    if (body.enforce_admins?.enabled !== true) {
+      reasons.push('enforce_admins must be enabled');
+    }
+    if (body.allow_force_pushes?.enabled === true) {
+      reasons.push('force pushes must be blocked');
+    }
+    if (body.allow_deletions?.enabled === true) {
+      reasons.push('branch deletions must be blocked');
+    }
+    return { ok: reasons.length === 0, reasons };
+  }
+
+  async findMergedPullBySha(
+    installationId: number,
+    repoFullName: string,
+    sha: string,
+  ): Promise<boolean> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/commits/${sha}/pulls`,
+      token,
+    );
+    if (!response.ok) {
+      return false;
+    }
+    const pulls = (await response.json()) as Array<{
+      merged_at: string | null;
+      merge_commit_sha: string | null;
+    }>;
+    return pulls.some(
+      (pull) =>
+        pull.merged_at !== null &&
+        (pull.merge_commit_sha === sha || pull.merge_commit_sha === null),
+    );
+  }
+}

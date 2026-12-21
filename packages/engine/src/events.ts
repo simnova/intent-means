@@ -1,0 +1,35 @@
+import type { SqlClient } from '@intentmeans/db';
+
+export async function recordEvent(
+  db: SqlClient,
+  args: {
+    projectId: string;
+    kind: string;
+    refId?: string | null;
+    principalId?: string | null;
+    payload?: Record<string, unknown>;
+  },
+): Promise<void> {
+  await db.query(
+    `INSERT INTO events (project_id, kind, ref_id, principal_id, payload)
+     VALUES ($1, $2, $3, $4, $5::jsonb)`,
+    [
+      args.projectId,
+      args.kind,
+      args.refId ?? null,
+      args.principalId ?? null,
+      JSON.stringify(args.payload ?? {}),
+    ],
+  );
+}
+
+export async function enqueueProjectPrs(db: SqlClient, projectId: string): Promise<void> {
+  await db.query(
+    `UPDATE pr_evaluations
+     SET needs_eval = true,
+         eval_generation = eval_generation + 1,
+         next_run_at = now()
+     WHERE project_id = $1 AND pr_state = 'open'`,
+    [projectId],
+  );
+}

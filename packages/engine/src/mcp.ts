@@ -1,0 +1,88 @@
+import { isIntentMeansError } from '@intentmeans/kernel';
+import { authenticateBearer } from './auth';
+import type { Runtime } from './runtime';
+import { dispatchTool, WORKER_MCP_TOOLS } from './tools';
+
+type JsonRpc = {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+};
+
+const TOOL_DESCRIPTIONS: Record<(typeof WORKER_MCP_TOOLS)[number], string> = {
+  get_intent_context: 'Return the Intent Capsule for the authenticated project.',
+  claim_branch_scope: 'Claim or update a durable branch scope.',
+  release_branch_scope: 'Release a branch scope when no open in-repo PR remains.',
+  record_evidence: 'Append evidence. Workers always stamp agent_harness.',
+};
+
+function rpcResult(id: JsonRpc['id'], result: unknown) {
+  return { jsonrpc: '2.0', id: id ?? null, result };
+}
+
+function rpcError(id: JsonRpc['id'], code: number, message: string, data?: unknown) {
+  return { jsonrpc: '2.0', id: id ?? null, error: { code, message, data } };
+}
+
+export async function handleMcp(
+  runtime: Runtime,
+  body: unknown,
+  headers: Headers,
+): Promise<{ status: number; body: unknown }> {
+  const request = (body ?? {}) as JsonRpc;
+  const id = request.id ?? null;
+  try {
+    if (request.method === 'initialize') {
+      return {
+        status: 200,
+        body: rpcResult(id, {
+          protocolVersion: '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'intentmeans', version: '0.0.0-m0' },
+        }),
+      };
+    }
+    if (request.method === 'tools/list') {
+      await authenticateBearer(runtime.db, headers.get('authorization'));
+      const names = [...WORKER_MCP_TOOLS];
+      return {
+        status: 200,
+        body: rpcResult(id, {
+          tools: names.map((name) => ({
+            name: `intentmeans_${name}`,
+            description: TOOL_DESCRIPTIONS[name],
+            inputSchema: { type: 'object', additionalProperties: true },
+          })),
+        }),
+      };
+    }
+    if (request.method === 'tools/call') {
+      const rawName = typeof request.params?.name === 'string' ? request.params.name : '';
+      const name = rawName.startsWith('intentmeans_')
+        ? rawName.slice('intentmeans_'.length)
+        : rawName;
+      const args = request.params?.arguments ?? {};
+      const result = await dispatchTool(runtime, name, args, headers);
+      return {
+        status: 200,
+        body: rpcResult(id, {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          structuredContent: result,
+        }),
+      };
+    }
+    return { status: 200, body: rpcError(id, -32601, `Unknown method ${request.method ?? ''}`) };
+  } catch (error) {
+    if (isIntentMeansError(error)) {
+      return {
+        status: error.status === 401 ? 401 : 200,
+        body: rpcError(id, error.status, error.message, { code: error.code }),
+      };
+    }
+    return {
+      status: 500,
+      body: rpcError(id, -32603, error instanceof Error ? error.message : 'internal error'),
+    };
+  }
+}

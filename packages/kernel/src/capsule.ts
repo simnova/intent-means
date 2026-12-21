@@ -1,0 +1,241 @@
+import { anyPathMatches, filterRepoPrefixes, prefixesOverlap, type RepoPath } from './paths';
+import { rfc8785Sha256 } from './rfc8785';
+import type { HardConstraint, IntentSnapshot, Outcome } from './types';
+
+export type CapsuleRequest = {
+  github_repo_id?: number;
+  repo_full_name?: string;
+  paths?: string[];
+  outcome_ids?: string[];
+  include_rationale?: boolean;
+  include_all_matched?: boolean;
+  if_none_match?: string;
+};
+
+export type CapsuleException = {
+  id: string;
+  github_repo_id: number | null;
+  scope_type: string;
+  scope_value: unknown;
+  expires_at: string;
+};
+
+export type CapsuleScope = {
+  github_repo_id: number;
+  branch: string;
+  holder_id: string;
+  outcome_id: string;
+  paths: string[];
+};
+
+export type Capsule = {
+  etag: string;
+  intent_version: number;
+  truncated: boolean;
+  total_constraints: number;
+  purpose: string;
+  end_state: string;
+  outcomes: Array<Record<string, unknown>>;
+  constraints: Array<Record<string, unknown>>;
+  forbidden: string[];
+  unlocked: string[];
+  exceptions: CapsuleException[];
+  branch_scopes: CapsuleScope[];
+};
+
+function outcomeMatches(
+  outcome: Outcome,
+  githubRepoId: number | undefined,
+  paths: string[] | undefined,
+  outcomeIds: string[] | undefined,
+): { matched: boolean; pathMatched: boolean; emptyWatch: boolean } {
+  if (outcome.status !== 'active') {
+    return { matched: false, pathMatched: false, emptyWatch: false };
+  }
+  if (outcomeIds && outcomeIds.length > 0 && !outcomeIds.includes(outcome.id)) {
+    return { matched: false, pathMatched: false, emptyWatch: false };
+  }
+  const prefixes =
+    githubRepoId === undefined
+      ? (outcome.watch_paths ?? []).map((entry) => entry.prefix)
+      : filterRepoPrefixes(outcome.watch_paths, githubRepoId);
+  const emptyWatch = (outcome.watch_paths ?? []).length === 0;
+  if (!paths || paths.length === 0) {
+    return { matched: true, pathMatched: false, emptyWatch };
+  }
+  const pathMatched = prefixes.length > 0 && anyPathMatches(paths, prefixes);
+  return { matched: pathMatched || emptyWatch, pathMatched, emptyWatch };
+}
+
+function constraintMatches(
+  constraint: HardConstraint,
+  githubRepoId: number | undefined,
+  paths: string[] | undefined,
+): { matched: boolean; pathMatched: boolean } {
+  if (constraint.status !== 'active') {
+    return { matched: false, pathMatched: false };
+  }
+  const prefixes =
+    githubRepoId === undefined
+      ? constraint.watch_paths.map((entry) => entry.prefix)
+      : filterRepoPrefixes(constraint.watch_paths, githubRepoId);
+  if (!paths || paths.length === 0) {
+    return { matched: true, pathMatched: false };
+  }
+  const pathMatched = prefixes.length > 0 && anyPathMatches(paths, prefixes);
+  const pathless = constraint.watch_paths.length === 0;
+  return { matched: pathMatched || pathless, pathMatched };
+}
+
+function publicOutcome(outcome: Outcome, includeRationale: boolean): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    id: outcome.id,
+    definition_sha256: outcome.definition_sha256,
+    observable: outcome.observable,
+    proof: outcome.proof,
+  };
+  if (outcome.watch_paths) {
+    row.watch_paths = outcome.watch_paths;
+  }
+  if (includeRationale && outcome.rationale) {
+    row.rationale = outcome.rationale;
+  }
+  return row;
+}
+
+function publicConstraint(
+  constraint: HardConstraint,
+  includeRationale: boolean,
+): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    id: constraint.id,
+    definition_sha256: constraint.definition_sha256,
+    invariant: constraint.invariant,
+    watch_paths: constraint.watch_paths,
+    surface: constraint.surface,
+    blocks_merge: constraint.blocks_merge,
+  };
+  if (includeRationale && constraint.rationale) {
+    row.rationale = constraint.rationale;
+  }
+  return row;
+}
+
+export function buildCapsule(args: {
+  request: CapsuleRequest;
+  intent: IntentSnapshot;
+  exceptions: CapsuleException[];
+  branchScopes: CapsuleScope[];
+}): Capsule {
+  const { request, intent, exceptions, branchScopes } = args;
+  const includeRationale = request.include_rationale === true;
+  const paths = request.paths;
+  const githubRepoId = request.github_repo_id;
+
+  const rankedOutcomes = intent.outcomes
+    .map((outcome) => ({
+      outcome,
+      ...outcomeMatches(outcome, githubRepoId, paths, request.outcome_ids),
+    }))
+    .filter((row) => row.matched)
+    .sort((left, right) => {
+      if (left.pathMatched !== right.pathMatched) {
+        return left.pathMatched ? -1 : 1;
+      }
+      if (left.emptyWatch !== right.emptyWatch) {
+        return left.emptyWatch ? 1 : -1;
+      }
+      return left.outcome.id.localeCompare(right.outcome.id);
+    });
+
+  const rankedConstraints = intent.constraints
+    .map((constraint) => ({ constraint, ...constraintMatches(constraint, githubRepoId, paths) }))
+    .filter((row) => row.matched)
+    .sort((left, right) => {
+      if (left.pathMatched !== right.pathMatched) {
+        return left.pathMatched ? -1 : 1;
+      }
+      return left.constraint.id.localeCompare(right.constraint.id);
+    });
+
+  const outcomeCap = 5;
+  const constraintCap = request.include_all_matched ? rankedConstraints.length : 15;
+  const truncatedOutcomes = rankedOutcomes.length > outcomeCap;
+  const truncatedConstraints = rankedConstraints.length > constraintCap;
+  const selectedOutcomes = rankedOutcomes
+    .slice(0, outcomeCap)
+    .map((row) => publicOutcome(row.outcome, includeRationale));
+  const selectedConstraints = rankedConstraints
+    .slice(0, constraintCap)
+    .map((row) => publicConstraint(row.constraint, includeRationale));
+
+  const activeExceptions = [...exceptions]
+    .sort(
+      (left, right) =>
+        left.expires_at.localeCompare(right.expires_at) || left.id.localeCompare(right.id),
+    )
+    .slice(0, 10);
+
+  const rankedScopes = [...branchScopes]
+    .filter((scope) => githubRepoId === undefined || scope.github_repo_id === githubRepoId)
+    .sort((left, right) => {
+      const leftOverlap =
+        paths && paths.length > 0
+          ? paths.some((path) => left.paths.some((prefix) => prefixesOverlap(path, prefix)))
+          : false;
+      const rightOverlap =
+        paths && paths.length > 0
+          ? paths.some((path) => right.paths.some((prefix) => prefixesOverlap(path, prefix)))
+          : false;
+      if (leftOverlap !== rightOverlap) {
+        return leftOverlap ? -1 : 1;
+      }
+      return left.branch.localeCompare(right.branch);
+    });
+  const truncatedScopes = rankedScopes.length > 15;
+
+  const body = {
+    intent_version: intent.version,
+    truncated:
+      truncatedOutcomes ||
+      truncatedConstraints ||
+      exceptions.length > 10 ||
+      truncatedScopes ||
+      intent.forbidden.length > 7 ||
+      intent.unlocked.length > 10,
+    total_constraints: rankedConstraints.length,
+    purpose: intent.purpose,
+    end_state: intent.end_state,
+    outcomes: selectedOutcomes,
+    constraints: selectedConstraints,
+    forbidden: intent.forbidden.slice(0, 7),
+    unlocked: intent.unlocked.slice(0, 10),
+    exceptions: activeExceptions,
+    branch_scopes: rankedScopes.slice(0, 15),
+  };
+
+  const etag = `sha256:${rfc8785Sha256({ request_params: requestForEtag(request), capsule: body })}`;
+  return { etag, ...body };
+}
+
+function requestForEtag(request: CapsuleRequest): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  if (request.github_repo_id !== undefined) params.github_repo_id = request.github_repo_id;
+  if (request.repo_full_name !== undefined) params.repo_full_name = request.repo_full_name;
+  if (request.paths !== undefined) params.paths = request.paths;
+  if (request.outcome_ids !== undefined) params.outcome_ids = request.outcome_ids;
+  if (request.include_rationale !== undefined) params.include_rationale = request.include_rationale;
+  if (request.include_all_matched !== undefined)
+    params.include_all_matched = request.include_all_matched;
+  return params;
+}
+
+export function watchPathsOverlapRequest(
+  watchPaths: RepoPath[] | undefined,
+  paths: string[],
+): boolean {
+  return anyPathMatches(
+    paths,
+    (watchPaths ?? []).map((entry) => entry.prefix),
+  );
+}
