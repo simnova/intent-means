@@ -10,11 +10,15 @@ Call \`POST /api/mcp\` with \`Authorization: Bearer <worker-token>\`.
 - \`intentmeans_claim_branch_scope\` — bind a branch to an Outcome and path prefixes.
 - \`intentmeans_release_branch_scope\` — release a branch scope when no open PR remains.
 - \`intentmeans_record_evidence\` — append \`agent_harness\` evidence. This never satisfies merge-gating HardConstraints.
+- \`intentmeans_decision\` — open, finish, mark provisional, or reopen a Decision.
+- \`intentmeans_get_decision\` — fetch a Decision, including \`version\`.
+- \`intentmeans_record_note\` — record a blocker or adaptation note.
 
 ## Rules
 
 - Stay inside the claimed branch scope paths.
 - Do not treat agent harness results as real-surface proof.
 - Capsule \`forbidden\` and \`unlocked\` lists are advisory.
-- Ask the project owner for Intent changes, exceptions, and enforcement.
+- \`provisional_contender_id\` is a badge only and never waives proof on the default branch.
+- Ask the project owner for Intent changes, exceptions, enforcement, and winner selection.
 `;

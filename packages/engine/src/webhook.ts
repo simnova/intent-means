@@ -1,5 +1,6 @@
 import { verifyGithubSignature } from '@intentmeans/github';
 import { IntentMeansError } from '@intentmeans/kernel';
+import { handleIssueComment } from './commands';
 import { asNumber, asString } from './json';
 import { reconcileOnce } from './reconcile';
 import type { Runtime } from './runtime';
@@ -92,6 +93,8 @@ async function enqueuePullRequest(
         pr_author_gh_id = EXCLUDED.pr_author_gh_id,
         last_sender_gh_id = EXCLUDED.last_sender_gh_id,
         pr_state = EXCLUDED.pr_state,
+        scope_status = NULL,
+        proof_status = NULL,
         needs_eval = true,
         eval_generation = pr_evaluations.eval_generation + 1,
         next_run_at = now()`,
@@ -164,22 +167,47 @@ async function handlePush(
   if (!after || after === '0000000000000000000000000000000000000000') {
     return;
   }
-  const associated = await runtime.github.findMergedPullBySha(
-    asNumber(repo.installation_id),
-    asString(repo.repo_full_name),
-    after,
-  );
-  if (!associated) {
-    const mergedRow = await runtime.db.query(
-      `SELECT pr_number FROM pr_evaluations WHERE github_repo_id = $1 AND pr_state = 'merged' AND head_sha = $2`,
-      [githubRepoId, after],
+  const classify = async (): Promise<boolean> => {
+    const associated = await runtime.github.findMergedPullBySha(
+      asNumber(repo.installation_id),
+      asString(repo.repo_full_name),
+      after,
     );
-    if (mergedRow.length === 0) {
-      await runtime.db.query(
-        `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'direct_push_fault', $2, $3::jsonb)`,
-        [asString(repo.project_id), after, JSON.stringify({ github_repo_id: githubRepoId, after })],
-      );
+    if (associated) {
+      return true;
     }
+    const parents = await runtime.github.getCommitParents(
+      asNumber(repo.installation_id),
+      asString(repo.repo_full_name),
+      after,
+    );
+    for (const parent of parents) {
+      if (
+        await runtime.github.findMergedPullBySha(
+          asNumber(repo.installation_id),
+          asString(repo.repo_full_name),
+          parent,
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let associated = await classify();
+  if (!associated) {
+    const retryMs = runtime.config.directPushRetryMs ?? 10_000;
+    if (retryMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryMs));
+    }
+    associated = await classify();
+  }
+  if (!associated) {
+    await runtime.db.query(
+      `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'direct_push_fault', $2, $3::jsonb)`,
+      [asString(repo.project_id), after, JSON.stringify({ github_repo_id: githubRepoId, after })],
+    );
   }
 }
 
@@ -270,6 +298,8 @@ export async function handleWebhook(
         [asString(repo.project_id), asNumber(repo.github_repo_id), ref],
       );
     }
+  } else if (eventType === 'issue_comment') {
+    await handleIssueComment(runtime, repo, payload);
   } else if (eventType === 'merge_group') {
     const mergeGroup = asRecord(payload.merge_group);
     const headSha = typeof mergeGroup?.head_sha === 'string' ? mergeGroup.head_sha : null;

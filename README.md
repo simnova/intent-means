@@ -1,8 +1,8 @@
 # IntentMeans
 
-Standalone, project-agnostic service that anchors parallel development to human-owned Intent. This repository implements **Milestone 0 (M0)** from the locked [DESIGN.md](./DESIGN.md) specification.
+Standalone, project-agnostic service that anchors parallel development to human-owned Intent. This repository implements **Milestone 1 (M1)** from the locked [DESIGN.md](./DESIGN.md) specification.
 
-M0 ships the 14-table Postgres schema, GitHub App webhook receiver, durable `pr_evaluations` queue, notify-only PR Scope Gate, Intent Capsule, branch scopes, `path_tree_sha` evidence, and the M0 MCP/HTTP tool surface. Merge blocking, the 5-state Decision engine, and `delegated_closer` remain M1.
+M1 ships blocking Scope Gate enforcement on the default branch, `STOP_BUDGET` freezes, PR-pinned overrides, `/im` comment commands, the 5-state Decision engine, `delegated_closer`, Tasting Flights, and durable `merge_group_evaluations`.
 
 ## Workspace layout
 
@@ -11,7 +11,7 @@ apps/api                 Next.js HTTP, MCP, webhook, and cron routes (Vercel)
 packages/kernel          Paths, RFC 8785 hashes, path_tree_sha, capsule, scope gate
 packages/db              Migrations + PGLite / Postgres clients
 packages/github          HMAC verification, GitHub App client, test fake
-packages/engine          Auth, M0 tools, webhook ingest, leased reconciliation
+packages/engine          Auth, M0/M1 tools, webhook ingest, leased reconciliation
 DESIGN.md                Locked v7 specification
 ```
 
@@ -80,4 +80,4 @@ pnpm --filter @intentmeans/engine test
 | `INTENTMEANS_OPERATOR_SECRET`               | Optional hosted bootstrap operator secret                                     |
 | `CRON_SECRET`                               | Bearer secret for Vercel cron                                                 |
 
-M0 `project_repos.enforcement_status` defaults to `notify_only`. The Scope Gate still computes Green / Amber / Red (`ok` / `spill` / `fault`) and proof `verified` / `pending`, and always posts a `success` Check Run with the diagnosis in the summary.
+`project_repos.enforcement_status` defaults to `notify_only`. After `set_enforcement_status('enforced')`, default-branch PRs post `failure` for `spill`, `fault`, or `pending` proof. Feature branches stay advisory.

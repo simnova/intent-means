@@ -52,6 +52,7 @@ describe('M0 engine with PGLite', () => {
       webhookSecret: 'webhook-secret',
       githubAppId: '99',
       autoReconcile: false,
+      directPushRetryMs: 0,
     });
 
     const created = await handleHttpTool(
@@ -283,6 +284,9 @@ describe('M0 engine with PGLite', () => {
       'intentmeans_claim_branch_scope',
       'intentmeans_release_branch_scope',
       'intentmeans_record_evidence',
+      'intentmeans_decision',
+      'intentmeans_get_decision',
+      'intentmeans_record_note',
     ]);
 
     const called = await handleMcp(

@@ -1,7 +1,7 @@
 import { isIntentMeansError } from '@intentmeans/kernel';
 import { authenticateBearer } from './auth';
 import type { Runtime } from './runtime';
-import { dispatchTool, WORKER_MCP_TOOLS } from './tools';
+import { CLOSER_MCP_TOOLS, dispatchTool, TOOL_NAMES, WORKER_MCP_TOOLS } from './tools';
 
 type JsonRpc = {
   jsonrpc?: string;
@@ -10,11 +10,16 @@ type JsonRpc = {
   params?: Record<string, unknown>;
 };
 
-const TOOL_DESCRIPTIONS: Record<(typeof WORKER_MCP_TOOLS)[number], string> = {
+const TOOL_DESCRIPTIONS: Record<string, string> = {
   get_intent_context: 'Return the Intent Capsule for the authenticated project.',
   claim_branch_scope: 'Claim or update a durable branch scope.',
   release_branch_scope: 'Release a branch scope when no open in-repo PR remains.',
   record_evidence: 'Append evidence. Workers always stamp agent_harness.',
+  decision: 'Open or advance a Decision lifecycle action.',
+  get_decision: 'Fetch a Decision, including version.',
+  record_note: 'Record a blocker or adaptation note.',
+  select_winner: 'Certify, tweak, or fail a Decision awaiting real-surface review.',
+  get_tasting_flight: 'Return the batched real-surface review queue.',
 };
 
 function rpcResult(id: JsonRpc['id'], result: unknown) {
@@ -39,19 +44,24 @@ export async function handleMcp(
         body: rpcResult(id, {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'intentmeans', version: '0.0.0-m0' },
+          serverInfo: { name: 'intentmeans', version: '0.0.0-m1' },
         }),
       };
     }
     if (request.method === 'tools/list') {
-      await authenticateBearer(runtime.db, headers.get('authorization'));
-      const names = [...WORKER_MCP_TOOLS];
+      const principal = await authenticateBearer(runtime.db, headers.get('authorization'));
+      const names =
+        principal.role === 'owner'
+          ? TOOL_NAMES.filter((name) => name !== 'create_project')
+          : principal.role === 'delegated_closer'
+            ? [...CLOSER_MCP_TOOLS]
+            : [...WORKER_MCP_TOOLS];
       return {
         status: 200,
         body: rpcResult(id, {
           tools: names.map((name) => ({
             name: `intentmeans_${name}`,
-            description: TOOL_DESCRIPTIONS[name],
+            description: TOOL_DESCRIPTIONS[name] ?? name,
             inputSchema: { type: 'object', additionalProperties: true },
           })),
         }),

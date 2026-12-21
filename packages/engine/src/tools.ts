@@ -3,6 +3,7 @@ import {
   buildCapsule,
   type CapsuleRequest,
   DEFAULT_PROFILE,
+  filesFingerprintSha256,
   filterRepoPrefixes,
   hashToken,
   INTENTMEANS_SKILL_MD,
@@ -18,8 +19,15 @@ import {
   randomToken,
   validateProfile,
 } from '@intentmeans/kernel';
-import { type AuthPrincipal, authenticateBearer, requireOwner, requireRole } from './auth';
-import { enqueueProjectPrs, recordEvent } from './events';
+import {
+  type AuthPrincipal,
+  authenticateBearer,
+  closerAllowsConstraint,
+  requireOwner,
+  requireRole,
+} from './auth';
+import { getDecision, mutateDecision, selectWinner } from './decisions';
+import { enqueuePrincipalPrs, enqueueProjectPrs, recordEvent } from './events';
 import {
   asIso,
   asIsoOrNull,
@@ -27,10 +35,13 @@ import {
   asNumber,
   asNumberOrNull,
   asString,
+  rowDecision,
   rowIntent,
   rowProfile,
 } from './json';
+import { recordNote } from './notes';
 import { pathLookupFor, type Runtime } from './runtime';
+import { getTastingFlight } from './tasting';
 
 const TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -378,14 +389,45 @@ export async function createPrincipal(
   if (role !== 'owner' && role !== 'worker' && role !== 'delegated_closer') {
     throw new IntentMeansError('VALIDATION_ERROR', 'Invalid role');
   }
-  if (role === 'delegated_closer') {
-    throw new IntentMeansError('VALIDATION_ERROR', 'delegated_closer ships in M1');
-  }
   const githubUserId = requireNumber(body, 'github_user_id');
-  const principalId = randomId(role === 'owner' ? 'own' : 'wrk');
+  let closerScope: { constraint_ids: string[]; surfaces: string[] } | null = null;
+  if (role === 'delegated_closer') {
+    const raw = body.closer_scope;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'closer_scope is required for delegated_closer',
+      );
+    }
+    const scope = raw as { constraint_ids?: unknown; surfaces?: unknown };
+    if (
+      !Array.isArray(scope.constraint_ids) ||
+      !Array.isArray(scope.surfaces) ||
+      scope.constraint_ids.some((entry) => typeof entry !== 'string') ||
+      scope.surfaces.some((entry) => typeof entry !== 'string')
+    ) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'closer_scope requires constraint_ids[] and surfaces[]',
+      );
+    }
+    closerScope = {
+      constraint_ids: scope.constraint_ids as string[],
+      surfaces: scope.surfaces as string[],
+    };
+  }
+  const principalId = randomId(
+    role === 'owner' ? 'own' : role === 'delegated_closer' ? 'cls' : 'wrk',
+  );
   await runtime.db.query(
-    `INSERT INTO principals (project_id, id, role, github_user_id) VALUES ($1, $2, $3, $4)`,
-    [principal.projectId, principalId, role, githubUserId],
+    `INSERT INTO principals (project_id, id, role, github_user_id, closer_scope) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+    [
+      principal.projectId,
+      principalId,
+      role,
+      githubUserId,
+      closerScope ? JSON.stringify(closerScope) : null,
+    ],
   );
   const issued =
     body.issue_token === false
@@ -406,6 +448,13 @@ export async function revokePrincipal(
   requireOwner(principal);
   const body = asObject(bodyUnknown);
   const principalId = requireString(body, 'principal_id');
+  const rows = await runtime.db.query(
+    `SELECT github_user_id FROM principals WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
+    [principal.projectId, principalId],
+  );
+  if (!rows[0]) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown principal');
+  }
   await runtime.db.query(
     `UPDATE principals SET revoked_at = now() WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
     [principal.projectId, principalId],
@@ -414,7 +463,7 @@ export async function revokePrincipal(
     `UPDATE tokens SET revoked_at = now() WHERE project_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
     [principal.projectId, principalId],
   );
-  await enqueueProjectPrs(runtime.db, principal.projectId);
+  await enqueuePrincipalPrs(runtime.db, principal.projectId, asNumber(rows[0].github_user_id));
   return { principal_id: principalId, revoked: true };
 }
 
@@ -574,6 +623,9 @@ export async function getIntentContext(
      FROM branch_scopes WHERE project_id = $1 AND closed_at IS NULL`,
     [principal.projectId],
   );
+  const decisions = await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [
+    principal.projectId,
+  ]);
   const request: CapsuleRequest = {};
   if (githubRepoId !== undefined) request.github_repo_id = githubRepoId;
   if (typeof body.repo_full_name === 'string') request.repo_full_name = body.repo_full_name;
@@ -605,6 +657,7 @@ export async function getIntentContext(
       outcome_id: asString(row.outcome_id),
       paths: asJson<string[]>(row.paths),
     })),
+    decisions: decisions.map((row) => rowDecision(row)),
   });
   if (typeof body.if_none_match === 'string' && body.if_none_match === capsule.etag) {
     return { not_modified: true, etag: capsule.etag };
@@ -703,6 +756,16 @@ export async function claimBranchScope(
       );
       if (!decisions[0] || asString(decisions[0].outcome_id) !== outcomeId) {
         throw new IntentMeansError('VALIDATION_ERROR', 'decision.outcome_id must match outcome_id');
+      }
+      if (asString(decisions[0].status) === 'retired') {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          'cannot claim a scope on a retired Decision',
+        );
+      }
+      const contenders = asJson<Array<{ id: string }>>(decisions[0].contenders);
+      if (!contenderId || !contenders.some((contender) => contender.id === contenderId)) {
+        throw new IntentMeansError('VALIDATION_ERROR', 'contender_id must belong to the Decision');
       }
     }
     const existing = await tx.query(
@@ -817,7 +880,7 @@ export async function recordEvidence(
     tier = 'agent_harness';
   }
   if (principal.role === 'delegated_closer') {
-    throw new IntentMeansError('FORBIDDEN_ROLE', 'delegated_closer ships in M1');
+    tier = 'real_surface_verdict';
   }
   if (tier !== 'agent_harness' && tier !== 'real_surface_verdict') {
     throw new IntentMeansError('VALIDATION_ERROR', 'Invalid tier');
@@ -844,6 +907,12 @@ export async function recordEvidence(
       throw new IntentMeansError('NOT_FOUND', 'Unknown constraint');
     }
     definitionSha = constraint.definition_sha256;
+    if (
+      principal.role === 'delegated_closer' &&
+      !closerAllowsConstraint(principal, constraint.id)
+    ) {
+      throw new IntentMeansError('FORBIDDEN_SCOPE', 'constraint is outside closer_scope');
+    }
     if (tier === 'real_surface_verdict') {
       if (constraint.surface === null) {
         throw new IntentMeansError(
@@ -854,6 +923,12 @@ export async function recordEvidence(
       const surface = profile.surfaces.find((item) => item.id === constraint.surface);
       if (!surface?.accepted_kinds.includes(kind)) {
         throw new IntentMeansError('VALIDATION_ERROR', 'kind must be in surface.accepted_kinds');
+      }
+      if (
+        principal.role === 'delegated_closer' &&
+        !(principal.closerScope?.surfaces ?? []).includes(constraint.surface)
+      ) {
+        throw new IntentMeansError('FORBIDDEN_SCOPE', 'surface is outside closer_scope');
       }
     }
     if (constraint.watch_paths.length === 0) {
@@ -892,7 +967,61 @@ export async function recordEvidence(
     }
     definitionSha = outcome.definition_sha256;
   } else if (targetType === 'decision' || targetType === 'contender') {
-    throw new IntentMeansError('VALIDATION_ERROR', 'Decision evidence ships in M1');
+    if (principal.role === 'delegated_closer' && targetType === 'contender') {
+      throw new IntentMeansError('FORBIDDEN_ROLE', 'delegated_closer cannot grade contenders');
+    }
+    const decisionId = targetType === 'contender' ? targetId.split(':opt-')[0] : targetId;
+    const decisions = await runtime.db.query(
+      `SELECT * FROM decisions WHERE project_id = $1 AND id = $2`,
+      [principal.projectId, decisionId],
+    );
+    if (!decisions[0]) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown decision');
+    }
+    const decision = rowDecision(decisions[0]);
+    if (targetType === 'contender') {
+      if (!decision.contenders.some((contender) => contender.id === targetId)) {
+        throw new IntentMeansError('NOT_FOUND', 'Unknown contender');
+      }
+      const contender = decision.contenders.find((item) => item.id === targetId)!;
+      if (githubRepoId === null || !headSha) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          'contender evidence requires github_repo_id and head_sha',
+        );
+      }
+      if (githubRepoId !== contender.github_repo_id) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          'contender github_repo_id must match the Decision contender',
+        );
+      }
+      if (decision.budget) {
+        const counted = await runtime.db.query(
+          `SELECT id FROM evidence
+           WHERE project_id = $1 AND target_type = 'contender' AND target_id = $2 AND tier = 'agent_harness'`,
+          [principal.projectId, targetId],
+        );
+        if (counted.length >= decision.budget.max_rounds) {
+          throw new IntentMeansError('BUDGET_EXCEEDED', 'contender evidence budget exceeded');
+        }
+      }
+    }
+    if (githubRepoId !== null && headSha) {
+      const repo = await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);
+      const lookup = pathLookupFor(
+        runtime.github,
+        asNumber(repo.installation_id),
+        asString(repo.repo_full_name),
+      );
+      const prefixes = intent.constraints
+        .filter((constraint) => decision.constraint_ids.includes(constraint.id))
+        .flatMap((constraint) => constraint.watch_paths);
+      if (prefixes.length > 0) {
+        const tree = await pathTreeSha(githubRepoId, headSha, prefixes, lookup);
+        watchTreeSha = tree.sha;
+      }
+    }
   }
 
   const evidenceId = randomId('ev');
@@ -943,7 +1072,13 @@ export async function grantException(
   if (scopeType !== 'paths' && scopeType !== 'outcome') {
     throw new IntentMeansError(
       'VALIDATION_ERROR',
-      'M0 grant_exception supports standing paths or outcome exceptions',
+      'grant_exception supports standing paths or outcome exceptions only',
+    );
+  }
+  if (body.waive_proof === true || body.allow_protected_deletions === true) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'waive_proof and allow_protected_deletions are allowed only on pr_override',
     );
   }
   const project = await loadProject(runtime.db, principal.projectId);
@@ -1020,16 +1155,104 @@ export async function reevaluatePr(
   return { eval_generation: asNumber(updated[0].eval_generation) };
 }
 
-const M1_TOOLS = new Set([
-  'unfreeze_principal',
-  'promote_pr',
-  'decision',
-  'get_decision',
-  'select_winner',
-  'get_tasting_flight',
-  'record_note',
-  'check_alignment',
-]);
+export async function unfreezePrincipal(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireOwner(principal);
+  const body = asObject(bodyUnknown);
+  const principalId = requireString(body, 'principal_id');
+  const reason = requireString(body, 'reason');
+  const rows = await runtime.db.query(
+    `SELECT * FROM principals WHERE project_id = $1 AND id = $2`,
+    [principal.projectId, principalId],
+  );
+  if (!rows[0]) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown principal');
+  }
+  await runtime.db.query(
+    `UPDATE principals
+     SET frozen_at = NULL, freeze_reason = NULL, unfrozen_at = now()
+     WHERE project_id = $1 AND id = $2`,
+    [principal.projectId, principalId],
+  );
+  await enqueuePrincipalPrs(runtime.db, principal.projectId, asNumber(rows[0].github_user_id));
+  await recordEvent(runtime.db, {
+    projectId: principal.projectId,
+    kind: 'principal_unfrozen',
+    refId: principalId,
+    principalId: principal.principalId,
+    payload: { reason },
+  });
+  return { principal_id: principalId, unfrozen: true };
+}
+
+export async function promotePr(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireOwner(principal);
+  const body = asObject(bodyUnknown);
+  const githubRepoId = requireNumber(body, 'github_repo_id');
+  const prNumber = requireNumber(body, 'pr_number');
+  const sha = requireString(body, 'sha');
+  const reason = requireString(body, 'reason');
+  const repo = await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);
+  const pr = await runtime.db.query(
+    `SELECT * FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND pr_number = $3`,
+    [principal.projectId, githubRepoId, prNumber],
+  );
+  if (!pr[0]) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown pull request evaluation');
+  }
+  const headSha = asString(pr[0].head_sha);
+  if (!headSha.toLowerCase().startsWith(sha.toLowerCase())) {
+    throw new IntentMeansError('SHA_MISMATCH', 'sha does not match current PR head_sha');
+  }
+  const files = await runtime.github.listPullRequestFiles(
+    asNumber(repo.installation_id),
+    asString(repo.repo_full_name),
+    prNumber,
+  );
+  const fingerprint = filesFingerprintSha256(
+    files.map((file) => ({
+      path: file.filename,
+      status: file.status,
+      ...(file.previous_filename ? { previous_path: file.previous_filename } : {}),
+    })),
+  );
+  const exceptionId = randomId('exc');
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  await runtime.db.query(
+    `INSERT INTO exceptions (
+       project_id, id, github_repo_id, owner_id, scope_type, scope_value,
+       allow_protected_deletions, waive_proof, reason, expires_at
+     ) VALUES ($1,$2,$3,$4,'pr_override',$5::jsonb,$6,$7,$8,$9)`,
+    [
+      principal.projectId,
+      exceptionId,
+      githubRepoId,
+      principal.principalId,
+      JSON.stringify({ pr_number: prNumber, files_fingerprint_sha256: fingerprint }),
+      body.allow_protected_deletions === true,
+      body.waive_proof === true,
+      reason,
+      expiresAt,
+    ],
+  );
+  await recordEvent(runtime.db, {
+    projectId: principal.projectId,
+    kind: 'exception_changed',
+    refId: exceptionId,
+    principalId: principal.principalId,
+  });
+  await enqueueProjectPrs(runtime.db, principal.projectId);
+  return { exception_id: exceptionId, expires_at: expiresAt };
+}
+
+const M2_TOOLS = new Set(['check_alignment']);
 
 export const TOOL_NAMES = [
   'create_project',
@@ -1049,6 +1272,13 @@ export const TOOL_NAMES = [
   'grant_exception',
   'revoke_exception',
   'reevaluate_pr',
+  'unfreeze_principal',
+  'promote_pr',
+  'decision',
+  'get_decision',
+  'select_winner',
+  'get_tasting_flight',
+  'record_note',
 ] as const;
 
 export const WORKER_MCP_TOOLS = [
@@ -1056,6 +1286,17 @@ export const WORKER_MCP_TOOLS = [
   'claim_branch_scope',
   'release_branch_scope',
   'record_evidence',
+  'decision',
+  'get_decision',
+  'record_note',
+] as const;
+
+export const CLOSER_MCP_TOOLS = [
+  'get_intent_context',
+  'record_evidence',
+  'get_decision',
+  'select_winner',
+  'get_tasting_flight',
 ] as const;
 
 export async function dispatchTool(
@@ -1064,8 +1305,8 @@ export async function dispatchTool(
   body: unknown,
   headers: Headers,
 ): Promise<unknown> {
-  if (M1_TOOLS.has(name)) {
-    throw new IntentMeansError('VALIDATION_ERROR', `${name} ships in M1`);
+  if (M2_TOOLS.has(name)) {
+    throw new IntentMeansError('VALIDATION_ERROR', `${name} ships in M2`);
   }
   if (name === 'create_project' || name === 'init') {
     return createProject(runtime, body, headers);
@@ -1104,6 +1345,20 @@ export async function dispatchTool(
       return revokeException(runtime, principal, body);
     case 'reevaluate_pr':
       return reevaluatePr(runtime, principal, body);
+    case 'unfreeze_principal':
+      return unfreezePrincipal(runtime, principal, body);
+    case 'promote_pr':
+      return promotePr(runtime, principal, body);
+    case 'decision':
+      return mutateDecision(runtime, principal, body);
+    case 'get_decision':
+      return getDecision(runtime, principal, body);
+    case 'select_winner':
+      return selectWinner(runtime, principal, body);
+    case 'get_tasting_flight':
+      return getTastingFlight(runtime, principal, body);
+    case 'record_note':
+      return recordNote(runtime, principal, body);
     default:
       throw new IntentMeansError('NOT_FOUND', `Unknown tool ${name}`);
   }

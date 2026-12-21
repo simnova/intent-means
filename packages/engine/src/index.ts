@@ -1,9 +1,12 @@
 export { authenticateBearer } from './auth';
+export { handleIssueComment } from './commands';
 export { handleHttpTool } from './http';
 export { handleMcp } from './mcp';
 export {
+  evaluateLeasedMergeGroup,
   evaluateLeasedPr,
   leaseEvaluations,
+  leaseMergeGroups,
   reconcileOnce,
   runEnforcementAudit,
 } from './reconcile';

@@ -32,4 +32,29 @@ export async function enqueueProjectPrs(db: SqlClient, projectId: string): Promi
      WHERE project_id = $1 AND pr_state = 'open'`,
     [projectId],
   );
+  await db.query(
+    `UPDATE merge_group_evaluations
+     SET needs_eval = true,
+         eval_generation = eval_generation + 1,
+         next_run_at = now()
+     WHERE project_id = $1`,
+    [projectId],
+  );
+}
+
+export async function enqueuePrincipalPrs(
+  db: SqlClient,
+  projectId: string,
+  githubUserId: number,
+): Promise<void> {
+  await db.query(
+    `UPDATE pr_evaluations
+     SET needs_eval = true,
+         eval_generation = eval_generation + 1,
+         next_run_at = now()
+     WHERE project_id = $1
+       AND pr_state = 'open'
+       AND (pr_author_gh_id = $2 OR last_sender_gh_id = $2)`,
+    [projectId, githubUserId],
+  );
 }

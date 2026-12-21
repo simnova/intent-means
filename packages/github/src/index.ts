@@ -7,6 +7,7 @@ export {
   type GithubUser,
   LiveGithubClient,
   type PullRequestFile,
+  type PullRequestHead,
 } from './client';
 export { FakeGithubClient } from './fake';
 export { signGithubPayload, verifyGithubSignature } from './hmac';
