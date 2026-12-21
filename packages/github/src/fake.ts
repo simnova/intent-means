@@ -6,6 +6,7 @@ import type {
   GithubRepo,
   GithubUser,
   PullRequestFile,
+  PullRequestHead,
 } from './client';
 
 export class FakeGithubClient implements GithubClient, PathTreeLookup {
@@ -14,6 +15,11 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   trees = new Map<string, string>();
   objects = new Map<string, { oid: string; typename: string } | null>();
   files = new Map<string, PullRequestFile[]>();
+  commitFiles = new Map<string, PullRequestFile[]>();
+  refs = new Map<string, string>();
+  pulls = new Map<string, PullRequestHead>();
+  comments: Array<{ repo: string; issue: number; body: string }> = [];
+  parents = new Map<string, string[]>();
   checkRuns: CheckRunInput[] = [];
   mergedShas = new Set<string>();
   protection: BranchProtectionAudit = { ok: true, reasons: [] };
@@ -106,9 +112,57 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
 
   async findMergedPullBySha(
     _installationId: number,
-    _repoFullName: string,
+    repoFullName: string,
     sha: string,
   ): Promise<boolean> {
-    return this.mergedShas.has(sha);
+    if (this.mergedShas.has(sha)) {
+      return true;
+    }
+    const parents = this.parents.get(`${repoFullName}:${sha}`) ?? [];
+    return parents.some((parent) => this.mergedShas.has(parent));
+  }
+
+  async listCommitFiles(
+    _installationId: number,
+    repoFullName: string,
+    sha: string,
+  ): Promise<PullRequestFile[]> {
+    if (this.failApi) {
+      throw new Error('github unavailable');
+    }
+    return this.commitFiles.get(`${repoFullName}:${sha}`) ?? [];
+  }
+
+  async resolveRef(
+    _installationId: number,
+    repoFullName: string,
+    ref: string,
+  ): Promise<string | null> {
+    return this.refs.get(`${repoFullName}:${ref}`) ?? (/^[0-9a-f]{40}$/i.test(ref) ? ref : null);
+  }
+
+  async getPullRequest(
+    _installationId: number,
+    repoFullName: string,
+    prNumber: number,
+  ): Promise<PullRequestHead | null> {
+    return this.pulls.get(`${repoFullName}#${prNumber}`) ?? null;
+  }
+
+  async createIssueComment(
+    _installationId: number,
+    repoFullName: string,
+    issueNumber: number,
+    body: string,
+  ): Promise<void> {
+    this.comments.push({ repo: repoFullName, issue: issueNumber, body });
+  }
+
+  async getCommitParents(
+    _installationId: number,
+    repoFullName: string,
+    sha: string,
+  ): Promise<string[]> {
+    return this.parents.get(`${repoFullName}:${sha}`) ?? [];
   }
 }

@@ -1,6 +1,7 @@
+import { capsuleDecision, DECISION_STATUS_RANK } from './decision';
 import { anyPathMatches, filterRepoPrefixes, prefixesOverlap, type RepoPath } from './paths';
 import { rfc8785Sha256 } from './rfc8785';
-import type { HardConstraint, IntentSnapshot, Outcome } from './types';
+import type { DecisionRecord, HardConstraint, IntentSnapshot, Outcome } from './types';
 
 export type CapsuleRequest = {
   github_repo_id?: number;
@@ -41,6 +42,7 @@ export type Capsule = {
   unlocked: string[];
   exceptions: CapsuleException[];
   branch_scopes: CapsuleScope[];
+  decisions: Array<Record<string, unknown>>;
 };
 
 function outcomeMatches(
@@ -126,8 +128,10 @@ export function buildCapsule(args: {
   intent: IntentSnapshot;
   exceptions: CapsuleException[];
   branchScopes: CapsuleScope[];
+  decisions?: DecisionRecord[];
 }): Capsule {
   const { request, intent, exceptions, branchScopes } = args;
+  const decisions = args.decisions ?? [];
   const includeRationale = request.include_rationale === true;
   const paths = request.paths;
   const githubRepoId = request.github_repo_id;
@@ -194,6 +198,17 @@ export function buildCapsule(args: {
     });
   const truncatedScopes = rankedScopes.length > 15;
 
+  const rankedDecisions = [...decisions]
+    .filter((decision) => decision.status !== 'retired')
+    .sort((left, right) => {
+      const rank = DECISION_STATUS_RANK[left.status] - DECISION_STATUS_RANK[right.status];
+      if (rank !== 0) {
+        return rank;
+      }
+      return left.id.localeCompare(right.id);
+    });
+  const truncatedDecisions = rankedDecisions.length > 10;
+
   const body = {
     intent_version: intent.version,
     truncated:
@@ -201,6 +216,7 @@ export function buildCapsule(args: {
       truncatedConstraints ||
       exceptions.length > 10 ||
       truncatedScopes ||
+      truncatedDecisions ||
       intent.forbidden.length > 7 ||
       intent.unlocked.length > 10,
     total_constraints: rankedConstraints.length,
@@ -212,6 +228,7 @@ export function buildCapsule(args: {
     unlocked: intent.unlocked.slice(0, 10),
     exceptions: activeExceptions,
     branch_scopes: rankedScopes.slice(0, 15),
+    decisions: rankedDecisions.slice(0, 10).map((decision) => capsuleDecision(decision)),
   };
 
   const etag = `sha256:${rfc8785Sha256({ request_params: requestForEtag(request), capsule: body })}`;

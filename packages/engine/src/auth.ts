@@ -1,6 +1,11 @@
 import type { SqlClient } from '@intentmeans/db';
-import { hashToken, IntentMeansError, type PrincipalRole } from '@intentmeans/kernel';
-import { asIsoOrNull, asNumber, asString } from './json';
+import {
+  type CloserScope,
+  hashToken,
+  IntentMeansError,
+  type PrincipalRole,
+} from '@intentmeans/kernel';
+import { asIsoOrNull, asJson, asNumber, asString } from './json';
 
 export type AuthPrincipal = {
   projectId: string;
@@ -8,6 +13,7 @@ export type AuthPrincipal = {
   role: PrincipalRole;
   githubUserId: number;
   frozenAt: string | null;
+  closerScope: CloserScope | null;
   tokenId: string;
 };
 
@@ -24,7 +30,7 @@ export async function authenticateBearer(
   }
   const rows = await db.query(
     `SELECT t.id AS token_id, t.project_id, t.principal_id, t.expires_at, t.revoked_at AS token_revoked_at,
-            p.role, p.github_user_id, p.frozen_at, p.revoked_at AS principal_revoked_at
+            p.role, p.github_user_id, p.frozen_at, p.closer_scope, p.revoked_at AS principal_revoked_at
      FROM tokens t
      JOIN principals p ON p.project_id = t.project_id AND p.id = t.principal_id
      WHERE t.token_hash = $1`,
@@ -46,8 +52,29 @@ export async function authenticateBearer(
     role: asString(row.role) as PrincipalRole,
     githubUserId: asNumber(row.github_user_id),
     frozenAt: asIsoOrNull(row.frozen_at),
+    closerScope: row.closer_scope ? asJson<CloserScope>(row.closer_scope) : null,
     tokenId: asString(row.token_id),
   };
+}
+
+export function closerAllowsConstraint(principal: AuthPrincipal, constraintId: string): boolean {
+  if (principal.role === 'owner') {
+    return true;
+  }
+  if (principal.role !== 'delegated_closer' || !principal.closerScope) {
+    return false;
+  }
+  return principal.closerScope.constraint_ids.includes(constraintId);
+}
+
+export function closerAllowsSurface(principal: AuthPrincipal, surface: string): boolean {
+  if (principal.role === 'owner') {
+    return true;
+  }
+  if (principal.role !== 'delegated_closer' || !principal.closerScope) {
+    return false;
+  }
+  return principal.closerScope.surfaces.includes(surface);
 }
 
 export function requireRole(principal: AuthPrincipal, roles: PrincipalRole[]): void {

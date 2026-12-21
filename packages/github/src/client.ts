@@ -33,6 +33,13 @@ export type BranchProtectionAudit = {
   reasons: string[];
 };
 
+export type PullRequestHead = {
+  number: number;
+  head_sha: string;
+  head_branch: string;
+  html_url: string;
+};
+
 export interface GithubClient extends PathTreeLookup {
   getAuthenticatedUser(oauthToken: string): Promise<GithubUser>;
   getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo>;
@@ -43,6 +50,11 @@ export interface GithubClient extends PathTreeLookup {
     repoFullName: string,
     prNumber: number,
   ): Promise<PullRequestFile[]>;
+  listCommitFiles(
+    installationId: number,
+    repoFullName: string,
+    sha: string,
+  ): Promise<PullRequestFile[]>;
   upsertCheckRun(installationId: number, input: CheckRunInput): Promise<number>;
   auditBranchProtection(
     installationId: number,
@@ -51,6 +63,19 @@ export interface GithubClient extends PathTreeLookup {
     appId: number,
   ): Promise<BranchProtectionAudit>;
   findMergedPullBySha(installationId: number, repoFullName: string, sha: string): Promise<boolean>;
+  resolveRef(installationId: number, repoFullName: string, ref: string): Promise<string | null>;
+  getPullRequest(
+    installationId: number,
+    repoFullName: string,
+    prNumber: number,
+  ): Promise<PullRequestHead | null>;
+  createIssueComment(
+    installationId: number,
+    repoFullName: string,
+    issueNumber: number,
+    body: string,
+  ): Promise<void>;
+  getCommitParents(installationId: number, repoFullName: string, sha: string): Promise<string[]>;
 }
 
 function base64url(input: Buffer | string): string {
@@ -379,10 +404,134 @@ export class LiveGithubClient implements GithubClient {
       merged_at: string | null;
       merge_commit_sha: string | null;
     }>;
-    return pulls.some(
-      (pull) =>
-        pull.merged_at !== null &&
-        (pull.merge_commit_sha === sha || pull.merge_commit_sha === null),
+    if (pulls.some((pull) => pull.merged_at !== null && pull.merge_commit_sha === sha)) {
+      return true;
+    }
+    const parents = await this.getCommitParents(installationId, repoFullName, sha);
+    for (const parent of parents) {
+      const parentResponse = await githubFetch(
+        `https://api.github.com/repos/${repoFullName}/commits/${parent}/pulls`,
+        token,
+      );
+      if (!parentResponse.ok) {
+        continue;
+      }
+      const parentPulls = (await parentResponse.json()) as Array<{
+        merged_at: string | null;
+        merge_commit_sha: string | null;
+      }>;
+      if (parentPulls.some((pull) => pull.merged_at !== null && pull.merge_commit_sha === parent)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async listCommitFiles(
+    installationId: number,
+    repoFullName: string,
+    sha: string,
+  ): Promise<PullRequestFile[]> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/commits/${sha}`,
+      token,
     );
+    if (!response.ok) {
+      throw new Error(`GitHub commit files failed: ${response.status}`);
+    }
+    const body = (await response.json()) as {
+      files?: Array<{
+        filename: string;
+        status: PullRequestFile['status'];
+        previous_filename?: string;
+      }>;
+    };
+    return (body.files ?? []).map((file) => ({
+      filename: file.filename,
+      status: file.status,
+      ...(file.previous_filename ? { previous_filename: file.previous_filename } : {}),
+    }));
+  }
+
+  async resolveRef(
+    installationId: number,
+    repoFullName: string,
+    ref: string,
+  ): Promise<string | null> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/commits/${encodeURIComponent(ref)}`,
+      token,
+    );
+    if (!response.ok) {
+      return null;
+    }
+    const body = (await response.json()) as { sha?: string };
+    return typeof body.sha === 'string' ? body.sha : null;
+  }
+
+  async getPullRequest(
+    installationId: number,
+    repoFullName: string,
+    prNumber: number,
+  ): Promise<PullRequestHead | null> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}`,
+      token,
+    );
+    if (!response.ok) {
+      return null;
+    }
+    const body = (await response.json()) as {
+      number: number;
+      html_url: string;
+      head: { sha: string; ref: string };
+    };
+    return {
+      number: body.number,
+      head_sha: body.head.sha,
+      head_branch: body.head.ref,
+      html_url: body.html_url,
+    };
+  }
+
+  async createIssueComment(
+    installationId: number,
+    repoFullName: string,
+    issueNumber: number,
+    body: string,
+  ): Promise<void> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/issues/${issueNumber}/comments`,
+      token,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body }),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(`GitHub issue comment failed: ${response.status}`);
+    }
+  }
+
+  async getCommitParents(
+    installationId: number,
+    repoFullName: string,
+    sha: string,
+  ): Promise<string[]> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/commits/${sha}`,
+      token,
+    );
+    if (!response.ok) {
+      return [];
+    }
+    const body = (await response.json()) as { parents?: Array<{ sha: string }> };
+    return (body.parents ?? []).map((parent) => parent.sha);
   }
 }

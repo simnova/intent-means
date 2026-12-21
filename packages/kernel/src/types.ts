@@ -10,6 +10,11 @@ export type EvidenceTier = 'agent_harness' | 'real_surface_verdict';
 export type EvidenceResult = 'pass' | 'fail' | 'partial' | 'info';
 export type EvidenceTargetType = 'outcome' | 'constraint' | 'decision' | 'contender';
 export type ExceptionScopeType = 'pr_override' | 'paths' | 'outcome';
+export type DecisionStatus =
+  'open' | 'awaiting_real_surface' | 'certified' | 'revisit_flagged' | 'retired';
+export type DecisionAction =
+  'open' | 'finish' | 'mark_provisional' | 'flag_revisit' | 'reopen' | 'retire';
+export type SelectWinnerResult = 'pass' | 'fail' | 'tweak';
 
 export type Surface = {
   id: string;
@@ -64,6 +69,60 @@ export type HardConstraint = {
   blocks_merge: boolean;
   status: ConstraintStatus;
   rationale?: string;
+};
+
+export type DecisionContender = {
+  id: string;
+  label: string;
+  github_repo_id: number;
+  ref: string;
+  ref_verified: boolean;
+  launch_handle?: string;
+};
+
+export type DecisionBudget = {
+  max_rounds: number;
+};
+
+export type DecisionVerdict = {
+  winner_id?: string;
+  github_repo_id?: number;
+  head_sha?: string;
+  certified_tree_sha?: string;
+  result: SelectWinnerResult;
+  rationale: string;
+  assumptions: string[];
+  tier: EvidenceTier;
+  actor_id: string;
+  at: string;
+};
+
+export type DecisionTrigger = {
+  kind: 'on_intent_change' | 'on_contradicting_evidence' | 'on_ttl';
+  target_id?: string;
+  review_after?: string;
+};
+
+export type DecisionRecord = {
+  id: string;
+  outcome_id: string;
+  surface: string;
+  constraint_ids: string[];
+  status: DecisionStatus;
+  question: string;
+  budget: DecisionBudget | null;
+  contenders: DecisionContender[];
+  provisional_contender_id: string | null;
+  verdict: DecisionVerdict | null;
+  triggers: DecisionTrigger[];
+  supersedes_id: string | null;
+  external_ref: string | null;
+  version: number;
+};
+
+export type CloserScope = {
+  constraint_ids: string[];
+  surfaces: string[];
 };
 
 export type IntentSnapshot = {

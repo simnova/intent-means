@@ -8,6 +8,7 @@ export type RuntimeConfig = {
   githubAppId?: string;
   cronSecret?: string;
   autoReconcile?: boolean;
+  directPushRetryMs?: number;
 };
 
 export type Runtime = {

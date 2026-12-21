@@ -1,11 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { blastRadius } from './blast-radius';
 import { buildCapsule } from './capsule';
+import { parseImCommand } from './im-commands';
 import { constraintDefinitionSha256, outcomeDefinitionSha256 } from './intent';
 import { graphqlExpression, type PathTreeLookup, pathTreeSha } from './path-tree-sha';
 import { globMatch, pathMatchesPrefix, stripTrailingSlash } from './paths';
-import { evaluateScopeGate, type ScopeGateInput } from './scope-gate';
-import { DEFAULT_PROFILE, type HardConstraint, type Outcome } from './types';
+import {
+  evaluateMergeGroupGate,
+  evaluateScopeGate,
+  filesFingerprintSha256,
+  type ScopeGateInput,
+} from './scope-gate';
+import { DEFAULT_PROFILE, type DecisionRecord, type HardConstraint, type Outcome } from './types';
 
 const outcome: Outcome = {
   id: 'O-1',
@@ -297,5 +303,258 @@ describe('scope gate notify-only', () => {
     );
     expect(result.proofStatus).toBe('verified');
     expect(result.scopeStatus).toBe('ok');
+  });
+});
+
+const certifiedDecision: DecisionRecord = {
+  id: 'D-4',
+  outcome_id: 'O-1',
+  surface: 'owner_review',
+  constraint_ids: ['C-1'],
+  status: 'certified',
+  question: 'Which hair model?',
+  budget: { max_rounds: 6 },
+  contenders: [
+    {
+      id: 'D-4:opt-1',
+      label: 'A',
+      github_repo_id: 11,
+      ref: 'opt-1',
+      ref_verified: true,
+    },
+    {
+      id: 'D-4:opt-2',
+      label: 'B',
+      github_repo_id: 11,
+      ref: 'opt-2',
+      ref_verified: true,
+    },
+  ],
+  provisional_contender_id: null,
+  verdict: {
+    winner_id: 'D-4:opt-2',
+    github_repo_id: 11,
+    head_sha: 'abc',
+    certified_tree_sha: 'tree-decision',
+    result: 'pass',
+    rationale: 'winner',
+    assumptions: [],
+    tier: 'real_surface_verdict',
+    actor_id: 'own_1',
+    at: '2026-12-21T00:00:00Z',
+  },
+  triggers: [],
+  supersedes_id: null,
+  external_ref: null,
+  version: 3,
+};
+
+describe('scope gate enforced M1', () => {
+  it('blocks default-branch spill and pending proof when enforced', () => {
+    const pending = evaluateScopeGate(baseGate({ enforcementStatus: 'enforced' }));
+    expect(pending.conclusion).toBe('failure');
+    const spill = evaluateScopeGate(
+      baseGate({
+        enforcementStatus: 'enforced',
+        changedFiles: [
+          { path: 'packages/auth/a.ts', status: 'modified' },
+          { path: 'packages/auth/b.ts', status: 'modified' },
+          { path: 'packages/auth/c.ts', status: 'modified' },
+        ],
+      }),
+    );
+    expect(spill.scopeStatus).toBe('spill');
+    expect(spill.conclusion).toBe('failure');
+  });
+
+  it('keeps feature-branch checks advisory even when enforced', () => {
+    const result = evaluateScopeGate(
+      baseGate({ enforcementStatus: 'enforced', baseBranch: 'feat-auth' }),
+    );
+    expect(result.conclusion).toBe('success');
+  });
+
+  it('freezes worker-caused faults and honors unfrozen_at', () => {
+    const fault = evaluateScopeGate(
+      baseGate({
+        enforcementStatus: 'enforced',
+        changedFiles: [{ path: 'packages/auth/index.ts', status: 'removed' }],
+      }),
+    );
+    expect(fault.scopeStatus).toBe('fault');
+    expect(fault.freezePrincipalId).toBe('wrk_1');
+
+    const skipped = evaluateScopeGate(
+      baseGate({
+        enforcementStatus: 'enforced',
+        changedFiles: [{ path: 'packages/auth/index.ts', status: 'removed' }],
+        principals: [
+          {
+            id: 'own_1',
+            role: 'owner',
+            github_user_id: 1,
+            frozen_at: null,
+            unfrozen_at: null,
+            revoked_at: null,
+          },
+          {
+            id: 'wrk_1',
+            role: 'worker',
+            github_user_id: 42,
+            frozen_at: null,
+            unfrozen_at: '2026-12-21T00:00:00Z',
+            revoked_at: null,
+          },
+        ],
+        headPushedAt: new Date('2026-12-20T00:00:00Z'),
+      }),
+    );
+    expect(skipped.freezePrincipalId).toBeNull();
+    expect(skipped.unattributedFault).toBe(true);
+  });
+
+  it('matches pr_override by fingerprint and never lets standing exceptions waive proof', () => {
+    const files = [{ path: 'packages/auth/index.ts', status: 'removed' as const }];
+    const fingerprint = filesFingerprintSha256(files);
+    const promoted = evaluateScopeGate(
+      baseGate({
+        enforcementStatus: 'enforced',
+        prNumber: 7,
+        filesFingerprintSha256: fingerprint,
+        changedFiles: files,
+        exceptions: [
+          {
+            id: 'exc_1',
+            github_repo_id: 11,
+            scope_type: 'pr_override',
+            scope_value: { pr_number: 7, files_fingerprint_sha256: fingerprint },
+            allow_protected_deletions: true,
+            waive_proof: true,
+            expires_at: '2026-12-22T00:00:00Z',
+            revoked_at: null,
+          },
+        ],
+      }),
+    );
+    expect(promoted.scopeStatus).toBe('ok');
+    expect(promoted.proofStatus).toBe('verified');
+
+    const standing = evaluateScopeGate(
+      baseGate({
+        enforcementStatus: 'enforced',
+        exceptions: [
+          {
+            id: 'exc_2',
+            github_repo_id: 11,
+            scope_type: 'paths',
+            scope_value: { paths: ['packages/auth/'] },
+            allow_protected_deletions: false,
+            waive_proof: false,
+            expires_at: '2026-12-22T00:00:00Z',
+            revoked_at: null,
+          },
+        ],
+      }),
+    );
+    expect(standing.proofStatus).toBe('pending');
+  });
+
+  it('gates Decisions by outcome and overlapping paths even without decision_id', () => {
+    const losing = evaluateScopeGate(
+      baseGate({
+        enforcementStatus: 'enforced',
+        headBranch: 'opt-1',
+        headSha: 'aaa',
+        decisions: [certifiedDecision],
+        decisionTreeShaById: { 'D-4': 'tree-decision' },
+        evidence: [
+          {
+            target_type: 'constraint',
+            target_id: 'C-1',
+            definition_sha256: 'def',
+            github_repo_id: 11,
+            head_sha: 'abc',
+            watch_tree_sha: 'tree-1',
+            tier: 'real_surface_verdict',
+            kind: 'owner_review',
+            result: 'pass',
+            seq: 1,
+          },
+        ],
+      }),
+    );
+    expect(losing.scopeStatus).toBe('fault');
+    expect(losing.freezePrincipalId).toBeNull();
+
+    const drifted = evaluateScopeGate(
+      baseGate({
+        enforcementStatus: 'enforced',
+        headBranch: 'opt-2',
+        headSha: 'bbb',
+        decisions: [certifiedDecision],
+        decisionTreeShaById: { 'D-4': 'tree-drifted' },
+        evidence: [
+          {
+            target_type: 'constraint',
+            target_id: 'C-1',
+            definition_sha256: 'def',
+            github_repo_id: 11,
+            head_sha: 'abc',
+            watch_tree_sha: 'tree-1',
+            tier: 'real_surface_verdict',
+            kind: 'owner_review',
+            result: 'pass',
+            seq: 1,
+          },
+        ],
+      }),
+    );
+    expect(drifted.proofStatus).toBe('pending');
+    expect(drifted.diagnosis.join(' ')).toMatch(/CONTENDER_DRIFTED/);
+  });
+
+  it('evaluates merge_group proof without constituent_prs', () => {
+    const result = evaluateMergeGroupGate({
+      enforcementStatus: 'enforced',
+      githubRepoId: 11,
+      headSha: 'mergegroupsha',
+      changedFiles: [{ path: 'packages/auth/login.ts', status: 'modified' }],
+      profile: baseGate().profile,
+      constraints: [constraint],
+      evidence: [],
+      watchTreeShaByConstraint: { 'C-1': 'tree-1' },
+      decisions: [],
+      decisionTreeShaById: {},
+      outcomes: [outcome],
+    });
+    expect(result.proofStatus).toBe('pending');
+    expect(result.conclusion).toBe('failure');
+  });
+});
+
+describe('im command parser', () => {
+  it('parses M1 slash-commands and quoted tails', () => {
+    expect(parseImCommand("/im verdict C-1 pass sha:abcdef1 'looks good'")).toMatchObject({
+      type: 'verdict',
+      targetId: 'C-1',
+      result: 'pass',
+      sha: 'abcdef1',
+    });
+    expect(parseImCommand("/im except 48h paths:'' 'streaming prototype'")).toMatchObject({
+      type: 'except',
+      ttlHours: 48,
+      paths: [''],
+    });
+    expect(
+      parseImCommand("/im promote sha:abcdef1 allow_protected_deletions waive_proof 'ship it'"),
+    ).toMatchObject({
+      type: 'promote',
+      allowProtectedDeletions: true,
+      waiveProof: true,
+    });
+    expect(parseImCommand("/im unfreeze principal:wrk_1 'budget reset'")).toMatchObject({
+      type: 'unfreeze',
+      principalId: 'wrk_1',
+    });
   });
 });

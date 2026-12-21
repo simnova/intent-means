@@ -1,3 +1,5 @@
+import { matchDecisionsForPull, resolveContenderId } from './decision';
+import { sha256Hex } from './hash';
 import {
   anyPathMatches,
   filterRepoPrefixes,
@@ -8,6 +10,7 @@ import {
 } from './paths';
 import type {
   ChangedFile,
+  DecisionRecord,
   DomainProfile,
   EnforcementStatus,
   HardConstraint,
@@ -30,6 +33,8 @@ export type ScopeGateScope = {
   holder_github_user_id: number;
   outcome_id: string;
   paths: string[];
+  decision_id?: string | null;
+  contender_id?: string | null;
 };
 
 export type ScopeGateException = {
@@ -62,6 +67,10 @@ export type ScopeGateInput = {
   baseBranch: string;
   githubRepoId: number;
   headRepoId: number;
+  prNumber?: number;
+  headSha?: string;
+  headBranch?: string;
+  filesFingerprintSha256?: string;
   changedFiles: ChangedFile[];
   profile: DomainProfile;
   scope: ScopeGateScope | null;
@@ -73,6 +82,8 @@ export type ScopeGateInput = {
   constraints: HardConstraint[];
   evidence: ScopeGateEvidence[];
   watchTreeShaByConstraint: Record<string, string>;
+  decisions?: DecisionRecord[];
+  decisionTreeShaById?: Record<string, string>;
   now: Date;
   headPushedAt: Date;
 };
@@ -87,6 +98,31 @@ export type ScopeGateResult = {
   outcomeId: string | null;
   touchedConstraints: string[];
   freezePrincipalId: string | null;
+  unattributedFault: boolean;
+  matchedDecisionIds: string[];
+};
+
+export type MergeGroupGateInput = {
+  enforcementStatus: EnforcementStatus;
+  githubRepoId: number;
+  headSha: string;
+  changedFiles: ChangedFile[];
+  profile: DomainProfile;
+  constraints: HardConstraint[];
+  evidence: ScopeGateEvidence[];
+  watchTreeShaByConstraint: Record<string, string>;
+  decisions: DecisionRecord[];
+  decisionTreeShaById: Record<string, string>;
+  outcomes: Outcome[];
+};
+
+export type MergeGroupGateResult = {
+  proofStatus: ProofStatus;
+  conclusion: 'success' | 'failure' | 'action_required';
+  summary: string;
+  diagnosis: string[];
+  touchedConstraints: string[];
+  matchedDecisionIds: string[];
 };
 
 function activeExceptions(
@@ -126,6 +162,8 @@ function standingExceptionCovers(
   exception: ScopeGateException,
   changed: string[],
   outcomeId: string | null,
+  outcomes: Outcome[],
+  githubRepoId: number,
 ): boolean {
   if (exception.scope_type === 'paths') {
     const paths = Array.isArray(exception.scope_value.paths)
@@ -137,15 +175,50 @@ function standingExceptionCovers(
     return changed.every((path) => pathCoveredByPrefixes(path, paths));
   }
   if (exception.scope_type === 'outcome') {
-    return (
-      typeof exception.scope_value.outcome_id === 'string' &&
-      exception.scope_value.outcome_id === outcomeId
-    );
+    if (
+      typeof exception.scope_value.outcome_id !== 'string' ||
+      exception.scope_value.outcome_id !== outcomeId
+    ) {
+      return false;
+    }
+    const outcome = outcomes.find((item) => item.id === outcomeId);
+    const prefixes = filterRepoPrefixes(outcome?.watch_paths, githubRepoId);
+    if (prefixes.length === 0) {
+      return true;
+    }
+    return changed.every((path) => pathCoveredByPrefixes(path, prefixes));
   }
   return false;
 }
 
-function constraintSatisfied(constraint: HardConstraint, input: ScopeGateInput): boolean {
+function matchingPrOverride(
+  exceptions: ScopeGateException[],
+  prNumber: number | undefined,
+  fingerprint: string | undefined,
+): ScopeGateException | undefined {
+  if (prNumber === undefined || !fingerprint) {
+    return undefined;
+  }
+  return exceptions.find((exception) => {
+    if (exception.scope_type !== 'pr_override') {
+      return false;
+    }
+    return (
+      exception.scope_value.pr_number === prNumber &&
+      exception.scope_value.files_fingerprint_sha256 === fingerprint
+    );
+  });
+}
+
+export function constraintSatisfied(
+  constraint: HardConstraint,
+  input: {
+    profile: DomainProfile;
+    evidence: ScopeGateEvidence[];
+    githubRepoId: number;
+    watchTreeShaByConstraint: Record<string, string>;
+  },
+): boolean {
   if (constraint.surface === null) {
     return true;
   }
@@ -178,6 +251,93 @@ function constraintSatisfied(constraint: HardConstraint, input: ScopeGateInput):
     })
     .sort((left, right) => right.seq - left.seq);
   return matches[0]?.result === 'pass';
+}
+
+function touchedConstraintsFor(
+  constraints: HardConstraint[],
+  githubRepoId: number,
+  changed: string[],
+): HardConstraint[] {
+  const touched: HardConstraint[] = [];
+  for (const constraint of constraints) {
+    if (constraint.status !== 'active' || constraint.surface === null) {
+      continue;
+    }
+    const prefixes = filterRepoPrefixes(constraint.watch_paths, githubRepoId);
+    const pathlessBlocking = constraint.watch_paths.length === 0 && constraint.blocks_merge;
+    const touchedByPaths = prefixes.length > 0 && anyPathMatches(changed, prefixes);
+    if (pathlessBlocking || touchedByPaths) {
+      touched.push(constraint);
+    }
+  }
+  return touched;
+}
+
+function applyDecisionGate(args: {
+  decisions: DecisionRecord[];
+  constraints: HardConstraint[];
+  githubRepoId: number;
+  changed: string[];
+  outcomeId: string | null;
+  scope: ScopeGateScope | null;
+  headBranch: string;
+  headSha: string;
+  decisionTreeShaById: Record<string, string>;
+}): {
+  matched: DecisionRecord[];
+  supersededFault: boolean;
+  proofPending: boolean;
+  diagnosis: string[];
+} {
+  const diagnosis: string[] = [];
+  const matched = matchDecisionsForPull({
+    decisions: args.decisions,
+    outcomeId: args.outcomeId,
+    changedPaths: args.changed,
+    scopePaths: args.scope?.paths ?? null,
+    scopeDecisionId: args.scope?.decision_id ?? null,
+    constraints: args.constraints,
+    githubRepoId: args.githubRepoId,
+  });
+  let supersededFault = false;
+  let proofPending = false;
+  for (const decision of matched) {
+    const contenderId = resolveContenderId({
+      decision,
+      githubRepoId: args.githubRepoId,
+      headBranch: args.headBranch,
+      headSha: args.headSha,
+      scopeContenderId: args.scope?.contender_id ?? null,
+    });
+    if (decision.status === 'retired') {
+      supersededFault = true;
+      diagnosis.push(`FAULT Decision ${decision.id} retired`);
+      continue;
+    }
+    if (decision.status === 'certified') {
+      const winnerId = decision.verdict?.winner_id ?? null;
+      if (winnerId && contenderId && winnerId !== contenderId) {
+        supersededFault = true;
+        diagnosis.push(`FAULT Decision ${decision.id} winner is ${winnerId}`);
+        continue;
+      }
+      if (winnerId && !contenderId) {
+        supersededFault = true;
+        diagnosis.push(`FAULT Decision ${decision.id} contender unresolved`);
+        continue;
+      }
+      const currentTree = args.decisionTreeShaById[decision.id];
+      const certified = decision.verdict?.certified_tree_sha;
+      if (!certified || !currentTree || certified !== currentTree) {
+        proofPending = true;
+        diagnosis.push(`PROOF pending CONTENDER_DRIFTED ${decision.id}`);
+      }
+      continue;
+    }
+    proofPending = true;
+    diagnosis.push(`PROOF pending Decision ${decision.id} is ${decision.status}`);
+  }
+  return { matched, supersededFault, proofPending, diagnosis };
 }
 
 export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
@@ -218,8 +378,10 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
   let exceptionId: string | null = null;
   let freezePrincipalId: string | null = null;
   let workerFault = false;
+  let unattributedFault = false;
 
-  const matchingOverride = exceptions.find((exception) => exception.scope_type === 'pr_override');
+  const fingerprint = input.filesFingerprintSha256 ?? filesFingerprintSha256(files);
+  const matchingOverride = matchingPrOverride(exceptions, input.prNumber, fingerprint);
   const standing = exceptions.filter((exception) => exception.scope_type !== 'pr_override');
 
   const graceElapsed = input.now.getTime() - input.headPushedAt.getTime() >= 60_000;
@@ -249,7 +411,7 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
   if (fileCount > input.profile.scope_gate.red_max_files) {
     const overrideClears = matchingOverride !== undefined;
     const standingClears = standing.some((exception) =>
-      standingExceptionCovers(exception, changed, outcomeId),
+      standingExceptionCovers(exception, changed, outcomeId, input.outcomes, input.githubRepoId),
     );
     if (!overrideClears && !standingClears) {
       scopeStatus = 'fault';
@@ -260,7 +422,15 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     } else {
       exceptionId =
         matchingOverride?.id ??
-        standing.find((exception) => standingExceptionCovers(exception, changed, outcomeId))?.id ??
+        standing.find((exception) =>
+          standingExceptionCovers(
+            exception,
+            changed,
+            outcomeId,
+            input.outcomes,
+            input.githubRepoId,
+          ),
+        )?.id ??
         null;
       diagnosis.push('red_max_files cleared by exception');
     }
@@ -304,6 +474,22 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     diagnosis.push('FAULT bound outcome inactive');
   }
 
+  const decisionGate = applyDecisionGate({
+    decisions: input.decisions ?? [],
+    constraints: input.constraints,
+    githubRepoId: input.githubRepoId,
+    changed,
+    outcomeId,
+    scope: input.scope,
+    headBranch: input.headBranch ?? '',
+    headSha: input.headSha ?? '',
+    decisionTreeShaById: input.decisionTreeShaById ?? {},
+  });
+  if (decisionGate.supersededFault) {
+    scopeStatus = 'fault';
+    diagnosis.push(...decisionGate.diagnosis.filter((line) => line.startsWith('FAULT')));
+  }
+
   if (scopeStatus !== 'fault') {
     const spillsOutsideScope =
       !ownerExempt &&
@@ -323,12 +509,27 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
       const overrideClears = matchingOverride !== undefined;
       const standingClears =
         !isFork &&
-        standing.some((exception) => standingExceptionCovers(exception, changed, outcomeId));
+        standing.some((exception) =>
+          standingExceptionCovers(
+            exception,
+            changed,
+            outcomeId,
+            input.outcomes,
+            input.githubRepoId,
+          ),
+        );
       if (overrideClears || standingClears) {
         exceptionId =
           matchingOverride?.id ??
-          standing.find((exception) => standingExceptionCovers(exception, changed, outcomeId))
-            ?.id ??
+          standing.find((exception) =>
+            standingExceptionCovers(
+              exception,
+              changed,
+              outcomeId,
+              input.outcomes,
+              input.githubRepoId,
+            ),
+          )?.id ??
           null;
         diagnosis.push('spill cleared by exception');
       } else {
@@ -344,34 +545,36 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
 
   if (scopeStatus === 'ok' && exceptionId === null) {
     const covering = standing.find((exception) =>
-      standingExceptionCovers(exception, changed, outcomeId),
+      standingExceptionCovers(exception, changed, outcomeId, input.outcomes, input.githubRepoId),
     );
     if (covering) {
       exceptionId = covering.id;
+    } else if (matchingOverride) {
+      exceptionId = matchingOverride.id;
     }
   }
 
-  const touched: HardConstraint[] = [];
-  for (const constraint of input.constraints) {
-    if (constraint.status !== 'active' || constraint.surface === null) {
-      continue;
-    }
-    const prefixes = filterRepoPrefixes(constraint.watch_paths, input.githubRepoId);
-    const pathlessBlocking = constraint.watch_paths.length === 0 && constraint.blocks_merge;
-    const touchedByPaths = prefixes.length > 0 && anyPathMatches(changed, prefixes);
-    if (pathlessBlocking || touchedByPaths) {
-      touched.push(constraint);
-    }
-  }
+  const touched = touchedConstraintsFor(input.constraints, input.githubRepoId, changed);
 
   let proofStatus: ProofStatus = 'verified';
   for (const constraint of touched) {
-    if (!constraintSatisfied(constraint, input)) {
+    if (
+      !constraintSatisfied(constraint, {
+        profile: input.profile,
+        evidence: input.evidence,
+        githubRepoId: input.githubRepoId,
+        watchTreeShaByConstraint: input.watchTreeShaByConstraint,
+      })
+    ) {
       proofStatus = 'pending';
       diagnosis.push(`PROOF pending ${constraint.id}`);
     }
   }
-  if (matchingOverride?.waive_proof) {
+  if (decisionGate.proofPending) {
+    proofStatus = 'pending';
+    diagnosis.push(...decisionGate.diagnosis.filter((line) => line.startsWith('PROOF')));
+  }
+  if (matchingOverride?.waive_proof && !decisionGate.supersededFault) {
     proofStatus = 'verified';
     exceptionId = matchingOverride.id;
     diagnosis.push('proof waived by pr_override');
@@ -399,14 +602,26 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     scopeStatus === 'fault' &&
     input.enforcementStatus !== 'notify_only' &&
     onDefault &&
-    !isFork
+    !isFork &&
+    !decisionGate.supersededFault
   ) {
-    const offender = senderPrincipal ?? authorPrincipal;
-    if (offender && offender.role !== 'owner') {
+    const offender =
+      senderPrincipal && senderPrincipal.role !== 'owner'
+        ? senderPrincipal
+        : authorPrincipal && authorPrincipal.role !== 'owner'
+          ? authorPrincipal
+          : undefined;
+    if (offender) {
       const unfrozenAt = offender.unfrozen_at ? new Date(offender.unfrozen_at).getTime() : 0;
       if (input.headPushedAt.getTime() > unfrozenAt) {
         freezePrincipalId = offender.id;
+      } else {
+        unattributedFault = true;
+        diagnosis.push('UNATTRIBUTED_FAULT');
       }
+    } else {
+      unattributedFault = true;
+      diagnosis.push('UNATTRIBUTED_FAULT');
     }
   }
 
@@ -426,6 +641,83 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     outcomeId,
     touchedConstraints: touched.map((constraint) => constraint.id),
     freezePrincipalId,
+    unattributedFault,
+    matchedDecisionIds: decisionGate.matched.map((decision) => decision.id),
+  };
+}
+
+export function evaluateMergeGroupGate(input: MergeGroupGateInput): MergeGroupGateResult {
+  const diagnosis: string[] = [];
+  const changed = changedPaths(input.changedFiles);
+  const touched = touchedConstraintsFor(input.constraints, input.githubRepoId, changed);
+  let proofStatus: ProofStatus = 'verified';
+  for (const constraint of touched) {
+    if (
+      !constraintSatisfied(constraint, {
+        profile: input.profile,
+        evidence: input.evidence,
+        githubRepoId: input.githubRepoId,
+        watchTreeShaByConstraint: input.watchTreeShaByConstraint,
+      })
+    ) {
+      proofStatus = 'pending';
+      diagnosis.push(`PROOF pending ${constraint.id}`);
+    }
+  }
+
+  const matchedIds: string[] = [];
+  for (const decision of input.decisions) {
+    if (decision.status === 'retired') {
+      continue;
+    }
+    const outcome = input.outcomes.find(
+      (item) => item.id === decision.outcome_id && item.status === 'active',
+    );
+    if (!outcome) {
+      continue;
+    }
+    const gate = applyDecisionGate({
+      decisions: [decision],
+      constraints: input.constraints,
+      githubRepoId: input.githubRepoId,
+      changed,
+      outcomeId: outcome.id,
+      scope: null,
+      headBranch: '',
+      headSha: input.headSha,
+      decisionTreeShaById: input.decisionTreeShaById,
+    });
+    if (gate.matched.length === 0) {
+      continue;
+    }
+    matchedIds.push(decision.id);
+    if (decision.status !== 'certified') {
+      proofStatus = 'pending';
+      diagnosis.push(`PROOF pending Decision ${decision.id} is ${decision.status}`);
+      continue;
+    }
+    const currentTree = input.decisionTreeShaById[decision.id];
+    const certified = decision.verdict?.certified_tree_sha;
+    if (!certified || !currentTree || certified !== currentTree) {
+      proofStatus = 'pending';
+      diagnosis.push(`PROOF pending CONTENDER_DRIFTED ${decision.id}`);
+    }
+  }
+
+  diagnosis.unshift(`proof_status=${proofStatus}`);
+  const conclusion: MergeGroupGateResult['conclusion'] =
+    input.enforcementStatus === 'notify_only' || proofStatus === 'verified' ? 'success' : 'failure';
+  return {
+    proofStatus,
+    conclusion,
+    summary: [
+      `IntentMeans Scope Gate merge_group (${input.enforcementStatus})`,
+      `proof_status=${proofStatus}`,
+      ...diagnosis.slice(1),
+    ].join('\n'),
+    diagnosis,
+    touchedConstraints: touched.map((constraint) => constraint.id),
+    matchedDecisionIds: matchedIds,
   };
 }
 
@@ -434,6 +726,10 @@ export function filesFingerprint(files: ChangedFile[]): string {
     .map((file) => `${file.status}:${file.previous_path ?? ''}:${file.path}`)
     .sort((left, right) => left.localeCompare(right));
   return normalized.join('\n');
+}
+
+export function filesFingerprintSha256(files: ChangedFile[]): string {
+  return sha256Hex(filesFingerprint(files));
 }
 
 export function pathIsWatched(path: string, prefixes: string[]): boolean {
