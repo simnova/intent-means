@@ -24,8 +24,16 @@ describe('PGLite migrations', () => {
     const db = await createPgliteClient();
     const first = await migrate(db);
     expect(first).toContain('001_init.sql');
+    expect(first).toContain('002_m11_hardening.sql');
     const second = await migrate(db);
     expect(second).toEqual([]);
+    const columns = await db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'project_repos'`,
+    );
+    const columnNames = columns.map((row) => row.column_name);
+    expect(columnNames).toContain('default_branch_protection');
+    expect(columnNames).toContain('ci_health_status');
+    expect(columnNames).toContain('ci_failing_checks');
     const rows = await db.query<{ tablename: string }>(
       `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
     );

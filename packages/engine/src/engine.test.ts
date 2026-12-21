@@ -281,6 +281,7 @@ describe('M0 engine with PGLite', () => {
     );
     expect(tools).toEqual([
       'intentmeans_get_intent_context',
+      'intentmeans_get_repo_status',
       'intentmeans_claim_branch_scope',
       'intentmeans_release_branch_scope',
       'intentmeans_record_evidence',

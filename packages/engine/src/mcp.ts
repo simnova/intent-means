@@ -12,6 +12,8 @@ type JsonRpc = {
 
 const TOOL_DESCRIPTIONS: Record<string, string> = {
   get_intent_context: 'Return the Intent Capsule for the authenticated project.',
+  get_repo_status:
+    'Return default-branch protection and advisory CI health for registered repositories.',
   claim_branch_scope: 'Claim or update a durable branch scope.',
   release_branch_scope: 'Release a branch scope when no open in-repo PR remains.',
   record_evidence: 'Append evidence. Workers always stamp agent_harness.',
@@ -44,7 +46,7 @@ export async function handleMcp(
         body: rpcResult(id, {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'intentmeans', version: '0.0.0-m1' },
+          serverInfo: { name: 'intentmeans', version: '0.0.0-m1.1' },
         }),
       };
     }

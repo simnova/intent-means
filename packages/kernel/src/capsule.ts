@@ -29,6 +29,25 @@ export type CapsuleScope = {
   paths: string[];
 };
 
+export type CapsuleRepoHealth = {
+  github_repo_id: number;
+  repo_full_name: string;
+  default_branch: string;
+  enforcement_status: string;
+  default_branch_protection: {
+    status: 'protected' | 'unprotected' | 'unknown';
+    checked_at: string | null;
+  };
+  default_branch_ci: {
+    status: 'green' | 'red' | 'unknown';
+    last_green_sha: string | null;
+    last_checked_sha: string | null;
+    consecutive_red_count: number;
+    failing_checks: Array<{ name: string; url?: string }>;
+    updated_at: string | null;
+  };
+};
+
 export type Capsule = {
   etag: string;
   intent_version: number;
@@ -43,6 +62,7 @@ export type Capsule = {
   exceptions: CapsuleException[];
   branch_scopes: CapsuleScope[];
   decisions: Array<Record<string, unknown>>;
+  repos: CapsuleRepoHealth[];
 };
 
 function outcomeMatches(
@@ -129,12 +149,17 @@ export function buildCapsule(args: {
   exceptions: CapsuleException[];
   branchScopes: CapsuleScope[];
   decisions?: DecisionRecord[];
+  repos?: CapsuleRepoHealth[];
 }): Capsule {
   const { request, intent, exceptions, branchScopes } = args;
   const decisions = args.decisions ?? [];
   const includeRationale = request.include_rationale === true;
   const paths = request.paths;
   const githubRepoId = request.github_repo_id;
+  const repos = [...(args.repos ?? [])]
+    .filter((repo) => githubRepoId === undefined || repo.github_repo_id === githubRepoId)
+    .sort((left, right) => left.repo_full_name.localeCompare(right.repo_full_name));
+  const truncatedRepos = repos.length > 10;
 
   const rankedOutcomes = intent.outcomes
     .map((outcome) => ({
@@ -217,6 +242,7 @@ export function buildCapsule(args: {
       exceptions.length > 10 ||
       truncatedScopes ||
       truncatedDecisions ||
+      truncatedRepos ||
       intent.forbidden.length > 7 ||
       intent.unlocked.length > 10,
     total_constraints: rankedConstraints.length,
@@ -229,6 +255,7 @@ export function buildCapsule(args: {
     exceptions: activeExceptions,
     branch_scopes: rankedScopes.slice(0, 15),
     decisions: rankedDecisions.slice(0, 10).map((decision) => capsuleDecision(decision)),
+    repos: repos.slice(0, 10),
   };
 
   const etag = `sha256:${rfc8785Sha256({ request_params: requestForEtag(request), capsule: body })}`;

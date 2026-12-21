@@ -1,5 +1,18 @@
 import { createPrivateKey, createSign } from 'node:crypto';
 import type { PathTreeLookup } from '@intentmeans/kernel';
+import {
+  type BranchRule,
+  type ClassicBranchProtection,
+  type DefaultBranchProtection,
+  evaluateDefaultBranchProtection,
+  type FetchOutcome,
+  parseBranchRules,
+  parseClassicBranchProtection,
+  parseRepositoryRulesets,
+  type RepositoryRuleset,
+  requiredCheckPinned,
+  rulesFromRulesets,
+} from './protection';
 
 export type GithubUser = {
   id: number;
@@ -62,6 +75,11 @@ export interface GithubClient extends PathTreeLookup {
     defaultBranch: string,
     appId: number,
   ): Promise<BranchProtectionAudit>;
+  inspectDefaultBranchProtection(
+    installationId: number,
+    repoFullName: string,
+    defaultBranch: string,
+  ): Promise<DefaultBranchProtection>;
   findMergedPullBySha(installationId: number, repoFullName: string, sha: string): Promise<boolean>;
   resolveRef(installationId: number, repoFullName: string, ref: string): Promise<string | null>;
   getPullRequest(
@@ -341,6 +359,114 @@ export class LiveGithubClient implements GithubClient {
     return body.id;
   }
 
+  private async fetchClassicProtection(
+    token: string,
+    repoFullName: string,
+    defaultBranch: string,
+  ): Promise<FetchOutcome<ClassicBranchProtection | null> & { raw?: Record<string, unknown> }> {
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/branches/${encodeURIComponent(defaultBranch)}/protection`,
+      token,
+    );
+    if (response.status === 404) {
+      return { kind: 'missing' };
+    }
+    if (!response.ok) {
+      return { kind: 'unavailable', status: response.status };
+    }
+    const raw = (await response.json()) as Record<string, unknown>;
+    return { kind: 'ok', value: parseClassicBranchProtection(raw), raw };
+  }
+
+  private async fetchBranchRules(
+    token: string,
+    repoFullName: string,
+    defaultBranch: string,
+  ): Promise<FetchOutcome<BranchRule[]>> {
+    const rules: BranchRule[] = [];
+    for (let page = 1; page <= 10; page += 1) {
+      const response = await githubFetch(
+        `https://api.github.com/repos/${repoFullName}/rules/branches/${encodeURIComponent(defaultBranch)}?per_page=100&page=${page}`,
+        token,
+      );
+      if (response.status === 404) {
+        return page === 1 ? { kind: 'ok', value: [] } : { kind: 'ok', value: rules };
+      }
+      if (!response.ok) {
+        return { kind: 'unavailable', status: response.status };
+      }
+      const batch = parseBranchRules(await response.json());
+      rules.push(...batch);
+      if (batch.length < 100) {
+        break;
+      }
+    }
+    return { kind: 'ok', value: rules };
+  }
+
+  private async fetchRepositoryRulesets(
+    token: string,
+    repoFullName: string,
+  ): Promise<FetchOutcome<RepositoryRuleset[]>> {
+    const listed: RepositoryRuleset[] = [];
+    for (let page = 1; page <= 10; page += 1) {
+      const response = await githubFetch(
+        `https://api.github.com/repos/${repoFullName}/rulesets?per_page=100&page=${page}`,
+        token,
+      );
+      if (response.status === 404) {
+        return { kind: 'ok', value: listed };
+      }
+      if (!response.ok) {
+        return { kind: 'unavailable', status: response.status };
+      }
+      const batch = parseRepositoryRulesets(await response.json());
+      for (const summary of batch) {
+        if (typeof summary.id !== 'number') {
+          listed.push(summary);
+          continue;
+        }
+        const detail = await githubFetch(
+          `https://api.github.com/repos/${repoFullName}/rulesets/${summary.id}`,
+          token,
+        );
+        if (!detail.ok) {
+          listed.push(summary);
+          continue;
+        }
+        listed.push(parseRepositoryRulesets([await detail.json()])[0] ?? summary);
+      }
+      if (batch.length < 100) {
+        break;
+      }
+    }
+    return { kind: 'ok', value: listed };
+  }
+
+  async inspectDefaultBranchProtection(
+    installationId: number,
+    repoFullName: string,
+    defaultBranch: string,
+  ): Promise<DefaultBranchProtection> {
+    const token = await this.installationToken(installationId);
+    const [classic, rules, rulesets] = await Promise.all([
+      this.fetchClassicProtection(token, repoFullName, defaultBranch),
+      this.fetchBranchRules(token, repoFullName, defaultBranch),
+      this.fetchRepositoryRulesets(token, repoFullName),
+    ]);
+    return evaluateDefaultBranchProtection({
+      classic:
+        classic.kind === 'ok'
+          ? { kind: 'ok', value: classic.value }
+          : classic.kind === 'missing'
+            ? { kind: 'missing' }
+            : { kind: 'unavailable', status: classic.status },
+      rules,
+      rulesets,
+      defaultBranch,
+    });
+  }
+
   async auditBranchProtection(
     installationId: number,
     repoFullName: string,
@@ -348,41 +474,92 @@ export class LiveGithubClient implements GithubClient {
     appId: number,
   ): Promise<BranchProtectionAudit> {
     const token = await this.installationToken(installationId);
-    const response = await githubFetch(
-      `https://api.github.com/repos/${repoFullName}/branches/${encodeURIComponent(defaultBranch)}/protection`,
-      token,
-    );
-    if (!response.ok) {
-      return { ok: false, reasons: [`branch protection missing (${response.status})`] };
-    }
-    const body = (await response.json()) as {
-      required_status_checks?: {
-        strict?: boolean;
-        checks?: Array<{ context: string; app_id?: number }>;
-      };
-      enforce_admins?: { enabled?: boolean };
-      allow_force_pushes?: { enabled?: boolean };
-      allow_deletions?: { enabled?: boolean };
-    };
+    const [classic, rules, rulesets] = await Promise.all([
+      this.fetchClassicProtection(token, repoFullName, defaultBranch),
+      this.fetchBranchRules(token, repoFullName, defaultBranch),
+      this.fetchRepositoryRulesets(token, repoFullName),
+    ]);
+    const protection = evaluateDefaultBranchProtection({
+      classic:
+        classic.kind === 'ok'
+          ? { kind: 'ok', value: classic.value }
+          : classic.kind === 'missing'
+            ? { kind: 'missing' }
+            : { kind: 'unavailable', status: classic.status },
+      rules,
+      rulesets,
+      defaultBranch,
+    });
     const reasons: string[] = [];
-    const checks = body.required_status_checks?.checks ?? [];
-    const pinned = checks.some(
-      (check) => check.context === 'IntentMeans / Scope Gate' && check.app_id === appId,
-    );
+    if (protection.status !== 'protected') {
+      reasons.push(...protection.reasons);
+    }
+
+    const classicBody =
+      classic.kind === 'ok' && classic.raw
+        ? (classic.raw as {
+            required_status_checks?: {
+              strict?: boolean;
+              checks?: Array<{ context: string; app_id?: number }>;
+            };
+            enforce_admins?: { enabled?: boolean };
+            allow_force_pushes?: { enabled?: boolean };
+            allow_deletions?: { enabled?: boolean };
+          })
+        : null;
+    const effectiveRules = [
+      ...(rules.kind === 'ok' ? rules.value : []),
+      ...(rulesets.kind === 'ok' ? rulesFromRulesets(rulesets.value, defaultBranch) : []),
+    ];
+    const pinned = requiredCheckPinned({
+      classic: classic.kind === 'ok' ? classic.value : null,
+      rules: effectiveRules,
+      checkName: 'IntentMeans / Scope Gate',
+      appId,
+    });
     if (!pinned) {
       reasons.push('required check IntentMeans / Scope Gate is not pinned to this app_id');
     }
-    if (body.required_status_checks?.strict !== true) {
+
+    const classicStrict = classicBody?.required_status_checks?.strict === true;
+    const rulesetStrict = effectiveRules.some(
+      (rule) =>
+        rule.type === 'required_status_checks' &&
+        rule.parameters?.strict_required_status_checks_policy === true,
+    );
+    if (!classicStrict && !rulesetStrict) {
       reasons.push('branches must be up to date');
     }
-    if (body.enforce_admins?.enabled !== true) {
+
+    const classicAdmins = classicBody?.enforce_admins?.enabled === true;
+    const rulesetNoBypass =
+      rulesets.kind === 'ok' &&
+      rulesets.value.some(
+        (ruleset) =>
+          ruleset.enforcement === 'active' &&
+          Array.isArray(ruleset.bypass_actors) &&
+          ruleset.bypass_actors.length === 0,
+      );
+    if (!classicAdmins && !rulesetNoBypass) {
       reasons.push('enforce_admins must be enabled');
     }
-    if (body.allow_force_pushes?.enabled === true) {
+
+    const classicForceBlocked =
+      classicBody !== null && classicBody.allow_force_pushes?.enabled !== true;
+    const rulesetForceBlocked = effectiveRules.some((rule) => rule.type === 'non_fast_forward');
+    if (!classicForceBlocked && !rulesetForceBlocked) {
       reasons.push('force pushes must be blocked');
     }
-    if (body.allow_deletions?.enabled === true) {
+
+    const classicDeleteBlocked =
+      classicBody !== null && classicBody.allow_deletions?.enabled !== true;
+    const rulesetDeleteBlocked = effectiveRules.some((rule) => rule.type === 'deletion');
+    if (!classicDeleteBlocked && !rulesetDeleteBlocked) {
       reasons.push('branch deletions must be blocked');
+    }
+
+    if (!classicBody && effectiveRules.length === 0 && protection.status !== 'protected') {
+      reasons.push('branch protection missing');
     }
     return { ok: reasons.length === 0, reasons };
   }

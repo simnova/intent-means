@@ -163,6 +163,47 @@ describe('capsule and blast radius', () => {
     expect(capsule.constraints).toHaveLength(1);
     expect(capsule.etag.startsWith('sha256:')).toBe(true);
     expect(capsule.truncated).toBe(false);
+    expect(capsule.repos).toEqual([]);
+  });
+
+  it('includes default-branch protection and advisory CI health on capsule repos', () => {
+    const capsule = buildCapsule({
+      request: { github_repo_id: 11 },
+      intent: {
+        version: 1,
+        purpose: 'Ship auth',
+        end_state: 'Users sign in',
+        outcomes: [outcome],
+        constraints: [constraint],
+        forbidden: [],
+        unlocked: [],
+      },
+      exceptions: [],
+      branchScopes: [],
+      repos: [
+        {
+          github_repo_id: 11,
+          repo_full_name: 'simnova/demo',
+          default_branch: 'main',
+          enforcement_status: 'notify_only',
+          default_branch_protection: {
+            status: 'unprotected',
+            checked_at: '2026-12-21T00:00:00.000Z',
+          },
+          default_branch_ci: {
+            status: 'red',
+            last_green_sha: null,
+            last_checked_sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            consecutive_red_count: 2,
+            failing_checks: [{ name: 'CI', url: 'https://example.test/ci' }],
+            updated_at: '2026-12-21T00:00:00.000Z',
+          },
+        },
+      ],
+    });
+    expect(capsule.repos[0]?.default_branch_protection.status).toBe('unprotected');
+    expect(capsule.repos[0]?.default_branch_ci.status).toBe('red');
+    expect(capsule.repos[0]?.default_branch_ci.consecutive_red_count).toBe(2);
   });
 
   it('computes blast radius across outcomes, constraints, and scopes', () => {

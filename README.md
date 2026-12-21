@@ -4,6 +4,8 @@ Standalone, project-agnostic service that anchors parallel development to human-
 
 M1 ships blocking Scope Gate enforcement on the default branch, `STOP_BUDGET` freezes, PR-pinned overrides, `/im` comment commands, the 5-state Decision engine, `delegated_closer`, Tasting Flights, and durable `merge_group_evaluations`.
 
+M1.1 adds a hard default-branch protection prerequisite before `enforced` mode, plus advisory default-branch CI health tracking. CI health never gates merges.
+
 ## Workspace layout
 
 ```
@@ -63,7 +65,7 @@ pnpm --filter @intentmeans/engine test
 1. Create a Neon database and set `DATABASE_URL` to the pooled connection string (`sslmode=require`).
 2. Deploy this repo to Vercel. `vercel.json` builds `apps/api` and schedules `/api/cron/reconcile` every 2 minutes.
 3. Leave `INTENTMEANS_USE_PGLITE` unset in production so the API uses Neon.
-4. Create a GitHub App with webhook URL `https://<deployment>/api/github/webhook` and subscribe to `pull_request`, `push`, `repository`, `delete`, and `merge_group`.
+4. Create a GitHub App with webhook URL `https://<deployment>/api/github/webhook` and subscribe to `pull_request`, `push`, `repository`, `delete`, `merge_group`, `check_suite`, and `workflow_run`. Grant **Administration: Read** so IntentMeans can inspect classic branch protection and repository rulesets.
 5. Install the App on managed repositories, then call `register_repo`.
 
 ### Environment variables
@@ -81,3 +83,5 @@ pnpm --filter @intentmeans/engine test
 | `CRON_SECRET`                               | Bearer secret for Vercel cron                                                 |
 
 `project_repos.enforcement_status` defaults to `notify_only`. After `set_enforcement_status('enforced')`, default-branch PRs post `failure` for `spill`, `fault`, or `pending` proof. Feature branches stay advisory.
+
+`set_enforcement_status('enforced')` returns `422 DEFAULT_BRANCH_UNPROTECTED` unless the default branch requires pull requests (classic protection or an active ruleset). `get_repo_status` and the Intent Capsule expose `default_branch_protection` and advisory `default_branch_ci`.
