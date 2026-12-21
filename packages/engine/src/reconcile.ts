@@ -22,6 +22,7 @@ import {
   rowIntent,
   rowProfile,
 } from './json';
+import { refreshDefaultBranchProtection } from './repo-health';
 import { pathLookupFor, type Runtime } from './runtime';
 
 const LEASE_MS_SQL = `now() + interval '2 minutes'`;
@@ -663,13 +664,15 @@ export async function runEnforcementAudit(runtime: Runtime): Promise<void> {
   );
   const appId = Number(runtime.config.githubAppId ?? '0');
   for (const repo of repos) {
+    const protection = await refreshDefaultBranchProtection(runtime.db, runtime.github, repo);
     const audit = await runtime.github.auditBranchProtection(
       asNumber(repo.installation_id),
       asString(repo.repo_full_name),
       asString(repo.default_branch),
       appId,
     );
-    if (!audit.ok && asString(repo.enforcement_status) === 'enforced') {
+    const failed = !audit.ok || protection.status !== 'protected';
+    if (failed && asString(repo.enforcement_status) === 'enforced') {
       await runtime.db.query(
         `UPDATE project_repos SET enforcement_status = 'unprotected' WHERE id = $1`,
         [asString(repo.id)],
@@ -679,7 +682,13 @@ export async function runEnforcementAudit(runtime: Runtime): Promise<void> {
         [
           asString(repo.project_id),
           asString(repo.repo_full_name),
-          JSON.stringify({ enforcement_status: 'unprotected', reasons: audit.reasons }),
+          JSON.stringify({
+            enforcement_status: 'unprotected',
+            reasons: [
+              ...audit.reasons,
+              ...(protection.status !== 'protected' ? protection.reasons : []),
+            ],
+          }),
         ],
       );
     }

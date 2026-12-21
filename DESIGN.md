@@ -474,3 +474,31 @@ alert_webhook_url: 'https://hooks.example.com/intentmeans-owner-alerts'  # optio
 | Real-surface pacing & authority | Decisions ship in M1 with default WIP cap of 5 (gated at `decision(open)`) and `provisional_contender_id` (`UNVERIFIED_REAL_SURFACE` badge); `delegated_closer` ships in M1 scoped strictly to `closer_scope` (cannot mutate Intent, grant exceptions, or enable `waive_proof`). |
 
 Specification history (informational): Evolved from v1 through five zero-history 4-model adversarial review rounds (v1 → v7). v7 applies strictly subtractive and correctness fixes: unified `path_tree_sha()` for both constraints and `certified_tree_sha`, deleted per-commit walking and `agent_harness` gating fallback, deleted the `quarantine/` tier and `source_scope_id`, split exceptions into two non-overlapping primitives (`pr_override` vs. standing `paths`/`outcome`), added durable queue leases + post-CAS check posting, OAuth-authenticated bootstrap/`register_repo`, non-bypassable Decision gating, `principals.unfrozen_at`, `set_enforcement_status`, and `get_decision`. **0 open escalations — locked for M0/M1 implementation.**
+
+---
+
+## 11. M1.1 Addendum — Default-Branch Hardening (OpenCloudXR audit)
+
+M1.1 is a post-M1 hardening pass motivated by a real-world audit of `simnova/open-cloudxr`. It does not change the v7 two-axis Scope Gate, `real_surface_verdict` vs `agent_harness` separation, or the rule that CI/harness results never certify proof.
+
+### 11.1 Hard protected-default-branch prerequisite for `enforced`
+`set_enforcement_status({ enforcement_status: 'enforced' })` fails closed with `422 DEFAULT_BRANCH_UNPROTECTED` unless every targeted non-archived repo has its **default branch protected against direct pushes**. Protection is verified through a GitHub adapter that inspects both:
+
+- classic branch protection (`required_pull_request_reviews`, `lock_branch`, or push `restrictions`);
+- GitHub Repository Rulesets, including effective `GET /repos/{owner}/{repo}/rules/branches/{branch}` rules and active rulesets targeting the default branch (`pull_request` or `update` rules).
+
+`unknown` (API unavailable or incomplete) is treated as unprotected for the enforced transition. `register_repo`, `get_repo_status`, `set_enforcement_status`, and the Intent Capsule expose `default_branch_protection: { status: protected|unprotected|unknown, checked_at }` so owners can see direct-push bypass risk immediately. PGLite tests inject protected / unprotected / unknown through the GitHub client fake.
+
+The existing M1 branch-protection audit (Scope Gate `app_id` pin, up-to-date branches, no admin bypass, blocked force-pushes/deletions) still runs after this prerequisite and continues to return `409 AUDIT_FAILED` on failure. The live audit also accepts equivalent ruleset configuration when classic protection is absent.
+
+### 11.2 Advisory default-branch CI health (non-gating)
+Each `project_repos` row persists advisory default-branch CI health: `status` (`green`|`red`|`unknown`), `last_green_sha`, `last_checked_sha`, `consecutive_red_count`, `failing_checks` (`[{name, url?}]`), and `updated_at`. The webhook receiver ingests completed `check_suite` and `workflow_run` events on the default branch, updates health idempotently, and records a `ci_health_alert` event when `main` flips red or stays red across consecutive commits. Capsule, `get_repo_status`, and MCP/HTTP status responses surface this health.
+
+CI health is **advisory only**. A red default branch never changes `scope_status`, `proof_status`, Check Run conclusion, or merge gating. Merge authority remains the Scope Gate plus native-OID `real_surface_verdict` proof.
+
+### 11.3 Parked M2 backlog from the OpenCloudXR audit
+These items are documented here and intentionally not implemented in M1.1:
+
+- **Rejected-experiments ledger in the Capsule:** surface retired / failed Decisions and rejected contenders so workers do not reopen settled dead ends.
+- **Structured `worn` / `injected` / `off-head` proof metadata:** record how real-surface evidence was captured (on-head worn session vs injected stimulus vs off-head replay) as structured fields rather than free-text notes.
+- **Cross-repo dependency freshness:** detect stale sibling-repo SHAs / lockfile drift across a project's registered repositories and surface that drift as advisory Capsule context.

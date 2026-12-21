@@ -1,6 +1,8 @@
 import type { RepoPath } from './paths';
 
 export type EnforcementStatus = 'notify_only' | 'enforced' | 'unprotected';
+export type DefaultBranchProtectionStatus = 'protected' | 'unprotected' | 'unknown';
+export type CiHealthStatus = 'green' | 'red' | 'unknown';
 export type PrincipalRole = 'owner' | 'worker' | 'delegated_closer';
 export type OutcomeStatus = 'active' | 'achieved' | 'retired';
 export type ConstraintStatus = 'active' | 'retired';

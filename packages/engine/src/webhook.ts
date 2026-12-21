@@ -3,6 +3,7 @@ import { IntentMeansError } from '@intentmeans/kernel';
 import { handleIssueComment } from './commands';
 import { asNumber, asString } from './json';
 import { reconcileOnce } from './reconcile';
+import { applyDefaultBranchCiEvent } from './repo-health';
 import type { Runtime } from './runtime';
 
 type Json = Record<string, unknown>;
@@ -211,6 +212,47 @@ async function handlePush(
   }
 }
 
+async function handleDefaultBranchCi(
+  runtime: Runtime,
+  repo: Record<string, unknown>,
+  payload: Json,
+  eventType: string,
+): Promise<void> {
+  const action = typeof payload.action === 'string' ? payload.action : '';
+  if (action !== 'completed') {
+    return;
+  }
+  if (eventType === 'check_suite') {
+    const suite = asRecord(payload.check_suite);
+    const app = asRecord(suite?.app);
+    await applyDefaultBranchCiEvent(runtime.db, repo, {
+      headBranch: typeof suite?.head_branch === 'string' ? suite.head_branch : null,
+      headSha: typeof suite?.head_sha === 'string' ? suite.head_sha : null,
+      conclusion: typeof suite?.conclusion === 'string' ? suite.conclusion : null,
+      checkName:
+        typeof app?.name === 'string'
+          ? app.name
+          : typeof suite?.app === 'object'
+            ? 'check_suite'
+            : 'check_suite',
+      ...(typeof suite?.url === 'string'
+        ? { checkUrl: suite.url }
+        : typeof suite?.check_runs_url === 'string'
+          ? { checkUrl: suite.check_runs_url }
+          : {}),
+    });
+    return;
+  }
+  const run = asRecord(payload.workflow_run);
+  await applyDefaultBranchCiEvent(runtime.db, repo, {
+    headBranch: typeof run?.head_branch === 'string' ? run.head_branch : null,
+    headSha: typeof run?.head_sha === 'string' ? run.head_sha : null,
+    conclusion: typeof run?.conclusion === 'string' ? run.conclusion : null,
+    checkName: typeof run?.name === 'string' ? run.name : 'workflow_run',
+    ...(typeof run?.html_url === 'string' ? { checkUrl: run.html_url } : {}),
+  });
+}
+
 async function handleRepoMetadata(
   runtime: Runtime,
   repoRow: Record<string, unknown>,
@@ -300,6 +342,8 @@ export async function handleWebhook(
     }
   } else if (eventType === 'issue_comment') {
     await handleIssueComment(runtime, repo, payload);
+  } else if (eventType === 'check_suite' || eventType === 'workflow_run') {
+    await handleDefaultBranchCi(runtime, repo, payload, eventType);
   } else if (eventType === 'merge_group') {
     const mergeGroup = asRecord(payload.merge_group);
     const headSha = typeof mergeGroup?.head_sha === 'string' ? mergeGroup.head_sha : null;

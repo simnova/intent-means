@@ -40,6 +40,7 @@ import {
   rowProfile,
 } from './json';
 import { recordNote } from './notes';
+import { loadProjectRepoHealth, refreshDefaultBranchProtection } from './repo-health';
 import { pathLookupFor, type Runtime } from './runtime';
 import { getTastingFlight } from './tasting';
 
@@ -245,11 +246,19 @@ export async function registerRepo(
        WHERE project_id = $1 AND github_repo_id = $2`,
       [principal.projectId, githubRepoId, installationId, repo.full_name, repo.default_branch],
     );
+    const refreshed = await runtime.db.query(
+      `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2`,
+      [principal.projectId, githubRepoId],
+    );
+    await refreshDefaultBranchProtection(runtime.db, runtime.github, refreshed[0]!);
+    const health = (await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId))[0];
     return {
       github_repo_id: githubRepoId,
       repo_full_name: repo.full_name,
       default_branch: repo.default_branch,
       enforcement_status: asString(existing[0].enforcement_status),
+      default_branch_protection: health?.default_branch_protection,
+      default_branch_ci: health?.default_branch_ci,
     };
   }
   const taken = await runtime.db.query(
@@ -283,11 +292,21 @@ export async function registerRepo(
       ],
     );
   }
+  const stored = await runtime.db.query(
+    `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
+    [principal.projectId, githubRepoId],
+  );
+  if (stored[0]) {
+    await refreshDefaultBranchProtection(runtime.db, runtime.github, stored[0]);
+  }
+  const health = (await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId))[0];
   return {
     github_repo_id: githubRepoId,
     repo_full_name: repo.full_name,
     default_branch: repo.default_branch,
     enforcement_status: 'notify_only',
+    default_branch_protection: health?.default_branch_protection,
+    default_branch_ci: health?.default_branch_ci,
   };
 }
 
@@ -343,6 +362,18 @@ export async function setEnforcementStatus(
     githubRepoId === undefined ? [principal.projectId] : [principal.projectId, githubRepoId],
   );
   if (status === 'enforced') {
+    const unprotected: string[] = [];
+    for (const repo of repos) {
+      const protection = await refreshDefaultBranchProtection(runtime.db, runtime.github, repo);
+      if (protection.status !== 'protected') {
+        unprotected.push(
+          `${asString(repo.repo_full_name)} (${asString(repo.default_branch)}): ${protection.status}. ${protection.reasons.join(' ')} Enable branch protection or an active ruleset that requires pull requests on the default branch, then retry set_enforcement_status.`,
+        );
+      }
+    }
+    if (unprotected.length > 0) {
+      throw new IntentMeansError('DEFAULT_BRANCH_UNPROTECTED', unprotected.join(' | '));
+    }
     const appId = Number(runtime.config.githubAppId ?? '0');
     const failures: string[] = [];
     for (const repo of repos) {
@@ -375,7 +406,38 @@ export async function setEnforcementStatus(
     principalId: principal.principalId,
     payload: { enforcement_status: status },
   });
-  return { enforcement_status: status, repos: repos.map((repo) => asNumber(repo.github_repo_id)) };
+  return {
+    enforcement_status: status,
+    repos: await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId),
+  };
+}
+
+export async function getRepoStatus(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireRole(principal, ['owner', 'worker', 'delegated_closer']);
+  const body = asObject(bodyUnknown ?? {});
+  const githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : undefined;
+  const refresh = body.refresh !== false;
+  const rows = await runtime.db.query(
+    githubRepoId === undefined
+      ? `SELECT * FROM project_repos WHERE project_id = $1 AND archived_at IS NULL`
+      : `SELECT * FROM project_repos WHERE project_id = $1 AND archived_at IS NULL AND github_repo_id = $2`,
+    githubRepoId === undefined ? [principal.projectId] : [principal.projectId, githubRepoId],
+  );
+  if (githubRepoId !== undefined && rows.length === 0) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown repo');
+  }
+  if (refresh) {
+    for (const repo of rows) {
+      await refreshDefaultBranchProtection(runtime.db, runtime.github, repo);
+    }
+  }
+  return {
+    repos: await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId),
+  };
 }
 
 export async function createPrincipal(
@@ -626,6 +688,7 @@ export async function getIntentContext(
   const decisions = await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [
     principal.projectId,
   ]);
+  const repoHealth = await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId);
   const request: CapsuleRequest = {};
   if (githubRepoId !== undefined) request.github_repo_id = githubRepoId;
   if (typeof body.repo_full_name === 'string') request.repo_full_name = body.repo_full_name;
@@ -658,6 +721,7 @@ export async function getIntentContext(
       paths: asJson<string[]>(row.paths),
     })),
     decisions: decisions.map((row) => rowDecision(row)),
+    repos: repoHealth,
   });
   if (typeof body.if_none_match === 'string' && body.if_none_match === capsule.etag) {
     return { not_modified: true, etag: capsule.etag };
@@ -1260,6 +1324,7 @@ export const TOOL_NAMES = [
   'register_repo',
   'unregister_repo',
   'set_enforcement_status',
+  'get_repo_status',
   'create_principal',
   'revoke_principal',
   'issue_token',
@@ -1283,6 +1348,7 @@ export const TOOL_NAMES = [
 
 export const WORKER_MCP_TOOLS = [
   'get_intent_context',
+  'get_repo_status',
   'claim_branch_scope',
   'release_branch_scope',
   'record_evidence',
@@ -1293,6 +1359,7 @@ export const WORKER_MCP_TOOLS = [
 
 export const CLOSER_MCP_TOOLS = [
   'get_intent_context',
+  'get_repo_status',
   'record_evidence',
   'get_decision',
   'select_winner',
@@ -1321,6 +1388,8 @@ export async function dispatchTool(
       return unregisterRepo(runtime, principal, body);
     case 'set_enforcement_status':
       return setEnforcementStatus(runtime, principal, body);
+    case 'get_repo_status':
+      return getRepoStatus(runtime, principal, body);
     case 'create_principal':
       return createPrincipal(runtime, principal, body);
     case 'revoke_principal':

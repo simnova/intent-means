@@ -1,5 +1,10 @@
 export { type BlastRadiusResult, blastRadius } from './blast-radius';
-export { buildCapsule, type Capsule, type CapsuleRequest } from './capsule';
+export {
+  buildCapsule,
+  type Capsule,
+  type CapsuleRepoHealth,
+  type CapsuleRequest,
+} from './capsule';
 export {
   capsuleDecision,
   DECISION_STATUS_RANK,
@@ -65,6 +70,7 @@ export {
 export { INTENTMEANS_SKILL_MD } from './skill';
 export {
   type ChangedFile,
+  type CiHealthStatus,
   type CloserScope,
   DEFAULT_PROFILE,
   type DecisionAction,
@@ -74,6 +80,7 @@ export {
   type DecisionStatus,
   type DecisionTrigger,
   type DecisionVerdict,
+  type DefaultBranchProtectionStatus,
   type DomainProfile,
   type EnforcementStatus,
   type HardConstraint,

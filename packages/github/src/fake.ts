@@ -8,6 +8,7 @@ import type {
   PullRequestFile,
   PullRequestHead,
 } from './client';
+import type { DefaultBranchProtection, ProtectionStatus } from './protection';
 
 export class FakeGithubClient implements GithubClient, PathTreeLookup {
   users = new Map<string, GithubUser>();
@@ -23,9 +24,25 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   checkRuns: CheckRunInput[] = [];
   mergedShas = new Set<string>();
   protection: BranchProtectionAudit = { ok: true, reasons: [] };
+  defaultBranchProtection: DefaultBranchProtection = {
+    status: 'protected',
+    checked_at: '2026-12-21T00:00:00.000Z',
+    sources: ['classic'],
+    reasons: [],
+  };
   failGraphql = false;
   failApi = false;
+  failProtectionInspect = false;
   nextCheckRunId = 1000;
+
+  setDefaultBranchProtection(status: ProtectionStatus, reasons: string[] = []): void {
+    this.defaultBranchProtection = {
+      status,
+      checked_at: new Date().toISOString(),
+      sources: status === 'protected' ? ['classic'] : [],
+      reasons,
+    };
+  }
 
   seedUser(token: string, user: GithubUser): void {
     this.users.set(token, user);
@@ -108,6 +125,21 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
 
   async auditBranchProtection(): Promise<BranchProtectionAudit> {
     return this.protection;
+  }
+
+  async inspectDefaultBranchProtection(): Promise<DefaultBranchProtection> {
+    if (this.failProtectionInspect) {
+      return {
+        status: 'unknown',
+        checked_at: new Date().toISOString(),
+        sources: [],
+        reasons: ['GitHub branch protection and ruleset APIs were unavailable'],
+      };
+    }
+    return {
+      ...this.defaultBranchProtection,
+      checked_at: this.defaultBranchProtection.checked_at || new Date().toISOString(),
+    };
   }
 
   async findMergedPullBySha(
