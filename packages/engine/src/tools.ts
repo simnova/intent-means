@@ -17,6 +17,7 @@ import {
   pathTreeSha,
   randomId,
   randomToken,
+  safeEqual,
   validateProfile,
 } from '@intentmeans/kernel';
 import {
@@ -146,9 +147,15 @@ export async function createProject(
   headers: Headers,
 ): Promise<unknown> {
   const body = asObject(bodyUnknown);
+  if (runtime.config.requireOperatorSecret && !runtime.config.operatorSecret) {
+    throw new IntentMeansError(
+      'UNAUTHORIZED',
+      'create_project is refused until INTENTMEANS_OPERATOR_SECRET is set',
+    );
+  }
   if (runtime.config.operatorSecret) {
-    const provided = headers.get('x-operator-secret');
-    if (provided !== runtime.config.operatorSecret) {
+    const provided = headers.get('x-operator-secret') ?? '';
+    if (!safeEqual(provided, runtime.config.operatorSecret)) {
       throw new IntentMeansError('UNAUTHORIZED', 'Invalid operator secret');
     }
   }

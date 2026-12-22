@@ -34,6 +34,7 @@ export {
   parseOutcomes,
 } from './intent';
 export {
+  assertHeadSha,
   graphqlExpression,
   type PathTreeLookup,
   type PathTreeShaResult,

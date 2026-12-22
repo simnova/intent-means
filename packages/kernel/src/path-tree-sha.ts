@@ -19,6 +19,13 @@ export type PathTreeShaResult = {
 };
 
 const MALFORMED_EXPRESSION = /[\0\n\r:]/;
+const HEAD_SHA = /^[0-9a-f]{7,40}$/i;
+
+export function assertHeadSha(headSha: string): void {
+  if (!HEAD_SHA.test(headSha)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'Malformed head_sha for path_tree_sha');
+  }
+}
 
 export function selectRepoPrefixes(prefixes: RepoPath[], githubRepoId: number): string[] {
   return prefixes
@@ -28,9 +35,7 @@ export function selectRepoPrefixes(prefixes: RepoPath[], githubRepoId: number): 
 }
 
 export function graphqlExpression(headSha: string, prefix: string): string {
-  if (!/^[0-9a-f]{7,40}$/i.test(headSha)) {
-    throw new IntentMeansError('VALIDATION_ERROR', 'Malformed head_sha for path_tree_sha');
-  }
+  assertHeadSha(headSha);
   const normalized = stripTrailingSlash(prefix);
   if (normalized === '') {
     throw new IntentMeansError(
@@ -61,6 +66,7 @@ export async function pathTreeSha(
   for (const prefix of selected) {
     try {
       if (prefix === '') {
+        assertHeadSha(headSha);
         const oid = await lookup.getCommitTreeOid(githubRepoId, headSha);
         if (!oid) {
           missingCount += 1;

@@ -13,6 +13,7 @@ export async function POST(request: Request): Promise<Response> {
     if (isIntentMeansError(error)) {
       return Response.json({ error: error.code, message: error.message }, { status: error.status });
     }
-    return Response.json({ error: 'INTERNAL' }, { status: 500 });
+    console.error('intentmeans webhook failed', error instanceof Error ? error.message : error);
+    return Response.json({ error: 'UNAVAILABLE', message: 'webhook unavailable' }, { status: 503 });
   }
 }

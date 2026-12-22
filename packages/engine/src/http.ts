@@ -32,11 +32,12 @@ export async function handleHttpTool(
     if (isIntentMeansError(error)) {
       return { status: error.status, body: { error: error.code, message: error.message } };
     }
+    console.error('intentmeans http tool failed', error instanceof Error ? error.message : error);
     return {
       status: 500,
       body: {
         error: 'INTERNAL',
-        message: error instanceof Error ? error.message : 'internal error',
+        message: 'internal error',
       },
     };
   }

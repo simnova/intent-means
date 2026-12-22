@@ -9,7 +9,9 @@
       "!**/dist",
       "!**/coverage",
       "!**/.turbo",
-      "!DESIGN.md"
+      "!DESIGN.md",
+      "!next-env.d.ts",
+      "!apps/api/next-env.d.ts"
     ]
   },
   "formatter": {

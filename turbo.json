@@ -1,5 +1,19 @@
 {
   "$schema": "https://turbo.build/schema.json",
+  "globalPassThroughEnv": [
+    "DATABASE_URL",
+    "DATABASE_URL_UNPOOLED",
+    "CURSOR_APP_ID",
+    "INTENTMEANS_USE_PGLITE",
+    "INTENTMEANS_PGLITE_DATA_DIR",
+    "GITHUB_APP_ID",
+    "GITHUB_APP_PRIVATE_KEY",
+    "GITHUB_WEBHOOK_SECRET",
+    "INTENTMEANS_OPERATOR_SECRET",
+    "CRON_SECRET",
+    "NEXT_PHASE",
+    "VERCEL"
+  ],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],

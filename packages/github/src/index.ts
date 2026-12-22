@@ -27,3 +27,4 @@ export {
   rulesetTargetsDefaultBranch,
   rulesFromRulesets,
 } from './protection';
+export { UnconfiguredGithubClient } from './unconfigured';

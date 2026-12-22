@@ -1,3 +1,4 @@
+import { recordReconcileSuccess } from '@intentmeans/db';
 import {
   type ChangedFile,
   decisionCertifiedPrefixes,
@@ -655,6 +656,7 @@ export async function reconcileOnce(runtime: Runtime, leaseOwner: string): Promi
   await runtime.db.query(
     `DELETE FROM webhook_deliveries WHERE received_at < now() - interval '7 days'`,
   );
+  await recordReconcileSuccess(runtime.db);
   return leased.length + mergeGroups.length;
 }
 

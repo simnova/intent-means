@@ -5,6 +5,7 @@ dist
 coverage
 .turbo
 .data
+.pglite
 *.log
 .env
 .env.local
