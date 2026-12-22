@@ -1,0 +1,123 @@
+import type { PathTreeLookup } from '@intentmeans/kernel';
+import type {
+  BranchProtectionAudit,
+  CheckRunInput,
+  GithubClient,
+  GithubRepo,
+  GithubUser,
+  PullRequestFile,
+  PullRequestHead,
+} from './client';
+import type { DefaultBranchProtection } from './protection';
+
+async function githubFetch(url: string, token: string): Promise<Response> {
+  return fetch(url, {
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+  });
+}
+
+function unconfigured(): never {
+  throw new Error('GitHub App is not configured');
+}
+
+export class UnconfiguredGithubClient implements GithubClient, PathTreeLookup {
+  async getAuthenticatedUser(oauthToken: string): Promise<GithubUser> {
+    const response = await githubFetch('https://api.github.com/user', oauthToken);
+    if (!response.ok) {
+      throw new Error(`GitHub OAuth user lookup failed: ${response.status}`);
+    }
+    const body = (await response.json()) as { id: number; login: string };
+    return { id: body.id, login: body.login };
+  }
+
+  async getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo> {
+    const response = await githubFetch(
+      `https://api.github.com/repositories/${githubRepoId}`,
+      oauthToken,
+    );
+    if (!response.ok) {
+      throw new Error(`GitHub repo lookup failed: ${response.status}`);
+    }
+    const body = (await response.json()) as {
+      id: number;
+      full_name: string;
+      default_branch: string;
+      archived: boolean;
+    };
+    return {
+      id: body.id,
+      full_name: body.full_name,
+      default_branch: body.default_branch,
+      archived: body.archived,
+    };
+  }
+
+  async userIsAdmin(oauthToken: string, githubRepoId: number): Promise<boolean> {
+    const repo = await this.getRepo(oauthToken, githubRepoId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repo.full_name}`,
+      oauthToken,
+    );
+    if (!response.ok) {
+      return false;
+    }
+    const body = (await response.json()) as { permissions?: { admin?: boolean } };
+    return body.permissions?.admin === true;
+  }
+
+  async installationOwnsRepo(): Promise<boolean> {
+    unconfigured();
+  }
+
+  async getCommitTreeOid(): Promise<string> {
+    unconfigured();
+  }
+
+  async getObject(): Promise<{ oid: string; typename: string } | null> {
+    unconfigured();
+  }
+
+  async listPullRequestFiles(): Promise<PullRequestFile[]> {
+    unconfigured();
+  }
+
+  async listCommitFiles(): Promise<PullRequestFile[]> {
+    unconfigured();
+  }
+
+  async upsertCheckRun(_installationId: number, _input: CheckRunInput): Promise<number> {
+    unconfigured();
+  }
+
+  async auditBranchProtection(): Promise<BranchProtectionAudit> {
+    unconfigured();
+  }
+
+  async inspectDefaultBranchProtection(): Promise<DefaultBranchProtection> {
+    unconfigured();
+  }
+
+  async findMergedPullBySha(): Promise<boolean> {
+    unconfigured();
+  }
+
+  async resolveRef(): Promise<string | null> {
+    unconfigured();
+  }
+
+  async getPullRequest(): Promise<PullRequestHead | null> {
+    unconfigured();
+  }
+
+  async createIssueComment(): Promise<void> {
+    unconfigured();
+  }
+
+  async getCommitParents(): Promise<string[]> {
+    unconfigured();
+  }
+}

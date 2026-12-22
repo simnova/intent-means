@@ -1,6 +1,11 @@
 import { createDb, isProductionRuntime, isPublishedHost } from '@intentmeans/db';
 import { createRuntime, type Runtime } from '@intentmeans/engine';
-import { FakeGithubClient, type GithubClient, LiveGithubClient } from '@intentmeans/github';
+import {
+  FakeGithubClient,
+  type GithubClient,
+  LiveGithubClient,
+  UnconfiguredGithubClient,
+} from '@intentmeans/github';
 
 let runtimePromise: Promise<Runtime> | undefined;
 
@@ -19,7 +24,7 @@ function createGithub(): GithubClient {
   if (appId && privateKey) {
     return new LiveGithubClient(appId, privateKey);
   }
-  return new LiveGithubClient('0', '-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----');
+  return new UnconfiguredGithubClient();
 }
 
 function requiredSecret(name: string, production: boolean, fallback?: string): string | undefined {
