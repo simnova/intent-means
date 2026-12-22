@@ -9,7 +9,8 @@ M1.1 adds a hard default-branch protection prerequisite before `enforced` mode, 
 ## Workspace layout
 
 ```
-apps/api                 Next.js HTTP, MCP, webhook, and cron routes (Vercel)
+apps/api                 Next.js HTTP, MCP, webhook, and cron routes
+src/app                  Root re-exports so Grok Build detects the Next.js app
 packages/kernel          Paths, RFC 8785 hashes, path_tree_sha, capsule, scope gate
 packages/db              Migrations + PGLite / Postgres clients
 packages/github          HMAC verification, GitHub App client, test fake
@@ -40,7 +41,9 @@ curl -s http://localhost:3000/v1/create_project \
   -d '{"name":"Demo","github_oauth_token":"<github-oauth-token>"}'
 ```
 
-If `INTENTMEANS_OPERATOR_SECRET` is set, also send `X-Operator-Secret`.
+If `INTENTMEANS_OPERATOR_SECRET` is set, also send `X-Operator-Secret`. In production the operator secret is required.
+
+`INTENTMEANS_LOCAL_GITHUB_FAKE=1` is a local-only stub for exercising `create_project` without a GitHub OAuth token. The published host ignores it.
 
 ## Tests (PGLite)
 
@@ -60,27 +63,45 @@ pnpm --filter @intentmeans/db test
 pnpm --filter @intentmeans/engine test
 ```
 
-## Production: Vercel + Neon Postgres
+## Production: Grok Build + Postgres
 
-1. Create a Neon database and set `DATABASE_URL` to the pooled connection string (`sslmode=require`).
-2. Deploy this repo to Vercel. `vercel.json` builds `apps/api` and schedules `/api/cron/reconcile` every 2 minutes.
-3. Leave `INTENTMEANS_USE_PGLITE` unset in production so the API uses Neon.
-4. Create a GitHub App with webhook URL `https://<deployment>/api/github/webhook` and subscribe to `pull_request`, `push`, `repository`, `delete`, `merge_group`, `check_suite`, and `workflow_run`. Grant **Administration: Read** so IntentMeans can inspect classic branch protection and repository rulesets.
-5. Install the App on managed repositories, then call `register_repo`.
+Grok Build publishes this repo as a Next.js app from the repository root. `cursor-app.json` declares Postgres; the platform sets `DATABASE_URL` at build and runtime. `pnpm build` runs `next build` and then `scripts/migrate.mjs`, which applies `packages/db/migrations/*.sql` under an advisory lock. The API also migrates on first connection.
+
+Production never falls back to PGLite. If `DATABASE_URL` is missing, `/api/health` returns 503 and tool, webhook, and cron requests fail.
+
+The site must be published as **public**. GitHub webhooks and coding agents cannot complete a Grok sign-in. Private data stays behind IntentMeans auth: bearer tokens, webhook HMAC, cron secret, and the operator secret.
+
+1. Publish from Grok Build and choose public visibility so `/api/github/webhook` is reachable.
+2. Leave `INTENTMEANS_USE_PGLITE` unset. Production requires `DATABASE_URL`.
+3. Set `INTENTMEANS_OPERATOR_SECRET`, `CRON_SECRET`, and `GITHUB_WEBHOOK_SECRET`. In production, `create_project` is refused unless the operator secret is set and sent as `X-Operator-Secret`.
+4. Create the GitHub App below, then install it on managed repositories and call `register_repo`. Do not enable enforcement until you intend to; new repos stay `notify_only`.
+5. `vercel.json` schedules `GET /api/cron/reconcile` every 2 minutes. The host must send `Authorization: Bearer $CRON_SECRET`. If a host does not run `vercel.json` crons, point an external scheduler at that URL on the same cadence.
+
+### GitHub App settings
+
+| Setting                | Value                                                                                                                                         |
+| :--------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
+| Webhook URL            | `https://<deployment>/api/github/webhook`                                                                                                     |
+| Webhook secret         | same value as `GITHUB_WEBHOOK_SECRET`                                                                                                         |
+| Repository permissions | **Contents: Read**, **Pull requests: Read**, **Checks: Read & write**, **Administration: Read**, **Issues: Read & write**, **Metadata: Read** |
+| Subscribe to events    | `pull_request`, `push`, `repository`, `delete`, `merge_group`, `check_suite`, `workflow_run`, `issue_comment`                                 |
+
+`Contents` and `Pull requests` are required for `path_tree_sha` and PR file listing. `Checks` posts `IntentMeans / Scope Gate`. `Administration` reads classic branch protection and rulesets. `Issues` posts `/im` command replies. The App can start before these credentials exist; `/api/health` then reports GitHub as not configured.
 
 ### Environment variables
 
 | Variable                                    | Purpose                                                                       |
 | :------------------------------------------ | :---------------------------------------------------------------------------- |
-| `DATABASE_URL`                              | Neon Postgres connection string (production)                                  |
-| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite                                                   |
+| `DATABASE_URL`                              | Postgres connection string (production; set by Grok Build when declared)      |
+| `DATABASE_URL_UNPOOLED`                     | Optional direct URL for build-time migrations                                 |
+| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only                                              |
 | `INTENTMEANS_PGLITE_DATA_DIR`               | Optional on-disk PGLite directory (default in-memory when unset during tests) |
 | `GITHUB_APP_ID`                             | GitHub App ID                                                                 |
 | `GITHUB_APP_PRIVATE_KEY`                    | GitHub App PEM private key (`\n` escaped)                                     |
-| `GITHUB_WEBHOOK_SECRET`                     | HMAC secret for `X-Hub-Signature-256`                                         |
+| `GITHUB_WEBHOOK_SECRET`                     | HMAC secret for `X-Hub-Signature-256` (required in production)                |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth app credentials for hosted bootstrap                             |
-| `INTENTMEANS_OPERATOR_SECRET`               | Optional hosted bootstrap operator secret                                     |
-| `CRON_SECRET`                               | Bearer secret for Vercel cron                                                 |
+| `INTENTMEANS_OPERATOR_SECRET`               | Required in production for `create_project`                                   |
+| `CRON_SECRET`                               | Bearer secret for `/api/cron/reconcile` (required in production)              |
 
 `project_repos.enforcement_status` defaults to `notify_only`. After `set_enforcement_status('enforced')`, default-branch PRs post `failure` for `spill`, `fault`, or `pending` proof. Feature branches stay advisory.
 

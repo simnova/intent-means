@@ -12,17 +12,32 @@
     ]
   },
   "scripts": {
-    "build": "turbo build",
-    "dev": "turbo dev",
+    "build": "next build && node scripts/migrate.mjs",
+    "dev": "pnpm --filter @intentmeans/api dev",
+    "start": "next start --port 3000",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "typecheck": "turbo typecheck",
+    "typecheck": "turbo typecheck && tsc --noEmit -p tsconfig.json",
     "test": "turbo test",
     "db:migrate": "pnpm --filter @intentmeans/db migrate"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@intentmeans/db": "workspace:*",
+    "@intentmeans/engine": "workspace:*",
+    "@intentmeans/github": "workspace:*",
+    "@intentmeans/kernel": "workspace:*",
+    "next": "^16.5.3",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
     "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "turbo": "^2.11.17",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"

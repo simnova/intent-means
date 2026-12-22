@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { isPublishedHost } from './production';
 import type { QueryResultRow, SqlClient } from './types';
 
 class PgClient implements SqlClient {
@@ -49,11 +50,22 @@ class PgClient implements SqlClient {
   }
 }
 
+function needsSsl(connectionString: string): boolean {
+  if (connectionString.includes('sslmode=disable')) {
+    return false;
+  }
+  if (connectionString.includes('sslmode=require') || connectionString.includes('sslmode=verify')) {
+    return true;
+  }
+  const local = /localhost|127\.0\.0\.1/.test(connectionString);
+  return isPublishedHost() && !local;
+}
+
 export function createPostgresClient(connectionString: string): SqlClient {
   const pool = new pg.Pool({
     connectionString,
     max: 5,
-    ssl: connectionString.includes('sslmode=require') ? { rejectUnauthorized: false } : undefined,
+    ssl: needsSsl(connectionString) ? { rejectUnauthorized: false } : undefined,
   });
   return new PgClient(pool);
 }

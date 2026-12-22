@@ -1,7 +1,14 @@
-export { createDb, getDb, resetDbForTests } from './connect';
+export { createDb, getDb, pingDb, resetDbForTests } from './connect';
 export { migrate } from './migrate';
 export { createPgliteClient } from './pglite';
 export { createPostgresClient } from './postgres';
+export {
+  DatabaseConfigError,
+  isBuildPhase,
+  isProductionRuntime,
+  isPublishedHost,
+  resolveDatabaseTarget,
+} from './production';
 export {
   asBoolean,
   asIso,

@@ -9,6 +9,7 @@ export type RuntimeConfig = {
   cronSecret?: string;
   autoReconcile?: boolean;
   directPushRetryMs?: number;
+  requireOperatorSecret?: boolean;
 };
 
 export type Runtime = {
