@@ -30,6 +30,7 @@ describe('health', () => {
     const health = await getHealth();
     expect(health.ok).toBe(false);
     expect(health.database.ok).toBe(false);
-    expect(health.database.error).toMatch(/DATABASE_URL is not set/);
+    expect(health.database.error).toBe('database unavailable');
+    expect(JSON.stringify(health)).not.toMatch(/DATABASE_URL/);
   });
 });

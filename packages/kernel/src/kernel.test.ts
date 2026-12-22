@@ -121,6 +121,12 @@ describe('path_tree_sha', () => {
     );
     expect(missing.allMissing).toBe(true);
     expect(() => graphqlExpression('ddddddd', 'bad:path')).toThrow(/Malformed/);
+    await expect(
+      pathTreeSha(11, 'not-a-sha', [{ github_repo_id: 11, prefix: '' }], lookup),
+    ).rejects.toThrow(/Malformed head_sha/);
+    await expect(
+      pathTreeSha(11, '../evil', [{ github_repo_id: 11, prefix: '' }], lookup),
+    ).rejects.toThrow(/Malformed head_sha/);
     const failing: PathTreeLookup = {
       async getCommitTreeOid() {
         throw new Error('graphql down');

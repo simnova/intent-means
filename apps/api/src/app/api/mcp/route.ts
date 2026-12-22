@@ -9,12 +9,7 @@ export async function POST(request: Request): Promise<Response> {
     const result = await handleMcp(await getRuntime(), body, request.headers);
     return Response.json(result.body, { status: result.status });
   } catch (error) {
-    return Response.json(
-      {
-        error: 'UNAVAILABLE',
-        message: error instanceof Error ? error.message : 'runtime unavailable',
-      },
-      { status: 503 },
-    );
+    console.error('intentmeans mcp failed', error instanceof Error ? error.message : error);
+    return Response.json({ error: 'UNAVAILABLE', message: 'runtime unavailable' }, { status: 503 });
   }
 }

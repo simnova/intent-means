@@ -27,8 +27,11 @@ const client = new pg.Client({
   ssl:
     url.includes('sslmode=disable') || local
       ? undefined
-      : url.includes('sslmode=require') || process.env.CURSOR_APP_ID
-        ? { rejectUnauthorized: false }
+      : url.includes('sslmode=require') ||
+          url.includes('sslmode=verify-ca') ||
+          url.includes('sslmode=verify-full') ||
+          process.env.CURSOR_APP_ID
+        ? { rejectUnauthorized: true }
         : undefined,
 });
 await client.connect();

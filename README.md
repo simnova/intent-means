@@ -24,6 +24,8 @@ DESIGN.md                Locked v7 specification
 pnpm install
 export INTENTMEANS_USE_PGLITE=1
 export GITHUB_WEBHOOK_SECRET=dev-webhook-secret
+# The development fallback is used only when this opt-in is set and GITHUB_WEBHOOK_SECRET is unset.
+# export INTENTMEANS_ALLOW_DEV_WEBHOOK_SECRET=1
 pnpm --filter @intentmeans/api dev
 ```
 

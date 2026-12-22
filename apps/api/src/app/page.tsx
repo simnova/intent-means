@@ -16,7 +16,7 @@ export default async function HomePage() {
         {health.database.ok ? 'ready' : 'error'} ({health.database.backend}) · GitHub{' '}
         {health.github.configured ? 'configured' : 'not configured'}
       </p>
-      {!health.database.ok && health.database.error ? <p>{health.database.error}</p> : null}
+      {!health.database.ok ? <p>Database unavailable.</p> : null}
       <ul>
         <li>
           Health: <code>GET /api/health</code>

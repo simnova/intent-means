@@ -92,9 +92,10 @@ export async function handleMcp(
         body: rpcError(id, error.status, error.message, { code: error.code }),
       };
     }
+    console.error('intentmeans mcp tool failed', error instanceof Error ? error.message : error);
     return {
       status: 500,
-      body: rpcError(id, -32603, error instanceof Error ? error.message : 'internal error'),
+      body: rpcError(id, -32603, 'internal error'),
     };
   }
 }

@@ -231,6 +231,9 @@ export class LiveGithubClient implements GithubClient {
     repoFullName: string,
     headSha: string,
   ): Promise<string> {
+    if (!/^[0-9a-f]{7,40}$/i.test(headSha)) {
+      throw new Error('Malformed head_sha for commit lookup');
+    }
     const token = await this.installationToken(installationId);
     const response = await githubFetch(
       `https://api.github.com/repos/${repoFullName}/git/commits/${headSha}`,

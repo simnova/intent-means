@@ -1,4 +1,4 @@
-import { createDb, isProductionRuntime, pingDb } from '@intentmeans/db';
+import { createDb, isProductionRuntime, pingDb, readLastReconcileAt } from '@intentmeans/db';
 import { githubConfigured } from './runtime';
 
 export type HealthReport = {
@@ -22,6 +22,9 @@ export type HealthReport = {
   operator: {
     configured: boolean;
   };
+  reconcile: {
+    last_success_at: string | null;
+  };
 };
 
 export async function getHealth(): Promise<HealthReport> {
@@ -35,6 +38,7 @@ export async function getHealth(): Promise<HealthReport> {
     webhook: { configured: Boolean(process.env.GITHUB_WEBHOOK_SECRET?.trim()) },
     cron: { configured: Boolean(process.env.CRON_SECRET?.trim()) },
     operator: { configured: Boolean(process.env.INTENTMEANS_OPERATOR_SECRET?.trim()) },
+    reconcile: { last_success_at: null },
   };
 
   try {
@@ -45,14 +49,19 @@ export async function getHealth(): Promise<HealthReport> {
         ok: true,
         backend: process.env.DATABASE_URL?.trim() ? 'postgres' : 'pglite',
       };
+      report.reconcile.last_success_at = await readLastReconcileAt(db);
     } finally {
       await db.close();
     }
   } catch (error) {
+    console.error(
+      'intentmeans health database check failed',
+      error instanceof Error ? error.message : error,
+    );
     report.database = {
       ok: false,
       backend: 'unconfigured',
-      error: error instanceof Error ? error.message : 'database unavailable',
+      error: 'database unavailable',
     };
   }
 

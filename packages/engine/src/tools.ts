@@ -17,6 +17,7 @@ import {
   pathTreeSha,
   randomId,
   randomToken,
+  safeEqual,
   validateProfile,
 } from '@intentmeans/kernel';
 import {
@@ -153,8 +154,8 @@ export async function createProject(
     );
   }
   if (runtime.config.operatorSecret) {
-    const provided = headers.get('x-operator-secret');
-    if (provided !== runtime.config.operatorSecret) {
+    const provided = headers.get('x-operator-secret') ?? '';
+    if (!safeEqual(provided, runtime.config.operatorSecret)) {
       throw new IntentMeansError('UNAUTHORIZED', 'Invalid operator secret');
     }
   }

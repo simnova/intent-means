@@ -16,12 +16,7 @@ export async function POST(
     }
     return Response.json(result.body, { status: result.status, headers: result.headers });
   } catch (error) {
-    return Response.json(
-      {
-        error: 'UNAVAILABLE',
-        message: error instanceof Error ? error.message : 'runtime unavailable',
-      },
-      { status: 503 },
-    );
+    console.error('intentmeans tool failed', error instanceof Error ? error.message : error);
+    return Response.json({ error: 'UNAVAILABLE', message: 'runtime unavailable' }, { status: 503 });
   }
 }

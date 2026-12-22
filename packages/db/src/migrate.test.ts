@@ -25,6 +25,7 @@ describe('PGLite migrations', () => {
     const first = await migrate(db);
     expect(first).toContain('001_init.sql');
     expect(first).toContain('002_m11_hardening.sql');
+    expect(first).toContain('003_runtime_status.sql');
     const second = await migrate(db);
     expect(second).toEqual([]);
     const columns = await db.query<{ column_name: string }>(
@@ -41,6 +42,7 @@ describe('PGLite migrations', () => {
     for (const table of TABLES) {
       expect(names).toContain(table);
     }
+    expect(names).toContain('runtime_status');
     await db.query(
       `INSERT INTO projects (id, name, profile) VALUES ('prj_1', 'Demo', '{"surfaces":[]}'::jsonb)`,
     );

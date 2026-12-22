@@ -27,7 +27,21 @@ function createGithub(): GithubClient {
   return new UnconfiguredGithubClient();
 }
 
-function requiredSecret(name: string, production: boolean, fallback?: string): string | undefined {
+export function resolveWebhookSecret(
+  env: Record<string, string | undefined> = process.env,
+  production = isProductionRuntime(env as NodeJS.ProcessEnv),
+): string {
+  const value = env.GITHUB_WEBHOOK_SECRET?.trim();
+  if (value) {
+    return value;
+  }
+  if (!production && env.INTENTMEANS_ALLOW_DEV_WEBHOOK_SECRET === '1') {
+    return 'dev-webhook-secret';
+  }
+  throw new Error('GITHUB_WEBHOOK_SECRET is required');
+}
+
+function requiredSecret(name: string, production: boolean): string | undefined {
   const value = process.env[name]?.trim();
   if (value) {
     return value;
@@ -35,21 +49,14 @@ function requiredSecret(name: string, production: boolean, fallback?: string): s
   if (production) {
     return undefined;
   }
-  return fallback;
+  return undefined;
 }
 
 export async function getRuntime(): Promise<Runtime> {
   if (!runtimePromise) {
     runtimePromise = (async () => {
       const production = isProductionRuntime();
-      const webhookSecret = requiredSecret(
-        'GITHUB_WEBHOOK_SECRET',
-        production,
-        'dev-webhook-secret',
-      );
-      if (!webhookSecret) {
-        throw new Error('GITHUB_WEBHOOK_SECRET is required in production');
-      }
+      const webhookSecret = resolveWebhookSecret(process.env, production);
       const db = await createDb();
       return createRuntime(db, createGithub(), {
         webhookSecret,

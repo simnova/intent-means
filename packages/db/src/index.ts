@@ -9,6 +9,8 @@ export {
   isPublishedHost,
   resolveDatabaseTarget,
 } from './production';
+export { readLastReconcileAt, recordReconcileSuccess } from './runtime-status';
+export { postgresSslOption } from './ssl';
 export {
   asBoolean,
   asIso,

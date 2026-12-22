@@ -1,5 +1,6 @@
 import { isProductionRuntime } from '@intentmeans/db';
 import { reconcileOnce, runEnforcementAudit } from '@intentmeans/engine';
+import { safeEqual } from '@intentmeans/kernel';
 import { getRuntime } from '../../../../lib/runtime';
 
 export const runtime = 'nodejs';
@@ -17,8 +18,8 @@ export async function GET(request: Request): Promise<Response> {
         );
       }
     } else {
-      const auth = request.headers.get('authorization');
-      if (auth !== `Bearer ${secret}`) {
+      const auth = request.headers.get('authorization') ?? '';
+      if (!safeEqual(auth, `Bearer ${secret}`)) {
         return Response.json({ error: 'UNAUTHORIZED' }, { status: 401 });
       }
     }
@@ -26,11 +27,9 @@ export async function GET(request: Request): Promise<Response> {
     await runEnforcementAudit(runtimeEnv);
     return Response.json({ processed });
   } catch (error) {
+    console.error('intentmeans cron failed', error instanceof Error ? error.message : error);
     return Response.json(
-      {
-        error: 'UNAVAILABLE',
-        message: error instanceof Error ? error.message : 'reconcile unavailable',
-      },
+      { error: 'UNAVAILABLE', message: 'reconcile unavailable' },
       { status: 503 },
     );
   }
