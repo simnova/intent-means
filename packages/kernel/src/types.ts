@@ -4,14 +4,11 @@ export type EnforcementStatus = 'notify_only' | 'enforced' | 'unprotected';
 export type DefaultBranchProtectionStatus = 'protected' | 'unprotected' | 'unknown';
 export type CiHealthStatus = 'green' | 'red' | 'unknown';
 export type PrincipalRole = 'owner' | 'worker' | 'delegated_closer';
-export type OutcomeStatus = 'active' | 'achieved' | 'retired';
-export type ConstraintStatus = 'active' | 'retired';
+type OutcomeStatus = 'active' | 'achieved' | 'retired';
+type ConstraintStatus = 'active' | 'retired';
 export type ScopeStatus = 'ok' | 'spill' | 'fault';
 export type ProofStatus = 'verified' | 'pending';
-export type EvidenceTier = 'agent_harness' | 'real_surface_verdict';
-export type EvidenceResult = 'pass' | 'fail' | 'partial' | 'info';
-export type EvidenceTargetType = 'outcome' | 'constraint' | 'decision' | 'contender';
-export type ExceptionScopeType = 'pr_override' | 'paths' | 'outcome';
+type EvidenceTier = 'agent_harness' | 'real_surface_verdict';
 export type DecisionStatus =
   'open' | 'awaiting_real_surface' | 'certified' | 'revisit_flagged' | 'retired';
 export type DecisionAction =
@@ -24,7 +21,7 @@ export type Surface = {
   metrics_schema: string[];
 };
 
-export type AllowlistedBot = {
+type AllowlistedBot = {
   github_user_id: number;
   outcome_id: string;
   label?: string;

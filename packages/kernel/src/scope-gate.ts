@@ -6,7 +6,6 @@ import {
   globMatch,
   pathCoveredByPrefixes,
   pathGroupFor,
-  pathMatchesPrefix,
 } from './paths';
 import type {
   ChangedFile,
@@ -19,7 +18,7 @@ import type {
   ScopeStatus,
 } from './types';
 
-export type ScopeGatePrincipal = {
+type ScopeGatePrincipal = {
   id: string;
   role: 'owner' | 'worker' | 'delegated_closer';
   github_user_id: number | null;
@@ -28,7 +27,7 @@ export type ScopeGatePrincipal = {
   revoked_at: string | null;
 };
 
-export type ScopeGateScope = {
+type ScopeGateScope = {
   holder_id: string;
   holder_github_user_id: number | null;
   outcome_id: string;
@@ -37,7 +36,7 @@ export type ScopeGateScope = {
   contender_id?: string | null;
 };
 
-export type ScopeGateException = {
+type ScopeGateException = {
   id: string;
   github_repo_id: number | null;
   scope_type: 'pr_override' | 'paths' | 'outcome';
@@ -771,8 +770,4 @@ export function filesFingerprint(files: ChangedFile[]): string {
 
 export function filesFingerprintSha256(files: ChangedFile[]): string {
   return sha256Hex(filesFingerprint(files));
-}
-
-export function pathIsWatched(path: string, prefixes: string[]): boolean {
-  return prefixes.some((prefix) => pathMatchesPrefix(path, prefix));
 }

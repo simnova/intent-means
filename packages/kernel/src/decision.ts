@@ -49,7 +49,7 @@ export function decisionCertifiedPrefixes(
   return prefixes.map((prefix) => ({ github_repo_id: githubRepoId, prefix }));
 }
 
-export function pathsOverlapAny(left: string[], right: string[]): boolean {
+function pathsOverlapAny(left: string[], right: string[]): boolean {
   if (left.length === 0 || right.length === 0) {
     return false;
   }
