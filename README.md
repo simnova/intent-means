@@ -1,6 +1,7 @@
 # IntentMeans
 
 [![Snyk security](https://snyk.io/test/github/simnova/intent-means/badge.svg)](https://app.snyk.io/org/simnova-6wCzKNVfj9q7qGJxaoqubs/project/bbca637d-aa96-4ad5-9b29-286fcec21da6)
+[![SonarQube Cloud Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=simnova_intent-means&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=simnova_intent-means)
 [![SonarQube Cloud Security Rating](https://sonarcloud.io/api/project_badges/measure?project=simnova_intent-means&metric=security_rating)](https://sonarcloud.io/dashboard?id=simnova_intent-means)
 [![SonarQube Cloud Reliability Rating](https://sonarcloud.io/api/project_badges/measure?project=simnova_intent-means&metric=reliability_rating)](https://sonarcloud.io/dashboard?id=simnova_intent-means)
 [![SonarQube Cloud Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=simnova_intent-means&metric=sqale_rating)](https://sonarcloud.io/dashboard?id=simnova_intent-means)
