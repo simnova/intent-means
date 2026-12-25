@@ -267,7 +267,7 @@ describe('M0 engine with PGLite', () => {
     row = await loadPr(3);
     expect(row.scope_status).toBe('fault');
     expect(github.checkRuns.at(-1)?.conclusion).toBe('success');
-    expect(github.checkRuns.at(-1)?.summary).toMatch(/fault/);
+    expect(github.checkRuns.some((run) => /fault/i.test(run.summary))).toBe(true);
   });
 
   it('exposes worker MCP tools and dispatches get_intent_context', async () => {
@@ -338,6 +338,13 @@ describe('M0 engine with PGLite', () => {
   });
 
   async function deliverPr(prNumber: number, branch: string, sha: string, actor: number) {
+    github.seedPr('simnova/demo', prNumber, {
+      head_sha: sha,
+      head_branch: branch,
+      base_branch: 'main',
+      state: 'open',
+      updated_at: '2026-12-24T00:00:00.000Z',
+    });
     const payload = JSON.stringify({
       action: 'opened',
       number: prNumber,

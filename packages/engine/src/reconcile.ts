@@ -37,11 +37,11 @@ export async function leaseEvaluations(runtime: Runtime, leaseOwner: string, lim
     const rows = await tx.query(
       `SELECT github_repo_id, pr_number
        FROM pr_evaluations
-       WHERE needs_eval = true
+       WHERE (needs_eval OR publish_pending)
          AND pr_state = 'open'
          AND next_run_at <= now()
          AND (leased_until IS NULL OR leased_until < now())
-       ORDER BY next_run_at ASC
+       ORDER BY next_run_at ASC, github_repo_id ASC, pr_number ASC
        FOR UPDATE SKIP LOCKED
        LIMIT $1`,
       [limit],
@@ -91,6 +91,74 @@ async function loadIntent(runtime: Runtime, projectId: string) {
   return { project, intent: rowIntent(rows[0]!) };
 }
 
+async function publishRequiredOrAdvisoryCheck(
+  runtime: Runtime,
+  repo: Record<string, unknown>,
+  row: Record<string, unknown>,
+  leaseOwner: string,
+  headSha: string,
+  checkName: string,
+  conclusion: string,
+  summary: string,
+  reusableHint: number | null,
+): Promise<number | null> {
+  const [owner, name] = asString(repo.repo_full_name).split('/');
+  if (!owner || !name) {
+    return null;
+  }
+  const githubRepoId = asNumber(row.github_repo_id);
+  const installationId = asNumber(repo.installation_id);
+  const tracked = true;
+  let commitLeaseAcquired = false;
+  let reusableRunId: number | null = reusableHint;
+  try {
+    if (tracked) {
+      await runtime.db.query(
+        `INSERT INTO commit_checks (github_repo_id, head_sha, check_name) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+        [githubRepoId, headSha, checkName],
+      );
+      const leased = await runtime.db.query(
+        `UPDATE commit_checks
+           SET lease_owner = $4, leased_until = now() + interval '2 minutes'
+         WHERE github_repo_id = $1 AND head_sha = $2 AND check_name = $3
+           AND (lease_owner IS NULL OR leased_until IS NULL OR leased_until < now() OR lease_owner = $4)
+         RETURNING check_run_id`,
+        [githubRepoId, headSha, checkName, leaseOwner],
+      );
+      if (leased.length === 0) {
+        return null;
+      }
+      commitLeaseAcquired = true;
+      reusableRunId = asNumberOrNull(leased[0]?.check_run_id) ?? reusableHint;
+    }
+    const checkRunId = await runtime.github.upsertCheckRun(installationId, {
+      owner,
+      repo: name,
+      headSha,
+      conclusion: conclusion as 'success' | 'failure' | 'action_required',
+      summary,
+      checkRunId: reusableRunId,
+      checkName,
+    });
+    if (tracked && commitLeaseAcquired) {
+      await runtime.db.query(
+        `UPDATE commit_checks SET check_run_id = $4, lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND head_sha = $2 AND check_name = $3`,
+        [githubRepoId, headSha, checkName, checkRunId],
+      );
+    }
+    return checkRunId;
+  } finally {
+    if (tracked && commitLeaseAcquired) {
+      await runtime.db.query(
+        `UPDATE commit_checks SET lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND head_sha = $2 AND check_name = $3 AND lease_owner = $4`,
+        [githubRepoId, headSha, checkName, leaseOwner],
+      );
+    }
+  }
+}
+
 export async function evaluateLeasedPr(
   runtime: Runtime,
   row: Record<string, unknown>,
@@ -101,19 +169,109 @@ export async function evaluateLeasedPr(
   const generation = asNumber(row.eval_generation);
   const projectId = asString(row.project_id);
   const repos = await runtime.db.query(
-    `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2`,
+    `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
     [projectId, githubRepoId],
   );
   const repo = repos[0];
   if (!repo) {
-    throw new Error('repo missing');
+    await runtime.db.query(
+      `UPDATE pr_evaluations SET needs_eval = false, publish_pending = false, lease_owner = NULL, leased_until = NULL
+       WHERE github_repo_id = $1 AND pr_number = $2`,
+      [githubRepoId, prNumber],
+    );
+    return;
   }
   const enforcement = asString(repo.enforcement_status) as
     | 'notify_only'
     | 'enforced'
     | 'unprotected';
+  const syncLivePr = async (live: {
+    head_sha: string;
+    base_branch?: string | null;
+    state?: string | null;
+    updated_at?: string | null;
+  }) => {
+    const liveState = live.state === 'closed' || live.state === 'merged' ? live.state : 'open';
+    const headChanged = live.head_sha !== asString(row.head_sha);
+    await runtime.db.query(
+      `UPDATE pr_evaluations
+       SET head_sha = $3,
+           base_branch = COALESCE($4, base_branch),
+           pr_state = $5,
+           pr_updated_at = COALESCE($6::timestamptz, pr_updated_at),
+           head_pushed_at = CASE WHEN $7 THEN now() ELSE head_pushed_at END,
+           last_sender_gh_id = CASE WHEN $7 THEN 0 ELSE last_sender_gh_id END,
+           check_run_id = CASE WHEN $7 THEN NULL ELSE check_run_id END,
+           check_run_head_sha = CASE WHEN $7 THEN NULL ELSE check_run_head_sha END,
+           exception_id = CASE WHEN $7 THEN NULL ELSE exception_id END,
+           needs_eval = CASE WHEN $5 = 'open' THEN true ELSE false END,
+           eval_generation = eval_generation + 1,
+           next_run_at = now(),
+           lease_owner = NULL,
+           leased_until = NULL
+       WHERE github_repo_id = $1 AND pr_number = $2
+         AND eval_generation = $8 AND lease_owner = $9`,
+      [
+        githubRepoId,
+        prNumber,
+        live.head_sha,
+        live.base_branch ?? null,
+        liveState,
+        live.updated_at ?? null,
+        headChanged,
+        generation,
+        leaseOwner,
+      ],
+    );
+  };
   let files: ChangedFile[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let project: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let intent: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let profile: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let principals: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let scopes: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let headRepoId: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let scopeRow: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let exceptions: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let evidence: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let decisionRows: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let decisions: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let lookup: any;
+  const watchTreeShaByConstraint: Record<string, string> = {};
+  const decisionTreeShaById: Record<string, string> = {};
   try {
+    const liveBefore = await runtime.github.getPullRequest(
+      asNumber(repo.installation_id),
+      asString(repo.repo_full_name),
+      prNumber,
+    );
+    if (!liveBefore) {
+      throw new Error('pull request not found');
+    }
+    if (
+      liveBefore.head_sha !== asString(row.head_sha) ||
+      (liveBefore.base_branch && liveBefore.base_branch !== asString(row.base_branch))
+    ) {
+      await syncLivePr(liveBefore);
+      await runtime.db.query(
+        `UPDATE pr_evaluations SET lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+        [githubRepoId, prNumber, leaseOwner],
+      );
+      return;
+    }
     const listed = await runtime.github.listPullRequestFiles(
       asNumber(repo.installation_id),
       asString(repo.repo_full_name),
@@ -122,11 +280,102 @@ export async function evaluateLeasedPr(
     if (listed.length >= 3000) {
       throw new Error('GITHUB_CAP_EXCEEDED');
     }
+    const liveAfter = await runtime.github.getPullRequest(
+      asNumber(repo.installation_id),
+      asString(repo.repo_full_name),
+      prNumber,
+    );
+    if (!liveAfter) {
+      throw new Error('pull request not found');
+    }
+    if (
+      liveAfter.head_sha !== asString(row.head_sha) ||
+      (liveAfter.base_branch && liveAfter.base_branch !== asString(row.base_branch))
+    ) {
+      await syncLivePr(liveAfter);
+      await runtime.db.query(
+        `UPDATE pr_evaluations SET lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+        [githubRepoId, prNumber, leaseOwner],
+      );
+      return;
+    }
     files = listed.map((file) => ({
       path: file.filename,
       status: file.status,
       ...(file.previous_filename ? { previous_path: file.previous_filename } : {}),
+      ...(file.sha ? { sha: file.sha } : {}),
     }));
+    const loaded = await loadIntent(runtime, projectId);
+    project = loaded.project;
+    intent = loaded.intent;
+    profile = rowProfile(project);
+    principals = await runtime.db.query(`SELECT * FROM principals WHERE project_id = $1`, [
+      projectId,
+    ]);
+    scopes = await runtime.db.query(
+      `SELECT s.*, p.github_user_id AS holder_github_user_id
+     FROM branch_scopes s
+     JOIN principals p ON p.project_id = s.project_id AND p.id = s.holder_id
+     WHERE s.project_id = $1 AND s.github_repo_id = $2 AND s.branch = $3 AND s.closed_at IS NULL`,
+      [projectId, githubRepoId, asString(row.head_branch)],
+    );
+    headRepoId = asNumber(row.head_repo_id);
+    scopeRow = headRepoId === githubRepoId ? scopes[0] : undefined;
+    exceptions = await runtime.db.query(`SELECT * FROM exceptions WHERE project_id = $1`, [
+      projectId,
+    ]);
+    evidence = await runtime.db.query(`SELECT * FROM evidence WHERE project_id = $1`, [projectId]);
+    decisionRows = await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [
+      projectId,
+    ]);
+    // biome-ignore lint/suspicious/noExplicitAny: eval state
+    decisions = decisionRows.map((item: any) => rowDecision(item));
+
+    lookup = pathLookupFor(
+      runtime.github,
+      asNumber(repo.installation_id),
+      asString(repo.repo_full_name),
+    );
+    for (const constraint of intent.constraints as HardConstraint[]) {
+      if (constraint.status !== 'active' || constraint.watch_paths.length === 0) {
+        continue;
+      }
+      if (filterRepoPrefixes(constraint.watch_paths, githubRepoId).length === 0) {
+        continue;
+      }
+      const tree = await pathTreeSha(
+        githubRepoId,
+        asString(row.head_sha),
+        constraint.watch_paths,
+        lookup,
+      );
+      watchTreeShaByConstraint[constraint.id] = tree.sha;
+    }
+
+    for (const decision of decisions) {
+      const winning = await runtime.db.query(
+        `SELECT paths FROM branch_scopes
+       WHERE project_id = $1 AND decision_id = $2 AND closed_at IS NULL
+       ORDER BY id ASC LIMIT 1`,
+        [projectId, decision.id],
+      );
+      const prefixes = decisionCertifiedPrefixes(
+        decision,
+        intent.constraints,
+        githubRepoId,
+        winning[0]
+          ? asJson<string[]>(winning[0].paths)
+          : scopeRow
+            ? asJson<string[]>(scopeRow.paths)
+            : null,
+      );
+      if (prefixes.length === 0) {
+        continue;
+      }
+      const tree = await pathTreeSha(githubRepoId, asString(row.head_sha), prefixes, lookup);
+      decisionTreeShaById[decision.id] = tree.sha;
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'github unavailable';
     const attempts = asNumber(row.attempts) + 1;
@@ -135,8 +384,6 @@ export async function evaluateLeasedPr(
        SET attempts = $3,
            last_error = $4,
            next_run_at = now() + ($5 || ' seconds')::interval,
-           lease_owner = NULL,
-           leased_until = NULL,
            needs_eval = true
        WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $6`,
       [githubRepoId, prNumber, attempts, message, String(backoffSeconds(attempts - 1)), leaseOwner],
@@ -147,99 +394,71 @@ export async function evaluateLeasedPr(
         [projectId, `${githubRepoId}#${prNumber}`, JSON.stringify({ error: message, attempts })],
       );
     }
-    const [owner, name] = asString(repo.repo_full_name).split('/');
-    if (owner && name) {
-      try {
-        const conclusion = enforcement === 'notify_only' ? 'success' : 'action_required';
-        const checkRunId = await runtime.github.upsertCheckRun(asNumber(repo.installation_id), {
-          owner,
-          repo: name,
-          headSha: asString(row.head_sha),
-          conclusion,
-          summary: `GITHUB_UNAVAILABLE: ${message}`,
-          checkRunId: asNumberOrNull(row.check_run_id),
-        });
+    // Guard against a stale pass overwriting a newer verdict (non-blocking note 1).
+    const freshGuard = await runtime.db.query(
+      `SELECT head_sha, eval_generation, lease_owner FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
+      [githubRepoId, prNumber],
+    );
+    if (
+      !freshGuard[0] ||
+      asStringOrNull(freshGuard[0].head_sha) !== asString(row.head_sha) ||
+      asStringOrNull(freshGuard[0].lease_owner) !== leaseOwner
+    ) {
+      await runtime.db.query(
+        `UPDATE pr_evaluations SET lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+        [githubRepoId, prNumber, leaseOwner],
+      );
+      return;
+    }
+    const freshRepoRows = await runtime.db.query(
+      `SELECT enforcement_status FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
+      [projectId, githubRepoId],
+    );
+    const currentEnforcement = asString(freshRepoRows[0]?.enforcement_status ?? enforcement);
+    const conclusion = currentEnforcement === 'notify_only' ? 'success' : 'action_required';
+    const checkName =
+      asString(row.base_branch) === asString(repo.default_branch)
+        ? 'IntentMeans / Scope Gate'
+        : 'IntentMeans / Scope Gate (advisory)';
+    try {
+      const checkRunId = await publishRequiredOrAdvisoryCheck(
+        runtime,
+        repo,
+        row,
+        leaseOwner,
+        asString(row.head_sha),
+        checkName,
+        conclusion,
+        `GITHUB_UNAVAILABLE: ${message}`,
+        null,
+      );
+      if (checkRunId !== null) {
         await runtime.db.query(
-          `UPDATE pr_evaluations SET check_run_id = $3 WHERE github_repo_id = $1 AND pr_number = $2`,
-          [githubRepoId, prNumber, checkRunId],
+          `UPDATE pr_evaluations
+           SET check_run_id = $3, check_run_head_sha = $4, lease_owner = NULL, leased_until = NULL
+           WHERE github_repo_id = $1 AND pr_number = $2
+             AND head_sha = $5 AND eval_generation = $6 AND lease_owner = $7`,
+          [
+            githubRepoId,
+            prNumber,
+            checkRunId,
+            asString(row.head_sha),
+            asString(row.head_sha),
+            generation,
+            leaseOwner,
+          ],
         );
-      } catch {
-        // Check posting is best-effort after API failure.
       }
+    } catch {
+      // Check posting is best-effort after API failure.
     }
+    await runtime.db.query(
+      `UPDATE pr_evaluations SET lease_owner = NULL, leased_until = NULL
+       WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+      [githubRepoId, prNumber, leaseOwner],
+    );
     return;
-  }
-
-  const { project, intent } = await loadIntent(runtime, projectId);
-  const profile = rowProfile(project);
-  const principals = await runtime.db.query(`SELECT * FROM principals WHERE project_id = $1`, [
-    projectId,
-  ]);
-  const scopes = await runtime.db.query(
-    `SELECT s.*, p.github_user_id AS holder_github_user_id
-     FROM branch_scopes s
-     JOIN principals p ON p.project_id = s.project_id AND p.id = s.holder_id
-     WHERE s.project_id = $1 AND s.github_repo_id = $2 AND s.branch = $3 AND s.closed_at IS NULL`,
-    [projectId, githubRepoId, asString(row.head_branch)],
-  );
-  const headRepoId = asNumber(row.head_repo_id);
-  const scopeRow = headRepoId === githubRepoId ? scopes[0] : undefined;
-  const exceptions = await runtime.db.query(`SELECT * FROM exceptions WHERE project_id = $1`, [
-    projectId,
-  ]);
-  const evidence = await runtime.db.query(`SELECT * FROM evidence WHERE project_id = $1`, [
-    projectId,
-  ]);
-  const decisionRows = await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [
-    projectId,
-  ]);
-  const decisions = decisionRows.map((item) => rowDecision(item));
-
-  const lookup = pathLookupFor(
-    runtime.github,
-    asNumber(repo.installation_id),
-    asString(repo.repo_full_name),
-  );
-  const watchTreeShaByConstraint: Record<string, string> = {};
-  for (const constraint of intent.constraints as HardConstraint[]) {
-    if (constraint.status !== 'active' || constraint.watch_paths.length === 0) {
-      continue;
-    }
-    if (filterRepoPrefixes(constraint.watch_paths, githubRepoId).length === 0) {
-      continue;
-    }
-    const tree = await pathTreeSha(
-      githubRepoId,
-      asString(row.head_sha),
-      constraint.watch_paths,
-      lookup,
-    );
-    watchTreeShaByConstraint[constraint.id] = tree.sha;
-  }
-
-  const decisionTreeShaById: Record<string, string> = {};
-  for (const decision of decisions) {
-    const winning = await runtime.db.query(
-      `SELECT paths FROM branch_scopes
-       WHERE project_id = $1 AND decision_id = $2 AND closed_at IS NULL
-       ORDER BY id ASC LIMIT 1`,
-      [projectId, decision.id],
-    );
-    const prefixes = decisionCertifiedPrefixes(
-      decision,
-      intent.constraints,
-      githubRepoId,
-      winning[0]
-        ? asJson<string[]>(winning[0].paths)
-        : scopeRow
-          ? asJson<string[]>(scopeRow.paths)
-          : null,
-    );
-    if (prefixes.length === 0) {
-      continue;
-    }
-    const tree = await pathTreeSha(githubRepoId, asString(row.head_sha), prefixes, lookup);
-    decisionTreeShaById[decision.id] = tree.sha;
   }
 
   const result = evaluateScopeGate({
@@ -264,7 +483,8 @@ export async function evaluateLeasedPr(
           contender_id: asStringOrNull(scopeRow.contender_id),
         }
       : null,
-    principals: principals.map((principal) => ({
+    // biome-ignore lint/suspicious/noExplicitAny: eval state
+    principals: principals.map((principal: any) => ({
       id: asString(principal.id),
       role: asString(principal.role) as 'owner' | 'worker' | 'delegated_closer',
       github_user_id: asNumber(principal.github_user_id),
@@ -274,7 +494,8 @@ export async function evaluateLeasedPr(
     })),
     prAuthorGhId: asNumber(row.pr_author_gh_id),
     lastSenderGhId: asNumber(row.last_sender_gh_id),
-    exceptions: exceptions.map((exception) => ({
+    // biome-ignore lint/suspicious/noExplicitAny: eval state
+    exceptions: exceptions.map((exception: any) => ({
       id: asString(exception.id),
       github_repo_id: asNumberOrNull(exception.github_repo_id),
       scope_type: asString(exception.scope_type) as 'pr_override' | 'paths' | 'outcome',
@@ -286,7 +507,8 @@ export async function evaluateLeasedPr(
     })),
     outcomes: intent.outcomes,
     constraints: intent.constraints,
-    evidence: evidence.map((item) => ({
+    // biome-ignore lint/suspicious/noExplicitAny: eval state
+    evidence: evidence.map((item: any) => ({
       target_type: asString(item.target_type),
       target_id: asString(item.target_id),
       definition_sha256: asStringOrNull(item.definition_sha256),
@@ -314,11 +536,11 @@ export async function evaluateLeasedPr(
          touched_constraints = $8::jsonb,
          details = $9::jsonb,
          needs_eval = false,
-         lease_owner = NULL,
-         leased_until = NULL,
+         publish_pending = true,
+         lease_owner = $10,
+         leased_until = now() + interval '2 minutes',
          evaluated_at = now(),
-         last_error = NULL,
-         attempts = 0
+         last_error = NULL
      WHERE github_repo_id = $1 AND pr_number = $2 AND eval_generation = $3 AND lease_owner = $10
      RETURNING *`,
     [
@@ -339,12 +561,202 @@ export async function evaluateLeasedPr(
     ],
   );
   if (cas.length === 0) {
+    // Re-read the row before releasing the lease.
+    const fresh = await runtime.db.query(
+      `SELECT eval_generation, lease_owner, head_sha, base_branch, check_run_id, check_run_head_sha
+       FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
+      [githubRepoId, prNumber],
+    );
+    if (!fresh[0]) {
+      await runtime.db.query(
+        `UPDATE pr_evaluations SET lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+        [githubRepoId, prNumber, leaseOwner],
+      );
+      return;
+    }
+    // If another owner holds the lease, or generation unchanged, or head changed, return without publishing.
+    if (asStringOrNull(fresh[0].lease_owner) !== leaseOwner) {
+      return;
+    }
+    if (asNumber(fresh[0].eval_generation) === generation) {
+      await runtime.db.query(
+        `UPDATE pr_evaluations SET lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+        [githubRepoId, prNumber, leaseOwner],
+      );
+      return;
+    }
+    if (asStringOrNull(fresh[0].head_sha) !== asString(row.head_sha)) {
+      await runtime.db.query(
+        `UPDATE pr_evaluations SET lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+        [githubRepoId, prNumber, leaseOwner],
+      );
+      return;
+    }
+    // Prevent a discarded evaluation from leaving a stale passing check in place.
+    const [owner, name] = asString(repo.repo_full_name).split('/');
+    if (owner && name) {
+      try {
+        const checkName =
+          asString(row.base_branch) === asString(repo.default_branch)
+            ? 'IntentMeans / Scope Gate'
+            : 'IntentMeans / Scope Gate (advisory)';
+        const freshRepoRows = await runtime.db.query(
+          `SELECT enforcement_status FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
+          [projectId, githubRepoId],
+        );
+        const currentEnforcement = asString(freshRepoRows[0]?.enforcement_status ?? enforcement);
+        const checkRunId = await publishRequiredOrAdvisoryCheck(
+          runtime,
+          repo,
+          row,
+          leaseOwner,
+          asString(row.head_sha),
+          checkName,
+          currentEnforcement === 'notify_only' ? 'success' : 'action_required',
+          'IntentMeans evaluation was superseded; re-running.',
+          null,
+        );
+        if (checkRunId !== null) {
+          await runtime.db.query(
+            `UPDATE pr_evaluations SET check_run_id = $3, check_run_head_sha = $4, needs_eval = true
+             WHERE github_repo_id = $1 AND pr_number = $2 AND head_sha = $5`,
+            [githubRepoId, prNumber, checkRunId, asString(row.head_sha), asString(row.head_sha)],
+          );
+        }
+      } catch {
+        // Best-effort.
+      }
+    }
     await runtime.db.query(
       `UPDATE pr_evaluations SET needs_eval = true, lease_owner = NULL, leased_until = NULL
        WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
       [githubRepoId, prNumber, leaseOwner],
     );
     return;
+  }
+
+  if (result.unattributedFault) {
+    await runtime.db.query(
+      `INSERT INTO events (project_id, kind, ref_id, payload)
+       VALUES ($1, 'unattributed_fault', $2, $3::jsonb)`,
+      [projectId, `${githubRepoId}#${prNumber}`, JSON.stringify({ diagnosis: result.diagnosis })],
+    );
+  }
+
+  const [owner, name] = asString(repo.repo_full_name).split('/');
+  if (owner && name) {
+    const checkName =
+      asString(row.base_branch) === asString(repo.default_branch)
+        ? 'IntentMeans / Scope Gate'
+        : 'IntentMeans / Scope Gate (advisory)';
+    try {
+      // Re-check generation/head before publishing.
+      const fresh = await runtime.db.query(
+        `SELECT head_sha, eval_generation, lease_owner FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
+        [githubRepoId, prNumber],
+      );
+      if (
+        !fresh[0] ||
+        asStringOrNull(fresh[0].head_sha) !== asString(row.head_sha) ||
+        asNumber(fresh[0].eval_generation) !== generation ||
+        asString(fresh[0].lease_owner) !== leaseOwner
+      ) {
+        await runtime.db.query(
+          `UPDATE pr_evaluations SET needs_eval = true, publish_pending = true, lease_owner = NULL, leased_until = NULL
+           WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+          [githubRepoId, prNumber, leaseOwner],
+        );
+        return;
+      }
+      let publishConclusion = result.conclusion;
+      const reusableHint: number | null = null;
+      if (checkName === 'IntentMeans / Scope Gate') {
+        const siblings = await runtime.db.query(
+          `SELECT needs_eval, scope_status, details FROM pr_evaluations
+           WHERE github_repo_id = $1 AND head_sha = $2 AND base_branch = $3 AND pr_state = 'open'`,
+          [githubRepoId, asString(row.head_sha), asString(repo.default_branch)],
+        );
+        let allPass = siblings.length > 0;
+        for (const sibling of siblings) {
+          const evaluated = sibling.needs_eval !== true && sibling.scope_status !== null;
+          let sibConclusion = 'success';
+          try {
+            const d =
+              typeof sibling.details === 'string' ? JSON.parse(sibling.details) : sibling.details;
+            if (d && typeof d.conclusion === 'string') {
+              sibConclusion = d.conclusion;
+            }
+          } catch {
+            sibConclusion = 'success';
+          }
+          if (!evaluated || sibConclusion !== 'success') {
+            allPass = false;
+          }
+        }
+        if (enforcement !== 'notify_only') {
+          publishConclusion = allPass ? 'success' : 'failure';
+        } else {
+          publishConclusion = 'success';
+        }
+      }
+      const checkRunId = await publishRequiredOrAdvisoryCheck(
+        runtime,
+        repo,
+        row,
+        leaseOwner,
+        asString(row.head_sha),
+        checkName,
+        publishConclusion,
+        result.summary,
+        reusableHint,
+      );
+      if (checkRunId === null) {
+        await runtime.db.query(
+          `UPDATE pr_evaluations SET needs_eval = true, publish_pending = true, lease_owner = NULL, leased_until = NULL
+           WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $3`,
+          [githubRepoId, prNumber, leaseOwner],
+        );
+        return;
+      }
+      if (checkRunId !== null) {
+        await runtime.db.query(
+          `UPDATE pr_evaluations
+           SET check_run_id = $3, check_run_head_sha = $4, publish_pending = false,
+               lease_owner = NULL, leased_until = NULL, attempts = 0
+           WHERE github_repo_id = $1 AND pr_number = $2 AND head_sha = $5
+             AND eval_generation = $6 AND lease_owner = $7`,
+          [
+            githubRepoId,
+            prNumber,
+            checkRunId,
+            asString(row.head_sha),
+            asString(row.head_sha),
+            generation,
+            leaseOwner,
+          ],
+        );
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'publish failed';
+      await runtime.db.query(
+        `UPDATE pr_evaluations
+         SET needs_eval = true, publish_pending = true, last_error = $3,
+             attempts = attempts + 1,
+             next_run_at = now() + ($4 || ' seconds')::interval,
+             lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $5`,
+        [
+          githubRepoId,
+          prNumber,
+          message,
+          String(backoffSeconds(asNumber(row.attempts))),
+          leaseOwner,
+        ],
+      );
+    }
   }
 
   if (result.freezePrincipalId) {
@@ -368,29 +780,6 @@ export async function evaluateLeasedPr(
       await enqueuePrincipalPrs(runtime.db, projectId, asNumber(frozen[0].github_user_id));
     }
   }
-  if (result.unattributedFault) {
-    await runtime.db.query(
-      `INSERT INTO events (project_id, kind, ref_id, payload)
-       VALUES ($1, 'unattributed_fault', $2, $3::jsonb)`,
-      [projectId, `${githubRepoId}#${prNumber}`, JSON.stringify({ diagnosis: result.diagnosis })],
-    );
-  }
-
-  const [owner, name] = asString(repo.repo_full_name).split('/');
-  if (owner && name) {
-    const checkRunId = await runtime.github.upsertCheckRun(asNumber(repo.installation_id), {
-      owner,
-      repo: name,
-      headSha: asString(row.head_sha),
-      conclusion: result.conclusion,
-      summary: result.summary,
-      checkRunId: asNumberOrNull(cas[0]?.check_run_id),
-    });
-    await runtime.db.query(
-      `UPDATE pr_evaluations SET check_run_id = $3 WHERE github_repo_id = $1 AND pr_number = $2`,
-      [githubRepoId, prNumber, checkRunId],
-    );
-  }
 
   await runtime.db.query(
     `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'pr_evaluated', $2, $3::jsonb)`,
@@ -411,7 +800,7 @@ export async function leaseMergeGroups(runtime: Runtime, leaseOwner: string, lim
     const rows = await tx.query(
       `SELECT github_repo_id, head_sha
        FROM merge_group_evaluations
-       WHERE needs_eval = true
+       WHERE (needs_eval OR publish_pending)
          AND next_run_at <= now()
          AND (leased_until IS NULL OR leased_until < now())
        ORDER BY next_run_at ASC
@@ -446,29 +835,84 @@ export async function evaluateLeasedMergeGroup(
   const generation = asNumber(row.eval_generation);
   const projectId = asString(row.project_id);
   const repos = await runtime.db.query(
-    `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2`,
+    `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
     [projectId, githubRepoId],
   );
   const repo = repos[0];
   if (!repo) {
-    throw new Error('repo missing');
+    await runtime.db.query(
+      `UPDATE merge_group_evaluations SET needs_eval = false, publish_pending = false, lease_owner = NULL, leased_until = NULL
+       WHERE github_repo_id = $1 AND head_sha = $2`,
+      [githubRepoId, headSha],
+    );
+    return;
   }
   const enforcement = asString(repo.enforcement_status) as
     | 'notify_only'
     | 'enforced'
     | 'unprotected';
   let files: ChangedFile[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let project: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let intent: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let profile: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let evidence: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let decisions: any;
+  // biome-ignore lint/suspicious/noExplicitAny: eval state
+  let lookup: any;
+  const watchTreeShaByConstraint: Record<string, string> = {};
+  const decisionTreeShaById: Record<string, string> = {};
   try {
     const listed = await runtime.github.listCommitFiles(
       asNumber(repo.installation_id),
       asString(repo.repo_full_name),
       headSha,
     );
+    if (listed.length >= 3000) {
+      throw new Error('GITHUB_CAP_EXCEEDED');
+    }
     files = listed.map((file) => ({
       path: file.filename,
       status: file.status,
       ...(file.previous_filename ? { previous_path: file.previous_filename } : {}),
+      ...(file.sha ? { sha: file.sha } : {}),
     }));
+
+    const loaded = await loadIntent(runtime, projectId);
+    project = loaded.project;
+    intent = loaded.intent;
+    profile = rowProfile(project);
+    evidence = await runtime.db.query(`SELECT * FROM evidence WHERE project_id = $1`, [projectId]);
+    decisions = (
+      await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [projectId])
+    ).map((item) => rowDecision(item));
+    lookup = pathLookupFor(
+      runtime.github,
+      asNumber(repo.installation_id),
+      asString(repo.repo_full_name),
+    );
+    for (const constraint of intent.constraints as HardConstraint[]) {
+      if (constraint.status !== 'active' || constraint.watch_paths.length === 0) {
+        continue;
+      }
+      if (filterRepoPrefixes(constraint.watch_paths, githubRepoId).length === 0) {
+        continue;
+      }
+      const tree = await pathTreeSha(githubRepoId, headSha, constraint.watch_paths, lookup);
+      watchTreeShaByConstraint[constraint.id] = tree.sha;
+    }
+    for (const decision of decisions) {
+      const prefixes = decisionCertifiedPrefixes(decision, intent.constraints, githubRepoId, null);
+      if (prefixes.length === 0) {
+        continue;
+      }
+      const tree = await pathTreeSha(githubRepoId, headSha, prefixes, lookup);
+      decisionTreeShaById[decision.id] = tree.sha;
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'github unavailable';
     const attempts = asNumber(row.attempts) + 1;
@@ -476,67 +920,64 @@ export async function evaluateLeasedMergeGroup(
       `UPDATE merge_group_evaluations
        SET attempts = $3,
            next_run_at = now() + ($4 || ' seconds')::interval,
-           lease_owner = NULL,
-           leased_until = NULL,
            needs_eval = true
        WHERE github_repo_id = $1 AND head_sha = $2 AND lease_owner = $5`,
       [githubRepoId, headSha, attempts, String(backoffSeconds(attempts - 1)), leaseOwner],
     );
+    const freshGuard = await runtime.db.query(
+      `SELECT head_sha, eval_generation, lease_owner FROM merge_group_evaluations WHERE github_repo_id = $1 AND head_sha = $2`,
+      [githubRepoId, headSha],
+    );
+    if (
+      !freshGuard[0] ||
+      asString(freshGuard[0].head_sha) !== headSha ||
+      asString(freshGuard[0].lease_owner) !== leaseOwner
+    ) {
+      await runtime.db.query(
+        `UPDATE merge_group_evaluations SET lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND head_sha = $2 AND lease_owner = $3`,
+        [githubRepoId, headSha, leaseOwner],
+      );
+      return;
+    }
     const [owner, name] = asString(repo.repo_full_name).split('/');
     if (owner && name) {
       try {
-        const conclusion = enforcement === 'notify_only' ? 'success' : 'action_required';
+        const freshRepoRows = await runtime.db.query(
+          `SELECT enforcement_status FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
+          [projectId, githubRepoId],
+        );
+        const currentEnforcement = asString(freshRepoRows[0]?.enforcement_status ?? enforcement);
+        const conclusion = currentEnforcement === 'notify_only' ? 'success' : 'action_required';
+        const reusableId =
+          asStringOrNull(row.check_run_head_sha) === headSha
+            ? asNumberOrNull(row.check_run_id)
+            : null;
         const checkRunId = await runtime.github.upsertCheckRun(asNumber(repo.installation_id), {
           owner,
           repo: name,
           headSha,
           conclusion,
           summary: `GITHUB_UNAVAILABLE: ${message}`,
-          checkRunId: asNumberOrNull(row.check_run_id),
+          checkRunId: reusableId,
         });
         await runtime.db.query(
-          `UPDATE merge_group_evaluations SET check_run_id = $3 WHERE github_repo_id = $1 AND head_sha = $2`,
-          [githubRepoId, headSha, checkRunId],
+          `UPDATE merge_group_evaluations
+           SET check_run_id = $3, check_run_head_sha = $4, lease_owner = NULL, leased_until = NULL
+           WHERE github_repo_id = $1 AND head_sha = $2
+             AND eval_generation = $5 AND lease_owner = $6`,
+          [githubRepoId, headSha, checkRunId, headSha, generation, leaseOwner],
         );
       } catch {
         // Check posting is best-effort after API failure.
       }
     }
+    await runtime.db.query(
+      `UPDATE merge_group_evaluations SET lease_owner = NULL, leased_until = NULL
+       WHERE github_repo_id = $1 AND head_sha = $2 AND lease_owner = $3`,
+      [githubRepoId, headSha, leaseOwner],
+    );
     return;
-  }
-
-  const { project, intent } = await loadIntent(runtime, projectId);
-  const profile = rowProfile(project);
-  const evidence = await runtime.db.query(`SELECT * FROM evidence WHERE project_id = $1`, [
-    projectId,
-  ]);
-  const decisions = (
-    await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [projectId])
-  ).map((item) => rowDecision(item));
-  const lookup = pathLookupFor(
-    runtime.github,
-    asNumber(repo.installation_id),
-    asString(repo.repo_full_name),
-  );
-  const watchTreeShaByConstraint: Record<string, string> = {};
-  for (const constraint of intent.constraints as HardConstraint[]) {
-    if (constraint.status !== 'active' || constraint.watch_paths.length === 0) {
-      continue;
-    }
-    if (filterRepoPrefixes(constraint.watch_paths, githubRepoId).length === 0) {
-      continue;
-    }
-    const tree = await pathTreeSha(githubRepoId, headSha, constraint.watch_paths, lookup);
-    watchTreeShaByConstraint[constraint.id] = tree.sha;
-  }
-  const decisionTreeShaById: Record<string, string> = {};
-  for (const decision of decisions) {
-    const prefixes = decisionCertifiedPrefixes(decision, intent.constraints, githubRepoId, null);
-    if (prefixes.length === 0) {
-      continue;
-    }
-    const tree = await pathTreeSha(githubRepoId, headSha, prefixes, lookup);
-    decisionTreeShaById[decision.id] = tree.sha;
   }
 
   const result = evaluateMergeGroupGate({
@@ -546,7 +987,8 @@ export async function evaluateLeasedMergeGroup(
     changedFiles: files,
     profile,
     constraints: intent.constraints,
-    evidence: evidence.map((item) => ({
+    // biome-ignore lint/suspicious/noExplicitAny: eval state
+    evidence: evidence.map((item: any) => ({
       target_type: asString(item.target_type),
       target_id: asString(item.target_id),
       definition_sha256: asStringOrNull(item.definition_sha256),
@@ -570,10 +1012,10 @@ export async function evaluateLeasedMergeGroup(
          touched_constraints = $5::jsonb,
          details = $6::jsonb,
          needs_eval = false,
-         lease_owner = NULL,
-         leased_until = NULL,
-         evaluated_at = now(),
-         attempts = 0
+         publish_pending = true,
+         lease_owner = $7,
+         leased_until = now() + interval '2 minutes',
+         evaluated_at = now()
      WHERE github_repo_id = $1 AND head_sha = $2 AND eval_generation = $3 AND lease_owner = $7
      RETURNING *`,
     [
@@ -596,23 +1038,96 @@ export async function evaluateLeasedMergeGroup(
        WHERE github_repo_id = $1 AND head_sha = $2 AND lease_owner = $3`,
       [githubRepoId, headSha, leaseOwner],
     );
+    const [owner, name] = asString(repo.repo_full_name).split('/');
+    if (owner && name) {
+      try {
+        const reusableId =
+          asStringOrNull(row.check_run_head_sha) === headSha
+            ? asNumberOrNull(row.check_run_id)
+            : null;
+        const freshRepoRows = await runtime.db.query(
+          `SELECT enforcement_status FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
+          [projectId, githubRepoId],
+        );
+        const currentEnforcement = asString(freshRepoRows[0]?.enforcement_status ?? enforcement);
+        const checkRunId = await runtime.github.upsertCheckRun(asNumber(repo.installation_id), {
+          owner,
+          repo: name,
+          headSha,
+          conclusion: currentEnforcement === 'notify_only' ? 'success' : 'action_required',
+          summary: 'IntentMeans evaluation was superseded; re-running.',
+          checkRunId: reusableId,
+        });
+        await runtime.db.query(
+          `UPDATE merge_group_evaluations
+           SET check_run_id = $3, check_run_head_sha = $4, needs_eval = true
+           WHERE github_repo_id = $1 AND head_sha = $2`,
+          [githubRepoId, headSha, checkRunId, headSha],
+        );
+      } catch {
+        // Best-effort.
+      }
+    }
     return;
   }
 
   const [owner, name] = asString(repo.repo_full_name).split('/');
   if (owner && name) {
-    const checkRunId = await runtime.github.upsertCheckRun(asNumber(repo.installation_id), {
-      owner,
-      repo: name,
-      headSha,
-      conclusion: result.conclusion,
-      summary: result.summary,
-      checkRunId: asNumberOrNull(cas[0]?.check_run_id),
-    });
-    await runtime.db.query(
-      `UPDATE merge_group_evaluations SET check_run_id = $3 WHERE github_repo_id = $1 AND head_sha = $2`,
-      [githubRepoId, headSha, checkRunId],
-    );
+    try {
+      const fresh = await runtime.db.query(
+        `SELECT head_sha, eval_generation, lease_owner FROM merge_group_evaluations WHERE github_repo_id = $1 AND head_sha = $2`,
+        [githubRepoId, headSha],
+      );
+      if (
+        !fresh[0] ||
+        asString(fresh[0].head_sha) !== headSha ||
+        asNumber(fresh[0].eval_generation) !== generation ||
+        asString(fresh[0].lease_owner) !== leaseOwner
+      ) {
+        await runtime.db.query(
+          `UPDATE merge_group_evaluations SET needs_eval = true, publish_pending = true, lease_owner = NULL, leased_until = NULL
+           WHERE github_repo_id = $1 AND head_sha = $2 AND lease_owner = $3`,
+          [githubRepoId, headSha, leaseOwner],
+        );
+        return;
+      }
+      const checkRunId = await runtime.github.upsertCheckRun(asNumber(repo.installation_id), {
+        owner,
+        repo: name,
+        headSha,
+        conclusion: result.conclusion,
+        summary: result.summary,
+        checkRunId:
+          asStringOrNull(cas[0]?.check_run_head_sha) === headSha
+            ? asNumberOrNull(cas[0]?.check_run_id)
+            : null,
+      });
+      await runtime.db.query(
+        `UPDATE merge_group_evaluations
+         SET check_run_id = $3, check_run_head_sha = $4, publish_pending = false,
+             lease_owner = NULL, leased_until = NULL, attempts = 0
+         WHERE github_repo_id = $1 AND head_sha = $2
+           AND eval_generation = $5 AND lease_owner = $6`,
+        [githubRepoId, headSha, checkRunId, headSha, generation, leaseOwner],
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'publish failed';
+      await runtime.db.query(
+        `UPDATE merge_group_evaluations
+         SET needs_eval = true, publish_pending = true, last_error = $3,
+             attempts = attempts + 1,
+             next_run_at = now() + ($4 || ' seconds')::interval,
+             lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND head_sha = $2 AND lease_owner = $5`,
+        [
+          githubRepoId,
+          headSha,
+          message,
+          String(backoffSeconds(asNumber(row.attempts))),
+          leaseOwner,
+        ],
+      );
+    }
   }
 
   await runtime.db.query(
@@ -626,32 +1141,84 @@ export async function evaluateLeasedMergeGroup(
 }
 
 async function expireExceptions(runtime: Runtime): Promise<void> {
-  const expired = await runtime.db.query(
-    `UPDATE exceptions
-     SET revoked_at = now()
-     WHERE revoked_at IS NULL AND expires_at <= now()
-     RETURNING project_id`,
-  );
-  const projects = new Set(expired.map((row) => asString(row.project_id)));
-  for (const projectId of projects) {
-    await runtime.db.query(
-      `UPDATE pr_evaluations
-       SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
-       WHERE project_id = $1 AND pr_state = 'open'`,
-      [projectId],
+  await runtime.db.transaction(async (tx) => {
+    const expired = await tx.query(
+      `UPDATE exceptions
+       SET revoked_at = now()
+       WHERE revoked_at IS NULL AND expires_at <= now()
+       RETURNING project_id`,
     );
-  }
+    const projects = new Set(expired.map((row) => asString(row.project_id)));
+    for (const projectId of projects) {
+      await tx.query(
+        `UPDATE pr_evaluations
+         SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+         WHERE project_id = $1 AND pr_state = 'open'`,
+        [projectId],
+      );
+    }
+  });
 }
 
 export async function reconcileOnce(runtime: Runtime, leaseOwner: string): Promise<number> {
   await expireExceptions(runtime);
   const leased = await leaseEvaluations(runtime, leaseOwner);
   for (const row of leased) {
-    await evaluateLeasedPr(runtime, row, leaseOwner);
+    try {
+      await evaluateLeasedPr(runtime, row, leaseOwner);
+    } catch (error) {
+      console.error(
+        'intentmeans reconcile pr failed',
+        error instanceof Error ? error.message : error,
+      );
+      const githubRepoId = asNumber(row.github_repo_id);
+      const prNumber = asNumber(row.pr_number);
+      const attempts = asNumber(row.attempts) + 1;
+      await runtime.db.query(
+        `UPDATE pr_evaluations
+         SET needs_eval = true, publish_pending = true, last_error = $3,
+             attempts = $4, next_run_at = now() + ($5 || ' seconds')::interval,
+             lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND pr_number = $2 AND lease_owner = $6`,
+        [
+          githubRepoId,
+          prNumber,
+          error instanceof Error ? error.message : 'reconcile failed',
+          attempts,
+          String(backoffSeconds(attempts - 1)),
+          leaseOwner,
+        ],
+      );
+    }
   }
   const mergeGroups = await leaseMergeGroups(runtime, leaseOwner);
   for (const row of mergeGroups) {
-    await evaluateLeasedMergeGroup(runtime, row, leaseOwner);
+    try {
+      await evaluateLeasedMergeGroup(runtime, row, leaseOwner);
+    } catch (error) {
+      console.error(
+        'intentmeans reconcile merge group failed',
+        error instanceof Error ? error.message : error,
+      );
+      const githubRepoId = asNumber(row.github_repo_id);
+      const headSha = asString(row.head_sha);
+      const attempts = asNumber(row.attempts) + 1;
+      await runtime.db.query(
+        `UPDATE merge_group_evaluations
+         SET needs_eval = true, publish_pending = true, last_error = $3,
+             attempts = $4, next_run_at = now() + ($5 || ' seconds')::interval,
+             lease_owner = NULL, leased_until = NULL
+         WHERE github_repo_id = $1 AND head_sha = $2 AND lease_owner = $6`,
+        [
+          githubRepoId,
+          headSha,
+          error instanceof Error ? error.message : 'reconcile failed',
+          attempts,
+          String(backoffSeconds(attempts - 1)),
+          leaseOwner,
+        ],
+      );
+    }
   }
   await runtime.db.query(
     `DELETE FROM webhook_deliveries WHERE received_at < now() - interval '7 days'`,
@@ -662,36 +1229,47 @@ export async function reconcileOnce(runtime: Runtime, leaseOwner: string): Promi
 
 export async function runEnforcementAudit(runtime: Runtime): Promise<void> {
   const repos = await runtime.db.query(
-    `SELECT * FROM project_repos WHERE archived_at IS NULL AND enforcement_status IN ('enforced', 'unprotected')`,
+    `SELECT * FROM project_repos WHERE archived_at IS NULL AND enforcement_status IN ('enforced', 'unprotected') ORDER BY github_repo_id ASC`,
   );
   const appId = Number(runtime.config.githubAppId ?? '0');
   for (const repo of repos) {
-    const protection = await refreshDefaultBranchProtection(runtime.db, runtime.github, repo);
-    const audit = await runtime.github.auditBranchProtection(
-      asNumber(repo.installation_id),
-      asString(repo.repo_full_name),
-      asString(repo.default_branch),
-      appId,
-    );
-    const failed = !audit.ok || protection.status !== 'protected';
-    if (failed && asString(repo.enforcement_status) === 'enforced') {
-      await runtime.db.query(
-        `UPDATE project_repos SET enforcement_status = 'unprotected' WHERE id = $1`,
-        [asString(repo.id)],
+    try {
+      const protection = await refreshDefaultBranchProtection(runtime.db, runtime.github, repo);
+      const audit = await runtime.github.auditBranchProtection(
+        asNumber(repo.installation_id),
+        asString(repo.repo_full_name),
+        asString(repo.default_branch),
+        appId,
       );
-      await runtime.db.query(
-        `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'enforcement_changed', $2, $3::jsonb)`,
-        [
-          asString(repo.project_id),
-          asString(repo.repo_full_name),
-          JSON.stringify({
-            enforcement_status: 'unprotected',
-            reasons: [
-              ...audit.reasons,
-              ...(protection.status !== 'protected' ? protection.reasons : []),
-            ],
-          }),
-        ],
+      const transient =
+        protection.status === 'unknown' ||
+        audit.unknown === true ||
+        audit.reasons.some((reason) => /unavailable|GitHub branch protection/i.test(reason));
+      const failed = !transient && (!audit.ok || protection.status === 'unprotected');
+      if (failed && asString(repo.enforcement_status) === 'enforced') {
+        await runtime.db.query(
+          `UPDATE project_repos SET enforcement_status = 'unprotected' WHERE id = $1`,
+          [asString(repo.id)],
+        );
+        await runtime.db.query(
+          `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'enforcement_changed', $2, $3::jsonb)`,
+          [
+            asString(repo.project_id),
+            asString(repo.repo_full_name),
+            JSON.stringify({
+              enforcement_status: 'unprotected',
+              reasons: [
+                ...audit.reasons,
+                ...(protection.status !== 'protected' ? protection.reasons : []),
+              ],
+            }),
+          ],
+        );
+      }
+    } catch (error) {
+      console.error(
+        'intentmeans enforcement audit failed',
+        error instanceof Error ? error.message : error,
       );
     }
   }

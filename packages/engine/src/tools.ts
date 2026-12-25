@@ -47,6 +47,35 @@ import { getTastingFlight } from './tasting';
 
 const TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
+const RATE_LIMIT_CAPACITY = 20;
+const RATE_LIMIT_REFILL_PER_SEC = 10;
+const rateBuckets = new Map<string, { tokens: number; last: number }>();
+
+function checkWorkerRateLimit(key: string): void {
+  const now = Date.now();
+  const bucket = rateBuckets.get(key) ?? { tokens: RATE_LIMIT_CAPACITY, last: now };
+  const elapsed = (now - bucket.last) / 1000;
+  bucket.tokens = Math.min(
+    RATE_LIMIT_CAPACITY,
+    bucket.tokens + elapsed * RATE_LIMIT_REFILL_PER_SEC,
+  );
+  bucket.last = now;
+  if (bucket.tokens < 1) {
+    rateBuckets.set(key, bucket);
+    throw new IntentMeansError('RATE_LIMITED', 'rate limit exceeded');
+  }
+  bucket.tokens -= 1;
+  rateBuckets.set(key, bucket);
+}
+
+const WORKER_MUTATION_TOOLS = new Set([
+  'claim_branch_scope',
+  'release_branch_scope',
+  'record_evidence',
+  'decision',
+  'record_note',
+]);
+
 type Json = Record<string, unknown>;
 
 function asObject(input: unknown): Json {
@@ -79,6 +108,14 @@ function requireNumber(body: Json, field: string): number {
   const value = body[field];
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     throw new IntentMeansError('VALIDATION_ERROR', `${field} must be a number`);
+  }
+  return value;
+}
+
+function requireRepoId(body: Json, field: string): number {
+  const value = body[field];
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new IntentMeansError('VALIDATION_ERROR', `${field} must be a positive integer`);
   }
   return value;
 }
@@ -225,7 +262,7 @@ export async function registerRepo(
 ): Promise<unknown> {
   requireOwner(principal);
   const body = asObject(bodyUnknown);
-  const githubRepoId = requireNumber(body, 'github_repo_id');
+  const githubRepoId = requireRepoId(body, 'github_repo_id');
   const installationId = requireNumber(body, 'installation_id');
   const oauth = requireString(body, 'github_oauth_token');
   const user = await runtime.github.getAuthenticatedUser(oauth);
@@ -247,12 +284,24 @@ export async function registerRepo(
     [principal.projectId, githubRepoId],
   );
   if (existing[0] && asIsoOrNull(existing[0].archived_at) === null) {
-    await runtime.db.query(
-      `UPDATE project_repos
-       SET installation_id = $3, repo_full_name = $4, default_branch = $5
-       WHERE project_id = $1 AND github_repo_id = $2`,
-      [principal.projectId, githubRepoId, installationId, repo.full_name, repo.default_branch],
-    );
+    const oldDefaultBranch = asString(existing[0].default_branch);
+    await runtime.db.transaction(async (tx) => {
+      await tx.query(
+        `UPDATE project_repos
+         SET installation_id = $3, repo_full_name = $4, default_branch = $5
+         WHERE project_id = $1 AND github_repo_id = $2`,
+        [principal.projectId, githubRepoId, installationId, repo.full_name, repo.default_branch],
+      );
+      if (oldDefaultBranch !== repo.default_branch) {
+        await tx.query(
+          `UPDATE pr_evaluations
+           SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+           WHERE project_id = $1 AND pr_state = 'open'
+             AND base_branch IN ($2, $3)`,
+          [principal.projectId, oldDefaultBranch, repo.default_branch],
+        );
+      }
+    });
     const refreshed = await runtime.db.query(
       `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2`,
       [principal.projectId, githubRepoId],
@@ -285,6 +334,28 @@ export async function registerRepo(
        WHERE project_id = $1 AND github_repo_id = $2`,
       [principal.projectId, githubRepoId, installationId, repo.full_name, repo.default_branch],
     );
+    // Re-home evaluation rows to this project and reset check/exception state.
+    await runtime.db.query(
+      `UPDATE pr_evaluations
+       SET project_id = $1, scope_status = NULL, proof_status = NULL, check_run_id = NULL,
+           check_run_head_sha = NULL, exception_id = NULL, publish_pending = false,
+           needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+       WHERE github_repo_id = $2`,
+      [principal.projectId, githubRepoId],
+    );
+    await runtime.db.query(
+      `UPDATE merge_group_evaluations
+       SET project_id = $1, proof_status = NULL, check_run_id = NULL,
+           check_run_head_sha = NULL, publish_pending = false,
+           needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+       WHERE github_repo_id = $2`,
+      [principal.projectId, githubRepoId],
+    );
+    await runtime.db.query(
+      `UPDATE branch_scopes SET closed_at = now()
+       WHERE github_repo_id = $1 AND project_id <> $2 AND closed_at IS NULL`,
+      [githubRepoId, principal.projectId],
+    );
   } else {
     await runtime.db.query(
       `INSERT INTO project_repos (id, project_id, github_repo_id, installation_id, repo_full_name, default_branch)
@@ -301,6 +372,23 @@ export async function registerRepo(
   }
   const stored = await runtime.db.query(
     `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
+    [principal.projectId, githubRepoId],
+  );
+  // Re-home any evaluation rows left by a previous project and reset check/exception state.
+  await runtime.db.query(
+    `UPDATE pr_evaluations
+     SET project_id = $1, scope_status = NULL, proof_status = NULL, check_run_id = NULL,
+         check_run_head_sha = NULL, exception_id = NULL, publish_pending = false,
+         needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+     WHERE github_repo_id = $2`,
+    [principal.projectId, githubRepoId],
+  );
+  await runtime.db.query(
+    `UPDATE merge_group_evaluations
+     SET project_id = $1, proof_status = NULL, check_run_id = NULL,
+         check_run_head_sha = NULL, publish_pending = false,
+         needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+     WHERE github_repo_id = $2`,
     [principal.projectId, githubRepoId],
   );
   if (stored[0]) {
@@ -324,27 +412,37 @@ export async function unregisterRepo(
 ): Promise<unknown> {
   requireOwner(principal);
   const body = asObject(bodyUnknown);
-  const githubRepoId = requireNumber(body, 'github_repo_id');
-  await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);
-  const openScopes = await runtime.db.query(
-    `SELECT id FROM branch_scopes WHERE project_id = $1 AND github_repo_id = $2 AND closed_at IS NULL`,
-    [principal.projectId, githubRepoId],
-  );
-  const openPrs = await runtime.db.query(
-    `SELECT pr_number FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND pr_state = 'open'`,
-    [principal.projectId, githubRepoId],
-  );
-  if (openScopes.length > 0 || openPrs.length > 0) {
-    throw new IntentMeansError(
-      'OPEN_SCOPES_EXIST',
-      'Cannot unregister a repo with open scopes or PRs',
+  const githubRepoId = requireRepoId(body, 'github_repo_id');
+  return runtime.db.transaction(async (tx) => {
+    await loadRepoByGithubId(tx, principal.projectId, githubRepoId);
+    const openScopes = await tx.query(
+      `SELECT id FROM branch_scopes WHERE project_id = $1 AND github_repo_id = $2 AND closed_at IS NULL`,
+      [principal.projectId, githubRepoId],
     );
-  }
-  await runtime.db.query(
-    `UPDATE project_repos SET archived_at = now() WHERE project_id = $1 AND github_repo_id = $2`,
-    [principal.projectId, githubRepoId],
-  );
-  return { github_repo_id: githubRepoId, archived: true };
+    const openPrs = await tx.query(
+      `SELECT pr_number FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND pr_state = 'open'`,
+      [principal.projectId, githubRepoId],
+    );
+    if (openScopes.length > 0 || openPrs.length > 0) {
+      throw new IntentMeansError(
+        'OPEN_SCOPES_EXIST',
+        'Cannot unregister a repo with open scopes or PRs',
+      );
+    }
+    await tx.query(`DELETE FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2`, [
+      principal.projectId,
+      githubRepoId,
+    ]);
+    await tx.query(
+      `DELETE FROM merge_group_evaluations WHERE project_id = $1 AND github_repo_id = $2`,
+      [principal.projectId, githubRepoId],
+    );
+    await tx.query(
+      `UPDATE project_repos SET archived_at = now() WHERE project_id = $1 AND github_repo_id = $2`,
+      [principal.projectId, githubRepoId],
+    );
+    return { github_repo_id: githubRepoId, archived: true };
+  });
 }
 
 export async function setEnforcementStatus(
@@ -361,13 +459,29 @@ export async function setEnforcementStatus(
       'enforcement_status must be notify_only or enforced',
     );
   }
-  const githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : undefined;
+  let githubRepoId: number | undefined;
+  if (body.github_repo_id !== undefined) {
+    if (body.github_repo_id === null) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'github_repo_id must be a number');
+    }
+    if (
+      typeof body.github_repo_id !== 'number' ||
+      !Number.isSafeInteger(body.github_repo_id) ||
+      body.github_repo_id <= 0
+    ) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'github_repo_id must be a positive integer');
+    }
+    githubRepoId = body.github_repo_id;
+  }
   const repos = await runtime.db.query(
     githubRepoId === undefined
       ? `SELECT * FROM project_repos WHERE project_id = $1 AND archived_at IS NULL`
       : `SELECT * FROM project_repos WHERE project_id = $1 AND archived_at IS NULL AND github_repo_id = $2`,
     githubRepoId === undefined ? [principal.projectId] : [principal.projectId, githubRepoId],
   );
+  if (githubRepoId !== undefined && repos.length === 0) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown repo');
+  }
   if (status === 'enforced') {
     const unprotected: string[] = [];
     for (const repo of repos) {
@@ -426,7 +540,20 @@ export async function getRepoStatus(
 ): Promise<unknown> {
   requireRole(principal, ['owner', 'worker', 'delegated_closer']);
   const body = asObject(bodyUnknown ?? {});
-  const githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : undefined;
+  let githubRepoId: number | undefined;
+  if (body.github_repo_id !== undefined) {
+    if (body.github_repo_id === null) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'github_repo_id must be a number');
+    }
+    if (
+      typeof body.github_repo_id !== 'number' ||
+      !Number.isSafeInteger(body.github_repo_id) ||
+      body.github_repo_id <= 0
+    ) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'github_repo_id must be a positive integer');
+    }
+    githubRepoId = body.github_repo_id;
+  }
   const refresh = body.refresh !== false;
   const rows = await runtime.db.query(
     githubRepoId === undefined
@@ -517,23 +644,30 @@ export async function revokePrincipal(
   requireOwner(principal);
   const body = asObject(bodyUnknown);
   const principalId = requireString(body, 'principal_id');
-  const rows = await runtime.db.query(
-    `SELECT github_user_id FROM principals WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
-    [principal.projectId, principalId],
-  );
-  if (!rows[0]) {
-    throw new IntentMeansError('NOT_FOUND', 'Unknown principal');
-  }
-  await runtime.db.query(
-    `UPDATE principals SET revoked_at = now() WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
-    [principal.projectId, principalId],
-  );
-  await runtime.db.query(
-    `UPDATE tokens SET revoked_at = now() WHERE project_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
-    [principal.projectId, principalId],
-  );
-  await enqueuePrincipalPrs(runtime.db, principal.projectId, asNumber(rows[0].github_user_id));
-  return { principal_id: principalId, revoked: true };
+  return runtime.db.transaction(async (tx) => {
+    const rows = await tx.query(
+      `SELECT github_user_id FROM principals WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
+      [principal.projectId, principalId],
+    );
+    if (!rows[0]) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown principal');
+    }
+    await tx.query(
+      `UPDATE principals SET revoked_at = now() WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
+      [principal.projectId, principalId],
+    );
+    await tx.query(
+      `UPDATE tokens SET revoked_at = now() WHERE project_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
+      [principal.projectId, principalId],
+    );
+    await tx.query(
+      `UPDATE branch_scopes SET closed_at = now(), closed_by_pr = NULL
+       WHERE project_id = $1 AND holder_id = $2 AND closed_at IS NULL`,
+      [principal.projectId, principalId],
+    );
+    await enqueuePrincipalPrs(tx, principal.projectId, asNumber(rows[0].github_user_id));
+    return { principal_id: principalId, revoked: true };
+  });
 }
 
 export async function issueTokenTool(
@@ -669,7 +803,17 @@ export async function getIntentContext(
     principal.projectId,
     asNumber(project.intent_version),
   );
-  let githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : undefined;
+  let githubRepoId: number | undefined;
+  if (body.github_repo_id !== undefined) {
+    githubRepoId = requireRepoId(body, 'github_repo_id');
+    const repoRows = await runtime.db.query(
+      `SELECT github_repo_id FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
+      [principal.projectId, githubRepoId],
+    );
+    if (!repoRows[0]) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown repo');
+    }
+  }
   if (!githubRepoId && typeof body.repo_full_name === 'string') {
     const repos = await runtime.db.query(
       `SELECT github_repo_id FROM project_repos WHERE project_id = $1 AND repo_full_name = $2 AND archived_at IS NULL`,
@@ -750,7 +894,7 @@ export async function claimBranchScope(
 ): Promise<unknown> {
   requireRole(principal, ['owner', 'worker']);
   const body = asObject(bodyUnknown);
-  const githubRepoId = requireNumber(body, 'github_repo_id');
+  const githubRepoId = requireRepoId(body, 'github_repo_id');
   const branch = requireString(body, 'branch');
   const outcomeId = requireString(body, 'outcome_id');
   const paths = parsePaths(body.paths);
@@ -774,6 +918,9 @@ export async function claimBranchScope(
     }
     if (asIsoOrNull(holder.frozen_at)) {
       throw new IntentMeansError('FROZEN', 'Principal is frozen');
+    }
+    if (asIsoOrNull(holder.revoked_at)) {
+      throw new IntentMeansError('FORBIDDEN_ROLE', 'Principal is revoked');
     }
     const project = await loadProject(tx, principal.projectId);
     const profile = rowProfile(project);
@@ -844,15 +991,39 @@ export async function claimBranchScope(
       [principal.projectId, githubRepoId, branch],
     );
     if (existing[0]) {
-      if (asString(existing[0].holder_id) !== principal.principalId) {
-        throw new IntentMeansError('SCOPE_HELD', 'Branch scope is held by another principal');
-      }
-      await tx.query(
-        `UPDATE branch_scopes SET paths = $2::jsonb WHERE project_id = $1 AND id = $3`,
-        [principal.projectId, JSON.stringify(paths), asString(existing[0].id)],
+      const holderRows = await tx.query(
+        `SELECT revoked_at, frozen_at FROM principals WHERE project_id = $1 AND id = $2`,
+        [principal.projectId, asString(existing[0].holder_id)],
       );
-      await enqueueProjectPrs(tx, principal.projectId);
-      return { scope_id: asString(existing[0].id), updated: true };
+      const holderRevoked = holderRows[0] && asIsoOrNull(holderRows[0].revoked_at);
+      const holderFrozen = holderRows[0] && asIsoOrNull(holderRows[0].frozen_at);
+      if (holderRevoked) {
+        await tx.query(
+          `UPDATE branch_scopes SET closed_at = now() WHERE project_id = $1 AND id = $2`,
+          [principal.projectId, asString(existing[0].id)],
+        );
+        // fall through to insert
+      } else if (asString(existing[0].holder_id) !== principal.principalId) {
+        throw new IntentMeansError('SCOPE_HELD', 'Branch scope is held by another principal');
+      } else if (holderFrozen && asString(existing[0].holder_id) === principal.principalId) {
+        throw new IntentMeansError('FROZEN', 'Principal is frozen');
+      } else {
+        const oldPaths = asJson<string[]>(existing[0].paths);
+        const pathsChanged = JSON.stringify(oldPaths) !== JSON.stringify(paths);
+        await tx.query(
+          `UPDATE branch_scopes SET paths = $2::jsonb WHERE project_id = $1 AND id = $3`,
+          [principal.projectId, JSON.stringify(paths), asString(existing[0].id)],
+        );
+        if (pathsChanged) {
+          await tx.query(
+            `UPDATE pr_evaluations
+             SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+             WHERE project_id = $1 AND github_repo_id = $2 AND head_branch = $3 AND pr_state = 'open'`,
+            [principal.projectId, githubRepoId, branch],
+          );
+        }
+        return { scope_id: asString(existing[0].id), updated: true };
+      }
     }
     if (openCount.length >= profile.scope_gate.max_open_scopes_per_principal) {
       throw new IntentMeansError('SCOPE_LIMIT_EXCEEDED', 'max_open_scopes_per_principal exceeded');
@@ -880,7 +1051,12 @@ export async function claimBranchScope(
       refId: scopeId,
       principalId: principal.principalId,
     });
-    await enqueueProjectPrs(tx, principal.projectId);
+    await tx.query(
+      `UPDATE pr_evaluations
+       SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+       WHERE project_id = $1 AND github_repo_id = $2 AND head_branch = $3 AND pr_state = 'open'`,
+      [principal.projectId, githubRepoId, branch],
+    );
     return { scope_id: scopeId, updated: false };
   });
 }
@@ -892,7 +1068,7 @@ export async function releaseBranchScope(
 ): Promise<unknown> {
   requireRole(principal, ['owner', 'worker']);
   const body = asObject(bodyUnknown);
-  const githubRepoId = requireNumber(body, 'github_repo_id');
+  const githubRepoId = requireRepoId(body, 'github_repo_id');
   const branch = requireString(body, 'branch');
   const openPrs = await runtime.db.query(
     `SELECT pr_number FROM pr_evaluations
@@ -921,7 +1097,12 @@ export async function releaseBranchScope(
     refId: asString(updated[0].id),
     principalId: principal.principalId,
   });
-  await enqueueProjectPrs(runtime.db, principal.projectId);
+  await runtime.db.query(
+    `UPDATE pr_evaluations
+     SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+     WHERE project_id = $1 AND github_repo_id = $2 AND head_branch = $3 AND pr_state = 'open'`,
+    [principal.projectId, githubRepoId, branch],
+  );
   return { scope_id: asString(updated[0].id), released: true };
 }
 
@@ -968,7 +1149,17 @@ export async function recordEvidence(
     asNumber(project.intent_version),
   );
   let definitionSha: string | null = null;
-  const githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : null;
+  let githubRepoId: number | null = null;
+  if (body.github_repo_id !== undefined && body.github_repo_id !== null) {
+    if (
+      typeof body.github_repo_id !== 'number' ||
+      !Number.isSafeInteger(body.github_repo_id) ||
+      body.github_repo_id <= 0
+    ) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'github_repo_id must be a positive integer');
+    }
+    githubRepoId = body.github_repo_id;
+  }
   const headSha = optionalString(body, 'head_sha') ?? null;
   let watchTreeSha: string | null = null;
 
@@ -1124,7 +1315,9 @@ export async function recordEvidence(
     refId: evidenceId,
     principalId: principal.principalId,
   });
-  await enqueueProjectPrs(runtime.db, principal.projectId);
+  if (!(tier === 'agent_harness' || result === 'info')) {
+    await enqueueProjectPrs(runtime.db, principal.projectId);
+  }
   return {
     evidence_id: evidenceId,
     seq: asNumber(inserted[0]?.seq),
@@ -1158,7 +1351,20 @@ export async function grantException(
   if (ttlHours <= 0 || ttlHours > profile.scope_gate.max_exception_ttl_hours) {
     throw new IntentMeansError('VALIDATION_ERROR', 'ttl_hours exceeds max_exception_ttl_hours');
   }
-  const githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : null;
+  let githubRepoId: number | null = null;
+  if (body.github_repo_id !== undefined) {
+    if (body.github_repo_id === null) {
+      githubRepoId = null;
+    } else if (
+      typeof body.github_repo_id !== 'number' ||
+      !Number.isSafeInteger(body.github_repo_id) ||
+      body.github_repo_id <= 0
+    ) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'github_repo_id must be a positive integer');
+    } else {
+      githubRepoId = body.github_repo_id;
+    }
+  }
   if (githubRepoId !== null) {
     await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);
   }
@@ -1196,11 +1402,13 @@ export async function revokeException(
   requireOwner(principal);
   const body = asObject(bodyUnknown);
   const exceptionId = requireString(body, 'exception_id');
-  await runtime.db.query(
-    `UPDATE exceptions SET revoked_at = now() WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
-    [principal.projectId, exceptionId],
-  );
-  await enqueueProjectPrs(runtime.db, principal.projectId);
+  await runtime.db.transaction(async (tx) => {
+    await tx.query(
+      `UPDATE exceptions SET revoked_at = now() WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
+      [principal.projectId, exceptionId],
+    );
+    await enqueueProjectPrs(tx, principal.projectId);
+  });
   return { exception_id: exceptionId, revoked: true };
 }
 
@@ -1211,7 +1419,7 @@ export async function reevaluatePr(
 ): Promise<unknown> {
   requireOwner(principal);
   const body = asObject(bodyUnknown);
-  const githubRepoId = requireNumber(body, 'github_repo_id');
+  const githubRepoId = requireRepoId(body, 'github_repo_id');
   const prNumber = requireNumber(body, 'pr_number');
   const updated = await runtime.db.query(
     `UPDATE pr_evaluations
@@ -1266,9 +1474,12 @@ export async function promotePr(
 ): Promise<unknown> {
   requireOwner(principal);
   const body = asObject(bodyUnknown);
-  const githubRepoId = requireNumber(body, 'github_repo_id');
+  const githubRepoId = requireRepoId(body, 'github_repo_id');
   const prNumber = requireNumber(body, 'pr_number');
   const sha = requireString(body, 'sha');
+  if (!/^[0-9a-f]{40}$/i.test(sha)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'sha must be a full 40-character hex SHA');
+  }
   const reason = requireString(body, 'reason');
   const repo = await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);
   const pr = await runtime.db.query(
@@ -1279,7 +1490,7 @@ export async function promotePr(
     throw new IntentMeansError('NOT_FOUND', 'Unknown pull request evaluation');
   }
   const headSha = asString(pr[0].head_sha);
-  if (!headSha.toLowerCase().startsWith(sha.toLowerCase())) {
+  if (headSha.toLowerCase() !== sha.toLowerCase()) {
     throw new IntentMeansError('SHA_MISMATCH', 'sha does not match current PR head_sha');
   }
   const files = await runtime.github.listPullRequestFiles(
@@ -1292,6 +1503,7 @@ export async function promotePr(
       path: file.filename,
       status: file.status,
       ...(file.previous_filename ? { previous_path: file.previous_filename } : {}),
+      ...(file.sha ? { sha: file.sha } : {}),
     })),
   );
   const exceptionId = randomId('exc');
@@ -1306,7 +1518,11 @@ export async function promotePr(
       exceptionId,
       githubRepoId,
       principal.principalId,
-      JSON.stringify({ pr_number: prNumber, files_fingerprint_sha256: fingerprint }),
+      JSON.stringify({
+        pr_number: prNumber,
+        files_fingerprint_sha256: fingerprint,
+        head_sha: headSha,
+      }),
       body.allow_protected_deletions === true,
       body.waive_proof === true,
       reason,
@@ -1386,6 +1602,9 @@ export async function dispatchTool(
     return createProject(runtime, body, headers);
   }
   const principal = await authenticateBearer(runtime.db, headers.get('authorization'));
+  if (principal.role === 'worker' && WORKER_MUTATION_TOOLS.has(name)) {
+    checkWorkerRateLimit(principal.tokenId);
+  }
   switch (name) {
     case 'upsert_profile':
       return upsertProfile(runtime, principal, body);

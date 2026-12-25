@@ -18,7 +18,8 @@ export type ErrorCode =
   | 'SCOPE_EXCEEDS_OUTCOME'
   | 'SHA_MISMATCH'
   | 'ALL_WATCH_PATHS_MISSING'
-  | 'DEFAULT_BRANCH_UNPROTECTED';
+  | 'DEFAULT_BRANCH_UNPROTECTED'
+  | 'RATE_LIMITED';
 
 const STATUS_BY_CODE: Record<ErrorCode, number> = {
   UNAUTHORIZED: 401,
@@ -41,6 +42,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   SHA_MISMATCH: 422,
   ALL_WATCH_PATHS_MISSING: 422,
   DEFAULT_BRANCH_UNPROTECTED: 422,
+  RATE_LIMITED: 429,
 };
 
 export class IntentMeansError extends Error {

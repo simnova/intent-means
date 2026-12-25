@@ -1,5 +1,6 @@
-import { handleWebhook } from '@intentmeans/engine';
+import { handleWebhook, reconcileOnce } from '@intentmeans/engine';
 import { isIntentMeansError } from '@intentmeans/kernel';
+import { after } from 'next/server';
 import { getRuntime } from '../../../../lib/runtime';
 
 export const runtime = 'nodejs';
@@ -7,7 +8,20 @@ export const runtime = 'nodejs';
 export async function POST(request: Request): Promise<Response> {
   const rawBody = await request.text();
   try {
-    const result = await handleWebhook(await getRuntime(), rawBody, request.headers);
+    const runtime = await getRuntime();
+    const result = await handleWebhook(runtime, rawBody, request.headers);
+    if (runtime.config?.autoReconcile !== false) {
+      after(async () => {
+        try {
+          await reconcileOnce(runtime, crypto.randomUUID());
+        } catch (error) {
+          console.error(
+            'intentmeans webhook reconcile failed',
+            error instanceof Error ? error.message : error,
+          );
+        }
+      });
+    }
     return Response.json(result.body, { status: result.status });
   } catch (error) {
     if (isIntentMeansError(error)) {

@@ -22,6 +22,10 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   comments: Array<{ repo: string; issue: number; body: string }> = [];
   parents = new Map<string, string[]>();
   checkRuns: CheckRunInput[] = [];
+  latestCheckRuns: Map<string, CheckRunInput> = new Map();
+  auditByRepo: Map<string, BranchProtectionAudit> = new Map();
+  checkRunHeadShas = new Map<number, string>();
+  checkRunNames = new Map<number, string>();
   mergedShas = new Set<string>();
   protection: BranchProtectionAudit = { ok: true, reasons: [] };
   defaultBranchProtection: DefaultBranchProtection = {
@@ -33,6 +37,13 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   failGraphql = false;
   failApi = false;
   failProtectionInspect = false;
+  failGetPullRequest = false;
+  failListPullRequestFiles = false;
+  failListCommitFiles = false;
+  failUpsertCheckRun = false;
+  failAuditBranchProtection = false;
+  failInspectDefaultBranchProtection = false;
+  failResolveRef = false;
   nextCheckRunId = 1000;
 
   setDefaultBranchProtection(status: ProtectionStatus, reasons: string[] = []): void {
@@ -50,6 +61,22 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
 
   seedRepo(repo: GithubRepo & { adminUsers: number[]; installationId: number }): void {
     this.repos.set(repo.id, { ...repo, adminUsers: new Set(repo.adminUsers) });
+  }
+
+  seedPr(
+    repoFullName: string,
+    prNumber: number,
+    pr: Partial<PullRequestHead> & { head_sha: string; head_branch: string },
+  ): void {
+    this.pulls.set(`${repoFullName}#${prNumber}`, {
+      number: prNumber,
+      head_sha: pr.head_sha,
+      head_branch: pr.head_branch,
+      base_branch: pr.base_branch ?? 'main',
+      state: pr.state ?? 'open',
+      updated_at: pr.updated_at ?? new Date().toISOString(),
+      html_url: pr.html_url ?? `https://example.test/pr/${prNumber}`,
+    });
   }
 
   async getAuthenticatedUser(oauthToken: string): Promise<GithubUser> {
@@ -107,28 +134,58 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
     repoFullName: string,
     prNumber: number,
   ): Promise<PullRequestFile[]> {
-    if (this.failApi) {
+    if (this.failApi || this.failListPullRequestFiles) {
       throw new Error('github unavailable');
     }
     return this.files.get(`${repoFullName}#${prNumber}`) ?? [];
   }
 
   async upsertCheckRun(_installationId: number, input: CheckRunInput): Promise<number> {
-    this.checkRuns.push(input);
+    if (this.failUpsertCheckRun) {
+      throw new Error('GitHub check run failed');
+    }
+    const name = input.checkName ?? 'IntentMeans / Scope Gate';
     if (input.checkRunId) {
+      const existingHeadSha = this.checkRunHeadShas.get(input.checkRunId);
+      if (!existingHeadSha) {
+        throw new Error('GitHub check run update failed: unknown check run');
+      }
+      const existingName = this.checkRunNames.get(input.checkRunId);
+      if (existingName && existingName !== name) {
+        throw new Error('GitHub check run update failed: check name mismatch');
+      }
+      if (existingHeadSha.toLowerCase() !== input.headSha.toLowerCase()) {
+        throw new Error('GitHub check run update failed: head_sha mismatch');
+      }
+      this.checkRunHeadShas.set(input.checkRunId, input.headSha);
+      this.checkRunNames.set(input.checkRunId, name);
+      this.checkRuns.push(input);
+      this.latestCheckRuns.set(`${input.headSha}:${name}`, input);
       return input.checkRunId;
     }
     const id = this.nextCheckRunId;
     this.nextCheckRunId += 1;
+    this.checkRunHeadShas.set(id, input.headSha);
+    this.checkRunNames.set(id, name);
+    this.checkRuns.push(input);
+    this.latestCheckRuns.set(`${input.headSha}:${name}`, input);
     return id;
   }
 
-  async auditBranchProtection(): Promise<BranchProtectionAudit> {
-    return this.protection;
+  async auditBranchProtection(
+    _installationId: number,
+    repoFullName: string,
+    _defaultBranch: string,
+    _appId: number,
+  ): Promise<BranchProtectionAudit> {
+    if (this.failAuditBranchProtection) {
+      throw new Error('github unavailable');
+    }
+    return this.auditByRepo.get(repoFullName) ?? this.protection;
   }
 
   async inspectDefaultBranchProtection(): Promise<DefaultBranchProtection> {
-    if (this.failProtectionInspect) {
+    if (this.failProtectionInspect || this.failInspectDefaultBranchProtection) {
       return {
         status: 'unknown',
         checked_at: new Date().toISOString(),
@@ -159,7 +216,7 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
     repoFullName: string,
     sha: string,
   ): Promise<PullRequestFile[]> {
-    if (this.failApi) {
+    if (this.failApi || this.failListCommitFiles) {
       throw new Error('github unavailable');
     }
     return this.commitFiles.get(`${repoFullName}:${sha}`) ?? [];
@@ -170,6 +227,9 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
     repoFullName: string,
     ref: string,
   ): Promise<string | null> {
+    if (this.failResolveRef) {
+      throw new Error('github unavailable');
+    }
     return this.refs.get(`${repoFullName}:${ref}`) ?? (/^[0-9a-f]{40}$/i.test(ref) ? ref : null);
   }
 
@@ -178,6 +238,9 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
     repoFullName: string,
     prNumber: number,
   ): Promise<PullRequestHead | null> {
+    if (this.failGetPullRequest) {
+      throw new Error('github unavailable');
+    }
     return this.pulls.get(`${repoFullName}#${prNumber}`) ?? null;
   }
 

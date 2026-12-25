@@ -104,7 +104,7 @@ function patternMatchesBranch(pattern: string, defaultBranch: string): boolean {
   if (!stripped.includes('*')) {
     return false;
   }
-  const escaped = stripped.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  const escaped = stripped.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*');
   return new RegExp(`^${escaped}$`).test(defaultBranch);
 }
 
@@ -171,9 +171,6 @@ export function evaluateDefaultBranchProtection(args: {
   const effectiveRules: BranchRule[] = [];
   if (args.rules.kind === 'ok') {
     effectiveRules.push(...args.rules.value);
-  }
-  if (args.rulesets?.kind === 'ok') {
-    effectiveRules.push(...rulesFromRulesets(args.rulesets.value, args.defaultBranch));
   }
   const rulesetProtected = rulesBlockDirectPushes(effectiveRules);
   if (rulesetProtected) {

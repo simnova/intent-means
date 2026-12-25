@@ -155,7 +155,14 @@ function deletedPaths(files: ChangedFile[]): string[] {
 }
 
 function changedPaths(files: ChangedFile[]): string[] {
-  return files.map((file) => file.path);
+  const paths: string[] = [];
+  for (const file of files) {
+    paths.push(file.path);
+    if (file.status === 'renamed' && file.previous_path && file.previous_path !== file.path) {
+      paths.push(file.previous_path);
+    }
+  }
+  return paths;
 }
 
 function standingExceptionCovers(
@@ -195,6 +202,7 @@ function matchingPrOverride(
   exceptions: ScopeGateException[],
   prNumber: number | undefined,
   fingerprint: string | undefined,
+  headSha: string | undefined,
 ): ScopeGateException | undefined {
   if (prNumber === undefined || !fingerprint) {
     return undefined;
@@ -203,10 +211,24 @@ function matchingPrOverride(
     if (exception.scope_type !== 'pr_override') {
       return false;
     }
-    return (
-      exception.scope_value.pr_number === prNumber &&
-      exception.scope_value.files_fingerprint_sha256 === fingerprint
-    );
+    if (exception.scope_value.pr_number !== prNumber) {
+      return false;
+    }
+    if (exception.scope_value.files_fingerprint_sha256 !== fingerprint) {
+      return false;
+    }
+    // H3 hardening: require a full 40-char head SHA; reject overrides missing it.
+    const overrideHead = exception.scope_value.head_sha;
+    if (typeof overrideHead !== 'string' || !/^[0-9a-f]{40}$/i.test(overrideHead)) {
+      return false;
+    }
+    if (!headSha || !/^[0-9a-f]{40}$/i.test(headSha)) {
+      return false;
+    }
+    if (overrideHead.toLowerCase() !== headSha.toLowerCase()) {
+      return false;
+    }
+    return true;
   });
 }
 
@@ -341,6 +363,13 @@ function applyDecisionGate(args: {
 }
 
 export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
+  // Ignore scopes held by revoked principals.
+  if (input.scope) {
+    const holder = input.principals.find((principal) => principal.id === input.scope?.holder_id);
+    if (!holder || holder.revoked_at) {
+      input.scope = null;
+    }
+  }
   const diagnosis: string[] = [];
   const files = input.changedFiles;
   const changed = changedPaths(files);
@@ -381,7 +410,12 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
   let unattributedFault = false;
 
   const fingerprint = input.filesFingerprintSha256 ?? filesFingerprintSha256(files);
-  const matchingOverride = matchingPrOverride(exceptions, input.prNumber, fingerprint);
+  const matchingOverride = matchingPrOverride(
+    exceptions,
+    input.prNumber,
+    fingerprint,
+    input.headSha,
+  );
   const standing = exceptions.filter((exception) => exception.scope_type !== 'pr_override');
 
   const graceElapsed = input.now.getTime() - input.headPushedAt.getTime() >= 60_000;
@@ -605,23 +639,28 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     !isFork &&
     !decisionGate.supersededFault
   ) {
-    const offender =
-      senderPrincipal && senderPrincipal.role !== 'owner'
-        ? senderPrincipal
-        : authorPrincipal && authorPrincipal.role !== 'owner'
-          ? authorPrincipal
-          : undefined;
-    if (offender) {
-      const unfrozenAt = offender.unfrozen_at ? new Date(offender.unfrozen_at).getTime() : 0;
-      if (input.headPushedAt.getTime() > unfrozenAt) {
-        freezePrincipalId = offender.id;
+    if (input.lastSenderGhId === 0) {
+      unattributedFault = true;
+      diagnosis.push('UNATTRIBUTED_FAULT');
+    } else {
+      const offender =
+        senderPrincipal && senderPrincipal.role !== 'owner'
+          ? senderPrincipal
+          : authorPrincipal && authorPrincipal.role !== 'owner'
+            ? authorPrincipal
+            : undefined;
+      if (offender) {
+        const unfrozenAt = offender.unfrozen_at ? new Date(offender.unfrozen_at).getTime() : 0;
+        if (input.headPushedAt.getTime() > unfrozenAt) {
+          freezePrincipalId = offender.id;
+        } else {
+          unattributedFault = true;
+          diagnosis.push('UNATTRIBUTED_FAULT');
+        }
       } else {
         unattributedFault = true;
         diagnosis.push('UNATTRIBUTED_FAULT');
       }
-    } else {
-      unattributedFault = true;
-      diagnosis.push('UNATTRIBUTED_FAULT');
     }
   }
 
@@ -723,7 +762,7 @@ export function evaluateMergeGroupGate(input: MergeGroupGateInput): MergeGroupGa
 
 export function filesFingerprint(files: ChangedFile[]): string {
   const normalized = [...files]
-    .map((file) => `${file.status}:${file.previous_path ?? ''}:${file.path}`)
+    .map((file) => `${file.status}:${file.previous_path ?? ''}:${file.path}:${file.sha ?? ''}`)
     .sort((left, right) => left.localeCompare(right));
   return normalized.join('\n');
 }

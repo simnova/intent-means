@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { migrate } from './migrate';
+import { MIGRATIONS } from './migration-sql';
 import { createPgliteClient } from './pglite';
 
 const TABLES = [
@@ -26,6 +27,7 @@ describe('PGLite migrations', () => {
     expect(first).toContain('001_init.sql');
     expect(first).toContain('002_m11_hardening.sql');
     expect(first).toContain('003_runtime_status.sql');
+    expect(first).toContain('004_group1_security.sql');
     const second = await migrate(db);
     expect(second).toEqual([]);
     const columns = await db.query<{ column_name: string }>(
@@ -73,6 +75,55 @@ describe('PGLite migrations', () => {
       return rows;
     });
     expect(leased).toHaveLength(1);
+    await db.close();
+  });
+});
+
+describe('migration 004 group1 columns', () => {
+  it('adds last_error, closed_by_pr and repo/head index', async () => {
+    const db = await createPgliteClient();
+    await migrate(db);
+    const mg = await db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'merge_group_evaluations'`,
+    );
+    expect(mg.map((r) => r.column_name)).toContain('last_error');
+    const bs = await db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'branch_scopes'`,
+    );
+    expect(bs.map((r) => r.column_name)).toContain('closed_by_pr');
+    await db.close();
+  });
+});
+
+describe('migration 004 preserves active-repo open PRs', () => {
+  it('H7: migration 004 preserves active-repo open PRs with pre-004 data', async () => {
+    const db = await createPgliteClient();
+    // Apply only migrations before 004.
+    for (const m of MIGRATIONS) {
+      if (m.id === '004_group1_security.sql') break;
+      await db.transaction(async (tx) => {
+        await tx.exec(m.sql);
+        await tx.query(
+          'INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING',
+          [m.id],
+        );
+      });
+    }
+    await db.exec(`
+      INSERT INTO projects (id, name, profile) VALUES ('prj_1', 'Demo', '{"surfaces":[]}'::jsonb);
+      INSERT INTO project_repos (id, project_id, github_repo_id, installation_id, repo_full_name, default_branch)
+        VALUES ('repo_1', 'prj_1', 11, 22, 'simnova/demo', 'main');
+      INSERT INTO pr_evaluations (
+        github_repo_id, pr_number, project_id, head_repo_id, head_sha, head_branch, base_branch,
+        pr_author_gh_id, last_sender_gh_id, pr_state
+      ) VALUES (11, 7, 'prj_1', 11, 'abc', 'feat', 'main', 1, 1, 'open');
+    `);
+    const applied = await migrate(db);
+    expect(applied).toContain('004_group1_security.sql');
+    const rows = await db.query(
+      'SELECT count(*)::int n FROM pr_evaluations WHERE github_repo_id=11 AND pr_number=7',
+    );
+    expect(rows[0]!.n).toBe(1);
     await db.close();
   });
 });
