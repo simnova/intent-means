@@ -1,17 +1,26 @@
-import { describe, expect, it } from 'vitest';
-import { blastRadius } from './blast-radius';
-import { buildCapsule } from './capsule';
-import { parseImCommand } from './im-commands';
-import { constraintDefinitionSha256, outcomeDefinitionSha256 } from './intent';
-import { graphqlExpression, type PathTreeLookup, pathTreeSha } from './path-tree-sha';
-import { globMatch, normalizePrefix, pathMatchesPrefix, stripTrailingSlash } from './paths';
 import {
+  blastRadius,
+  buildCapsule,
+  constraintDefinitionSha256,
+  DEFAULT_PROFILE,
+  type DecisionRecord,
   evaluateMergeGroupGate,
   evaluateScopeGate,
   filesFingerprintSha256,
+  globMatch,
+  graphqlExpression,
+  type HardConstraint,
+  normalizePrefix,
+  type Outcome,
+  outcomeDefinitionSha256,
+  type PathTreeLookup,
+  parseImCommand,
+  pathMatchesPrefix,
+  pathTreeSha,
   type ScopeGateInput,
-} from './scope-gate';
-import { DEFAULT_PROFILE, type DecisionRecord, type HardConstraint, type Outcome } from './types';
+  stripTrailingSlash,
+} from '@intentmeans/kernel';
+import { describe, expect, it } from 'vitest';
 
 const outcome: Outcome = {
   id: 'O-1',
