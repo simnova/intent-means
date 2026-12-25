@@ -8,9 +8,9 @@ export {
   LiveGithubClient,
   type PullRequestFile,
   type PullRequestHead,
-} from './client';
-export { FakeGithubClient } from './fake';
-export { signGithubPayload, verifyGithubSignature } from './hmac';
+} from './client.js';
+export { FakeGithubClient } from './fake.js';
+export { signGithubPayload, verifyGithubSignature } from './hmac.js';
 export {
   type BranchRule,
   type ClassicBranchProtection,
@@ -26,5 +26,5 @@ export {
   rulesBlockDirectPushes,
   rulesetTargetsDefaultBranch,
   rulesFromRulesets,
-} from './protection';
-export { UnconfiguredGithubClient } from './unconfigured';
+} from './protection.js';
+export { UnconfiguredGithubClient } from './unconfigured.js';

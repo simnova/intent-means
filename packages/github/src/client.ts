@@ -11,7 +11,7 @@ import {
   parseRepositoryRulesets,
   type RepositoryRuleset,
   requiredCheckPinned,
-} from './protection';
+} from './protection.js';
 
 export type GithubUser = {
   id: number;

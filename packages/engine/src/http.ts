@@ -1,6 +1,6 @@
 import { isIntentMeansError } from '@intentmeans/kernel';
-import type { Runtime } from './runtime';
-import { dispatchTool } from './tools';
+import type { Runtime } from './runtime.js';
+import { dispatchTool } from './tools.js';
 
 export async function handleHttpTool(
   runtime: Runtime,

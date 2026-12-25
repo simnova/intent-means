@@ -7,8 +7,8 @@ import type {
   GithubUser,
   PullRequestFile,
   PullRequestHead,
-} from './client';
-import type { DefaultBranchProtection, ProtectionStatus } from './protection';
+} from './client.js';
+import type { DefaultBranchProtection, ProtectionStatus } from './protection.js';
 
 export class FakeGithubClient implements GithubClient, PathTreeLookup {
   users = new Map<string, GithubUser>();

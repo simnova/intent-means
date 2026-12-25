@@ -1,5 +1,5 @@
+import { createGithub, resolveWebhookSecret } from '@intentmeans/api';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createGithub, resolveWebhookSecret } from './runtime';
 
 describe('webhook secret resolution', () => {
   it('uses the configured secret', () => {

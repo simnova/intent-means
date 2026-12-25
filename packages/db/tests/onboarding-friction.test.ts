@@ -1,9 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createPgliteClient, MIGRATIONS, migrate } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
-import { migrate } from './migrate';
-import { MIGRATIONS } from './migration-sql';
-import { createPgliteClient } from './pglite';
 
 describe('migration 005 onboarding friction', () => {
   it('applies on top of migrations 001-004 in PGLite', async () => {

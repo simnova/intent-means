@@ -1,4 +1,3 @@
-import { describe, expect, it } from 'vitest';
 import {
   classicBlocksDirectPushes,
   evaluateDefaultBranchProtection,
@@ -9,7 +8,8 @@ import {
   rulesBlockDirectPushes,
   rulesetTargetsDefaultBranch,
   rulesFromRulesets,
-} from './protection';
+} from '@intentmeans/github';
+import { describe, expect, it } from 'vitest';
 
 describe('classic vs ruleset protection parsing', () => {
   it('treats classic required pull request reviews as blocking direct pushes', () => {
@@ -120,8 +120,8 @@ describe('classic vs ruleset protection parsing', () => {
 });
 
 import { generateKeyPairSync } from 'node:crypto';
+import { LiveGithubClient } from '@intentmeans/github';
 import { vi } from 'vitest';
-import { LiveGithubClient } from './client';
 
 describe('M19 live-client protection audit', () => {
   it('M19: live-client audit rejects bypassable / non-strict / missing-bypass_actors / unrelated-ruleset pins', async () => {

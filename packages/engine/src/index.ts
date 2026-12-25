@@ -1,7 +1,7 @@
-export { authenticateBearer } from './auth';
-export { handleIssueComment } from './commands';
-export { handleHttpTool } from './http';
-export { handleMcp } from './mcp';
+export { authenticateBearer } from './auth.js';
+export { handleIssueComment } from './commands.js';
+export { handleHttpTool } from './http.js';
+export { handleMcp } from './mcp.js';
 export {
   evaluateLeasedMergeGroup,
   evaluateLeasedPr,
@@ -9,8 +9,8 @@ export {
   leaseMergeGroups,
   reconcileOnce,
   runEnforcementAudit,
-} from './reconcile';
-export { applyDefaultBranchCiEvent, repoHealthFromRow } from './repo-health';
-export { createRuntime, pathLookupFor, type Runtime, type RuntimeConfig } from './runtime';
-export { dispatchTool, TOOL_NAMES, WORKER_MCP_TOOLS } from './tools';
-export { handleWebhook } from './webhook';
+} from './reconcile.js';
+export { applyDefaultBranchCiEvent, repoHealthFromRow } from './repo-health.js';
+export { createRuntime, pathLookupFor, type Runtime, type RuntimeConfig } from './runtime.js';
+export { dispatchTool, TOOL_NAMES, WORKER_MCP_TOOLS } from './tools.js';
+export { handleWebhook } from './webhook.js';

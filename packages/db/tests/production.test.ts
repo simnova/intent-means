@@ -1,6 +1,5 @@
+import { createDb, DatabaseConfigError, resolveDatabaseTarget } from '@intentmeans/db';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDb } from './connect';
-import { DatabaseConfigError, resolveDatabaseTarget } from './production';
 
 afterEach(() => {
   vi.unstubAllEnvs();

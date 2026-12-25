@@ -1,4 +1,4 @@
-import { createDb } from './connect';
+import { createDb } from './connect.js';
 
 const db = await createDb();
 await db.close();

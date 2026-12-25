@@ -1,5 +1,5 @@
 import { PGlite } from '@electric-sql/pglite';
-import type { QueryResultRow, SqlClient } from './types';
+import type { QueryResultRow, SqlClient } from './types.js';
 
 class PgliteClient implements SqlClient {
   constructor(private readonly db: PGlite) {}

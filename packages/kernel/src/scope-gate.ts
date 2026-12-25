@@ -1,12 +1,12 @@
-import { matchDecisionsForPull, resolveContenderId } from './decision';
-import { sha256Hex } from './hash';
+import { matchDecisionsForPull, resolveContenderId } from './decision.js';
+import { sha256Hex } from './hash.js';
 import {
   anyPathMatches,
   filterRepoPrefixes,
   globMatch,
   pathCoveredByPrefixes,
   pathGroupFor,
-} from './paths';
+} from './paths.js';
 import type {
   ChangedFile,
   DecisionRecord,
@@ -16,7 +16,7 @@ import type {
   Outcome,
   ProofStatus,
   ScopeStatus,
-} from './types';
+} from './types.js';
 
 type ScopeGatePrincipal = {
   id: string;
@@ -47,7 +47,7 @@ type ScopeGateException = {
   revoked_at: string | null;
 };
 
-export type ScopeGateEvidence = {
+type ScopeGateEvidence = {
   target_type: string;
   target_id: string;
   definition_sha256: string | null;

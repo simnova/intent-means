@@ -1,5 +1,5 @@
-import { IntentMeansError } from './errors';
-import type { DomainProfile, Surface } from './types';
+import { IntentMeansError } from './errors.js';
+import type { DomainProfile, Surface } from './types.js';
 
 function requirePositiveInt(value: unknown, field: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {

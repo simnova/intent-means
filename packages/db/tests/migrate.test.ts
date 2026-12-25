@@ -1,7 +1,5 @@
+import { createPgliteClient, MIGRATIONS, migrate } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
-import { migrate } from './migrate';
-import { MIGRATIONS } from './migration-sql';
-import { createPgliteClient } from './pglite';
 
 const TABLES = [
   'projects',

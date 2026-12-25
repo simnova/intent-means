@@ -1,5 +1,5 @@
+import { signGithubPayload, verifyGithubSignature } from '@intentmeans/github';
 import { describe, expect, it } from 'vitest';
-import { signGithubPayload, verifyGithubSignature } from './hmac';
 
 describe('GitHub webhook HMAC', () => {
   it('accepts a valid sha256 signature and rejects tampering', () => {

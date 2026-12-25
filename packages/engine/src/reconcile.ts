@@ -9,7 +9,7 @@ import {
   type HardConstraint,
   pathTreeSha,
 } from '@intentmeans/kernel';
-import { enqueuePrincipalPrs } from './events';
+import { enqueuePrincipalPrs } from './events.js';
 import {
   asBoolean,
   asIso,
@@ -22,9 +22,9 @@ import {
   rowDecision,
   rowIntent,
   rowProfile,
-} from './json';
-import { refreshDefaultBranchProtection } from './repo-health';
-import { pathLookupFor, type Runtime } from './runtime';
+} from './json.js';
+import { refreshDefaultBranchProtection } from './repo-health.js';
+import { pathLookupFor, type Runtime } from './runtime.js';
 
 const LEASE_MS_SQL = `now() + interval '2 minutes'`;
 

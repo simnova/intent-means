@@ -1,7 +1,7 @@
-import { anyPathMatches, filterRepoPrefixes, prefixesOverlap } from './paths';
-import type { HardConstraint, Outcome } from './types';
+import { anyPathMatches, filterRepoPrefixes, prefixesOverlap } from './paths.js';
+import type { HardConstraint, Outcome } from './types.js';
 
-export type BlastScope = {
+type BlastScope = {
   github_repo_id: number;
   branch: string;
   holder_id: string;

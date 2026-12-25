@@ -1,10 +1,13 @@
 import { createPgliteClient, migrate } from '@intentmeans/db';
+import {
+  createRuntime,
+  handleHttpTool,
+  handleMcp,
+  handleWebhook,
+  type Runtime,
+} from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { handleHttpTool } from './http';
-import { handleMcp } from './mcp';
-import { createRuntime, type Runtime } from './runtime';
-import { handleWebhook } from './webhook';
 
 describe('production auth gates', () => {
   let runtime: Runtime;

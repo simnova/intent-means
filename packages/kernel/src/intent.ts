@@ -1,7 +1,7 @@
-import { IntentMeansError } from './errors';
-import { normalizePrefix, type RepoPath, sortRepoPaths } from './paths';
-import { rfc8785Sha256 } from './rfc8785';
-import type { DomainProfile, HardConstraint, Outcome } from './types';
+import { IntentMeansError } from './errors.js';
+import { normalizePrefix, type RepoPath, sortRepoPaths } from './paths.js';
+import { rfc8785Sha256 } from './rfc8785.js';
+import type { DomainProfile, HardConstraint, Outcome } from './types.js';
 
 function parseWatchPaths(value: unknown, field: string, required: boolean): RepoPath[] {
   if (value === undefined) {

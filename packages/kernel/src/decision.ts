@@ -1,5 +1,5 @@
-import { filterRepoPrefixes, prefixesOverlap } from './paths';
-import type { DecisionContender, DecisionRecord, DecisionStatus, HardConstraint } from './types';
+import { filterRepoPrefixes, prefixesOverlap } from './paths.js';
+import type { DecisionContender, DecisionRecord, DecisionStatus, HardConstraint } from './types.js';
 
 export const DECISION_STATUS_RANK: Record<DecisionStatus, number> = {
   awaiting_real_surface: 0,

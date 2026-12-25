@@ -3,21 +3,24 @@
   "private": true,
   "packageManager": "pnpm@10.33.4",
   "engines": {
-    "node": ">=20"
+    "node": ">=26.0.0"
   },
   "scripts": {
-    "build": "next build && node scripts/migrate.mjs",
+    "build": "turbo run build && next build && node scripts/migrate.mjs",
     "dev": "pnpm --filter @intentmeans/api dev",
     "start": "next start --port 3000",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "typecheck": "turbo typecheck && tsc --noEmit -p tsconfig.json",
-    "test": "turbo test",
+    "typecheck": "turbo run typecheck && tsc --noEmit -p tsconfig.json",
+    "test": "turbo run test",
     "db:migrate": "pnpm --filter @intentmeans/db migrate",
     "audit": "pnpm audit --audit-level=high",
     "knip": "knip",
     "e18e": "e18e-cli analyze --log-level=error --report-level=info",
-    "hygiene": "pnpm run audit && pnpm knip && pnpm run e18e"
+    "hygiene": "pnpm run audit && pnpm knip && pnpm run e18e",
+    "build:affected": "turbo run build --affected",
+    "typecheck:affected": "turbo run typecheck --affected",
+    "test:affected": "turbo run test --affected"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",
@@ -31,13 +34,13 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.11",
+    "@biomejs/biome": "^2.6.12",
     "@e18e/cli": "0.7.0",
-    "knip": "6.58.0",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "knip": "6.58.0",
     "turbo": "^2.11.17",
     "typescript": "^7.1.2"
   }

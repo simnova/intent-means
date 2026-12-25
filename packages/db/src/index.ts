@@ -1,16 +1,17 @@
-export { createDb, getDb, pingDb, resetDbForTests } from './connect';
-export { migrate } from './migrate';
-export { createPgliteClient } from './pglite';
-export { createPostgresClient } from './postgres';
+export { createDb, getDb, pingDb, resetDbForTests } from './connect.js';
+export { migrate } from './migrate.js';
+export { MIGRATIONS } from './migration-sql.js';
+export { createPgliteClient } from './pglite.js';
+export { createPostgresClient } from './postgres.js';
 export {
   DatabaseConfigError,
   isBuildPhase,
   isProductionRuntime,
   isPublishedHost,
   resolveDatabaseTarget,
-} from './production';
-export { readLastReconcileAt, recordReconcileSuccess } from './runtime-status';
-export { postgresSslOption } from './ssl';
+} from './production.js';
+export { readLastReconcileAt, recordReconcileSuccess } from './runtime-status.js';
+export { postgresSslOption } from './ssl.js';
 export {
   asBoolean,
   asIso,
@@ -22,4 +23,4 @@ export {
   asStringOrNull,
   type QueryResultRow,
   type SqlClient,
-} from './types';
+} from './types.js';

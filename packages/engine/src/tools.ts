@@ -27,9 +27,9 @@ import {
   closerAllowsConstraint,
   requireOwner,
   requireRole,
-} from './auth';
-import { getDecision, mutateDecision, selectWinner } from './decisions';
-import { enqueuePrincipalPrs, enqueueProjectPrs, recordEvent } from './events';
+} from './auth.js';
+import { getDecision, mutateDecision, selectWinner } from './decisions.js';
+import { enqueuePrincipalPrs, enqueueProjectPrs, recordEvent } from './events.js';
 import {
   asIso,
   asIsoOrNull,
@@ -40,11 +40,11 @@ import {
   rowDecision,
   rowIntent,
   rowProfile,
-} from './json';
-import { recordNote } from './notes';
-import { loadProjectRepoHealth, refreshDefaultBranchProtection } from './repo-health';
-import { pathLookupFor, type Runtime } from './runtime';
-import { getTastingFlight } from './tasting';
+} from './json.js';
+import { recordNote } from './notes.js';
+import { loadProjectRepoHealth, refreshDefaultBranchProtection } from './repo-health.js';
+import { pathLookupFor, type Runtime } from './runtime.js';
+import { getTastingFlight } from './tasting.js';
 
 const TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 

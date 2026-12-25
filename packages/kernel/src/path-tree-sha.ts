@@ -1,6 +1,6 @@
-import { IntentMeansError } from './errors';
-import { sha256Hex } from './hash';
-import { type RepoPath, stripTrailingSlash } from './paths';
+import { IntentMeansError } from './errors.js';
+import { sha256Hex } from './hash.js';
+import { type RepoPath, stripTrailingSlash } from './paths.js';
 
 type GitObjectRef = {
   oid: string;

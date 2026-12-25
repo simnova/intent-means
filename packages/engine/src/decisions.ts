@@ -17,10 +17,10 @@ import {
   closerAllowsSurface,
   requireOwner,
   requireRole,
-} from './auth';
-import { enqueueProjectPrs, recordEvent } from './events';
-import { asJson, asNumber, asString, rowDecision, rowIntent, rowProfile } from './json';
-import { pathLookupFor, type Runtime } from './runtime';
+} from './auth.js';
+import { enqueueProjectPrs, recordEvent } from './events.js';
+import { asJson, asNumber, asString, rowDecision, rowIntent, rowProfile } from './json.js';
+import { pathLookupFor, type Runtime } from './runtime.js';
 
 type Json = Record<string, unknown>;
 

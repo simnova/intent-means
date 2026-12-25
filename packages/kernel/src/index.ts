@@ -1,10 +1,10 @@
-export { type BlastRadiusResult, blastRadius } from './blast-radius';
+export { type BlastRadiusResult, blastRadius } from './blast-radius.js';
 export {
   buildCapsule,
   type Capsule,
   type CapsuleRepoHealth,
   type CapsuleRequest,
-} from './capsule';
+} from './capsule.js';
 export {
   capsuleDecision,
   DECISION_STATUS_RANK,
@@ -17,22 +17,22 @@ export {
   mintContenderIds,
   publicDecision,
   resolveContenderId,
-} from './decision';
-export { type ErrorCode, IntentMeansError, isIntentMeansError } from './errors';
-export { hashToken, randomId, randomToken, safeEqual, sha256Hex } from './hash';
+} from './decision.js';
+export { type ErrorCode, IntentMeansError, isIntentMeansError } from './errors.js';
+export { hashToken, randomId, randomToken, safeEqual, sha256Hex } from './hash.js';
 export {
   type ImCommand,
   imErrorReply,
   parseImCommand,
   shaPrefixMatches,
-} from './im-commands';
+} from './im-commands.js';
 export {
   constraintDefinitionSha256,
   outcomeDefinitionSha256,
   parseAdvisoryList,
   parseConstraints,
   parseOutcomes,
-} from './intent';
+} from './intent.js';
 export {
   assertHeadSha,
   graphqlExpression,
@@ -40,7 +40,7 @@ export {
   type PathTreeShaResult,
   pathTreeSha,
   selectRepoPrefixes,
-} from './path-tree-sha';
+} from './path-tree-sha.js';
 export {
   anyPathMatches,
   filterRepoPrefixes,
@@ -54,9 +54,9 @@ export {
   type RepoPath,
   sortRepoPaths,
   stripTrailingSlash,
-} from './paths';
-export { validateProfile } from './profile';
-export { rfc8785, rfc8785Sha256 } from './rfc8785';
+} from './paths.js';
+export { validateProfile } from './profile.js';
+export { rfc8785, rfc8785Sha256 } from './rfc8785.js';
 export {
   constraintSatisfied,
   evaluateMergeGroupGate,
@@ -67,8 +67,8 @@ export {
   type MergeGroupGateResult,
   type ScopeGateInput,
   type ScopeGateResult,
-} from './scope-gate';
-export { INTENTMEANS_SKILL_MD } from './skill';
+} from './scope-gate.js';
+export { INTENTMEANS_SKILL_MD } from './skill.js';
 export {
   type ChangedFile,
   type CiHealthStatus,
@@ -89,4 +89,4 @@ export {
   type Outcome,
   type PrincipalRole,
   type SelectWinnerResult,
-} from './types';
+} from './types.js';

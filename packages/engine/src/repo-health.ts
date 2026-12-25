@@ -1,6 +1,6 @@
 import type { SqlClient } from '@intentmeans/db';
 import type { DefaultBranchProtection, GithubClient } from '@intentmeans/github';
-import { asIsoOrNull, asJson, asNumber, asString, asStringOrNull } from './json';
+import { asIsoOrNull, asJson, asNumber, asString, asStringOrNull } from './json.js';
 
 type CiHealthStatus = 'green' | 'red' | 'unknown';
 

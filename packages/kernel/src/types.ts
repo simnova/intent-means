@@ -1,4 +1,4 @@
-import type { RepoPath } from './paths';
+import type { RepoPath } from './paths.js';
 
 export type EnforcementStatus = 'notify_only' | 'enforced' | 'unprotected';
 export type DefaultBranchProtectionStatus = 'protected' | 'unprotected' | 'unknown';

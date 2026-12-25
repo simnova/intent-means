@@ -12,6 +12,9 @@
       ]
     },
     "apps/api": {},
+    "packages/db": {
+      "entry": ["src/index.ts", "src/migrate-cli.ts"]
+    },
     "packages/*": {}
   }
 }

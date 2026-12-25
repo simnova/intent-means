@@ -1,4 +1,4 @@
-import { IntentMeansError } from './errors';
+import { IntentMeansError } from './errors.js';
 
 export type RepoPath = {
   github_repo_id: number;

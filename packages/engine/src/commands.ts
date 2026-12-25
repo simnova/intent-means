@@ -6,11 +6,11 @@ import {
   parseImCommand,
   shaPrefixMatches,
 } from '@intentmeans/kernel';
-import type { AuthPrincipal } from './auth';
-import { selectWinner } from './decisions';
-import { asJson, asNumber, asString, rowDecision, rowProfile } from './json';
-import type { Runtime } from './runtime';
-import { grantException, promotePr, recordEvidence, unfreezePrincipal } from './tools';
+import type { AuthPrincipal } from './auth.js';
+import { selectWinner } from './decisions.js';
+import { asJson, asNumber, asString, rowDecision, rowProfile } from './json.js';
+import type { Runtime } from './runtime.js';
+import { grantException, promotePr, recordEvidence, unfreezePrincipal } from './tools.js';
 
 type Json = Record<string, unknown>;
 

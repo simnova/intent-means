@@ -1,5 +1,5 @@
+import { postgresSslOption } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
-import { postgresSslOption } from './ssl';
 
 describe('postgres TLS', () => {
   it('verifies certificates when SSL is required', () => {

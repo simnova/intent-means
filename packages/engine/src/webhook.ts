@@ -1,10 +1,10 @@
 import { verifyGithubSignature } from '@intentmeans/github';
 import { IntentMeansError } from '@intentmeans/kernel';
-import { handleIssueComment } from './commands';
-import { asNumber, asString } from './json';
+import { handleIssueComment } from './commands.js';
+import { asNumber, asString } from './json.js';
 
-import { applyDefaultBranchCiEvent } from './repo-health';
-import type { Runtime } from './runtime';
+import { applyDefaultBranchCiEvent } from './repo-health.js';
+import type { Runtime } from './runtime.js';
 
 type Json = Record<string, unknown>;
 
