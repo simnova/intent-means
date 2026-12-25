@@ -15,7 +15,8 @@ M1.1 adds a hard default-branch protection prerequisite before `enforced` mode, 
 ## Workspace layout
 
 ```
-apps/api                 Next.js HTTP, MCP, webhook, and cron routes
+apps/admin               Pure client-side Vite + React Admin UI (Field Instrument)
+apps/api                 Next.js HTTP, MCP, webhook, cron, and SPA host routes
 src/app                  Root re-exports so Grok Build detects the Next.js app
 packages/kernel          Paths, RFC 8785 hashes, path_tree_sha, capsule, scope gate
 packages/db              Migrations + PGLite / Postgres clients
@@ -79,13 +80,19 @@ export GITHUB_WEBHOOK_SECRET=dev-webhook-secret
 # The development fallback is used only when this opt-in is set and GITHUB_WEBHOOK_SECRET is unset.
 # export INTENTMEANS_ALLOW_DEV_WEBHOOK_SECRET=1
 pnpm --filter @intentmeans/api dev
+# In a second terminal, start the Vite Admin UI with API proxy:
+pnpm --filter @intentmeans/admin dev
 ```
 
+- Admin UI: `http://localhost:5173` (Vite) or `http://localhost:3000` after `pnpm build`
 - Health: `GET http://localhost:3000/api/health`
-- MCP: `POST http://localhost:3000/api/mcp`
+- MCP: `POST http://localhost:3000/api/mcp` and `POST http://localhost:3000/mcp`
 - HTTP tools: `POST http://localhost:3000/v1/<tool>` (`POST /v1/context` aliases `get_intent_context`)
 - Webhook: `POST http://localhost:3000/api/github/webhook`
 - Cron: `GET http://localhost:3000/api/cron/reconcile`
+- Local dogfood bootstrap: `GET http://localhost:3000/api/dev/bootstrap` (PGLite / non-production only)
+
+The Admin UI is a pure client-side Vite SPA. `/` serves the static bundle and client routes fall back to `index.html`. `/api/*`, `/v1/*`, and `/mcp` stay on the Next.js host. Serving `/` does not run the health/database check; that work stays on `GET /api/health`.
 
 Create a project with a GitHub OAuth token:
 
@@ -150,14 +157,52 @@ The site must be published as **public**. GitHub webhooks and coding agents cann
 
 ### GitHub App settings
 
-| Setting                | Value                                                                                                                                         |
-| :--------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
-| Webhook URL            | `https://<deployment>/api/github/webhook`                                                                                                     |
-| Webhook secret         | same value as `GITHUB_WEBHOOK_SECRET`                                                                                                         |
-| Repository permissions | **Contents: Read**, **Pull requests: Read**, **Checks: Read & write**, **Administration: Read**, **Issues: Read & write**, **Metadata: Read** |
-| Subscribe to events    | `pull_request`, `push`, `repository`, `delete`, `merge_group`, `check_suite`, `workflow_run`, `issue_comment`                                 |
+| Setting                | Value                                                                                                                                                                                    |
+| :--------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Webhook URL            | `https://<deployment>/api/github/webhook`                                                                                                                                                |
+| Webhook secret         | same value as `GITHUB_WEBHOOK_SECRET`                                                                                                                                                    |
+| Repository permissions | **Contents: Read**, **Pull requests: Read**, **Checks: Read & write**, **Administration: Read**, **Issues: Read & write**, **Metadata: Read**, **Actions: Read**, **Merge queues: Read** |
+| Subscribe to events    | `pull_request`, `push`, `repository`, `delete`, `merge_group`, `check_suite`, `workflow_run`, `issue_comment`                                                                            |
 
-`Contents` and `Pull requests` are required for `path_tree_sha` and PR file listing. `Checks` posts `IntentMeans / Scope Gate`. `Administration` reads classic branch protection and rulesets. `Issues` posts `/im` command replies. The App can start before these credentials exist; `/api/health` then reports GitHub as not configured.
+`Contents` and `Pull requests` are required for `path_tree_sha` and PR file listing. `Checks` posts `IntentMeans / Scope Gate`. `Administration` reads classic branch protection and rulesets. `Issues` posts `/im` command replies. `Actions` reads workflow runs for advisory default-branch CI health. `Merge queues` reads merge-group state. The App can start before these credentials exist; `/api/health` then reports GitHub as not configured.
+
+## Admin UI access
+
+Production visibility is org-scoped GitHub OAuth: a signed-in user with read access to a registered repository can inspect the console. Mutations stay gated to explicit IntentMeans roles (`owner`, `delegated_closer`) or repository admins. Local dogfood mode (`INTENTMEANS_USE_PGLITE=1` or `INTENTMEANS_DEV_UI=1`, never on the published host unless `X-Operator-Secret` is sent) seeds OpenClinXR personas so Org Engineer, Delegated Closer, and Project Owner flows can be exercised before GitHub OAuth secrets exist.
+
+## On-Mac MCP setup
+
+Coding agents connect with a worker bearer token. Remote Streamable HTTP / SSE:
+
+```json
+{
+  "mcpServers": {
+    "intentmeans": {
+      "url": "https://<deployment>/mcp",
+      "headers": { "Authorization": "Bearer <worker-token>" }
+    }
+  }
+}
+```
+
+Local stdio bridge (Claude Desktop, Codex, Grok, OpenCode, Antigravity):
+
+```json
+{
+  "mcpServers": {
+    "intentmeans": {
+      "command": "node",
+      "args": ["scripts/mcp-stdio.mjs"],
+      "env": {
+        "INTENTMEANS_MCP_URL": "http://127.0.0.1:3000/api/mcp",
+        "INTENTMEANS_TOKEN": "<worker-token>"
+      }
+    }
+  }
+}
+```
+
+Agents announce personality and capabilities on `initialize` (`params.intentmeans` or `clientInfo`) or by calling `intentmeans_register_agent_persona` with `agent_id`, `display_name`, `harness`, `model`, `personality`, and `capabilities`. The Admin UI renders those contributors as hollow `AUTOMATED · UNSEALED` sockets, never as Signal Green human verdicts.
 
 ### Environment variables
 

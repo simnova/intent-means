@@ -294,6 +294,9 @@ describe('M0 engine with PGLite', () => {
       'intentmeans_record_note',
       'intentmeans_list_evidence',
       'intentmeans_list_notes',
+      'intentmeans_register_agent_persona',
+      'intentmeans_list_agent_personas',
+      'intentmeans_get_console_state',
     ]);
 
     const called = await handleMcp(

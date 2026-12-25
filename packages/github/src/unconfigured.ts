@@ -69,6 +69,15 @@ export class UnconfiguredGithubClient implements GithubClient, PathTreeLookup {
     return body.permissions?.admin === true;
   }
 
+  async userCanReadRepo(oauthToken: string, githubRepoId: number): Promise<boolean> {
+    try {
+      await this.getRepo(oauthToken, githubRepoId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async installationOwnsRepo(): Promise<boolean> {
     unconfigured();
   }

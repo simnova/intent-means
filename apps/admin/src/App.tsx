@@ -1,0 +1,785 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import {
+  type Bootstrap,
+  type ConsoleState,
+  callTool,
+  fetchBootstrap,
+  fetchConsole,
+  fetchSession,
+  type PersonaKey,
+} from './api';
+import {
+  CaliperMark,
+  LockedIntentBar,
+  ProvenanceDrawer,
+  StaleHeadGuard,
+  StruckVerdictStamp,
+  ThrowSwitch,
+  UnsealedSocket,
+} from './components';
+
+const NAV = [
+  ['/', 'Brand'],
+  ['/map', 'State map'],
+  ['/engineer', 'Engineer'],
+  ['/engineer/handoff', 'Handoff'],
+  ['/closer', 'Closer'],
+  ['/closer/confirm', 'Confirm'],
+  ['/owner', 'Cage Match'],
+  ['/owner/settle', 'Charter'],
+] as const;
+
+function Shell({
+  children,
+  sessionNote,
+  persona,
+  setPersona,
+  dogfood,
+}: {
+  children: React.ReactNode;
+  sessionNote: string;
+  persona: PersonaKey;
+  setPersona: (persona: PersonaKey) => void;
+  dogfood: boolean;
+}) {
+  const location = useLocation();
+  return (
+    <div className="shell">
+      <header className="topbar">
+        <div className="brand">
+          <CaliperMark />
+          INTENTMEANS
+          <small>FIELD INSTRUMENT · WORKSHOP STAMP · FINAL SYSTEM</small>
+        </div>
+        <div className="status-pill" data-testid="session-status">
+          {sessionNote}
+        </div>
+      </header>
+      <div className="vernier" aria-hidden="true" />
+      <div className="main">
+        {dogfood ? (
+          <div className="persona-bar" role="tablist" aria-label="Dogfood persona">
+            {(['engineer', 'closer', 'owner'] as const).map((key) => (
+              <ThrowSwitch
+                key={key}
+                testId={`persona-${key}`}
+                tone={persona === key ? 'dark' : 'default'}
+                onClick={() => setPersona(key)}
+              >
+                {key}
+              </ThrowSwitch>
+            ))}
+          </div>
+        ) : null}
+        <nav className="nav" aria-label="Admin screens">
+          {NAV.map(([href, label]) => (
+            <Link
+              key={href}
+              to={href}
+              aria-current={location.pathname === href ? 'page' : undefined}
+            >
+              {label}
+            </Link>
+          ))}
+        </nav>
+        {children}
+      </div>
+      <footer className="footer">
+        Token spec · 14 bound color variants · Inter / PT Mono / PT Serif · Zero AI gradients or
+        glow
+      </footer>
+    </div>
+  );
+}
+
+function BrandPage({ state }: { state: ConsoleState | null }) {
+  return (
+    <section>
+      <div className="kicker">01 / MAKER HARDWARE IDENTITY + STRUCK INK ATTESTATION</div>
+      <h1>
+        Pin the proof.
+        <br />
+        Strike the seal.
+        <br />
+        Ship the dream.
+      </h1>
+      <p>
+        Frontier-lab agent control, built on a machined daylight chassis for all-day cross-persona
+        clarity. Automated runs stay hollow and unsealed. Human verdicts strike Signal Green.
+      </p>
+      <div className="grid-2">
+        <div className="card titanium">
+          <div className="kicker">MAKER'S MARK · THE PINNED CALIPER</div>
+          <p>
+            Fixed vertical rail for Durable Intent. Sliding jaw + safety orange pin for provisional
+            Means.
+          </p>
+        </div>
+        <div className="card">
+          <div className="tokens">
+            <div className="swatch">CHASSIS #F2F1ED</div>
+            <div className="swatch carbon">CARBON #141517</div>
+            <div className="swatch orange">SAFETY ORANGE #FF4D00</div>
+            <div className="swatch green">SIGNAL GREEN #0E7A4B</div>
+          </div>
+        </div>
+      </div>
+      <div className="grid-2" style={{ marginTop: 16 }}>
+        <UnsealedSocket>
+          AUTOMATED · UNSEALED (160/160 BENCH PASS) — zero settlement authority
+        </UnsealedSocket>
+        <StruckVerdictStamp
+          title="SEALED · DR. MAYA CHEN (QUEST 3)"
+          quote="Zero judder & crisp chart legibility over 7 min worn test."
+          meta="SHA 2a5c992 · DEC 25, 2026"
+        />
+      </div>
+      {(state?.personas ?? [])
+        .filter((persona) => persona.automated)
+        .map((persona) => (
+          <div key={persona.principal_id} style={{ marginTop: 8 }}>
+            <UnsealedSocket>
+              AUTOMATED · UNSEALED · {persona.display_name} / {persona.harness} —{' '}
+              {persona.personality ?? 'agent contributor'}
+            </UnsealedSocket>
+          </div>
+        ))}
+      <ProvenanceDrawer>
+        SHA-256 digests, watch-path maps, and constraint definition hashes stay collapsed here.
+        {state ? ` Project ${state.project.name}.` : ''}
+      </ProvenanceDrawer>
+    </section>
+  );
+}
+
+function MapPage({ state }: { state: ConsoleState | null }) {
+  return (
+    <section>
+      <div className="kicker">
+        STATE-TRANSITION ARCHITECTURE · FRONTIER AGENT CONTROL FOR MAKERS
+      </div>
+      <h1>How work moves from a pull request to a settled charter entry</h1>
+      <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      <div className="card">
+        <div className="kicker">FLOW 01 · ORG ENGINEER</div>
+        <p>Scope gate → amber triage → pinned handoff → green cleared.</p>
+      </div>
+      <div className="card" style={{ marginTop: 12 }}>
+        <div className="kicker">FLOW 02 · DELEGATED CLOSER</div>
+        <p>Plain-language review → confirm + stale-head guard → struck receipt.</p>
+      </div>
+      <div className="card" style={{ marginTop: 12 }}>
+        <div className="kicker">FLOW 03 · PROJECT OWNER</div>
+        <p>Cage match gating → proof attached → 5-row settlement diff → certified charter.</p>
+      </div>
+    </section>
+  );
+}
+
+function EngineerPage({ state }: { state: ConsoleState | null }) {
+  const pr = state?.pull_requests[0];
+  const [copied, setCopied] = useState(false);
+  return (
+    <section>
+      <div className="kicker">ADVISORY GATE · DOES NOT BLOCK MERGE</div>
+      <h1>PR #{pr?.pr_number ?? 13} touches one path group too many.</h1>
+      <div className="grid-3">
+        <div className="card" data-testid="changed-paths">
+          <div className="kicker">01 / CHANGED PATHS</div>
+          <h2>
+            {pr?.path_groups.length ?? 3} path groups touched; limit {pr?.path_group_limit ?? 2}
+          </h2>
+          {(pr?.path_groups ?? []).map((group) => (
+            <div key={group.group} className={`card ${group.over_limit ? 'amber' : ''}`}>
+              <strong>{group.group}</strong>
+              {group.paths.map((path) => (
+                <div key={path} className="mono">
+                  {path}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div className="card">
+          <div className="kicker">02 / TRIGGERED CONSTRAINTS</div>
+          {(pr?.triggered_constraints ?? [])
+            .filter((item) => item.touched || item.id === 'CON-POLICY-01')
+            .map((item) => (
+              <div key={item.id} className="card amber">
+                <strong>{item.id}</strong>
+                <p>{item.invariant}</p>
+              </div>
+            ))}
+        </div>
+        <div className="card">
+          <div className="kicker">03 / TO CLEAR AMBER</div>
+          <p>Split out packages/kernel, or copy a SHA-pinned handoff for the owner.</p>
+          <ThrowSwitch
+            testId="copy-pinned-handoff"
+            tone="primary"
+            onClick={() => {
+              void navigator.clipboard?.writeText(pr?.head_sha ?? '');
+              setCopied(true);
+            }}
+          >
+            {copied
+              ? 'COPIED PINNED HANDOFF'
+              : `COPY PINNED HANDOFF (${pr?.head_sha_short ?? '2a5c992'})`}
+          </ThrowSwitch>
+        </div>
+      </div>
+      <UnsealedSocket>
+        AUTOMATED · UNSEALED CI suite passed, but only scope grouping triggered Amber.
+      </UnsealedSocket>
+      <ProvenanceDrawer>
+        commit {pr?.head_sha} · files {(pr?.changed_files ?? []).join(', ')}
+      </ProvenanceDrawer>
+    </section>
+  );
+}
+
+function HandoffPage({ state }: { state: ConsoleState | null }) {
+  const pr = state?.pull_requests[0];
+  const cleared = Boolean(pr?.cleared);
+  return (
+    <section>
+      <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
+      <h1>From pinned handoff to a cleared Green gate</h1>
+      <div className="grid-2">
+        <div className="card amber" data-testid="handoff-before">
+          <div className="kicker">BEFORE · HANDOFF PINNED</div>
+          <p className="mono">SHA {pr?.head_sha_short}</p>
+          <UnsealedSocket>
+            Waiting on commit split or Owner attestation. New push auto-refreshes SHA.
+          </UnsealedSocket>
+        </div>
+        <div className={`card ${cleared ? 'green' : ''}`} data-testid="handoff-after">
+          <div className="kicker">AFTER · GREEN CLEARED</div>
+          {cleared ? (
+            <StruckVerdictStamp
+              title="SEALED · GATE CLEARED"
+              quote="Scope budget satisfied and linked clinical verdict verified."
+              meta={`SHA ${pr?.head_sha_short}`}
+            />
+          ) : (
+            <p>Gate stays Amber until the watched path-group budget is restored.</p>
+          )}
+        </div>
+      </div>
+      <ProvenanceDrawer>Pinned SHA {pr?.head_sha}</ProvenanceDrawer>
+    </section>
+  );
+}
+
+function CloserPage({
+  state,
+  notes,
+  setNotes,
+  outcome,
+  setOutcome,
+}: {
+  state: ConsoleState | null;
+  notes: string;
+  setNotes: (value: string) => void;
+  outcome: 'pass' | 'tweak' | 'fail' | null;
+  setOutcome: (value: 'pass' | 'tweak' | 'fail') => void;
+}) {
+  const navigate = useNavigate();
+  return (
+    <section>
+      <div className="kicker">PLAIN-LANGUAGE CLINICAL ATTESTATION · WORN META QUEST 3 CHECK</div>
+      <h1>Does the new Quest 3 build feel smooth and clear for clinical use?</h1>
+      <p>
+        Welcome. No engineering tools or code review required — wear the Quest 3 build and record
+        your verdict.
+      </p>
+      <div className="grid-2">
+        <div className="card">
+          <div className="kicker">01 / WHAT YOU ARE TESTING</div>
+          <h2>Foveated OpenXR Compositor (v2.4)</h2>
+          <ol>
+            <li>Visual comfort for 5+ minutes.</li>
+            <li>Chart legibility at exam distance.</li>
+            <li>Motion smoothness around the exam bay.</li>
+          </ol>
+          <div className="card titanium">
+            Your review confirms visual comfort and legibility for this specific prototype build
+            only. It is NOT a formal FDA regulatory sign-off or general medical clearance.
+          </div>
+        </div>
+        <div className="card">
+          <div className="kicker">02 / RECORD YOUR REAL-SURFACE VERDICT</div>
+          <div className="grid-3">
+            {(
+              [
+                ['pass', 'Pass'],
+                ['tweak', 'Needs Revision'],
+                ['fail', 'Fail'],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className="choice"
+                data-testid={`verdict-${value}`}
+                aria-pressed={outcome === value}
+                onClick={() => setOutcome(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <label>
+            Required observation notes
+            <textarea
+              data-testid="verdict-notes"
+              value={notes}
+              onChange={(event) => setNotes(event.target.value)}
+              rows={5}
+              style={{ width: '100%', marginTop: 8 }}
+            />
+          </label>
+          <p className="mono">{notes.length} characters</p>
+          <ThrowSwitch
+            testId="review-confirm-verdict"
+            tone="go"
+            disabled={!outcome || notes.trim().length < 8}
+            onClick={() => navigate('/closer/confirm')}
+          >
+            REVIEW & CONFIRM VERDICT →
+          </ThrowSwitch>
+        </div>
+      </div>
+      <ProvenanceDrawer>
+        SHA {state?.pull_requests[0]?.head_sha} · Quest 3 runtime hash
+      </ProvenanceDrawer>
+    </section>
+  );
+}
+
+function ConfirmPage({
+  state,
+  notes,
+  outcome,
+  token,
+  dogfood,
+  onDone,
+}: {
+  state: ConsoleState | null;
+  notes: string;
+  outcome: 'pass' | 'tweak' | 'fail' | null;
+  token: string;
+  dogfood: boolean;
+  onDone: () => Promise<void>;
+}) {
+  const current = state?.pull_requests[0]?.head_sha ?? '';
+  const [pinned] = useState(() => {
+    const stored = sessionStorage.getItem('im-reviewed-sha');
+    if (stored) return stored;
+    if (current) sessionStorage.setItem('im-reviewed-sha', current);
+    return current;
+  });
+  const stale = Boolean(pinned && current && pinned !== current);
+  const [receipt, setReceipt] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function seal() {
+    setError(null);
+    try {
+      await callTool(token, 'confirm_human_verdict', {
+        expected_head_sha: pinned,
+        github_repo_id: state?.pull_requests[0]?.github_repo_id,
+        pr_number: state?.pull_requests[0]?.pr_number,
+      });
+      await callTool(token, 'record_evidence', {
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        github_repo_id: state?.pull_requests[0]?.github_repo_id,
+        head_sha: pinned,
+        kind: 'clinical_signoff',
+        uri: 'intentmeans://closer/quest3',
+        tier: 'real_surface_verdict',
+        result: outcome === 'pass' ? 'pass' : outcome === 'fail' ? 'fail' : 'partial',
+        summary: notes,
+      });
+      setReceipt('EV-2026-1225-041');
+      await onDone();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Seal failed');
+    }
+  }
+
+  return (
+    <section>
+      <div className="kicker">
+        CLINICAL CLOSER COMPLETION · CONFIRMATION, STALE-HEAD INTERLOCK & RECEIPT
+      </div>
+      <h1>Confirm verdict, guard against silent head drift, and strike the receipt</h1>
+      <div className="grid-3">
+        <div className="card">
+          <div className="kicker">01 / CONFIRMATION PREVIEW</div>
+          <p>Before: Pending worn Quest 3 review</p>
+          <p>After: Pass ({outcome ?? 'unset'})</p>
+          <p className="serif">{notes}</p>
+          <ThrowSwitch
+            testId="confirm-strike-seal"
+            tone="go"
+            disabled={stale || !outcome}
+            onClick={() => void seal()}
+          >
+            CONFIRM & STRIKE VERDICT SEAL
+          </ThrowSwitch>
+        </div>
+        <div>
+          {stale || error?.includes('STALE_HEAD') ? (
+            <StaleHeadGuard reviewedSha={pinned} newestSha={current || '8b4d110'} />
+          ) : (
+            <div className="card carbon">
+              <div className="kicker">STALE-HEAD GUARD ARMED</div>
+              <p>If a newer commit lands mid-review, borrowed legitimacy is blocked.</p>
+            </div>
+          )}
+          {dogfood ? (
+            <ThrowSwitch
+              testId="simulate-stale-head"
+              tone="primary"
+              onClick={() =>
+                void fetch('/api/dev/stale-head', { method: 'POST' }).then(() => onDone())
+              }
+            >
+              LOAD NEWER HEAD & RE-TEST
+            </ThrowSwitch>
+          ) : null}
+          {stale ? (
+            <ThrowSwitch
+              testId="repin-newest-head"
+              onClick={() => {
+                sessionStorage.setItem('im-reviewed-sha', current);
+                window.location.reload();
+              }}
+            >
+              PIN STRICTLY TO NEW HEAD {current.slice(0, 7)}
+            </ThrowSwitch>
+          ) : null}
+        </div>
+        <div className="card green" data-testid="sealed-receipt">
+          <div className="kicker">02 / RECORDED RECEIPT</div>
+          {receipt || state?.receipts[0] ? (
+            <StruckVerdictStamp
+              title="SEALED · REAL-SURFACE PASS"
+              quote={notes || state?.receipts[0]?.summary || 'Verdict sealed'}
+              meta={`SHA ${(pinned || '').slice(0, 7)}`}
+            />
+          ) : (
+            <UnsealedSocket>Receipt issues only after a SHA-pinned human seal.</UnsealedSocket>
+          )}
+        </div>
+      </div>
+      {error ? <p role="alert">{error}</p> : null}
+      <ProvenanceDrawer>commit {pinned} · receipt EV-2026-1225-041</ProvenanceDrawer>
+    </section>
+  );
+}
+
+function OwnerPage({
+  state,
+  token,
+  onDone,
+}: {
+  state: ConsoleState | null;
+  token: string;
+  onDone: () => Promise<void>;
+}) {
+  const navigate = useNavigate();
+  const decision = state?.decisions.find((item) => item.id === 'D-2');
+  const unlocked = Boolean(decision?.settle_unlocked);
+  return (
+    <section>
+      <div className="kicker">PROJECT OWNER CONSOLE · DECISION D-2</div>
+      <h1>D-2 · Clinical XR Compositor Means</h1>
+      <p>
+        Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
+        stamp drops the pin.
+      </p>
+      <div className="grid-2">
+        {(decision?.contenders ?? []).map((contender, index) => (
+          <div key={contender.id} className={`card ${contender.proof_attached ? 'green' : ''}`}>
+            <div className="kicker">CONTENDER 0{index + 1}</div>
+            <h2>{contender.label}</h2>
+            {contender.proof_attached ? (
+              <StruckVerdictStamp
+                title="SEALED · HUMAN VERDICT"
+                quote={contender.human_verdict?.summary ?? 'Worn Quest 3 clinical test attached.'}
+                meta={contender.id}
+              />
+            ) : (
+              <UnsealedSocket>
+                AUTOMATED · UNSEALED — bench harness only, no worn Quest 3 review
+              </UnsealedSocket>
+            )}
+            {contender.automated_runs.map((run) => (
+              <UnsealedSocket key={run.summary ?? contender.id}>
+                AUTOMATED · {run.persona?.display_name ?? 'agent'} · {run.summary}
+              </UnsealedSocket>
+            ))}
+          </div>
+        ))}
+      </div>
+      <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
+        <ThrowSwitch
+          testId="request-human-proof"
+          tone="primary"
+          onClick={() =>
+            void callTool(token, 'record_note', {
+              kind: 'blocker',
+              ref_id: 'D-2',
+              message: 'Request human proof for D-2',
+            }).then(onDone)
+          }
+        >
+          REQUEST HUMAN PROOF
+        </ThrowSwitch>
+        {unlocked ? (
+          <ThrowSwitch testId="settle-d2" tone="go" onClick={() => navigate('/owner/settle')}>
+            SETTLE D-2 ON CONTENDER 1
+          </ThrowSwitch>
+        ) : (
+          <ThrowSwitch testId="settle-d2-locked" disabled>
+            SETTLE D-2 (LOCKED)
+          </ThrowSwitch>
+        )}
+      </div>
+      <LockedIntentBar constraints={['CON-CLIN-03', 'CON-PERF-01']} />
+      <ProvenanceDrawer>decision D-2 version {decision?.version}</ProvenanceDrawer>
+    </section>
+  );
+}
+
+function SettlePage({
+  state,
+  token,
+  onDone,
+}: {
+  state: ConsoleState | null;
+  token: string;
+  onDone: () => Promise<void>;
+}) {
+  const decision = state?.decisions.find((item) => item.id === 'D-2');
+  const certified = decision?.status === 'certified' || Boolean(decision?.proof_attached);
+  const [error, setError] = useState<string | null>(null);
+  const [recorded, setRecorded] = useState(decision?.status === 'certified');
+
+  async function recordCharter() {
+    setError(null);
+    try {
+      if (!token) {
+        throw new Error('Owner session token missing');
+      }
+      if (decision && decision.status === 'awaiting_real_surface') {
+        await callTool(token, 'select_winner', {
+          decision_id: 'D-2',
+          expected_version: decision.version,
+          result: 'pass',
+          winner_id: 'D-2:opt-1',
+          head_sha: state?.pull_requests[0]?.head_sha,
+          kind: 'clinical_signoff',
+          rationale: 'Selected Contender 1 after confirmed zero judder and crisp chart legibility.',
+          assumptions: ['worn Quest 3'],
+        });
+      }
+      setRecorded(true);
+      await onDone();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Charter record failed');
+    }
+  }
+  return (
+    <section>
+      <div className="kicker">OWNER SETTLEMENT · BEFORE → AFTER DIFF & CERTIFIED CHARTER ENTRY</div>
+      <h1>Confirm 5-row settlement diff and record D-2 in the Living Charter</h1>
+      <div className="grid-2">
+        <div className="card" data-testid="settlement-diff">
+          <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW (D-2)</div>
+          <p>Decision status: Active Cage Match → {certified ? 'Certified Means' : 'Pending'}</p>
+          <p>Active Means: Unassigned → Foveated OpenXR Compositor (v2.4)</p>
+          <p>Retired Means: Native Vulkan archived with benchmark notes</p>
+          <p>Human proof seal: {certified ? 'Sealed' : 'Pending worn Quest 3 review'}</p>
+          <p>Durable Intent: Unchanged · Locked in Carbon</p>
+          <ThrowSwitch
+            testId="confirm-record-charter"
+            tone="go"
+            disabled={!certified}
+            onClick={() => void recordCharter()}
+          >
+            CONFIRM & RECORD IN CHARTER
+          </ThrowSwitch>
+          {recorded ? (
+            <p data-testid="charter-recorded" role="status">
+              D-2 recorded in the Living Charter.
+            </p>
+          ) : null}
+          {error ? <p role="alert">{error}</p> : null}
+        </div>
+        <div className="card green">
+          <div className="kicker">CHARTER ENTRY · D-2 · CERTIFIED MEANS</div>
+          {certified ? (
+            <StruckVerdictStamp
+              title="SEALED · DR. MAYA CHEN"
+              quote="Selected Contender 1 after confirmed zero judder and crisp chart legibility."
+              meta="SHA 2a5c992"
+            />
+          ) : (
+            <UnsealedSocket>
+              Charter entry stays unsealed until human proof is attached.
+            </UnsealedSocket>
+          )}
+          <div className="card amber">
+            SEPARATE SUCCESSOR STEP · CON-ARENA-01. Settling Means does not auto-publish an
+            architectural decision record.
+          </div>
+          <ThrowSwitch testId="start-madr-promotion" tone="dark">
+            START MADR PROMOTION
+          </ThrowSwitch>
+        </div>
+      </div>
+      <ProvenanceDrawer>
+        definition_sha256 · receipt EV-2026-1225-041 · arena audit log
+      </ProvenanceDrawer>
+    </section>
+  );
+}
+
+export function App() {
+  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
+  const [persona, setPersona] = useState<PersonaKey>(() => {
+    const stored = sessionStorage.getItem('im-persona');
+    return stored === 'closer' || stored === 'owner' || stored === 'engineer' ? stored : 'engineer';
+  });
+  const [consoleState, setConsoleState] = useState<ConsoleState | null>(null);
+  const [sessionNote, setSessionNote] = useState('Loading session');
+  const [notes, setNotes] = useState(
+    'Wore Quest 3 for 7 minutes through full exam bay walkthrough and vital-chart check. Zero judder on quick head turns, crisp chart legibility at 60cm, and zero eye fatigue.',
+  );
+  const [outcome, setOutcome] = useState<'pass' | 'tweak' | 'fail' | null>('pass');
+  const [oauthConfigured, setOauthConfigured] = useState(false);
+
+  const reload = useCallback(
+    async (nextPersona = persona, boot = bootstrap) => {
+      const nextToken = boot?.personas[nextPersona]?.token;
+      if (!nextToken) return;
+      setConsoleState(await fetchConsole(nextToken));
+    },
+    [bootstrap, persona],
+  );
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const session = await fetchSession();
+        setOauthConfigured(session.oauth_configured);
+        const boot = await fetchBootstrap();
+        setBootstrap(boot);
+        if (boot) {
+          setSessionNote('Local dogfood mode');
+          const stored = sessionStorage.getItem('im-persona');
+          const initial =
+            stored === 'closer' || stored === 'owner' || stored === 'engineer'
+              ? stored
+              : 'engineer';
+          setPersona(initial);
+          await reload(initial, boot);
+        } else if (session.authenticated) {
+          setSessionNote(`Signed in as ${session.user?.login ?? 'GitHub user'}`);
+        } else if (session.oauth_configured) {
+          setSessionNote('GitHub OAuth required');
+        } else {
+          setSessionNote('Configure GitHub OAuth or local dogfood mode');
+        }
+      } catch (error) {
+        setSessionNote(error instanceof Error ? error.message : 'Failed to load');
+      }
+    })();
+  }, [reload]);
+
+  const token = bootstrap?.personas[persona]?.token ?? '';
+  const dogfood = Boolean(bootstrap);
+
+  const body = useMemo(() => {
+    if (!bootstrap && oauthConfigured) {
+      return (
+        <p>
+          <a href="/api/auth/github">Sign in with GitHub</a> for org-scoped read-only visibility.
+        </p>
+      );
+    }
+    return (
+      <Routes>
+        <Route path="/" element={<BrandPage state={consoleState} />} />
+        <Route path="/map" element={<MapPage state={consoleState} />} />
+        <Route path="/engineer" element={<EngineerPage state={consoleState} />} />
+        <Route path="/engineer/handoff" element={<HandoffPage state={consoleState} />} />
+        <Route
+          path="/closer"
+          element={
+            <CloserPage
+              state={consoleState}
+              notes={notes}
+              setNotes={setNotes}
+              outcome={outcome}
+              setOutcome={setOutcome}
+            />
+          }
+        />
+        <Route
+          path="/closer/confirm"
+          element={
+            <ConfirmPage
+              state={consoleState}
+              notes={notes}
+              outcome={outcome}
+              token={bootstrap?.personas.closer.token ?? token}
+              dogfood={dogfood}
+              onDone={() => reload('closer')}
+            />
+          }
+        />
+        <Route
+          path="/owner"
+          element={
+            <OwnerPage
+              state={consoleState}
+              token={bootstrap?.personas.owner.token ?? token}
+              onDone={() => reload('owner')}
+            />
+          }
+        />
+        <Route
+          path="/owner/settle"
+          element={
+            <SettlePage
+              state={consoleState}
+              token={bootstrap?.personas.owner.token ?? token}
+              onDone={() => reload('owner')}
+            />
+          }
+        />
+      </Routes>
+    );
+  }, [bootstrap, consoleState, dogfood, notes, oauthConfigured, outcome, reload, token]);
+
+  return (
+    <Shell
+      sessionNote={sessionNote}
+      persona={persona}
+      setPersona={(next) => {
+        sessionStorage.setItem('im-persona', next);
+        setPersona(next);
+        void reload(next);
+      }}
+      dogfood={dogfood}
+    >
+      {body}
+    </Shell>
+  );
+}

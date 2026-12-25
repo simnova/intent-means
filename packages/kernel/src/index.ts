@@ -15,6 +15,7 @@ export {
   filterRepoPrefixes,
   normalizePrefix,
   pathCoveredByPrefixes,
+  pathGroupFor,
   prefixesOverlap,
 } from './paths.js';
 export { validateProfile } from './profile.js';
