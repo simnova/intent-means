@@ -1,2 +1,2 @@
 export const runtime = 'nodejs';
-export { POST } from '@intentmeans/api/routes/mcp';
+export { GET, OPTIONS, POST } from '@intentmeans/api/routes/mcp';

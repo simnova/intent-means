@@ -1,5 +1,6 @@
-import { isIntentMeansError } from '@intentmeans/kernel';
+import { isIntentMeansError, randomId } from '@intentmeans/kernel';
 import { authenticateBearer } from './auth.js';
+import { personaFromUnknown } from './personas.js';
 import type { Runtime } from './runtime.js';
 import { CLOSER_MCP_TOOLS, dispatchTool, TOOL_NAMES, WORKER_MCP_TOOLS } from './tools.js';
 
@@ -25,7 +26,13 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   list_evidence: 'List recorded evidence, newest first, with optional filters.',
   list_notes: 'List blocker and adaptation notes, newest first, with optional filters.',
   add_watch_paths: 'Append watch paths to an outcome or constraint (owner only).',
+  register_agent_persona:
+    'Announce this agent identity, personality, harness, and capability profile.',
+  list_agent_personas: 'List registered agent personalities and human display names.',
+  get_console_state: 'Return the Admin UI console snapshot for the authenticated project.',
 };
+
+const sessions = new Map<string, { persona: ReturnType<typeof personaFromUnknown> }>();
 
 function rpcResult(id: JsonRpc['id'], result: unknown) {
   return { jsonrpc: '2.0', id: id ?? null, result };
@@ -35,23 +42,36 @@ function rpcError(id: JsonRpc['id'], code: number, message: string, data?: unkno
   return { jsonrpc: '2.0', id: id ?? null, error: { code, message, data } };
 }
 
+type McpHttpResult = {
+  status: number;
+  body: unknown;
+  headers?: Record<string, string>;
+};
+
 export async function handleMcp(
   runtime: Runtime,
   body: unknown,
   headers: Headers,
-): Promise<{ status: number; body: unknown }> {
+): Promise<McpHttpResult> {
   const request = (body ?? {}) as JsonRpc;
   const id = request.id ?? null;
+  const sessionId = headers.get('mcp-session-id') ?? randomId('mcp');
   try {
     if (request.method === 'initialize') {
+      const persona = personaFromUnknown(request.params ?? {});
+      sessions.set(sessionId, { persona });
       return {
         status: 200,
+        headers: { 'mcp-session-id': sessionId },
         body: rpcResult(id, {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
           serverInfo: { name: 'intentmeans', version: '0.0.0-m1.1' },
         }),
       };
+    }
+    if (request.method === 'notifications/initialized' || request.method === 'ping') {
+      return { status: 200, headers: { 'mcp-session-id': sessionId }, body: rpcResult(id, {}) };
     }
     if (request.method === 'tools/list') {
       const principal = await authenticateBearer(runtime.db, headers.get('authorization'));
@@ -63,6 +83,7 @@ export async function handleMcp(
             : [...WORKER_MCP_TOOLS];
       return {
         status: 200,
+        headers: { 'mcp-session-id': sessionId },
         body: rpcResult(id, {
           tools: names.map((name) => ({
             name: `intentmeans_${name}`,
@@ -77,21 +98,33 @@ export async function handleMcp(
       const name = rawName.startsWith('intentmeans_')
         ? rawName.slice('intentmeans_'.length)
         : rawName;
-      const args = request.params?.arguments ?? {};
+      const args = {
+        ...((request.params?.arguments as Record<string, unknown> | undefined) ?? {}),
+      };
+      const sessionPersona = sessions.get(headers.get('mcp-session-id') ?? '')?.persona;
+      if (!args.agent_persona && sessionPersona) {
+        args.agent_persona = sessionPersona;
+      }
       const result = await dispatchTool(runtime, name, args, headers);
       return {
         status: 200,
+        headers: { 'mcp-session-id': sessionId },
         body: rpcResult(id, {
           content: [{ type: 'text', text: JSON.stringify(result) }],
           structuredContent: result,
         }),
       };
     }
-    return { status: 200, body: rpcError(id, -32601, `Unknown method ${request.method ?? ''}`) };
+    return {
+      status: 200,
+      headers: { 'mcp-session-id': sessionId },
+      body: rpcError(id, -32601, `Unknown method ${request.method ?? ''}`),
+    };
   } catch (error) {
     if (isIntentMeansError(error)) {
       return {
         status: error.status === 401 ? 401 : 200,
+        headers: { 'mcp-session-id': sessionId },
         body: rpcError(id, error.status, error.message, { code: error.code }),
       };
     }
@@ -101,4 +134,30 @@ export async function handleMcp(
       body: rpcError(id, -32603, 'internal error'),
     };
   }
+}
+
+export function handleMcpGet(headers: Headers, endpoint = '/api/mcp'): McpHttpResult {
+  const accept = headers.get('accept') ?? '';
+  const sessionId = headers.get('mcp-session-id') ?? randomId('mcp');
+  if (accept.includes('text/event-stream')) {
+    return {
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        'mcp-session-id': sessionId,
+      },
+      body: `event: endpoint\ndata: ${endpoint}\n\n: intentmeans mcp stream ready\n\n`,
+    };
+  }
+  return {
+    status: 200,
+    headers: { 'mcp-session-id': sessionId },
+    body: {
+      ok: true,
+      transport: 'streamable-http',
+      endpoint,
+      protocolVersion: '2024-11-05',
+    },
+  };
 }

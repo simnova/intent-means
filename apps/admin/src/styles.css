@@ -1,0 +1,337 @@
+:root {
+  --fi-chassis: #f2f1ed;
+  --fi-titanium: #e6e4dd;
+  --fi-cartridge: #faf9f6;
+  --fi-carbon: #141517;
+  --fi-carbon-raised: #202226;
+  --fi-graphite: #55575c;
+  --fi-channel: #c9c7be;
+  --fi-orange: #ff4d00;
+  --fi-orange-ink: #b33600;
+  --fi-orange-wash: #fcece4;
+  --fi-green: #0e7a4b;
+  --fi-green-wash: #e2f3eb;
+  --fi-vermilion: #c92a18;
+  --fi-vermilion-wash: #fdece9;
+  --fi-radius: 4px;
+  color: var(--fi-carbon);
+  background: var(--fi-chassis);
+  font-family: Inter, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  margin: 0;
+  min-height: 100%;
+  background: var(--fi-chassis);
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+a {
+  color: inherit;
+}
+
+.shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--fi-channel);
+  background: var(--fi-cartridge);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+.brand small {
+  font-family: "PT Mono", monospace;
+  font-weight: 400;
+  color: var(--fi-graphite);
+  letter-spacing: 0.04em;
+}
+.mark {
+  width: 28px;
+  height: 28px;
+  background: var(--fi-carbon);
+  color: var(--fi-cartridge);
+  display: grid;
+  place-items: center;
+  font-family: "PT Mono", monospace;
+  position: relative;
+}
+.mark i {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 6px;
+  height: 6px;
+  background: var(--fi-orange);
+}
+.vernier {
+  height: 10px;
+  background: repeating-linear-gradient(90deg, var(--fi-channel) 0 1px, transparent 1px 8px);
+  border-bottom: 1px solid var(--fi-channel);
+}
+.status-pill {
+  font-family: "PT Mono", monospace;
+  font-size: 11px;
+  border: 1px solid var(--fi-channel);
+  padding: 4px 8px;
+  background: var(--fi-titanium);
+}
+.main {
+  padding: 20px 24px 48px;
+  max-width: 1280px;
+  width: 100%;
+  margin: 0 auto;
+}
+.kicker {
+  font-family: "PT Mono", monospace;
+  font-size: 11px;
+  color: var(--fi-orange-ink);
+  letter-spacing: 0.08em;
+}
+h1 {
+  font-size: 34px;
+  line-height: 1.1;
+  margin: 8px 0 12px;
+}
+h2 {
+  font-size: 20px;
+  margin: 0 0 8px;
+}
+p {
+  color: var(--fi-graphite);
+  line-height: 1.45;
+}
+.serif {
+  font-family: "PT Serif", serif;
+}
+.mono {
+  font-family: "PT Mono", monospace;
+}
+
+.locked {
+  background: var(--fi-carbon);
+  color: var(--fi-cartridge);
+  padding: 14px 16px;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: center;
+  margin: 16px 0;
+}
+.locked strong {
+  color: var(--fi-orange);
+  font-family: "PT Mono", monospace;
+  font-size: 12px;
+}
+.locked span.badge {
+  border: 1px solid var(--fi-channel);
+  padding: 4px 8px;
+  font-family: "PT Mono", monospace;
+  font-size: 11px;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 16px;
+}
+.card {
+  background: var(--fi-cartridge);
+  border: 1px solid var(--fi-channel);
+  border-radius: var(--fi-radius);
+  padding: 14px;
+}
+.card.titanium {
+  background: var(--fi-titanium);
+}
+.card.carbon {
+  background: var(--fi-carbon);
+  color: var(--fi-cartridge);
+}
+.card.green {
+  border-color: var(--fi-green);
+}
+.card.amber {
+  border-color: var(--fi-orange);
+}
+
+.unsealed {
+  border: 1px dashed var(--fi-orange-ink);
+  color: var(--fi-orange-ink);
+  background: transparent;
+  padding: 8px 10px;
+  font-family: "PT Mono", monospace;
+  font-size: 12px;
+}
+.stamp {
+  border: 3px double var(--fi-green);
+  color: var(--fi-green);
+  background: var(--fi-green-wash);
+  transform: rotate(-2deg);
+  padding: 10px 12px;
+  border-radius: 0;
+}
+.stamp strong {
+  display: block;
+  font-family: "PT Mono", monospace;
+  font-size: 12px;
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--fi-carbon);
+  background: var(--fi-cartridge);
+  color: var(--fi-carbon);
+  padding: 10px 14px;
+  cursor: pointer;
+  border-radius: var(--fi-radius);
+  text-decoration: none;
+}
+.switch.primary {
+  background: var(--fi-orange);
+  color: var(--fi-carbon);
+  border-color: var(--fi-orange);
+}
+.switch.go {
+  background: var(--fi-green);
+  color: white;
+  border-color: var(--fi-green);
+}
+.switch.dark {
+  background: var(--fi-carbon);
+  color: var(--fi-cartridge);
+}
+.switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.switch:focus-visible,
+a:focus-visible,
+button:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--fi-orange);
+  outline-offset: 2px;
+}
+
+.nav {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 18px;
+}
+.nav a {
+  border: 1px solid var(--fi-channel);
+  padding: 6px 10px;
+  text-decoration: none;
+  background: var(--fi-cartridge);
+  font-size: 13px;
+}
+.nav a[aria-current="page"] {
+  border-color: var(--fi-carbon);
+}
+
+.persona-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.flow {
+  display: grid;
+  gap: 10px;
+}
+.flow-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+.choice {
+  border: 1px solid var(--fi-channel);
+  padding: 12px;
+  background: var(--fi-cartridge);
+  text-align: left;
+  cursor: pointer;
+}
+.choice[aria-pressed="true"] {
+  border-color: var(--fi-green);
+  background: var(--fi-green-wash);
+}
+.stale {
+  border: 1px solid var(--fi-vermilion);
+  background: var(--fi-vermilion-wash);
+  padding: 12px;
+}
+.provenance {
+  margin-top: 16px;
+  font-family: "PT Mono", monospace;
+  font-size: 12px;
+  color: var(--fi-graphite);
+}
+.footer {
+  margin-top: auto;
+  padding: 10px 18px;
+  border-top: 1px solid var(--fi-channel);
+  font-family: "PT Mono", monospace;
+  font-size: 11px;
+  color: var(--fi-graphite);
+}
+.tokens {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.swatch {
+  min-height: 72px;
+  padding: 8px;
+  border: 1px solid var(--fi-channel);
+}
+.swatch.carbon {
+  background: var(--fi-carbon);
+  color: white;
+}
+.swatch.orange {
+  background: var(--fi-orange);
+  color: var(--fi-carbon);
+}
+.swatch.green {
+  background: var(--fi-green);
+  color: white;
+}
+
+@media (max-width: 900px) {
+  .grid-2,
+  .grid-3,
+  .flow-row,
+  .tokens {
+    grid-template-columns: 1fr;
+  }
+  h1 {
+    font-size: 28px;
+  }
+}

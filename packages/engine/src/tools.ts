@@ -28,6 +28,7 @@ import {
   requireOwner,
   requireRole,
 } from './auth.js';
+import { confirmHumanVerdict, getConsoleState } from './console.js';
 import { getDecision, mutateDecision, selectWinner } from './decisions.js';
 import { enqueuePrincipalPrs, enqueueProjectPrs, recordEvent } from './events.js';
 import {
@@ -43,6 +44,13 @@ import {
   rowProfile,
 } from './json.js';
 import { recordNote } from './notes.js';
+import {
+  applyAgentPersona,
+  listAgentPersonas,
+  loadProjectPersonas,
+  personaFromUnknown,
+  registerAgentPersona,
+} from './personas.js';
 import { loadProjectRepoHealth, refreshDefaultBranchProtection } from './repo-health.js';
 import { pathLookupFor, type Runtime } from './runtime.js';
 import { getTastingFlight } from './tasting.js';
@@ -1288,7 +1296,11 @@ export async function recordEvidence(
       );
       const tree = await pathTreeSha(githubRepoId, headSha, constraint.watch_paths, lookup);
       if (tree.allMissing) {
-        if (process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1') {
+        if (
+          process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1' ||
+          process.env.INTENTMEANS_USE_PGLITE === '1' ||
+          process.env.INTENTMEANS_DEV_UI === '1'
+        ) {
           watchTreeSha = null;
         } else {
           throw new IntentMeansError(
@@ -1449,6 +1461,8 @@ async function listEvidence(
      FROM evidence WHERE ${where} ORDER BY seq DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
     [...params, limit, offset],
   );
+  const personas = await loadProjectPersonas(runtime.db, principal.projectId);
+  const personaById = new Map(personas.map((persona) => [persona.principal_id, persona]));
   const evidence = rows.map((row) => ({
     id: asString(row.id),
     seq: asNumber(row.seq),
@@ -1465,6 +1479,8 @@ async function listEvidence(
     definition_sha256: asStringOrNull(row.definition_sha256),
     watch_tree_sha: asStringOrNull(row.watch_tree_sha),
     created_at: asIsoOrNull(row.at),
+    persona: personaById.get(asString(row.actor_id)) ?? null,
+    automated: asString(row.tier) === 'agent_harness',
   }));
   return { evidence, total, limit, offset };
 }
@@ -1925,6 +1941,10 @@ export const TOOL_NAMES = [
   'list_evidence',
   'list_notes',
   'add_watch_paths',
+  'register_agent_persona',
+  'list_agent_personas',
+  'get_console_state',
+  'confirm_human_verdict',
 ] as const;
 
 export const WORKER_MCP_TOOLS = [
@@ -1938,6 +1958,9 @@ export const WORKER_MCP_TOOLS = [
   'record_note',
   'list_evidence',
   'list_notes',
+  'register_agent_persona',
+  'list_agent_personas',
+  'get_console_state',
 ] as const;
 
 export const CLOSER_MCP_TOOLS = [
@@ -1949,6 +1972,9 @@ export const CLOSER_MCP_TOOLS = [
   'get_tasting_flight',
   'list_evidence',
   'list_notes',
+  'list_agent_personas',
+  'get_console_state',
+  'confirm_human_verdict',
 ] as const;
 
 export async function dispatchTool(
@@ -1964,6 +1990,10 @@ export async function dispatchTool(
     return createProject(runtime, body, headers);
   }
   const principal = await authenticateBearer(runtime.db, headers.get('authorization'));
+  const persona = personaFromUnknown(body);
+  if (persona && (principal.role === 'worker' || principal.role === 'owner')) {
+    await applyAgentPersona(runtime.db, principal, persona);
+  }
   if (principal.role === 'worker' && WORKER_MUTATION_TOOLS.has(name)) {
     checkWorkerRateLimit(principal.tokenId);
   }
@@ -2022,6 +2052,14 @@ export async function dispatchTool(
       return listNotes(runtime, principal, body);
     case 'add_watch_paths':
       return addWatchPaths(runtime, principal, body);
+    case 'register_agent_persona':
+      return registerAgentPersona(runtime.db, principal, body);
+    case 'list_agent_personas':
+      return listAgentPersonas(runtime.db, principal);
+    case 'get_console_state':
+      return getConsoleState(runtime, principal, body);
+    case 'confirm_human_verdict':
+      return confirmHumanVerdict(runtime, principal, body);
     default:
       throw new IntentMeansError('NOT_FOUND', `Unknown tool ${name}`);
   }

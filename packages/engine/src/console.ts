@@ -1,0 +1,306 @@
+import { IntentMeansError, pathGroupFor, publicDecision } from '@intentmeans/kernel';
+import { type AuthPrincipal, requireRole } from './auth.js';
+import {
+  asIso,
+  asJson,
+  asNumber,
+  asString,
+  asStringOrNull,
+  rowDecision,
+  rowIntent,
+  rowProfile,
+} from './json.js';
+import { loadProjectPersonas, publicPersonaFromRow } from './personas.js';
+import type { Runtime } from './runtime.js';
+
+type Json = Record<string, unknown>;
+
+function asObject(input: unknown): Json {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return {};
+  }
+  return input as Json;
+}
+
+function shortSha(sha: string | null): string | null {
+  return sha ? sha.slice(0, 7) : null;
+}
+
+export async function getConsoleState(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireRole(principal, ['owner', 'worker', 'delegated_closer']);
+  asObject(bodyUnknown);
+  const projects = await runtime.db.query(`SELECT * FROM projects WHERE id = $1`, [
+    principal.projectId,
+  ]);
+  const project = projects[0];
+  if (!project) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown project');
+  }
+  const profile = rowProfile(project);
+  const intentVersion = asNumber(project.intent_version);
+  const intentRows =
+    intentVersion === 0
+      ? []
+      : await runtime.db.query(
+          `SELECT * FROM intent_versions WHERE project_id = $1 AND version = $2`,
+          [principal.projectId, intentVersion],
+        );
+  const intent = intentRows[0]
+    ? rowIntent(intentRows[0])
+    : {
+        version: 0,
+        purpose: '',
+        end_state: '',
+        outcomes: [],
+        constraints: [],
+        forbidden: [],
+        unlocked: [],
+      };
+
+  const personas = await loadProjectPersonas(runtime.db, principal.projectId);
+  const personaByPrincipal = new Map(personas.map((persona) => [persona.principal_id, persona]));
+  const principalRows = await runtime.db.query(
+    `SELECT id, role, agent_id, display_name, harness, model, personality, capabilities
+     FROM principals WHERE project_id = $1 AND revoked_at IS NULL`,
+    [principal.projectId],
+  );
+
+  const repos = await runtime.db.query(
+    `SELECT * FROM project_repos WHERE project_id = $1 AND archived_at IS NULL`,
+    [principal.projectId],
+  );
+  const prs = await runtime.db.query(
+    `SELECT * FROM pr_evaluations WHERE project_id = $1 AND pr_state = 'open' ORDER BY pr_number ASC`,
+    [principal.projectId],
+  );
+  const decisions = (
+    await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1 ORDER BY id ASC`, [
+      principal.projectId,
+    ])
+  ).map((row) => rowDecision(row));
+  const evidence = await runtime.db.query(
+    `SELECT * FROM evidence WHERE project_id = $1 ORDER BY seq DESC`,
+    [principal.projectId],
+  );
+
+  const pullRequests: Array<Record<string, unknown>> = [];
+  for (const pr of prs) {
+    const githubRepoId = asNumber(pr.github_repo_id);
+    const repo = repos.find((row) => asNumber(row.github_repo_id) === githubRepoId);
+    const details = pr.details ? asJson<Record<string, unknown>>(pr.details) : {};
+    let changedFiles = Array.isArray(details.changed_files)
+      ? (details.changed_files as Array<{ path?: string }>).map((file) => String(file.path ?? file))
+      : [];
+    if (changedFiles.length === 0 && repo) {
+      try {
+        const files = await runtime.github.listPullRequestFiles(
+          asNumber(repo.installation_id),
+          asString(repo.repo_full_name),
+          asNumber(pr.pr_number),
+        );
+        changedFiles = files.map((file) => file.filename);
+      } catch {
+        changedFiles = [];
+      }
+    }
+    const groups = new Map<string, string[]>();
+    for (const path of changedFiles) {
+      const group = pathGroupFor(path, profile.scope_gate.path_groups);
+      const list = groups.get(group) ?? [];
+      list.push(path);
+      groups.set(group, list);
+    }
+    const pathGroups = [...groups.entries()].map(([group, paths]) => ({
+      group,
+      paths,
+      over_limit: groups.size > profile.scope_gate.amber_max_path_groups,
+    }));
+    const touched = asJson<string[]>(pr.touched_constraints ?? []);
+    const triggered = intent.constraints
+      .filter((constraint) => touched.includes(constraint.id) || constraint.status === 'active')
+      .map((constraint) => ({
+        id: constraint.id,
+        invariant: constraint.invariant,
+        surface: constraint.surface,
+        blocks_merge: constraint.blocks_merge,
+        watch_paths: constraint.watch_paths,
+        definition_sha256: constraint.definition_sha256,
+        touched: touched.includes(constraint.id),
+      }));
+    const scopeStatus = asStringOrNull(pr.scope_status);
+    const proofStatus = asStringOrNull(pr.proof_status);
+    const amber =
+      scopeStatus === 'spill' ||
+      pathGroups.length > profile.scope_gate.amber_max_path_groups ||
+      proofStatus === 'pending';
+    const humanVerdict = evidence.find(
+      (row) =>
+        asString(row.tier) === 'real_surface_verdict' &&
+        asStringOrNull(row.head_sha) === asString(pr.head_sha) &&
+        asString(row.result) === 'pass',
+    );
+    pullRequests.push({
+      github_repo_id: githubRepoId,
+      repo_full_name: repo ? asString(repo.repo_full_name) : String(githubRepoId),
+      pr_number: asNumber(pr.pr_number),
+      head_sha: asString(pr.head_sha),
+      head_sha_short: shortSha(asString(pr.head_sha)),
+      head_branch: asString(pr.head_branch),
+      base_branch: asString(pr.base_branch),
+      scope_status: scopeStatus,
+      proof_status: proofStatus,
+      changed_files: changedFiles,
+      path_groups: pathGroups,
+      path_group_limit: profile.scope_gate.amber_max_path_groups,
+      triggered_constraints: triggered,
+      amber,
+      cleared: scopeStatus === 'ok' && proofStatus === 'verified',
+      human_verdict_attached: Boolean(humanVerdict),
+      details,
+    });
+  }
+
+  const decisionViews = decisions.map((decision) => {
+    const constraintProof = decision.constraint_ids.every((constraintId) =>
+      evidence.some(
+        (row) =>
+          asString(row.target_type) === 'constraint' &&
+          asString(row.target_id) === constraintId &&
+          asString(row.tier) === 'real_surface_verdict' &&
+          asString(row.result) === 'pass',
+      ),
+    );
+    const constraintHuman = evidence.find(
+      (row) =>
+        asString(row.target_type) === 'constraint' &&
+        decision.constraint_ids.includes(asString(row.target_id)) &&
+        asString(row.tier) === 'real_surface_verdict' &&
+        asString(row.result) === 'pass',
+    );
+    const contenders = decision.contenders.map((contender, index) => {
+      const rows = evidence.filter(
+        (row) =>
+          asString(row.target_type) === 'contender' && asString(row.target_id) === contender.id,
+      );
+      const human = rows.find((row) => asString(row.tier) === 'real_surface_verdict');
+      const automated = rows.filter((row) => asString(row.tier) === 'agent_harness');
+      const linkedHuman = human ?? (index === 0 && constraintProof ? constraintHuman : undefined);
+      return {
+        ...contender,
+        proof_attached: Boolean(linkedHuman),
+        human_verdict: linkedHuman
+          ? {
+              result: asString(linkedHuman.result),
+              summary: asStringOrNull(linkedHuman.summary),
+              actor_id: asString(linkedHuman.actor_id),
+              head_sha: asStringOrNull(linkedHuman.head_sha),
+              persona: personaByPrincipal.get(asString(linkedHuman.actor_id)) ?? null,
+            }
+          : null,
+        automated_runs: automated.map((row) => ({
+          id: asString(row.id),
+          result: asString(row.result),
+          kind: asString(row.kind),
+          summary: asStringOrNull(row.summary),
+          actor_id: asString(row.actor_id),
+          persona: personaByPrincipal.get(asString(row.actor_id)) ?? null,
+          sealed: false,
+        })),
+      };
+    });
+    const winnerHuman = evidence.find(
+      (row) =>
+        asString(row.tier) === 'real_surface_verdict' &&
+        ((asString(row.target_type) === 'decision' && asString(row.target_id) === decision.id) ||
+          (asString(row.target_type) === 'contender' &&
+            decision.contenders.some((contender) => contender.id === asString(row.target_id)))),
+    );
+    const proofAttached = Boolean(winnerHuman) || constraintProof;
+    return {
+      ...publicDecision(decision),
+      contenders,
+      proof_attached: proofAttached,
+      settle_unlocked:
+        decision.status === 'awaiting_real_surface' && proofAttached && constraintProof,
+      current_head_sha:
+        pullRequests.find((pr) => pr.head_branch === decision.contenders[0]?.ref)?.head_sha ??
+        decision.contenders[0]?.ref ??
+        null,
+    };
+  });
+
+  const receipts = evidence
+    .filter((row) => asString(row.tier) === 'real_surface_verdict')
+    .map((row) => ({
+      id: asString(row.id),
+      target_type: asString(row.target_type),
+      target_id: asString(row.target_id),
+      result: asString(row.result),
+      summary: asStringOrNull(row.summary),
+      actor_id: asString(row.actor_id),
+      head_sha: asStringOrNull(row.head_sha),
+      created_at: asIso(row.at),
+      persona: personaByPrincipal.get(asString(row.actor_id)) ?? null,
+    }));
+
+  return {
+    project: {
+      id: asString(project.id),
+      name: asString(project.name),
+      intent_version: intentVersion,
+    },
+    viewer: {
+      principal_id: principal.principalId,
+      role: principal.role,
+      closer_scope: principal.closerScope,
+    },
+    intent: {
+      version: intent.version,
+      purpose: intent.purpose,
+      end_state: intent.end_state,
+      outcomes: intent.outcomes,
+      constraints: intent.constraints,
+      forbidden: intent.forbidden,
+      unlocked: intent.unlocked,
+    },
+    locked_constraints: intent.constraints.filter((constraint) => constraint.status === 'active'),
+    profile,
+    personas: principalRows
+      .map((row) => publicPersonaFromRow(row))
+      .filter((persona) => persona !== null),
+    pull_requests: pullRequests,
+    decisions: decisionViews,
+    receipts,
+  };
+}
+
+export async function confirmHumanVerdict(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireRole(principal, ['owner', 'delegated_closer']);
+  const body = asObject(bodyUnknown);
+  const expectedHead =
+    typeof body.expected_head_sha === 'string' ? body.expected_head_sha.trim() : '';
+  const githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : null;
+  const prNumber = typeof body.pr_number === 'number' ? body.pr_number : null;
+  if (expectedHead && githubRepoId && prNumber) {
+    const rows = await runtime.db.query(
+      `SELECT head_sha FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND pr_number = $3`,
+      [principal.projectId, githubRepoId, prNumber],
+    );
+    const current = rows[0] ? asString(rows[0].head_sha) : null;
+    if (current && current !== expectedHead && !current.startsWith(expectedHead)) {
+      throw new IntentMeansError(
+        'SHA_MISMATCH',
+        'STALE_HEAD: a newer commit landed mid-review; verdict blocked',
+      );
+    }
+  }
+  return { ok: true, stale: false };
+}

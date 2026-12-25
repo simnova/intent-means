@@ -62,6 +62,7 @@ export interface GithubClient extends PathTreeLookup {
   getAuthenticatedUser(oauthToken: string): Promise<GithubUser>;
   getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo>;
   userIsAdmin(oauthToken: string, githubRepoId: number): Promise<boolean>;
+  userCanReadRepo(oauthToken: string, githubRepoId: number): Promise<boolean>;
   installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean>;
   listPullRequestFiles(
     installationId: number,
@@ -202,6 +203,15 @@ export class LiveGithubClient implements GithubClient {
     }
     const body = (await response.json()) as { permissions?: { admin?: boolean } };
     return body.permissions?.admin === true;
+  }
+
+  async userCanReadRepo(oauthToken: string, githubRepoId: number): Promise<boolean> {
+    try {
+      await this.getRepo(oauthToken, githubRepoId);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean> {

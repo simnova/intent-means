@@ -12,4 +12,10 @@ coverage
 .env.*.local
 .DS_Store
 apps/api/.next
+apps/admin/dist
+apps/api/AGENTS.md
+apps/api/.data
+.data
+public/assets
+public/index.html
 *.tsbuildinfo

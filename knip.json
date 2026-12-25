@@ -2,19 +2,31 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "workspaces": {
     ".": {
-      "entry": ["src/lib/health.ts", "src/lib/runtime.ts", "vitest.workspace.ts"],
+      "entry": [
+        "src/lib/health.ts",
+        "src/lib/runtime.ts",
+        "src/lib/spa.ts",
+        "vitest.workspace.ts",
+        "scripts/mcp-stdio.mjs",
+        "scripts/copy-admin.mjs",
+        "scripts/admin-public.mjs"
+      ],
       "ignoreDependencies": [
         "@electric-sql/pglite",
         "@intentmeans/db",
         "@intentmeans/engine",
         "@intentmeans/github",
         "@intentmeans/kernel",
+        "@intentmeans/admin",
         "@intentmeans/config-typescript",
         "@intentmeans/config-rolldown",
         "@e18e/cli"
       ]
     },
     "apps/api": {},
+    "apps/admin": {
+      "entry": ["index.html", "src/main.tsx", "src/index.ts", "vite.config.ts", "vitest.config.ts"]
+    },
     "packages/db": {},
     "packages/*": {},
     "packages/architecture-rules": {

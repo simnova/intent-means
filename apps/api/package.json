@@ -31,10 +31,19 @@
     ".": "./src/index.ts",
     "./routes/health": "./src/app/api/health/route.ts",
     "./routes/mcp": "./src/app/api/mcp/route.ts",
+    "./routes/mcp-alias": "./src/app/mcp/route.ts",
     "./routes/webhook": "./src/app/api/github/webhook/route.ts",
     "./routes/reconcile": "./src/app/api/cron/reconcile/route.ts",
     "./routes/v1": "./src/app/v1/[name]/route.ts",
-    "./layout": "./src/app/layout.tsx",
-    "./page": "./src/app/page.tsx"
+    "./routes/spa": "./src/app/route.ts",
+    "./routes/spa-fallback": "./src/app/[...ui]/route.ts",
+    "./routes/dev-bootstrap": "./src/app/api/dev/bootstrap/route.ts",
+    "./routes/dev-reset": "./src/app/api/dev/reset/route.ts",
+    "./routes/dev-stale-head": "./src/app/api/dev/stale-head/route.ts",
+    "./routes/ui-session": "./src/app/api/ui/session/route.ts",
+    "./routes/ui-console": "./src/app/api/ui/console/route.ts",
+    "./routes/auth-github": "./src/app/api/auth/github/route.ts",
+    "./routes/auth-github-callback": "./src/app/api/auth/github/callback/route.ts",
+    "./layout": "./src/app/layout.tsx"
   }
 }

@@ -100,6 +100,11 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
     return this.repos.get(githubRepoId)?.adminUsers.has(user.id) === true;
   }
 
+  async userCanReadRepo(oauthToken: string, githubRepoId: number): Promise<boolean> {
+    await this.getAuthenticatedUser(oauthToken);
+    return this.repos.has(githubRepoId);
+  }
+
   async installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean> {
     return this.repos.get(githubRepoId)?.installationId === installationId;
   }

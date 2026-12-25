@@ -1,5 +1,5 @@
 import { createDb, isProductionRuntime, isPublishedHost } from '@intentmeans/db';
-import { createRuntime, type Runtime } from '@intentmeans/engine';
+import { createRuntime, type Runtime, seedDemoGithub } from '@intentmeans/engine';
 import {
   FakeGithubClient,
   type GithubClient,
@@ -14,9 +14,15 @@ export function githubConfigured(): boolean {
 }
 
 function createGithub(): GithubClient {
-  if (!isPublishedHost() && process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1') {
+  const localFake =
+    !isPublishedHost() &&
+    (process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1' ||
+      process.env.INTENTMEANS_USE_PGLITE === '1' ||
+      process.env.INTENTMEANS_DEV_UI === '1');
+  if (localFake && !githubConfigured()) {
     const fake = new FakeGithubClient();
     fake.seedUser('local-oauth', { id: 1, login: 'local-owner' });
+    seedDemoGithub(fake);
     const fakeReposRaw = process.env.INTENTMEANS_LOCAL_FAKE_REPOS?.trim();
     if (fakeReposRaw) {
       let parsed: unknown;

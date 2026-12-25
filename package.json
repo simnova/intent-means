@@ -6,8 +6,9 @@
     "node": ">=26.0.0"
   },
   "scripts": {
-    "build": "node scripts/agent-run.mjs turbo -- turbo run build && next build && node scripts/migrate.mjs",
+    "build": "node scripts/agent-run.mjs turbo -- turbo run build && pnpm --filter @intentmeans/admin build && node scripts/copy-admin.mjs && next build && node scripts/migrate.mjs",
     "dev": "pnpm --filter @intentmeans/api dev",
+    "dev:admin": "pnpm --filter @intentmeans/admin dev",
     "start": "next start --port 3000",
     "lint": "node scripts/agent-run.mjs biome -- biome check .",
     "lint:fix": "biome check --write .",
@@ -26,6 +27,7 @@
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",
+    "@intentmeans/admin": "workspace:*",
     "@intentmeans/api": "workspace:*",
     "@intentmeans/db": "workspace:*",
     "@intentmeans/engine": "workspace:*",
