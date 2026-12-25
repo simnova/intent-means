@@ -1,5 +1,10 @@
 # IntentMeans
 
+[![Snyk security](https://snyk.io/test/github/simnova/intent-means/badge.svg)](https://app.snyk.io/org/simnova-6wCzKNVfj9q7qGJxaoqubs/project/bbca637d-aa96-4ad5-9b29-286fcec21da6)
+[![SonarQube Cloud Security Rating](https://sonarcloud.io/api/project_badges/measure?project=simnova_intent-means&metric=security_rating)](https://sonarcloud.io/dashboard?id=simnova_intent-means)
+[![SonarQube Cloud Reliability Rating](https://sonarcloud.io/api/project_badges/measure?project=simnova_intent-means&metric=reliability_rating)](https://sonarcloud.io/dashboard?id=simnova_intent-means)
+[![SonarQube Cloud Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=simnova_intent-means&metric=sqale_rating)](https://sonarcloud.io/dashboard?id=simnova_intent-means)
+
 Standalone, project-agnostic service that anchors parallel development to human-owned Intent. This repository implements **Milestone 1 (M1)** from the locked [DESIGN.md](./DESIGN.md) specification.
 
 M1 ships blocking Scope Gate enforcement on the default branch, `STOP_BUDGET` freezes, PR-pinned overrides, `/im` comment commands, the 5-state Decision engine, `delegated_closer`, Tasting Flights, and durable `merge_group_evaluations`.
