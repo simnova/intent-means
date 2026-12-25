@@ -27,11 +27,11 @@ export async function recordNote(
     kind: 'note',
     refId: typeof body.ref_id === 'string' ? body.ref_id : eventId,
     principalId: principal.principalId,
-    payload: { kind, message, event_id: eventId },
+    payload: { kind, message, note_id: eventId, event_id: eventId },
   });
   const rows = await runtime.db.query(
     `SELECT id FROM events WHERE project_id = $1 AND kind = 'note' ORDER BY id DESC LIMIT 1`,
     [principal.projectId],
   );
-  return { event_id: rows[0]?.id ?? eventId };
+  return { note_id: eventId, event_id: rows[0]?.id ?? eventId };
 }

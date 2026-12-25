@@ -369,4 +369,10 @@ ALTER TABLE principals
 -- validation is enforced in application code (40 or 64 lowercase hex characters).
 `,
   },
+  {
+    id: '006_api_friction_fixes.sql',
+    sql: `-- API friction fixes: persist optional evidence summary for readback via list_evidence.
+ALTER TABLE evidence ADD COLUMN IF NOT EXISTS summary TEXT;
+`,
+  },
 ];

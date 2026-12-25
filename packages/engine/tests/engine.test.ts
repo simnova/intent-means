@@ -292,6 +292,8 @@ describe('M0 engine with PGLite', () => {
       'intentmeans_decision',
       'intentmeans_get_decision',
       'intentmeans_record_note',
+      'intentmeans_list_evidence',
+      'intentmeans_list_notes',
     ]);
 
     const called = await handleMcp(
