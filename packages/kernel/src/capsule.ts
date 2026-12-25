@@ -1,4 +1,12 @@
 import { capsuleDecision, DECISION_STATUS_RANK } from './decision.js';
+import {
+  type BoundedContext,
+  type GlossaryTerm,
+  publicBoundedContext,
+  publicGlossaryTerm,
+  rankBoundedContexts,
+  rankGlossaryTerms,
+} from './domain-model.js';
 import { anyPathMatches, filterRepoPrefixes, prefixesOverlap } from './paths.js';
 import { rfc8785Sha256 } from './rfc8785.js';
 import type { DecisionRecord, HardConstraint, IntentSnapshot, Outcome } from './types.js';
@@ -67,6 +75,8 @@ type Capsule = {
   branch_scopes: CapsuleScope[];
   decisions: Array<Record<string, unknown>>;
   repos: CapsuleRepoHealth[];
+  bounded_contexts: Array<Record<string, unknown>>;
+  ubiquitous_language: Array<Record<string, unknown>>;
 };
 
 function outcomeMatches(
@@ -162,9 +172,13 @@ export function buildCapsule(args: {
   branchScopes: CapsuleScope[];
   decisions?: DecisionRecord[];
   repos?: CapsuleRepoHealth[];
+  boundedContexts?: BoundedContext[];
+  glossaryTerms?: GlossaryTerm[];
 }): Capsule {
   const { request, intent, exceptions, branchScopes } = args;
   const decisions = args.decisions ?? [];
+  const boundedContexts = args.boundedContexts ?? [];
+  const glossaryTerms = args.glossaryTerms ?? [];
   const includeRationale = request.include_rationale === true;
   const paths = request.paths;
   const githubRepoId = request.github_repo_id;
@@ -322,6 +336,16 @@ export function buildCapsule(args: {
     });
   const truncatedDecisions = rankedDecisions.length > 10;
 
+  const pathsProvided = Boolean(paths && paths.length > 0);
+  const rankedContexts = rankBoundedContexts(boundedContexts, paths);
+  const contextCap = 10;
+  const truncatedContexts = rankedContexts.length > contextCap;
+  const selectedContexts = rankedContexts.slice(0, contextCap);
+  const selectedContextKeys = new Set(selectedContexts.map((context) => context.context_key));
+  const rankedTerms = rankGlossaryTerms(glossaryTerms, selectedContextKeys, pathsProvided);
+  const termCap = 25;
+  const truncatedTerms = rankedTerms.length > termCap;
+
   const body = {
     intent_version: intent.version,
     truncated:
@@ -331,6 +355,8 @@ export function buildCapsule(args: {
       truncatedScopes ||
       truncatedDecisions ||
       truncatedRepos ||
+      truncatedContexts ||
+      truncatedTerms ||
       intent.forbidden.length > 25 ||
       intent.unlocked.length > 25,
     total_outcomes: rankedOutcomes.length,
@@ -345,6 +371,8 @@ export function buildCapsule(args: {
     branch_scopes: rankedScopes.slice(0, 15),
     decisions: rankedDecisions.slice(0, 10).map((decision) => capsuleDecision(decision)),
     repos: repos.slice(0, 10),
+    bounded_contexts: selectedContexts.map((context) => publicBoundedContext(context)),
+    ubiquitous_language: rankedTerms.slice(0, termCap).map((term) => publicGlossaryTerm(term)),
   };
 
   const etag = `sha256:${rfc8785Sha256({ request_params: requestForEtag(request), capsule: body })}`;

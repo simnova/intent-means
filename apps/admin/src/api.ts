@@ -4,6 +4,34 @@ export type Bootstrap = {
   enabled: boolean;
   project_id: string;
   personas: Record<PersonaKey, { role: string; display_name: string; token: string }>;
+  self_model?: {
+    project_id: string;
+    repo_full_name: string;
+    seed_key: string;
+    owner: { role: string; display_name: string; token: string };
+    engineer: { role: string; display_name: string; token: string };
+  };
+};
+
+export type BoundedContextView = {
+  context_key: string;
+  name: string;
+  purpose: string;
+  watch_paths: string[];
+  owned_concepts: string[];
+  upstream_contexts: string[];
+  downstream_contexts: string[];
+  status: string;
+};
+
+export type GlossaryTermView = {
+  term_key: string;
+  canonical_term: string;
+  definition: string;
+  bounded_context_key: string | null;
+  forbidden_aliases: string[];
+  examples: string[];
+  status: string;
 };
 
 export type ConsoleState = {
@@ -12,8 +40,13 @@ export type ConsoleState = {
   intent: {
     purpose: string;
     constraints: Array<{ id: string; invariant: string }>;
+    outcomes?: Array<{ id: string; observable: string }>;
+    forbidden?: string[];
+    unlocked?: string[];
   };
   locked_constraints: Array<{ id: string; invariant: string }>;
+  bounded_contexts?: BoundedContextView[];
+  ubiquitous_language?: GlossaryTermView[];
   personas: Array<{
     principal_id: string;
     display_name: string;
@@ -34,6 +67,14 @@ export type ConsoleState = {
     path_groups: Array<{ group: string; paths: string[]; over_limit: boolean }>;
     triggered_constraints: Array<{ id: string; invariant: string; touched: boolean }>;
     changed_files: string[];
+    blast_radius?: {
+      crossed_context_count: number;
+      crossed_bounded_contexts: Array<{
+        context_key: string;
+        name: string;
+        matched_paths: string[];
+      }>;
+    };
   }>;
   decisions: Array<{
     id: string;

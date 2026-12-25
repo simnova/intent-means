@@ -9,6 +9,7 @@ import {
   type HardConstraint,
   pathTreeSha,
 } from '@intentmeans/kernel';
+import { blastRadiusForPaths } from './domain-model.js';
 import { enqueuePrincipalPrs } from './events.js';
 import {
   asBoolean,
@@ -527,6 +528,12 @@ async function evaluateLeasedPr(
     headPushedAt: new Date(asIso(row.head_pushed_at)),
   });
 
+  const blastRadius = await blastRadiusForPaths(
+    runtime.db,
+    projectId,
+    files.map((file) => file.path),
+  );
+
   const cas = await runtime.db.query(
     `UPDATE pr_evaluations
      SET scope_status = $4,
@@ -556,6 +563,7 @@ async function evaluateLeasedPr(
         diagnosis: result.diagnosis,
         summary: result.summary,
         conclusion: result.conclusion,
+        blast_radius: blastRadius,
       }),
       leaseOwner,
     ],
@@ -1009,6 +1017,12 @@ async function evaluateLeasedMergeGroup(
     outcomes: intent.outcomes,
   });
 
+  const mergeBlastRadius = await blastRadiusForPaths(
+    runtime.db,
+    projectId,
+    files.map((file) => file.path),
+  );
+
   const cas = await runtime.db.query(
     `UPDATE merge_group_evaluations
      SET proof_status = $4,
@@ -1031,6 +1045,7 @@ async function evaluateLeasedMergeGroup(
         diagnosis: result.diagnosis,
         summary: result.summary,
         conclusion: result.conclusion,
+        blast_radius: mergeBlastRadius,
       }),
       leaseOwner,
     ],

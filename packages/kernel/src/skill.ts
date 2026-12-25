@@ -6,7 +6,9 @@ IntentMeans anchors parallel development to human-owned Intent. This file contai
 
 Call \`POST /api/mcp\` with \`Authorization: Bearer <worker-token>\`.
 
-- \`intentmeans_get_intent_context\` — fetch the Intent Capsule for a repo/path slice.
+- \`intentmeans_get_intent_context\` — fetch the Intent Capsule for a repo/path slice, including Bounded Contexts and Ubiquitous Language.
+- \`intentmeans_list_bounded_contexts\` — list the project's Bounded Contexts.
+- \`intentmeans_list_glossary_terms\` — list the project's Ubiquitous Language glossary.
 - \`intentmeans_get_repo_status\` — fetch default-branch protection and advisory CI health.
 - \`intentmeans_claim_branch_scope\` — bind a branch to an Outcome and path prefixes.
 - \`intentmeans_release_branch_scope\` — release a branch scope when no open PR remains.
@@ -20,7 +22,9 @@ Call \`POST /api/mcp\` with \`Authorization: Bearer <worker-token>\`.
 ## Rules
 
 - Stay inside the claimed branch scope paths.
-- Do not treat agent harness results as real-surface proof.
+- Use canonical Ubiquitous Language terms. Do not conflate a term with its forbidden aliases.
+- Stay inside the Bounded Context whose watch_paths cover the files you are changing.
+- Do not treat agent harness results as real-surface proof. Never call automated CI or agent evidence a sealed verdict.
 - Capsule \`forbidden\` and \`unlocked\` lists are advisory.
 - Capsule \`repos[].default_branch_ci\` is advisory default-branch CI health and never merge-gating.
 - Capsule \`repos[].default_branch_protection\` shows whether the default branch blocks direct pushes.

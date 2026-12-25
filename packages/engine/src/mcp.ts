@@ -12,7 +12,8 @@ type JsonRpc = {
 };
 
 const TOOL_DESCRIPTIONS: Record<string, string> = {
-  get_intent_context: 'Return the Intent Capsule for the authenticated project.',
+  get_intent_context:
+    'Return the Intent Capsule for the authenticated project, including Bounded Contexts and Ubiquitous Language.',
   get_repo_status:
     'Return default-branch protection and advisory CI health for registered repositories.',
   claim_branch_scope: 'Claim or update a durable branch scope.',
@@ -30,6 +31,12 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
     'Announce this agent identity, personality, harness, and capability profile.',
   list_agent_personas: 'List registered agent personalities and human display names.',
   get_console_state: 'Return the Admin UI console snapshot for the authenticated project.',
+  list_bounded_contexts: 'List Bounded Contexts for the authenticated project.',
+  upsert_bounded_context: 'Create or update a Bounded Context (owner only).',
+  archive_bounded_context: 'Archive a Bounded Context (owner only).',
+  list_glossary_terms: 'List Ubiquitous Language glossary terms for the authenticated project.',
+  upsert_glossary_term: 'Create or update a Ubiquitous Language glossary term (owner only).',
+  archive_glossary_term: 'Archive a Ubiquitous Language glossary term (owner only).',
 };
 
 const sessions = new Map<string, { persona: ReturnType<typeof personaFromUnknown> }>();

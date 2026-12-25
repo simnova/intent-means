@@ -9,6 +9,29 @@ const consoleState = {
   viewer: { principal_id: 'wrk_engineer', role: 'worker' },
   intent: { purpose: 'locked', constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }] },
   locked_constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
+  bounded_contexts: [
+    {
+      context_key: 'clinical-xr',
+      name: 'Clinical XR',
+      purpose: 'Worn Quest 3 clinical compositor.',
+      watch_paths: ['packages/kernel/**'],
+      owned_concepts: ['compositor'],
+      upstream_contexts: [],
+      downstream_contexts: ['scope-policy'],
+      status: 'active',
+    },
+  ],
+  ubiquitous_language: [
+    {
+      term_key: 'sealed-human-verdict',
+      canonical_term: 'Sealed Human Verdict',
+      definition: 'SHA-pinned real-surface verdict.',
+      bounded_context_key: 'clinical-xr',
+      forbidden_aliases: ['agent pass'],
+      examples: ['Worn Quest 3 seal'],
+      status: 'active',
+    },
+  ],
   personas: [
     {
       principal_id: 'wrk_claude',
@@ -48,6 +71,16 @@ const consoleState = {
       ],
       triggered_constraints: [{ id: 'CON-POLICY-01', invariant: 'limit 2', touched: true }],
       changed_files: ['packages/kernel/src/context.ts'],
+      blast_radius: {
+        crossed_context_count: 1,
+        crossed_bounded_contexts: [
+          {
+            context_key: 'clinical-xr',
+            name: 'Clinical XR',
+            matched_paths: ['packages/kernel/src/context.ts'],
+          },
+        ],
+      },
     },
   ],
   decisions: [
@@ -164,6 +197,100 @@ describe('IntentMeans admin persona flows', () => {
     for (const drawer of screen.getAllByTestId('provenance-drawer')) {
       expect(drawer).not.toHaveAttribute('open');
     }
+  });
+
+  it('renders bounded contexts on the state map and glossary on the charter', async () => {
+    renderAt('/map');
+    expect(await screen.findByTestId('bounded-contexts')).toHaveTextContent('clinical-xr');
+    expect(screen.getByTestId('crossed-contexts')).toHaveTextContent('clinical-xr');
+    renderAt('/owner/settle');
+    expect(await screen.findByTestId('glossary-term')).toHaveTextContent('Sealed Human Verdict');
+    expect(screen.getByTestId('glossary-term')).toHaveTextContent(
+      'Do not conflate with: agent pass',
+    );
+  });
+
+  it('lets dogfood switch to the IntentMeans self-model project', async () => {
+    const user = userEvent.setup();
+    renderAt('/map');
+    expect(await screen.findByTestId('project-intentmeans')).toBeEnabled();
+    await user.click(screen.getByTestId('project-intentmeans'));
+    expect(screen.getByTestId('project-intentmeans')).toBeInTheDocument();
+  });
+
+  it('renders the IntentMeans self-model charter without the OpenClinXR settlement demo', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return json({ authenticated: false, dogfood: true, oauth_configured: false });
+        }
+        if (url.includes('/api/dev/bootstrap')) {
+          return json({
+            enabled: true,
+            project_id: 'prj_openclinxr',
+            personas: {
+              engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng' },
+              closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
+              owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
+            },
+            self_model: {
+              project_id: 'prj_intentmeans',
+              repo_full_name: 'simnova/intent-means',
+              seed_key: 'intentmeans-self-model',
+              owner: { role: 'owner', display_name: 'IntentMeans Owner', token: 'im-own' },
+              engineer: { role: 'worker', display_name: 'IntentMeans Engineer', token: 'im-eng' },
+            },
+          });
+        }
+        if (url.includes('/v1/get_console_state')) {
+          return json({
+            ...consoleState,
+            project: { id: 'prj_intentmeans', name: 'IntentMeans' },
+            intent: {
+              purpose: 'Anchor parallel development to human-owned Intent.',
+              constraints: [{ id: 'C-UX-ANTI-SLOP', invariant: 'No vanity KPIs.' }],
+            },
+            locked_constraints: [{ id: 'C-UX-ANTI-SLOP', invariant: 'No vanity KPIs.' }],
+            bounded_contexts: [
+              {
+                context_key: 'charter-intent',
+                name: 'Charter & Intent',
+                purpose: 'Durable Intent',
+                watch_paths: ['DESIGN.md'],
+                owned_concepts: ['Intent'],
+                upstream_contexts: [],
+                downstream_contexts: ['admin-surface'],
+                status: 'active',
+              },
+            ],
+            ubiquitous_language: [
+              {
+                term_key: 'intent',
+                canonical_term: 'Intent',
+                definition: 'Human-owned intent',
+                bounded_context_key: 'charter-intent',
+                forbidden_aliases: ['prompt'],
+                examples: [],
+                status: 'active',
+              },
+            ],
+            pull_requests: [],
+            decisions: [],
+          });
+        }
+        if (url.includes('/v1/')) {
+          return json({ ok: true });
+        }
+        return json({}, 404);
+      }),
+    );
+    sessionStorage.setItem('im-project', 'intentmeans');
+    renderAt('/owner/settle');
+    expect(await screen.findByTestId('self-model-charter')).toHaveTextContent('C-UX-ANTI-SLOP');
+    expect(screen.queryByTestId('settlement-diff')).not.toBeInTheDocument();
+    expect(screen.getByTestId('glossary-term')).toHaveTextContent('Intent');
   });
 
   it('arms the stale-head guard on the confirm screen', async () => {

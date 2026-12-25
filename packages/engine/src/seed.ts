@@ -1,6 +1,11 @@
 import { FakeGithubClient } from '@intentmeans/github';
 import { hashToken, randomId, randomToken } from '@intentmeans/kernel';
 import type { Runtime } from './runtime.js';
+import {
+  type SelfModelTokens,
+  seedIntentMeansSelfModel,
+  seedOpenClinxrDomainModel,
+} from './self-model.js';
 
 const DEMO_PROJECT_ID = 'prj_openclinxr';
 const DEMO_OWNER_ID = 'own_patrick';
@@ -85,6 +90,7 @@ type DemoTokens = {
   closer: string;
   engineer: string;
   agents: Record<string, string>;
+  self_model: SelfModelTokens;
 };
 
 async function insertToken(runtime: Runtime, principalId: string, token: string): Promise<void> {
@@ -113,6 +119,10 @@ function mintDemoTokens(): DemoTokens {
       opencode: randomToken(),
       antigravity: randomToken(),
     },
+    self_model: {
+      owner: randomToken(),
+      engineer: randomToken(),
+    },
   };
 }
 
@@ -137,6 +147,8 @@ async function deleteDemoProject(runtime: Runtime): Promise<void> {
   await runtime.db.query(`DELETE FROM exceptions WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM decisions WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM intent_versions WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM glossary_terms WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM bounded_contexts WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM tokens WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM principals WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM project_repos WHERE project_id = $1`, [projectId]);
@@ -200,6 +212,8 @@ export async function seedDevConsole(runtime: Runtime): Promise<DemoTokens> {
   if (existing[0]) {
     await runtime.db.query(`DELETE FROM tokens WHERE project_id = $1`, [DEMO_PROJECT_ID]);
     await insertDemoTokens(runtime, tokens);
+    await seedOpenClinxrDomainModel(runtime, DEMO_PROJECT_ID);
+    tokens.self_model = await seedIntentMeansSelfModel(runtime);
     return tokens;
   }
 
@@ -330,6 +344,8 @@ export async function seedDevConsole(runtime: Runtime): Promise<DemoTokens> {
   });
 
   await insertDemoTokens(runtime, tokens);
+  await seedOpenClinxrDomainModel(runtime, DEMO_PROJECT_ID);
+  tokens.self_model = await seedIntentMeansSelfModel(runtime);
   return tokens;
 }
 

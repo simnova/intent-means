@@ -1,1 +1,6 @@
-export { localDogfoodEnabled, readSpaIndexHtml, spaFallbackResponse } from '@intentmeans/api';
+export {
+  localDogfoodEnabled,
+  readSpaIndexHtml,
+  spaAssetResponse,
+  spaFallbackResponse,
+} from '@intentmeans/api';

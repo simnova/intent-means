@@ -1,4 +1,4 @@
-import { isApiPath, spaFallbackResponse } from '../../lib/spa';
+import { isApiPath, spaAssetResponse, spaFallbackResponse } from '../../lib/spa';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -12,5 +12,5 @@ export async function GET(
   if (isApiPath(pathname)) {
     return Response.json({ error: 'NOT_FOUND', message: 'Not found' }, { status: 404 });
   }
-  return spaFallbackResponse();
+  return spaAssetResponse(pathname) ?? spaFallbackResponse();
 }
