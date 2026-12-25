@@ -1,5 +1,10 @@
 import { isProductionRuntime } from '@intentmeans/db';
-import { createUiSession, sessionCookie } from '@intentmeans/engine';
+import {
+  clearOauthCookie,
+  createUiSession,
+  oauthStateMatches,
+  sessionCookie,
+} from '@intentmeans/engine';
 import { getRuntime } from '../../../../../lib/runtime';
 
 export const runtime = 'nodejs';
@@ -17,8 +22,19 @@ export async function GET(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state') ?? '';
+  const oauth = oauthStateMatches(request.headers, state);
+  const clearOauth = clearOauthCookie(isProductionRuntime());
+  if (!oauth) {
+    return Response.json(
+      { error: 'UNAUTHORIZED', message: 'Invalid OAuth state' },
+      { status: 401, headers: { 'set-cookie': clearOauth } },
+    );
+  }
   if (!code) {
-    return Response.json({ error: 'VALIDATION_ERROR', message: 'Missing code' }, { status: 422 });
+    return Response.json(
+      { error: 'VALIDATION_ERROR', message: 'Missing code' },
+      { status: 422, headers: { 'set-cookie': clearOauth } },
+    );
   }
   const tokenResponse = await fetch('https://github.com/login/oauth/access_token', {
     method: 'POST',
@@ -29,7 +45,7 @@ export async function GET(request: Request): Promise<Response> {
   if (!tokenBody.access_token) {
     return Response.json(
       { error: 'UNAUTHORIZED', message: 'OAuth exchange failed' },
-      { status: 401 },
+      { status: 401, headers: { 'set-cookie': clearOauth } },
     );
   }
   const runtime = await getRuntime();
@@ -39,12 +55,16 @@ export async function GET(request: Request): Promise<Response> {
     login: user.login,
     oauthToken: tokenBody.access_token,
   });
-  const redirect = state.includes(':') ? state.slice(state.indexOf(':') + 1) || '/' : '/';
+  const headers = new Headers({
+    location: oauth.redirect,
+  });
+  headers.append(
+    'set-cookie',
+    sessionCookie(session.sessionId, session.expiresAt, isProductionRuntime()),
+  );
+  headers.append('set-cookie', clearOauth);
   return new Response(null, {
     status: 302,
-    headers: {
-      location: redirect.startsWith('/') ? redirect : '/',
-      'set-cookie': sessionCookie(session.sessionId, session.expiresAt, isProductionRuntime()),
-    },
+    headers,
   });
 }

@@ -28,5 +28,11 @@ describe('SPA hosting', () => {
     expect(localDogfoodEnabled(process.env, new Headers({ 'x-operator-secret': 'operator' }))).toBe(
       true,
     );
+    expect(localDogfoodEnabled(process.env, new Headers({ 'x-operator-secret': 'wrong' }))).toBe(
+      false,
+    );
+    expect(
+      localDogfoodEnabled(process.env, new Headers({ 'x-operator-secret': 'operator-extra' })),
+    ).toBe(false);
   });
 });
