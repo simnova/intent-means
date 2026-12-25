@@ -1,5 +1,5 @@
 import { FakeGithubClient } from '@intentmeans/github';
-import { hashToken, randomId } from '@intentmeans/kernel';
+import { hashToken, randomId, randomToken } from '@intentmeans/kernel';
 import type { Runtime } from './runtime.js';
 
 const DEMO_PROJECT_ID = 'prj_openclinxr';
@@ -101,6 +101,49 @@ async function insertToken(runtime: Runtime, principalId: string, token: string)
   );
 }
 
+function mintDemoTokens(): DemoTokens {
+  return {
+    owner: randomToken(),
+    closer: randomToken(),
+    engineer: randomToken(),
+    agents: {
+      claude: randomToken(),
+      codex: randomToken(),
+      grok: randomToken(),
+      opencode: randomToken(),
+      antigravity: randomToken(),
+    },
+  };
+}
+
+async function insertDemoTokens(runtime: Runtime, tokens: DemoTokens): Promise<void> {
+  await insertToken(runtime, DEMO_OWNER_ID, tokens.owner);
+  await insertToken(runtime, DEMO_CLOSER_ID, tokens.closer);
+  await insertToken(runtime, DEMO_ENGINEER_ID, tokens.engineer);
+  await insertToken(runtime, 'wrk_claude', tokens.agents.claude!);
+  await insertToken(runtime, 'wrk_codex', tokens.agents.codex!);
+  await insertToken(runtime, 'wrk_grok', tokens.agents.grok!);
+  await insertToken(runtime, 'wrk_opencode', tokens.agents.opencode!);
+  await insertToken(runtime, 'wrk_antigravity', tokens.agents.antigravity!);
+}
+
+async function deleteDemoProject(runtime: Runtime): Promise<void> {
+  const projectId = DEMO_PROJECT_ID;
+  await runtime.db.query(`DELETE FROM events WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM evidence WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM pr_evaluations WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM merge_group_evaluations WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM branch_scopes WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM exceptions WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM decisions WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM intent_versions WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM tokens WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM principals WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM project_repos WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM projects WHERE id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM commit_checks WHERE github_repo_id = $1`, [DEMO_REPO_ID]);
+}
+
 export function seedDemoGithub(github: FakeGithubClient): void {
   github.seedUser('local-oauth', { id: 1, login: 'patrick' });
   github.seedUser('oauth-owner', { id: 1, login: 'patrick' });
@@ -153,19 +196,10 @@ export async function seedDevConsole(runtime: Runtime): Promise<DemoTokens> {
   const existing = await runtime.db.query(`SELECT id FROM projects WHERE id = $1`, [
     DEMO_PROJECT_ID,
   ]);
-  const tokens: DemoTokens = {
-    owner: 'im_demo_owner_token_openclinxr_local_dev_only_0001',
-    closer: 'im_demo_closer_token_openclinxr_local_dev_only_0002',
-    engineer: 'im_demo_engineer_token_openclinxr_local_dev_0003',
-    agents: {
-      claude: 'im_demo_claude_token_openclinxr_local_dev_only_0004',
-      codex: 'im_demo_codex_token_openclinxr_local_dev_only_0005',
-      grok: 'im_demo_grok_token_openclinxr_local_dev_only_0006',
-      opencode: 'im_demo_opencode_token_openclinxr_local_dev_0007',
-      antigravity: 'im_demo_antigravity_token_openclinxr_local_0008',
-    },
-  };
+  const tokens = mintDemoTokens();
   if (existing[0]) {
+    await runtime.db.query(`DELETE FROM tokens WHERE project_id = $1`, [DEMO_PROJECT_ID]);
+    await insertDemoTokens(runtime, tokens);
     return tokens;
   }
 
@@ -295,33 +329,11 @@ export async function seedDevConsole(runtime: Runtime): Promise<DemoTokens> {
     );
   });
 
-  const runtimeTx = runtime;
-  await insertToken(runtimeTx, DEMO_OWNER_ID, tokens.owner);
-  await insertToken(runtimeTx, DEMO_CLOSER_ID, tokens.closer);
-  await insertToken(runtimeTx, DEMO_ENGINEER_ID, tokens.engineer);
-  await insertToken(runtimeTx, 'wrk_claude', tokens.agents.claude!);
-  await insertToken(runtimeTx, 'wrk_codex', tokens.agents.codex!);
-  await insertToken(runtimeTx, 'wrk_grok', tokens.agents.grok!);
-  await insertToken(runtimeTx, 'wrk_opencode', tokens.agents.opencode!);
-  await insertToken(runtimeTx, 'wrk_antigravity', tokens.agents.antigravity!);
+  await insertDemoTokens(runtime, tokens);
   return tokens;
 }
 
 export async function resetDevConsole(runtime: Runtime): Promise<DemoTokens> {
-  await runtime.db.exec(`
-    DELETE FROM ui_sessions;
-    DELETE FROM events;
-    DELETE FROM evidence;
-    DELETE FROM pr_evaluations;
-    DELETE FROM merge_group_evaluations;
-    DELETE FROM branch_scopes;
-    DELETE FROM exceptions;
-    DELETE FROM decisions;
-    DELETE FROM intent_versions;
-    DELETE FROM tokens;
-    DELETE FROM principals;
-    DELETE FROM project_repos;
-    DELETE FROM projects;
-  `);
+  await deleteDemoProject(runtime);
   return seedDevConsole(runtime);
 }

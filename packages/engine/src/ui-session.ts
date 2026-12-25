@@ -1,5 +1,5 @@
 import type { SqlClient } from '@intentmeans/db';
-import { hashToken, IntentMeansError, randomId, randomToken } from '@intentmeans/kernel';
+import { hashToken, IntentMeansError, randomId, randomToken, safeEqual } from '@intentmeans/kernel';
 import { asIso, asNumber, asString } from './json.js';
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -84,4 +84,93 @@ export function clearSessionCookie(secure: boolean): string {
 
 export function newOauthState(): string {
   return randomId('oauth');
+}
+
+export function safeInternalRedirect(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') {
+    return '/';
+  }
+  const value = raw.trim();
+  if (!value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) {
+    return '/';
+  }
+  if (value.includes('\\') || /[\r\n]/.test(value)) {
+    return '/';
+  }
+  let decoded = value;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    return '/';
+  }
+  if (
+    decoded.startsWith('//') ||
+    decoded.startsWith('/\\') ||
+    decoded.includes('\\') ||
+    /^\/[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded)
+  ) {
+    return '/';
+  }
+  return value;
+}
+
+type OauthCookiePayload = {
+  state: string;
+  redirect: string;
+};
+
+export function encodeOauthCookie(state: string, redirect: string): string {
+  return Buffer.from(
+    JSON.stringify({ state, redirect: safeInternalRedirect(redirect) }),
+    'utf8',
+  ).toString('base64url');
+}
+
+function readOauthCookie(headers: Headers): OauthCookiePayload | null {
+  const cookie = headers.get('cookie') ?? '';
+  const match = cookie.match(/(?:^|;\s*)im_oauth=([^;]+)/);
+  if (!match?.[1]) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(decodeURIComponent(match[1]), 'base64url').toString('utf8'),
+    ) as OauthCookiePayload;
+    if (typeof parsed.state !== 'string' || typeof parsed.redirect !== 'string') {
+      return null;
+    }
+    return { state: parsed.state, redirect: safeInternalRedirect(parsed.redirect) };
+  } catch {
+    return null;
+  }
+}
+
+export function oauthStateMatches(headers: Headers, state: string): OauthCookiePayload | null {
+  const stored = readOauthCookie(headers);
+  if (!stored || !state || !safeEqual(stored.state, state)) {
+    return null;
+  }
+  return stored;
+}
+
+export function oauthCookie(value: string, secure: boolean): string {
+  const parts = [
+    `im_oauth=${encodeURIComponent(value)}`,
+    'Path=/api/auth/github',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=600',
+  ];
+  if (secure) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
+export function clearOauthCookie(secure: boolean): string {
+  const parts = ['im_oauth=', 'Path=/api/auth/github', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (secure) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
 }
