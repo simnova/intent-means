@@ -138,7 +138,8 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
   it('seeds the IntentMeans self-model idempotently and records blast radius contexts', async () => {
     const first = await seedDevConsole(runtime);
     const second = await seedDevConsole(runtime);
-    expect(second.self_model.owner).toBe(first.self_model.owner);
+    expect(second.self_model.owner).not.toBe(first.self_model.owner);
+    expect(second.self_model.owner).toMatch(/^im_[0-9a-f]{64}$/);
 
     const seed = await runtime.db.query<{ version: number; n: number }>(
       `SELECT version, (SELECT count(*)::int FROM bounded_contexts WHERE project_id = $1) AS n
@@ -152,7 +153,7 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
       runtime,
       'list_glossary_terms',
       {},
-      auth(first.self_model.owner),
+      auth(second.self_model.owner),
     );
     const terms = (
       glossary.body as {
@@ -180,7 +181,7 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
       runtime,
       'get_console_state',
       {},
-      auth(first.self_model.engineer),
+      auth(second.self_model.engineer),
     );
     const state = consoleState.body as {
       project: { id: string };
@@ -203,7 +204,7 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
       runtime,
       'get_console_state',
       {},
-      auth(first.engineer),
+      auth(second.engineer),
     );
     const demo = demoConsole.body as {
       pull_requests: Array<{

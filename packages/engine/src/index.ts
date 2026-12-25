@@ -17,12 +17,17 @@ export {
   SELF_MODEL_SEED_VERSION,
 } from './self-model.js';
 export {
+  clearOauthCookie,
   clearSessionCookie,
   createUiSession,
   deleteUiSession,
+  encodeOauthCookie,
   newOauthState,
+  oauthCookie,
+  oauthStateMatches,
   readSessionCookie,
   readUiSession,
+  safeInternalRedirect,
   sessionCookie,
 } from './ui-session.js';
 export { handleWebhook } from './webhook.js';

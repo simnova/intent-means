@@ -1,5 +1,5 @@
 import { FakeGithubClient } from '@intentmeans/github';
-import { hashToken, randomId } from '@intentmeans/kernel';
+import { hashToken, randomId, randomToken } from '@intentmeans/kernel';
 import type { Runtime } from './runtime.js';
 
 export const SELF_MODEL_SEED_KEY = 'intentmeans-self-model';
@@ -352,13 +352,10 @@ async function insertToken(
   principalId: string,
   token: string,
 ): Promise<void> {
-  const existing = await runtime.db.query(
-    `SELECT id FROM tokens WHERE project_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
-    [projectId, principalId],
-  );
-  if (existing[0]) {
-    return;
-  }
+  await runtime.db.query(`DELETE FROM tokens WHERE project_id = $1 AND principal_id = $2`, [
+    projectId,
+    principalId,
+  ]);
   await runtime.db.query(
     `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at)
      VALUES ($1, $2, $3, $4, $5)`,
@@ -480,8 +477,8 @@ export async function seedIntentMeansSelfModel(runtime: Runtime): Promise<SelfMo
     seedSelfModelGithub(runtime.github);
   }
   const tokens: SelfModelTokens = {
-    owner: 'im_demo_owner_token_intentmeans_self_model_local_0001',
-    engineer: 'im_demo_engineer_token_intentmeans_self_model_0002',
+    owner: randomToken(),
+    engineer: randomToken(),
   };
 
   const applied = await runtime.db.query<{ version: number }>(
