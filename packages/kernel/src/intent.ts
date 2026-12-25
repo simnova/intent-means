@@ -34,6 +34,8 @@ export function outcomeDefinitionSha256(outcome: {
   proof: string;
   watch_paths?: RepoPath[];
   surface?: string;
+  parent_outcome_id?: string;
+  domain?: string;
 }): string {
   const payload: Record<string, unknown> = {
     id: outcome.id,
@@ -43,6 +45,12 @@ export function outcomeDefinitionSha256(outcome: {
   };
   if (outcome.surface !== undefined) {
     payload.surface = outcome.surface;
+  }
+  if (outcome.parent_outcome_id !== undefined) {
+    payload.parent_outcome_id = outcome.parent_outcome_id;
+  }
+  if (outcome.domain !== undefined) {
+    payload.domain = outcome.domain;
   }
   return rfc8785Sha256(payload);
 }
@@ -68,7 +76,7 @@ export function parseOutcomes(input: unknown, profile: DomainProfile): Outcome[]
     throw new IntentMeansError('VALIDATION_ERROR', 'outcomes must be an array');
   }
   const ids = new Set<string>();
-  return input.map((entry, index) => {
+  const outcomes = input.map((entry, index) => {
     if (!entry || typeof entry !== 'object') {
       throw new IntentMeansError('VALIDATION_ERROR', `outcomes[${index}] must be an object`);
     }
@@ -114,9 +122,66 @@ export function parseOutcomes(input: unknown, profile: DomainProfile): Outcome[]
     if (typeof row.rationale === 'string') {
       outcome.rationale = row.rationale;
     }
-    outcome.definition_sha256 = outcomeDefinitionSha256(outcome);
+    if (row.parent_outcome_id !== undefined && row.parent_outcome_id !== null) {
+      if (typeof row.parent_outcome_id !== 'string' || row.parent_outcome_id.length === 0) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `outcomes[${index}].parent_outcome_id must be a string`,
+        );
+      }
+      outcome.parent_outcome_id = row.parent_outcome_id;
+    }
+    if (row.domain !== undefined && row.domain !== null) {
+      if (typeof row.domain !== 'string' || row.domain.length === 0) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `outcomes[${index}].domain must be a string`,
+        );
+      }
+      outcome.domain = row.domain;
+    }
     return outcome;
   });
+
+  const byId = new Map(outcomes.map((outcome) => [outcome.id, outcome]));
+  for (const outcome of outcomes) {
+    const parentId = outcome.parent_outcome_id;
+    if (parentId === undefined) {
+      continue;
+    }
+    if (parentId === outcome.id) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `outcome ${outcome.id} cannot be its own parent`,
+      );
+    }
+    if (!byId.has(parentId)) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `outcome ${outcome.id} references unknown parent_outcome_id ${parentId}`,
+      );
+    }
+  }
+  // Cycle detection.
+  for (const outcome of outcomes) {
+    const visited = new Set<string>();
+    let current: string | undefined = outcome.id;
+    while (current !== undefined) {
+      if (visited.has(current)) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `outcome hierarchy contains a cycle at ${outcome.id}`,
+        );
+      }
+      visited.add(current);
+      current = byId.get(current)?.parent_outcome_id;
+    }
+  }
+
+  for (const outcome of outcomes) {
+    outcome.definition_sha256 = outcomeDefinitionSha256(outcome);
+  }
+  return outcomes;
 }
 
 export function parseConstraints(input: unknown, profile: DomainProfile): HardConstraint[] {

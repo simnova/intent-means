@@ -5,13 +5,13 @@ import {
   IntentMeansError,
   type PrincipalRole,
 } from '@intentmeans/kernel';
-import { asIsoOrNull, asJson, asNumber, asString } from './json';
+import { asIsoOrNull, asJson, asNumberOrNull, asString } from './json';
 
 export type AuthPrincipal = {
   projectId: string;
   principalId: string;
   role: PrincipalRole;
-  githubUserId: number;
+  githubUserId: number | null;
   frozenAt: string | null;
   closerScope: CloserScope | null;
   tokenId: string;
@@ -50,7 +50,7 @@ export async function authenticateBearer(
     projectId: asString(row.project_id),
     principalId: asString(row.principal_id),
     role: asString(row.role) as PrincipalRole,
-    githubUserId: asNumber(row.github_user_id),
+    githubUserId: asNumberOrNull(row.github_user_id),
     frozenAt: asIsoOrNull(row.frozen_at),
     closerScope: row.closer_scope ? asJson<CloserScope>(row.closer_scope) : null,
     tokenId: asString(row.token_id),

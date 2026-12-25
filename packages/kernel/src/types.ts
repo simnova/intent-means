@@ -60,6 +60,8 @@ export type Outcome = {
   surface?: string;
   status: OutcomeStatus;
   rationale?: string;
+  parent_outcome_id?: string;
+  domain?: string;
 };
 
 export type HardConstraint = {

@@ -224,7 +224,7 @@ async function handlePush(
     [githubRepoId, defaultBranch],
   );
   const after = typeof payload.after === 'string' ? payload.after : '';
-  if (!after || after === '0000000000000000000000000000000000000000') {
+  if (!after || /^0{40}$/.test(after) || /^0{64}$/.test(after)) {
     return;
   }
   const classify = async (): Promise<boolean> => {

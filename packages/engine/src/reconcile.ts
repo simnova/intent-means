@@ -476,7 +476,7 @@ export async function evaluateLeasedPr(
     scope: scopeRow
       ? {
           holder_id: asString(scopeRow.holder_id),
-          holder_github_user_id: asNumber(scopeRow.holder_github_user_id),
+          holder_github_user_id: asNumberOrNull(scopeRow.holder_github_user_id),
           outcome_id: asString(scopeRow.outcome_id),
           paths: asJson<string[]>(scopeRow.paths),
           decision_id: asStringOrNull(scopeRow.decision_id),
@@ -487,7 +487,7 @@ export async function evaluateLeasedPr(
     principals: principals.map((principal: any) => ({
       id: asString(principal.id),
       role: asString(principal.role) as 'owner' | 'worker' | 'delegated_closer',
-      github_user_id: asNumber(principal.github_user_id),
+      github_user_id: asNumberOrNull(principal.github_user_id),
       frozen_at: asIsoOrNull(principal.frozen_at),
       unfrozen_at: asIsoOrNull(principal.unfrozen_at),
       revoked_at: asIsoOrNull(principal.revoked_at),
@@ -777,7 +777,10 @@ export async function evaluateLeasedPr(
           JSON.stringify({ diagnosis: result.diagnosis }),
         ],
       );
-      await enqueuePrincipalPrs(runtime.db, projectId, asNumber(frozen[0].github_user_id));
+      const frozenGithubUserId = asNumberOrNull(frozen[0].github_user_id);
+      if (frozenGithubUserId !== null) {
+        await enqueuePrincipalPrs(runtime.db, projectId, frozenGithubUserId);
+      }
     }
   }
 

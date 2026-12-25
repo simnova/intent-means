@@ -1,4 +1,4 @@
-import type { PathTreeLookup } from '@intentmeans/kernel';
+import { IntentMeansError, type PathTreeLookup } from '@intentmeans/kernel';
 import type {
   BranchProtectionAudit,
   CheckRunInput,
@@ -21,7 +21,7 @@ async function githubFetch(url: string, token: string): Promise<Response> {
 }
 
 function unconfigured(): never {
-  throw new Error('GitHub App is not configured');
+  throw new IntentMeansError('SERVICE_UNAVAILABLE', 'GitHub App is not configured');
 }
 
 export class UnconfiguredGithubClient implements GithubClient, PathTreeLookup {

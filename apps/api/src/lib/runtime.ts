@@ -13,10 +13,88 @@ export function githubConfigured(): boolean {
   return Boolean(process.env.GITHUB_APP_ID?.trim() && process.env.GITHUB_APP_PRIVATE_KEY?.trim());
 }
 
-function createGithub(): GithubClient {
+export function createGithub(): GithubClient {
   if (!isPublishedHost() && process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1') {
     const fake = new FakeGithubClient();
     fake.seedUser('local-oauth', { id: 1, login: 'local-owner' });
+    const fakeReposRaw = process.env.INTENTMEANS_LOCAL_FAKE_REPOS?.trim();
+    if (fakeReposRaw) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(fakeReposRaw);
+      } catch (error) {
+        throw new Error(
+          `INTENTMEANS_LOCAL_FAKE_REPOS must be valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error('INTENTMEANS_LOCAL_FAKE_REPOS must be a JSON array');
+      }
+      const fakeRepos = parsed.map((entry, index) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          throw new Error(`INTENTMEANS_LOCAL_FAKE_REPOS[${index}] must be an object`);
+        }
+        const repo = entry as Record<string, unknown>;
+        if (typeof repo.id !== 'number' || !Number.isSafeInteger(repo.id) || repo.id <= 0) {
+          throw new Error(`INTENTMEANS_LOCAL_FAKE_REPOS[${index}].id must be a positive integer`);
+        }
+        if (typeof repo.full_name !== 'string' || repo.full_name.trim() === '') {
+          throw new Error(
+            `INTENTMEANS_LOCAL_FAKE_REPOS[${index}].full_name must be a non-empty string`,
+          );
+        }
+        if (
+          repo.default_branch !== undefined &&
+          (typeof repo.default_branch !== 'string' || repo.default_branch.trim() === '')
+        ) {
+          throw new Error(
+            `INTENTMEANS_LOCAL_FAKE_REPOS[${index}].default_branch must be a non-empty string`,
+          );
+        }
+        if (
+          repo.installation_id !== undefined &&
+          (typeof repo.installation_id !== 'number' || !Number.isSafeInteger(repo.installation_id))
+        ) {
+          throw new Error(
+            `INTENTMEANS_LOCAL_FAKE_REPOS[${index}].installation_id must be an integer`,
+          );
+        }
+        if (repo.refs !== undefined) {
+          if (!repo.refs || typeof repo.refs !== 'object' || Array.isArray(repo.refs)) {
+            throw new Error(`INTENTMEANS_LOCAL_FAKE_REPOS[${index}].refs must be an object`);
+          }
+          for (const [refName, sha] of Object.entries(repo.refs as Record<string, unknown>)) {
+            if (typeof sha !== 'string') {
+              throw new Error(
+                `INTENTMEANS_LOCAL_FAKE_REPOS[${index}].refs.${refName} must be a string`,
+              );
+            }
+          }
+        }
+        return repo as {
+          id: number;
+          full_name: string;
+          default_branch?: string;
+          refs?: Record<string, string>;
+          installation_id?: number;
+        };
+      });
+      for (const repo of fakeRepos) {
+        const defaultBranch = repo.default_branch ?? 'main';
+        fake.seedRepo({
+          id: repo.id,
+          full_name: repo.full_name,
+          default_branch: defaultBranch,
+          archived: false,
+          adminUsers: [1],
+          installationId: repo.installation_id ?? 9001,
+        });
+        const refs = repo.refs ?? { [defaultBranch]: '1111111111111111111111111111111111111111' };
+        for (const [refName, sha] of Object.entries(refs)) {
+          fake.refs.set(`${repo.full_name}:${refName}`, String(sha));
+        }
+      }
+    }
     return fake;
   }
   const appId = process.env.GITHUB_APP_ID?.trim();

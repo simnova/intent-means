@@ -15,6 +15,7 @@ import {
   parseOutcomes,
   pathCoveredByPrefixes,
   pathTreeSha,
+  prefixesOverlap,
   randomId,
   randomToken,
   safeEqual,
@@ -266,7 +267,7 @@ export async function registerRepo(
   const installationId = requireNumber(body, 'installation_id');
   const oauth = requireString(body, 'github_oauth_token');
   const user = await runtime.github.getAuthenticatedUser(oauth);
-  if (user.id !== principal.githubUserId) {
+  if (principal.githubUserId === null || user.id !== principal.githubUserId) {
     throw new IntentMeansError('FORBIDDEN_ROLE', 'OAuth user must match owner principal');
   }
   if (!(await runtime.github.userIsAdmin(oauth, githubRepoId))) {
@@ -585,7 +586,13 @@ export async function createPrincipal(
   if (role !== 'owner' && role !== 'worker' && role !== 'delegated_closer') {
     throw new IntentMeansError('VALIDATION_ERROR', 'Invalid role');
   }
-  const githubUserId = requireNumber(body, 'github_user_id');
+  let githubUserId: number | null = null;
+  if (body.github_user_id !== undefined && body.github_user_id !== null) {
+    githubUserId = requireNumber(body, 'github_user_id');
+  }
+  if ((role === 'owner' || role === 'delegated_closer') && githubUserId === null) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'github_user_id is required for this role');
+  }
   let closerScope: { constraint_ids: string[]; surfaces: string[] } | null = null;
   if (role === 'delegated_closer') {
     const raw = body.closer_scope;
@@ -665,7 +672,10 @@ export async function revokePrincipal(
        WHERE project_id = $1 AND holder_id = $2 AND closed_at IS NULL`,
       [principal.projectId, principalId],
     );
-    await enqueuePrincipalPrs(tx, principal.projectId, asNumber(rows[0].github_user_id));
+    const revokedGithubUserId = asNumberOrNull(rows[0].github_user_id);
+    if (revokedGithubUserId !== null) {
+      await enqueuePrincipalPrs(tx, principal.projectId, revokedGithubUserId);
+    }
     return { principal_id: principalId, revoked: true };
   });
 }
@@ -722,8 +732,8 @@ export async function upsertIntent(
   }
   const outcomes = parseOutcomes(body.outcomes, profile);
   const constraints = parseConstraints(body.constraints, profile);
-  const forbidden = parseAdvisoryList(body.forbidden ?? [], 'forbidden', 7);
-  const unlocked = parseAdvisoryList(body.unlocked ?? [], 'unlocked', 10);
+  const forbidden = parseAdvisoryList(body.forbidden ?? [], 'forbidden', 25);
+  const unlocked = parseAdvisoryList(body.unlocked ?? [], 'unlocked', 25);
   if (currentVersion > 0) {
     const previous = await loadCurrentIntent(runtime.db, principal.projectId, currentVersion);
     const nextIds = new Set(outcomes.map((outcome) => outcome.id));
@@ -854,6 +864,9 @@ export async function getIntentContext(
     request.include_rationale = body.include_rationale;
   if (typeof body.include_all_matched === 'boolean')
     request.include_all_matched = body.include_all_matched;
+  if (typeof body.include_all_decisions === 'boolean')
+    request.include_all_decisions = body.include_all_decisions;
+  if (typeof body.surface === 'string') request.surface = body.surface;
   const capsule = buildCapsule({
     request,
     intent,
@@ -885,6 +898,29 @@ function parsePaths(value: unknown): string[] {
     throw new IntentMeansError('VALIDATION_ERROR', 'paths must be a string array');
   }
   return value.map((entry) => normalizePrefix(entry));
+}
+
+function overlappingBranchScopes(
+  peerRows: Array<Record<string, unknown>>,
+  paths: string[],
+): Array<{
+  scope_id: string;
+  branch: string;
+  paths: string[];
+  holder_id: string;
+  principal_id: string;
+}> {
+  return peerRows
+    .map((row) => ({
+      scope_id: asString(row.id),
+      branch: asString(row.branch),
+      paths: asJson<string[]>(row.paths),
+      holder_id: asString(row.holder_id),
+      principal_id: asString(row.holder_id),
+    }))
+    .filter((peer) =>
+      paths.some((path) => peer.paths.some((peerPath) => prefixesOverlap(path, peerPath))),
+    );
 }
 
 export async function claimBranchScope(
@@ -1022,7 +1058,13 @@ export async function claimBranchScope(
             [principal.projectId, githubRepoId, branch],
           );
         }
-        return { scope_id: asString(existing[0].id), updated: true };
+        const peerRows = await tx.query(
+          `SELECT id, branch, holder_id, paths FROM branch_scopes
+           WHERE project_id = $1 AND github_repo_id = $2 AND closed_at IS NULL AND branch <> $3`,
+          [principal.projectId, githubRepoId, branch],
+        );
+        const overlaps = overlappingBranchScopes(peerRows, paths);
+        return { scope_id: asString(existing[0].id), updated: true, overlaps, warnings: overlaps };
       }
     }
     if (openCount.length >= profile.scope_gate.max_open_scopes_per_principal) {
@@ -1057,7 +1099,13 @@ export async function claimBranchScope(
        WHERE project_id = $1 AND github_repo_id = $2 AND head_branch = $3 AND pr_state = 'open'`,
       [principal.projectId, githubRepoId, branch],
     );
-    return { scope_id: scopeId, updated: false };
+    const peerRows = await tx.query(
+      `SELECT id, branch, holder_id, paths FROM branch_scopes
+       WHERE project_id = $1 AND github_repo_id = $2 AND closed_at IS NULL AND branch <> $3 AND id <> $4`,
+      [principal.projectId, githubRepoId, branch, scopeId],
+    );
+    const overlaps = overlappingBranchScopes(peerRows, paths);
+    return { scope_id: scopeId, updated: false, overlaps, warnings: overlaps };
   });
 }
 
@@ -1456,7 +1504,10 @@ export async function unfreezePrincipal(
      WHERE project_id = $1 AND id = $2`,
     [principal.projectId, principalId],
   );
-  await enqueuePrincipalPrs(runtime.db, principal.projectId, asNumber(rows[0].github_user_id));
+  const unfrozenGithubUserId = asNumberOrNull(rows[0].github_user_id);
+  if (unfrozenGithubUserId !== null) {
+    await enqueuePrincipalPrs(runtime.db, principal.projectId, unfrozenGithubUserId);
+  }
   await recordEvent(runtime.db, {
     projectId: principal.projectId,
     kind: 'principal_unfrozen',
@@ -1477,8 +1528,11 @@ export async function promotePr(
   const githubRepoId = requireRepoId(body, 'github_repo_id');
   const prNumber = requireNumber(body, 'pr_number');
   const sha = requireString(body, 'sha');
-  if (!/^[0-9a-f]{40}$/i.test(sha)) {
-    throw new IntentMeansError('VALIDATION_ERROR', 'sha must be a full 40-character hex SHA');
+  if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha)) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'sha must be a full 40- or 64-character hex SHA',
+    );
   }
   const reason = requireString(body, 'reason');
   const repo = await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);

@@ -35,7 +35,7 @@ export type ImUnfreezeCommand = {
 export type ImCommand = ImVerdictCommand | ImExceptCommand | ImPromoteCommand | ImUnfreezeCommand;
 
 const QUOTED_TAIL = /'([^']*)'\s*$/;
-const SHA_TOKEN = /^sha:([0-9a-f]{7,40})$/i;
+const SHA_TOKEN = /^sha:([0-9a-f]{7,40}|[0-9a-f]{64})$/i;
 const WINNER_TOKEN = /^winner:(.+)$/;
 const KIND_TOKEN = /^kind:(.+)$/;
 const PRINCIPAL_TOKEN = /^principal:(.+)$/;

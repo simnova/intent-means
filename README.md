@@ -53,6 +53,23 @@ If `INTENTMEANS_OPERATOR_SECRET` is set, also send `X-Operator-Secret`. In produ
 
 `INTENTMEANS_LOCAL_GITHUB_FAKE=1` is a local-only stub for exercising `create_project` without a GitHub OAuth token. The published host ignores it.
 
+`claim_branch_scope` responses include an `overlaps` array (and `warnings` with the same entries) listing active scopes on other branches whose paths overlap the claimed paths. Each entry contains `scope_id`, `branch`, `paths`, `holder_id`, and `principal_id`. When there is no overlap the array is empty.
+
+Advisory list caps: `forbidden` and `unlocked` accept up to 25 entries.
+
+For local fake mode, `INTENTMEANS_LOCAL_FAKE_REPOS` may be set to a JSON array of fake repositories. Each entry has `id`, `full_name`, optional `default_branch`, optional `refs` (map of ref name to commit SHA), and optional `installation_id`:
+
+```json
+[
+  {
+    "id": 11,
+    "full_name": "simnova/demo",
+    "default_branch": "main",
+    "refs": { "main": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+  }
+]
+```
+
 ## Tests (PGLite)
 
 CI and local tests use in-memory PGLite. No Neon or Docker database is required.

@@ -19,7 +19,7 @@ export type PathTreeShaResult = {
 };
 
 const MALFORMED_EXPRESSION = /[\0\n\r:]/;
-const HEAD_SHA = /^[0-9a-f]{7,40}$/i;
+const HEAD_SHA = /^([0-9a-f]{7,40}|[0-9a-f]{64})$/i;
 
 export function assertHeadSha(headSha: string): void {
   if (!HEAD_SHA.test(headSha)) {
