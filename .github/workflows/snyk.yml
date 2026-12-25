@@ -1,0 +1,60 @@
+name: Snyk Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snyk:
+    name: Snyk Open Source & Code
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Fork PRs do not receive repository secrets such as SNYK_TOKEN.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      # simnova Snyk organization (Snyk Code is enabled here; the personal "gidich" org does not support it).
+      SNYK_ORG: "1bba1810-90d1-4e80-9b9b-d92f47a79060"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # Snyk resolves pnpm workspace dependencies from the installed node_modules.
+      - run: pnpm install --frozen-lockfile
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@11b673cfb4b0dc0d860a1323caa199d54950dcce
+
+      - name: Verify SNYK_TOKEN is configured
+        run: |
+          if [ -z "${SNYK_TOKEN}" ]; then
+            echo "::error::SNYK_TOKEN repository secret is not set. Add it in GitHub Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Snyk Open Source (pnpm workspace)
+        run: snyk test --all-projects --org="${SNYK_ORG}" --severity-threshold=high
+
+      - name: Snyk Code SAST
+        run: snyk code test --org="${SNYK_ORG}" --severity-threshold=high
+
+      - name: Snyk Monitor snapshot (main push)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: snyk monitor --all-projects --org="${SNYK_ORG}" --project-name-prefix="simnova/intent-means"
