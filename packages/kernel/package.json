@@ -12,7 +12,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "rolldown -c rolldown.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly"
   },
   "dependencies": {
     "canonicalize": "^5.1.0"
@@ -21,7 +21,8 @@
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2",
-    "@intentmeans/config-typescript": "workspace:*"
+    "@intentmeans/config-typescript": "workspace:*",
+    "@intentmeans/config-rolldown": "workspace:*"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

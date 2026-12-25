@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "migrate": "node dist/migrate-cli.js",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "rolldown -c rolldown.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",
@@ -24,7 +24,8 @@
     "@types/pg": "^8.23.1",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2",
-    "@intentmeans/config-typescript": "workspace:*"
+    "@intentmeans/config-typescript": "workspace:*",
+    "@intentmeans/config-rolldown": "workspace:*"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

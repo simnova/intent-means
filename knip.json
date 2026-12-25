@@ -9,18 +9,20 @@
         "@intentmeans/engine",
         "@intentmeans/github",
         "@intentmeans/kernel",
-        "@intentmeans/config-typescript"
+        "@intentmeans/config-typescript",
+        "@intentmeans/config-rolldown"
       ]
     },
     "apps/api": {},
-    "packages/db": {
-      "entry": ["src/index.ts", "src/migrate-cli.ts"]
-    },
+    "packages/db": {},
     "packages/*": {},
     "packages/architecture-rules": {
       "entry": []
     },
     "packages/config-typescript": {
+      "entry": []
+    },
+    "packages/config-rolldown": {
       "entry": []
     }
   }
