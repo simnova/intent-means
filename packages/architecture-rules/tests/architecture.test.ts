@@ -4,7 +4,7 @@ import { projectFiles } from 'archunit';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
-const CONFIG_PACKAGES = new Set(['@intentmeans/config-typescript']);
+const CONFIG_PACKAGES = new Set(['@intentmeans/config-typescript', '@intentmeans/config-rolldown']);
 
 function listDirs(base: string): string[] {
   if (!fs.existsSync(base)) return [];
@@ -15,7 +15,8 @@ function listDirs(base: string): string[] {
 }
 
 const packageNames = listDirs(path.join(ROOT, 'packages')).filter(
-  (name) => name !== 'config-typescript' && name !== 'architecture-rules',
+  (name) =>
+    name !== 'config-typescript' && name !== 'config-rolldown' && name !== 'architecture-rules',
 );
 const appNames = listDirs(path.join(ROOT, 'apps'));
 
