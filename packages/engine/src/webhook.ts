@@ -288,12 +288,7 @@ async function handleDefaultBranchCi(
       headBranch: typeof suite?.head_branch === 'string' ? suite.head_branch : null,
       headSha: typeof suite?.head_sha === 'string' ? suite.head_sha : null,
       conclusion: typeof suite?.conclusion === 'string' ? suite.conclusion : null,
-      checkName:
-        typeof app?.name === 'string'
-          ? app.name
-          : typeof suite?.app === 'object'
-            ? 'check_suite'
-            : 'check_suite',
+      checkName: typeof app?.name === 'string' ? app.name : 'check_suite',
       ...(typeof suite?.url === 'string'
         ? { checkUrl: suite.url }
         : typeof suite?.check_runs_url === 'string'
