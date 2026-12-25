@@ -1,4 +1,4 @@
-import { localDogfoodEnabled, spaFallbackResponse } from '@intentmeans/api';
+import { localDogfoodEnabled, spaAssetResponse, spaFallbackResponse } from '@intentmeans/api';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 afterEach(() => {
@@ -12,6 +12,15 @@ describe('SPA hosting', () => {
     const html = await response.text();
     expect(html).toContain('IntentMeans');
     expect(html).not.toContain('database');
+  });
+
+  it('serves hashed admin assets with a JavaScript content type', async () => {
+    const html = await spaFallbackResponse().text();
+    const match = html.match(/\/assets\/[^"]+\.js/);
+    expect(match?.[0]).toBeTruthy();
+    const response = spaAssetResponse(match![0]!);
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get('content-type')).toMatch(/javascript/);
   });
 
   it('enables local dogfood outside production and disables it on the published host', () => {

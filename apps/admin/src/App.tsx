@@ -18,6 +18,7 @@ import {
   ThrowSwitch,
   UnsealedSocket,
 } from './components';
+import { BoundedContextMap, UbiquitousLanguageList } from './domain-model';
 
 const NAV = [
   ['/', 'Brand'],
@@ -30,18 +31,24 @@ const NAV = [
   ['/owner/settle', 'Charter'],
 ] as const;
 
+type DogfoodProject = 'openclinxr' | 'intentmeans';
+
 function Shell({
   children,
   sessionNote,
   persona,
   setPersona,
   dogfood,
+  dogfoodProject,
+  setDogfoodProject,
 }: {
   children: React.ReactNode;
   sessionNote: string;
   persona: PersonaKey;
   setPersona: (persona: PersonaKey) => void;
   dogfood: boolean;
+  dogfoodProject: DogfoodProject;
+  setDogfoodProject: (project: DogfoodProject) => void;
 }) {
   const location = useLocation();
   return (
@@ -59,18 +66,36 @@ function Shell({
       <div className="vernier" aria-hidden="true" />
       <div className="main">
         {dogfood ? (
-          <div className="persona-bar" role="tablist" aria-label="Dogfood persona">
-            {(['engineer', 'closer', 'owner'] as const).map((key) => (
+          <>
+            <div className="persona-bar" role="tablist" aria-label="Dogfood project">
               <ThrowSwitch
-                key={key}
-                testId={`persona-${key}`}
-                tone={persona === key ? 'dark' : 'default'}
-                onClick={() => setPersona(key)}
+                testId="project-openclinxr"
+                tone={dogfoodProject === 'openclinxr' ? 'dark' : 'default'}
+                onClick={() => setDogfoodProject('openclinxr')}
               >
-                {key}
+                OpenClinXR
               </ThrowSwitch>
-            ))}
-          </div>
+              <ThrowSwitch
+                testId="project-intentmeans"
+                tone={dogfoodProject === 'intentmeans' ? 'dark' : 'default'}
+                onClick={() => setDogfoodProject('intentmeans')}
+              >
+                IntentMeans self-model
+              </ThrowSwitch>
+            </div>
+            <div className="persona-bar" role="tablist" aria-label="Dogfood persona">
+              {(['engineer', 'closer', 'owner'] as const).map((key) => (
+                <ThrowSwitch
+                  key={key}
+                  testId={`persona-${key}`}
+                  tone={persona === key ? 'dark' : 'default'}
+                  onClick={() => setPersona(key)}
+                >
+                  {key}
+                </ThrowSwitch>
+              ))}
+            </div>
+          </>
         ) : null}
         <nav className="nav" aria-label="Admin screens">
           {NAV.map(([href, label]) => (
@@ -154,25 +179,54 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
 }
 
 function MapPage({ state }: { state: ConsoleState | null }) {
+  const selfModel = state?.project.id === 'prj_intentmeans';
   return (
     <section>
       <div className="kicker">
         STATE-TRANSITION ARCHITECTURE · FRONTIER AGENT CONTROL FOR MAKERS
       </div>
-      <h1>How work moves from a pull request to a settled charter entry</h1>
+      <h1>
+        {selfModel
+          ? 'IntentMeans Bounded Contexts map this repository onto Durable Intent'
+          : 'How work moves from a pull request to a settled charter entry'}
+      </h1>
       <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
-      <div className="card">
-        <div className="kicker">FLOW 01 · ORG ENGINEER</div>
-        <p>Scope gate → amber triage → pinned handoff → green cleared.</p>
-      </div>
-      <div className="card" style={{ marginTop: 12 }}>
-        <div className="kicker">FLOW 02 · DELEGATED CLOSER</div>
-        <p>Plain-language review → confirm + stale-head guard → struck receipt.</p>
-      </div>
-      <div className="card" style={{ marginTop: 12 }}>
-        <div className="kicker">FLOW 03 · PROJECT OWNER</div>
-        <p>Cage match gating → proof attached → 5-row settlement diff → certified charter.</p>
-      </div>
+      <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
+      {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? []).length > 0 ? (
+        <div className="card" data-testid="crossed-contexts" style={{ marginTop: 12 }}>
+          <div className="kicker">PR SCOPE · CROSSED BOUNDED CONTEXTS</div>
+          <p>
+            {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? [])
+              .map((entry) => entry.context_key)
+              .join(' · ')}
+          </p>
+        </div>
+      ) : null}
+      {selfModel ? (
+        <div className="card" style={{ marginTop: 12 }}>
+          <div className="kicker">SELF-MODEL · UX HARD CONSTRAINTS</div>
+          {(state?.locked_constraints ?? []).map((constraint) => (
+            <p key={constraint.id}>
+              <strong>{constraint.id}</strong> {constraint.invariant}
+            </p>
+          ))}
+        </div>
+      ) : (
+        <>
+          <div className="card">
+            <div className="kicker">FLOW 01 · ORG ENGINEER</div>
+            <p>Scope gate → amber triage → pinned handoff → green cleared.</p>
+          </div>
+          <div className="card" style={{ marginTop: 12 }}>
+            <div className="kicker">FLOW 02 · DELEGATED CLOSER</div>
+            <p>Plain-language review → confirm + stale-head guard → struck receipt.</p>
+          </div>
+          <div className="card" style={{ marginTop: 12 }}>
+            <div className="kicker">FLOW 03 · PROJECT OWNER</div>
+            <p>Cage match gating → proof attached → 5-row settlement diff → certified charter.</p>
+          </div>
+        </>
+      )}
     </section>
   );
 }
@@ -569,6 +623,7 @@ function SettlePage({
   const certified = decision?.status === 'certified' || Boolean(decision?.proof_attached);
   const [error, setError] = useState<string | null>(null);
   const [recorded, setRecorded] = useState(decision?.status === 'certified');
+  const selfModel = state?.project.id === 'prj_intentmeans';
 
   async function recordCharter() {
     setError(null);
@@ -593,6 +648,29 @@ function SettlePage({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Charter record failed');
     }
+  }
+  if (selfModel) {
+    return (
+      <section>
+        <div className="kicker">INTENTMEANS SELF-MODEL · LIVING CHARTER</div>
+        <h1>Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository</h1>
+        <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+        <div className="card" data-testid="self-model-charter">
+          <div className="kicker">PURPOSE</div>
+          <p>{state?.intent.purpose}</p>
+          {(state?.locked_constraints ?? []).map((constraint) => (
+            <p key={constraint.id}>
+              <strong>{constraint.id}</strong> {constraint.invariant}
+            </p>
+          ))}
+        </div>
+        <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
+        <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
+        <ProvenanceDrawer>
+          project {state?.project.id} · seed intentmeans-self-model
+        </ProvenanceDrawer>
+      </section>
+    );
   }
   return (
     <section>
@@ -643,6 +721,8 @@ function SettlePage({
           </ThrowSwitch>
         </div>
       </div>
+      <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
+      <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
       <ProvenanceDrawer>
         definition_sha256 · receipt EV-2026-1225-041 · arena audit log
       </ProvenanceDrawer>
@@ -663,14 +743,23 @@ export function App() {
   );
   const [outcome, setOutcome] = useState<'pass' | 'tweak' | 'fail' | null>('pass');
   const [oauthConfigured, setOauthConfigured] = useState(false);
+  const [dogfoodProject, setDogfoodProject] = useState<DogfoodProject>(() => {
+    const stored = sessionStorage.getItem('im-project');
+    return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
+  });
 
   const reload = useCallback(
-    async (nextPersona = persona, boot = bootstrap) => {
-      const nextToken = boot?.personas[nextPersona]?.token;
+    async (nextPersona = persona, boot = bootstrap, nextProject = dogfoodProject) => {
+      const nextToken =
+        nextProject === 'intentmeans' && boot?.self_model
+          ? nextPersona === 'engineer'
+            ? boot.self_model.engineer.token
+            : boot.self_model.owner.token
+          : boot?.personas[nextPersona]?.token;
       if (!nextToken) return;
       setConsoleState(await fetchConsole(nextToken));
     },
-    [bootstrap, persona],
+    [bootstrap, dogfoodProject, persona],
   );
 
   useEffect(() => {
@@ -702,7 +791,12 @@ export function App() {
     })();
   }, [reload]);
 
-  const token = bootstrap?.personas[persona]?.token ?? '';
+  const token =
+    dogfoodProject === 'intentmeans' && bootstrap?.self_model
+      ? persona === 'engineer'
+        ? bootstrap.self_model.engineer.token
+        : bootstrap.self_model.owner.token
+      : (bootstrap?.personas[persona]?.token ?? '');
   const dogfood = Boolean(bootstrap);
 
   const body = useMemo(() => {
@@ -778,6 +872,12 @@ export function App() {
         void reload(next);
       }}
       dogfood={dogfood}
+      dogfoodProject={dogfoodProject}
+      setDogfoodProject={(next) => {
+        sessionStorage.setItem('im-project', next);
+        setDogfoodProject(next);
+        void reload(persona, bootstrap, next);
+      }}
     >
       {body}
     </Shell>

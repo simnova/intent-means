@@ -30,6 +30,16 @@ import {
 } from './auth.js';
 import { confirmHumanVerdict, getConsoleState } from './console.js';
 import { getDecision, mutateDecision, selectWinner } from './decisions.js';
+import {
+  archiveBoundedContext,
+  archiveGlossaryTerm,
+  listBoundedContexts,
+  listGlossaryTerms,
+  loadBoundedContexts,
+  loadGlossaryTerms,
+  upsertBoundedContext,
+  upsertGlossaryTerm,
+} from './domain-model.js';
 import { enqueuePrincipalPrs, enqueueProjectPrs, recordEvent } from './events.js';
 import {
   asIso,
@@ -888,6 +898,8 @@ async function getIntentContext(
     principal.projectId,
   ]);
   const repoHealth = await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId);
+  const boundedContexts = await loadBoundedContexts(runtime.db, principal.projectId);
+  const glossaryTerms = await loadGlossaryTerms(runtime.db, principal.projectId);
   const request: CapsuleRequest = {};
   if (githubRepoId !== undefined) request.github_repo_id = githubRepoId;
   if (typeof body.repo_full_name === 'string') request.repo_full_name = body.repo_full_name;
@@ -926,6 +938,8 @@ async function getIntentContext(
     })),
     decisions: decisions.map((row) => rowDecision(row)),
     repos: repoHealth,
+    boundedContexts,
+    glossaryTerms,
   });
   if (typeof body.if_none_match === 'string' && body.if_none_match === capsule.etag) {
     return { not_modified: true, etag: capsule.etag };
@@ -1945,6 +1959,12 @@ export const TOOL_NAMES = [
   'list_agent_personas',
   'get_console_state',
   'confirm_human_verdict',
+  'list_bounded_contexts',
+  'upsert_bounded_context',
+  'archive_bounded_context',
+  'list_glossary_terms',
+  'upsert_glossary_term',
+  'archive_glossary_term',
 ] as const;
 
 export const WORKER_MCP_TOOLS = [
@@ -1961,6 +1981,8 @@ export const WORKER_MCP_TOOLS = [
   'register_agent_persona',
   'list_agent_personas',
   'get_console_state',
+  'list_bounded_contexts',
+  'list_glossary_terms',
 ] as const;
 
 export const CLOSER_MCP_TOOLS = [
@@ -1975,6 +1997,8 @@ export const CLOSER_MCP_TOOLS = [
   'list_agent_personas',
   'get_console_state',
   'confirm_human_verdict',
+  'list_bounded_contexts',
+  'list_glossary_terms',
 ] as const;
 
 export async function dispatchTool(
@@ -2060,6 +2084,18 @@ export async function dispatchTool(
       return getConsoleState(runtime, principal, body);
     case 'confirm_human_verdict':
       return confirmHumanVerdict(runtime, principal, body);
+    case 'list_bounded_contexts':
+      return listBoundedContexts(runtime, principal, body);
+    case 'upsert_bounded_context':
+      return upsertBoundedContext(runtime, principal, body);
+    case 'archive_bounded_context':
+      return archiveBoundedContext(runtime, principal, body);
+    case 'list_glossary_terms':
+      return listGlossaryTerms(runtime, principal, body);
+    case 'upsert_glossary_term':
+      return upsertGlossaryTerm(runtime, principal, body);
+    case 'archive_glossary_term':
+      return archiveGlossaryTerm(runtime, principal, body);
     default:
       throw new IntentMeansError('NOT_FOUND', `Unknown tool ${name}`);
   }

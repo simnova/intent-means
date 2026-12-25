@@ -1,4 +1,10 @@
-import { seedDevConsole } from '@intentmeans/engine';
+import {
+  SELF_MODEL_PROJECT_ID,
+  SELF_MODEL_REPO_ID,
+  SELF_MODEL_SEED_KEY,
+  SELF_MODEL_SEED_VERSION,
+  seedDevConsole,
+} from '@intentmeans/engine';
 import { localDogfoodEnabled } from '../../../../lib/dogfood';
 import { getRuntime } from '../../../../lib/runtime';
 
@@ -31,6 +37,23 @@ export async function GET(request: Request): Promise<Response> {
       },
     },
     agents: tokens.agents,
+    self_model: {
+      project_id: SELF_MODEL_PROJECT_ID,
+      github_repo_id: SELF_MODEL_REPO_ID,
+      repo_full_name: 'simnova/intent-means',
+      seed_key: SELF_MODEL_SEED_KEY,
+      seed_version: SELF_MODEL_SEED_VERSION,
+      owner: {
+        role: 'owner',
+        display_name: 'IntentMeans Owner',
+        token: tokens.self_model.owner,
+      },
+      engineer: {
+        role: 'worker',
+        display_name: 'IntentMeans Engineer',
+        token: tokens.self_model.engineer,
+      },
+    },
   });
 }
 

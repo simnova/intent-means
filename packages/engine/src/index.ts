@@ -11,6 +11,12 @@ export {
   seedDevConsole,
 } from './seed.js';
 export {
+  SELF_MODEL_PROJECT_ID,
+  SELF_MODEL_REPO_ID,
+  SELF_MODEL_SEED_KEY,
+  SELF_MODEL_SEED_VERSION,
+} from './self-model.js';
+export {
   clearSessionCookie,
   createUiSession,
   deleteUiSession,

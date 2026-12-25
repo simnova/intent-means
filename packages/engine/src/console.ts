@@ -1,5 +1,6 @@
 import { IntentMeansError, pathGroupFor, publicDecision } from '@intentmeans/kernel';
 import { type AuthPrincipal, requireRole } from './auth.js';
+import { blastRadiusForPaths, loadBoundedContexts, loadGlossaryTerms } from './domain-model.js';
 import {
   asIso,
   asJson,
@@ -133,6 +134,11 @@ export async function getConsoleState(
       }));
     const scopeStatus = asStringOrNull(pr.scope_status);
     const proofStatus = asStringOrNull(pr.proof_status);
+    const storedBlast = details.blast_radius;
+    const blastRadius =
+      storedBlast && typeof storedBlast === 'object'
+        ? storedBlast
+        : await blastRadiusForPaths(runtime.db, principal.projectId, changedFiles);
     const amber =
       scopeStatus === 'spill' ||
       pathGroups.length > profile.scope_gate.amber_max_path_groups ||
@@ -160,6 +166,7 @@ export async function getConsoleState(
       amber,
       cleared: scopeStatus === 'ok' && proofStatus === 'verified',
       human_verdict_attached: Boolean(humanVerdict),
+      blast_radius: blastRadius,
       details,
     });
   }
@@ -233,6 +240,9 @@ export async function getConsoleState(
     };
   });
 
+  const boundedContexts = await loadBoundedContexts(runtime.db, principal.projectId);
+  const glossaryTerms = await loadGlossaryTerms(runtime.db, principal.projectId);
+
   const receipts = evidence
     .filter((row) => asString(row.tier) === 'real_surface_verdict')
     .map((row) => ({
@@ -268,6 +278,8 @@ export async function getConsoleState(
       unlocked: intent.unlocked,
     },
     locked_constraints: intent.constraints.filter((constraint) => constraint.status === 'active'),
+    bounded_contexts: boundedContexts,
+    ubiquitous_language: glossaryTerms,
     profile,
     personas: principalRows
       .map((row) => publicPersonaFromRow(row))

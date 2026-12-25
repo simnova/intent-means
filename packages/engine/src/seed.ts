@@ -1,6 +1,11 @@
 import { FakeGithubClient } from '@intentmeans/github';
 import { hashToken, randomId } from '@intentmeans/kernel';
 import type { Runtime } from './runtime.js';
+import {
+  type SelfModelTokens,
+  seedIntentMeansSelfModel,
+  seedOpenClinxrDomainModel,
+} from './self-model.js';
 
 const DEMO_PROJECT_ID = 'prj_openclinxr';
 const DEMO_OWNER_ID = 'own_patrick';
@@ -85,6 +90,7 @@ type DemoTokens = {
   closer: string;
   engineer: string;
   agents: Record<string, string>;
+  self_model: SelfModelTokens;
 };
 
 async function insertToken(runtime: Runtime, principalId: string, token: string): Promise<void> {
@@ -164,8 +170,14 @@ export async function seedDevConsole(runtime: Runtime): Promise<DemoTokens> {
       opencode: 'im_demo_opencode_token_openclinxr_local_dev_0007',
       antigravity: 'im_demo_antigravity_token_openclinxr_local_0008',
     },
+    self_model: {
+      owner: 'im_demo_owner_token_intentmeans_self_model_local_0001',
+      engineer: 'im_demo_engineer_token_intentmeans_self_model_0002',
+    },
   };
   if (existing[0]) {
+    await seedOpenClinxrDomainModel(runtime, DEMO_PROJECT_ID);
+    tokens.self_model = await seedIntentMeansSelfModel(runtime);
     return tokens;
   }
 
@@ -304,12 +316,17 @@ export async function seedDevConsole(runtime: Runtime): Promise<DemoTokens> {
   await insertToken(runtimeTx, 'wrk_grok', tokens.agents.grok!);
   await insertToken(runtimeTx, 'wrk_opencode', tokens.agents.opencode!);
   await insertToken(runtimeTx, 'wrk_antigravity', tokens.agents.antigravity!);
+  await seedOpenClinxrDomainModel(runtime, DEMO_PROJECT_ID);
+  tokens.self_model = await seedIntentMeansSelfModel(runtime);
   return tokens;
 }
 
 export async function resetDevConsole(runtime: Runtime): Promise<DemoTokens> {
   await runtime.db.exec(`
     DELETE FROM ui_sessions;
+    DELETE FROM glossary_terms;
+    DELETE FROM bounded_contexts;
+    DELETE FROM self_model_seeds;
     DELETE FROM events;
     DELETE FROM evidence;
     DELETE FROM pr_evaluations;

@@ -6,6 +6,16 @@ export {
   mintContenderIds,
   publicDecision,
 } from './decision.js';
+export {
+  type BoundedContext,
+  crossedBoundedContexts,
+  type GlossaryTerm,
+  parseBoundedContextInput,
+  parseGlossaryTermInput,
+  parseSlug,
+  publicBoundedContext,
+  publicGlossaryTerm,
+} from './domain-model.js';
 export { IntentMeansError, isIntentMeansError } from './errors.js';
 export { hashToken, randomId, randomToken, safeEqual } from './hash.js';
 export { type ImCommand, imErrorReply, parseImCommand, shaPrefixMatches } from './im-commands.js';
