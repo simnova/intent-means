@@ -1,0 +1,46 @@
+#!/bin/sh
+# Pre-commit quality gates. Fast-fail in order.
+
+set -u
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "pre-commit: node not found in PATH" >&2
+  exit 1
+fi
+
+if command -v mise >/dev/null 2>&1; then
+  PNPM="mise exec node@26.15.1 -- pnpm"
+else
+  PNPM="pnpm"
+fi
+
+total_start=$(date +%s)
+
+run_step() {
+  name="$1"
+  shift
+  echo ""
+  echo "==> $name"
+  step_start=$(date +%s)
+  if "$@"; then
+    step_end=$(date +%s)
+    echo "    done in $((step_end - step_start))s"
+  else
+    rc=$?
+    step_end=$(date +%s)
+    echo "    FAILED (exit $rc) in $((step_end - step_start))s" >&2
+    exit "$rc"
+  fi
+}
+
+run_step "lint (biome)" $PNPM lint
+run_step "knip" $PNPM knip
+run_step "e18e" $PNPM run e18e
+run_step "audit" $PNPM run audit
+run_step "typecheck" $PNPM typecheck
+run_step "test" $PNPM test
+run_step "build" $PNPM build
+
+total_end=$(date +%s)
+echo ""
+echo "All pre-commit gates passed in $((total_end - total_start))s."

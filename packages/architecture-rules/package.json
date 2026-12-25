@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "node ../../scripts/agent-run.mjs vitest -- vitest run"
   },
   "devDependencies": {
     "@intentmeans/config-typescript": "workspace:*",

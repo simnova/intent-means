@@ -12,7 +12,20 @@
     "INTENTMEANS_OPERATOR_SECRET",
     "CRON_SECRET",
     "NEXT_PHASE",
-    "VERCEL"
+    "VERCEL",
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "OPENCODE",
+    "CURSOR_AGENT",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "CODEX_CI",
+    "CODEX",
+    "AGENT",
+    "GEMINI_CLI",
+    "INTENTMEANS_AGENT_OUTPUT",
+    "SAND_AGENT"
   ],
   "tasks": {
     "build": {
@@ -41,5 +54,6 @@
     "lint": {
       "outputs": []
     }
-  }
+  },
+  "globalDependencies": ["scripts/agent-run.mjs"]
 }
