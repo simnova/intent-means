@@ -14,6 +14,12 @@ export function normalizePrefix(prefix: string): string {
   if (prefix.startsWith('./') || prefix.includes('..') || INVALID_PATH.test(prefix)) {
     throw new IntentMeansError('VALIDATION_ERROR', `Invalid path prefix: ${prefix}`);
   }
+  if (prefix.includes('*')) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      `Globs are not allowed in path prefixes: ${prefix}`,
+    );
+  }
   return prefix;
 }
 
@@ -34,10 +40,9 @@ export function pathMatchesPrefix(path: string, prefix: string): boolean {
     return true;
   }
   const base = stripTrailingSlash(prefix);
-  if (isDirectoryPrefix(prefix)) {
-    return normalizedPath === base || normalizedPath.startsWith(`${base}/`);
-  }
-  return normalizedPath === prefix;
+  // A prefix without a trailing slash matches both the exact path and its
+  // subtree, so directory-like prefixes are never silently disabled.
+  return normalizedPath === base || normalizedPath.startsWith(`${base}/`);
 }
 
 export function prefixesOverlap(a: string, b: string): boolean {

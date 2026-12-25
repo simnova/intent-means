@@ -506,7 +506,7 @@ describe('M1 engine with PGLite', () => {
     );
     expect(standingWaive.status).toBe(422);
 
-    await deliverComment(8, 1, `/im promote sha:${SHA.slice(0, 7)} waive_proof 'owner override'`);
+    await deliverComment(8, 1, `/im promote sha:${SHA} waive_proof 'owner override'`);
     const override = await runtime.db.query(
       `SELECT scope_type, waive_proof FROM exceptions WHERE scope_type = 'pr_override'`,
     );

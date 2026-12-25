@@ -4,7 +4,7 @@ import { buildCapsule } from './capsule';
 import { parseImCommand } from './im-commands';
 import { constraintDefinitionSha256, outcomeDefinitionSha256 } from './intent';
 import { graphqlExpression, type PathTreeLookup, pathTreeSha } from './path-tree-sha';
-import { globMatch, pathMatchesPrefix, stripTrailingSlash } from './paths';
+import { globMatch, normalizePrefix, pathMatchesPrefix, stripTrailingSlash } from './paths';
 import {
   evaluateMergeGroupGate,
   evaluateScopeGate,
@@ -45,6 +45,16 @@ describe('path rules', () => {
     expect(stripTrailingSlash('')).toBe('');
     expect(globMatch('packages/auth/src/index.ts', 'packages/**')).toBe(true);
     expect(globMatch('tools/run.ts', 'packages/**')).toBe(false);
+  });
+
+  it('H10: slash-less watch paths match subtree', () => {
+    expect(pathMatchesPrefix('packages/auth/a.ts', 'packages/auth')).toBe(true);
+    expect(pathMatchesPrefix('packages/auth', 'packages/auth')).toBe(true);
+  });
+
+  it('H10: globs rejected in normalizePrefix', () => {
+    expect(() => normalizePrefix('packages/*')).toThrow();
+    expect(() => normalizePrefix('packages/**')).toThrow();
   });
 });
 
@@ -463,10 +473,12 @@ describe('scope gate enforced M1', () => {
   it('matches pr_override by fingerprint and never lets standing exceptions waive proof', () => {
     const files = [{ path: 'packages/auth/index.ts', status: 'removed' as const }];
     const fingerprint = filesFingerprintSha256(files);
+    const headSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
     const promoted = evaluateScopeGate(
       baseGate({
         enforcementStatus: 'enforced',
         prNumber: 7,
+        headSha,
         filesFingerprintSha256: fingerprint,
         changedFiles: files,
         exceptions: [
@@ -474,7 +486,7 @@ describe('scope gate enforced M1', () => {
             id: 'exc_1',
             github_repo_id: 11,
             scope_type: 'pr_override',
-            scope_value: { pr_number: 7, files_fingerprint_sha256: fingerprint },
+            scope_value: { pr_number: 7, files_fingerprint_sha256: fingerprint, head_sha: headSha },
             allow_protected_deletions: true,
             waive_proof: true,
             expires_at: '2026-12-22T00:00:00Z',
@@ -603,5 +615,34 @@ describe('im command parser', () => {
       type: 'unfreeze',
       principalId: 'wrk_1',
     });
+  });
+});
+
+describe('group1 H3 override hardening', () => {
+  it('rejects pr_override missing head_sha', () => {
+    const files = [{ path: 'packages/auth/index.ts', status: 'removed' as const }];
+    const fingerprint = filesFingerprintSha256(files);
+    const result = evaluateScopeGate(
+      baseGate({
+        enforcementStatus: 'enforced',
+        prNumber: 7,
+        headSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        filesFingerprintSha256: fingerprint,
+        changedFiles: files,
+        exceptions: [
+          {
+            id: 'exc_missing',
+            github_repo_id: 11,
+            scope_type: 'pr_override',
+            scope_value: { pr_number: 7, files_fingerprint_sha256: fingerprint },
+            allow_protected_deletions: true,
+            waive_proof: true,
+            expires_at: '2026-12-22T00:00:00Z',
+            revoked_at: null,
+          },
+        ],
+      }),
+    );
+    expect(result.scopeStatus).not.toBe('ok');
   });
 });

@@ -2,7 +2,7 @@ import { verifyGithubSignature } from '@intentmeans/github';
 import { IntentMeansError } from '@intentmeans/kernel';
 import { handleIssueComment } from './commands';
 import { asNumber, asString } from './json';
-import { reconcileOnce } from './reconcile';
+
 import { applyDefaultBranchCiEvent } from './repo-health';
 import type { Runtime } from './runtime';
 
@@ -79,26 +79,63 @@ async function enqueuePullRequest(
   const headBranch = typeof head?.ref === 'string' ? head.ref : '';
   const baseBranch = typeof base?.ref === 'string' ? base.ref : asString(repo.default_branch);
   const authorId = typeof user?.id === 'number' ? user.id : senderId;
+  const updatedAt = typeof pull.updated_at === 'string' ? pull.updated_at : null;
+  const isPush = action === 'opened' || action === 'synchronize';
+  const existing = await runtime.db.query(
+    `SELECT head_sha, pr_updated_at FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
+    [githubRepoId, prNumber],
+  );
+  const existingHead = existing[0] ? asString(existing[0].head_sha) : null;
+  const headChanged = !existing[0] || existingHead !== headSha;
+  if (!headChanged && existing[0] && updatedAt && existing[0].pr_updated_at) {
+    if (new Date(asString(existing[0].pr_updated_at)).getTime() > new Date(updatedAt).getTime()) {
+      if (isPush) {
+        // Late push event on the current head: update only sender and head_pushed_at, then re-queue.
+        await runtime.db.query(
+          `UPDATE pr_evaluations
+             SET last_sender_gh_id = $3,
+                 head_pushed_at = now(),
+                 needs_eval = true,
+                 eval_generation = eval_generation + 1,
+                 next_run_at = now()
+           WHERE github_repo_id = $1 AND pr_number = $2 AND head_sha = $4`,
+          [githubRepoId, prNumber, senderId, headSha],
+        );
+      }
+      return;
+    }
+  }
+  const updateSender = isPush || headChanged;
+  const senderToStore = isPush ? senderId : headChanged ? 0 : senderId;
 
-  await runtime.db.query(
+  const upserted = await runtime.db.query(
     `INSERT INTO pr_evaluations (
         github_repo_id, pr_number, project_id, head_repo_id, head_sha, head_pushed_at, head_branch, base_branch,
-        pr_author_gh_id, last_sender_gh_id, pr_state, needs_eval, eval_generation, next_run_at
-     ) VALUES ($1,$2,$3,$4,$5,now(),$6,$7,$8,$9,$10,true,1,now())
+        pr_author_gh_id, last_sender_gh_id, pr_state, needs_eval, eval_generation, next_run_at, pr_updated_at
+     ) VALUES ($1,$2,$3,$4,$5,now(),$6,$7,$8,$12,$9,true,1,now(),$10)
      ON CONFLICT (github_repo_id, pr_number) DO UPDATE SET
+        project_id = EXCLUDED.project_id,
         head_repo_id = EXCLUDED.head_repo_id,
         head_sha = EXCLUDED.head_sha,
+        check_run_id = CASE WHEN pr_evaluations.head_sha <> EXCLUDED.head_sha OR pr_evaluations.base_branch <> EXCLUDED.base_branch OR pr_evaluations.project_id <> EXCLUDED.project_id THEN NULL ELSE pr_evaluations.check_run_id END,
+        check_run_head_sha = CASE WHEN pr_evaluations.head_sha <> EXCLUDED.head_sha OR pr_evaluations.base_branch <> EXCLUDED.base_branch OR pr_evaluations.project_id <> EXCLUDED.project_id THEN NULL ELSE pr_evaluations.check_run_head_sha END,
         head_pushed_at = CASE WHEN pr_evaluations.head_sha <> EXCLUDED.head_sha THEN now() ELSE pr_evaluations.head_pushed_at END,
         head_branch = EXCLUDED.head_branch,
         base_branch = EXCLUDED.base_branch,
         pr_author_gh_id = EXCLUDED.pr_author_gh_id,
-        last_sender_gh_id = EXCLUDED.last_sender_gh_id,
+        last_sender_gh_id = CASE WHEN $11 THEN $12 WHEN pr_evaluations.last_sender_gh_id = 0 AND pr_evaluations.head_sha = EXCLUDED.head_sha AND $13 THEN $12 ELSE pr_evaluations.last_sender_gh_id END,
         pr_state = EXCLUDED.pr_state,
+        pr_updated_at = COALESCE(EXCLUDED.pr_updated_at, pr_evaluations.pr_updated_at),
         scope_status = NULL,
         proof_status = NULL,
+        exception_id = CASE WHEN pr_evaluations.head_sha <> EXCLUDED.head_sha OR pr_evaluations.base_branch <> EXCLUDED.base_branch OR pr_evaluations.project_id <> EXCLUDED.project_id THEN NULL ELSE pr_evaluations.exception_id END,
         needs_eval = true,
         eval_generation = pr_evaluations.eval_generation + 1,
-        next_run_at = now()`,
+        next_run_at = now()
+      WHERE pr_evaluations.pr_updated_at IS NULL
+         OR EXCLUDED.pr_updated_at IS NULL
+         OR pr_evaluations.pr_updated_at <= EXCLUDED.pr_updated_at
+      RETURNING pr_number`,
     [
       githubRepoId,
       prNumber,
@@ -108,9 +145,25 @@ async function enqueuePullRequest(
       headBranch,
       baseBranch,
       authorId,
-      senderId,
       state,
+      updatedAt,
+      updateSender,
+      senderToStore,
+      isPush,
     ],
+  );
+
+  if (upserted.length === 0) {
+    return;
+  }
+
+  // Re-queue siblings on the same SHA (default base) so they re-evaluate.
+  await runtime.db.query(
+    `UPDATE pr_evaluations
+     SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+     WHERE github_repo_id = $1 AND head_sha = $2 AND pr_number <> $3
+       AND pr_state = 'open' AND base_branch = $4`,
+    [githubRepoId, headSha, prNumber, asString(repo.default_branch)],
   );
 
   if ((action === 'closed' || state !== 'open') && headRepoId === githubRepoId) {
@@ -121,9 +174,9 @@ async function enqueuePullRequest(
     );
     if (others.length === 0) {
       await runtime.db.query(
-        `UPDATE branch_scopes SET closed_at = now()
+        `UPDATE branch_scopes SET closed_at = now(), closed_by_pr = $4
          WHERE project_id = $1 AND github_repo_id = $2 AND branch = $3 AND closed_at IS NULL`,
-        [projectId, githubRepoId, headBranch],
+        [projectId, githubRepoId, headBranch, prNumber],
       );
     }
   }
@@ -135,13 +188,19 @@ async function enqueuePullRequest(
     );
     if (openScope.length === 0) {
       await runtime.db.query(
-        `UPDATE branch_scopes SET closed_at = NULL
-         WHERE project_id = $1 AND id = (
+        `UPDATE branch_scopes SET closed_at = NULL, closed_by_pr = NULL
+         WHERE id IN (
            SELECT id FROM branch_scopes
-           WHERE project_id = $1 AND github_repo_id = $2 AND branch = $3 AND closed_at IS NOT NULL
+           WHERE project_id = $1 AND github_repo_id = $2 AND branch = $3
+             AND closed_by_pr = $4
+             AND closed_at IS NOT NULL
+             AND holder_id IN (
+               SELECT id FROM principals
+               WHERE project_id = $1 AND revoked_at IS NULL AND frozen_at IS NULL
+             )
            ORDER BY closed_at DESC LIMIT 1
          )`,
-        [projectId, githubRepoId, headBranch],
+        [projectId, githubRepoId, headBranch, prNumber],
       );
     }
   }
@@ -267,15 +326,27 @@ async function handleRepoMetadata(
     typeof repository.full_name === 'string'
       ? repository.full_name
       : asString(repoRow.repo_full_name);
+  const oldDefaultBranch = asString(repoRow.default_branch);
   const defaultBranch =
     typeof repository.default_branch === 'string'
       ? repository.default_branch
       : asString(repoRow.default_branch);
   if (event === 'repository') {
-    await runtime.db.query(
-      `UPDATE project_repos SET repo_full_name = $2, default_branch = $3 WHERE id = $1`,
-      [asString(repoRow.id), fullName, defaultBranch],
-    );
+    await runtime.db.transaction(async (tx) => {
+      await tx.query(
+        `UPDATE project_repos SET repo_full_name = $2, default_branch = $3 WHERE id = $1`,
+        [asString(repoRow.id), fullName, defaultBranch],
+      );
+      if (defaultBranch !== oldDefaultBranch) {
+        await tx.query(
+          `UPDATE pr_evaluations
+           SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+           WHERE project_id = $1 AND pr_state = 'open'
+             AND base_branch IN ($2, $3)`,
+          [asString(repoRow.project_id), oldDefaultBranch, defaultBranch],
+        );
+      }
+    });
   }
 }
 
@@ -308,64 +379,100 @@ export async function handleWebhook(
     return { status: 202, body: { accepted: true, unregistered: true } };
   }
 
-  const inserted = await runtime.db.transaction(async (tx) => {
-    const existing = await tx.query(
+  const usePendingClaim = eventType === 'push' || eventType === 'issue_comment';
+  if (usePendingClaim) {
+    const claimed = await runtime.db.query(
+      `INSERT INTO webhook_deliveries (delivery_id, status, claimed_at) VALUES ($1, 'pending', now())
+       ON CONFLICT (delivery_id) DO UPDATE SET
+         status = 'pending',
+         claimed_at = now(),
+         completed_at = NULL
+       WHERE webhook_deliveries.status = 'failed'
+          OR (webhook_deliveries.status = 'pending' AND webhook_deliveries.claimed_at < now() - interval '5 minutes')
+       RETURNING delivery_id`,
+      [deliveryId],
+    );
+    if (claimed.length === 0) {
+      return { status: 202, body: { accepted: true, duplicate: true } };
+    }
+  } else {
+    const existing = await runtime.db.query(
       `SELECT delivery_id FROM webhook_deliveries WHERE delivery_id = $1`,
       [deliveryId],
     );
     if (existing.length > 0) {
-      return false;
+      return { status: 202, body: { accepted: true, duplicate: true } };
     }
-    await tx.query(`INSERT INTO webhook_deliveries (delivery_id) VALUES ($1)`, [deliveryId]);
-    return true;
-  });
-  if (!inserted) {
-    return { status: 202, body: { accepted: true, duplicate: true } };
   }
 
   const senderId = nestedNumber(payload, ['sender', 'id']) ?? 0;
-  if (eventType === 'pull_request') {
-    await enqueuePullRequest(runtime, repo, payload, senderId);
-  } else if (eventType === 'push') {
-    await handlePush(runtime, repo, payload);
-  } else if (eventType === 'repository') {
-    await handleRepoMetadata(runtime, repo, payload, eventType);
-  } else if (eventType === 'delete') {
-    const refType = nestedString(payload, ['ref_type']);
-    const ref = nestedString(payload, ['ref']);
-    if (refType === 'branch' && ref) {
-      await runtime.db.query(
-        `UPDATE branch_scopes SET closed_at = now()
+  try {
+    if (eventType === 'pull_request') {
+      await runtime.db.transaction(async (tx) => {
+        await enqueuePullRequest({ ...runtime, db: tx } as Runtime, repo, payload, senderId);
+      });
+    } else if (eventType === 'push') {
+      await handlePush(runtime, repo, payload);
+    } else if (eventType === 'repository') {
+      await runtime.db.transaction(async (tx) => {
+        await handleRepoMetadata({ ...runtime, db: tx } as Runtime, repo, payload, eventType);
+      });
+    } else if (eventType === 'delete') {
+      const refType = nestedString(payload, ['ref_type']);
+      const ref = nestedString(payload, ['ref']);
+      if (refType === 'branch' && ref) {
+        await runtime.db.query(
+          `UPDATE branch_scopes SET closed_at = now()
          WHERE project_id = $1 AND github_repo_id = $2 AND branch = $3 AND closed_at IS NULL`,
-        [asString(repo.project_id), asNumber(repo.github_repo_id), ref],
-      );
-    }
-  } else if (eventType === 'issue_comment') {
-    await handleIssueComment(runtime, repo, payload);
-  } else if (eventType === 'check_suite' || eventType === 'workflow_run') {
-    await handleDefaultBranchCi(runtime, repo, payload, eventType);
-  } else if (eventType === 'merge_group') {
-    const mergeGroup = asRecord(payload.merge_group);
-    const headSha = typeof mergeGroup?.head_sha === 'string' ? mergeGroup.head_sha : null;
-    const baseBranch =
-      typeof mergeGroup?.base_ref === 'string'
-        ? mergeGroup.base_ref.replace('refs/heads/', '')
-        : asString(repo.default_branch);
-    if (headSha) {
-      await runtime.db.query(
-        `INSERT INTO merge_group_evaluations (github_repo_id, head_sha, project_id, base_branch, needs_eval, eval_generation, next_run_at)
+          [asString(repo.project_id), asNumber(repo.github_repo_id), ref],
+        );
+      }
+    } else if (eventType === 'issue_comment') {
+      await handleIssueComment(runtime, repo, payload);
+    } else if (eventType === 'check_suite' || eventType === 'workflow_run') {
+      await handleDefaultBranchCi(runtime, repo, payload, eventType);
+    } else if (eventType === 'merge_group') {
+      const mergeGroup = asRecord(payload.merge_group);
+      const headSha = typeof mergeGroup?.head_sha === 'string' ? mergeGroup.head_sha : null;
+      const baseBranch =
+        typeof mergeGroup?.base_ref === 'string'
+          ? mergeGroup.base_ref.replace('refs/heads/', '')
+          : asString(repo.default_branch);
+      if (headSha) {
+        await runtime.db.query(
+          `INSERT INTO merge_group_evaluations (github_repo_id, head_sha, project_id, base_branch, needs_eval, eval_generation, next_run_at)
          VALUES ($1,$2,$3,$4,true,1,now())
          ON CONFLICT (github_repo_id, head_sha) DO UPDATE SET
+            project_id = EXCLUDED.project_id,
+            base_branch = EXCLUDED.base_branch,
            needs_eval = true,
            eval_generation = merge_group_evaluations.eval_generation + 1,
            next_run_at = now()`,
-        [asNumber(repo.github_repo_id), headSha, asString(repo.project_id), baseBranch],
+          [asNumber(repo.github_repo_id), headSha, asString(repo.project_id), baseBranch],
+        );
+      }
+    }
+  } catch (error) {
+    if (usePendingClaim) {
+      await runtime.db.query(
+        `UPDATE webhook_deliveries SET status = 'failed', completed_at = now() WHERE delivery_id = $1`,
+        [deliveryId],
       );
     }
+    throw error;
   }
 
-  if (runtime.config.autoReconcile !== false) {
-    void reconcileOnce(runtime, `webhook-${deliveryId}`).catch(() => undefined);
+  if (usePendingClaim) {
+    await runtime.db.query(
+      `UPDATE webhook_deliveries SET status = 'completed', completed_at = now() WHERE delivery_id = $1`,
+      [deliveryId],
+    );
+  } else {
+    await runtime.db.query(
+      `INSERT INTO webhook_deliveries (delivery_id, status, completed_at) VALUES ($1, 'completed', now()) ON CONFLICT (delivery_id) DO NOTHING`,
+      [deliveryId],
+    );
   }
+
   return { status: 202, body: { accepted: true } };
 }

@@ -365,6 +365,13 @@ describe('M1.1 hardening with PGLite', () => {
   }
 
   async function deliverPr(prNumber: number, branch: string, sha: string, actor: number) {
+    github.seedPr('simnova/demo', prNumber, {
+      head_sha: sha,
+      head_branch: branch,
+      base_branch: 'main',
+      state: 'open',
+      updated_at: '2026-12-24T00:00:00.000Z',
+    });
     const payload = JSON.stringify({
       action: 'opened',
       number: prNumber,

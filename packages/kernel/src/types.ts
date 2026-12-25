@@ -141,6 +141,7 @@ export type ChangedFile = {
   path: string;
   status: 'added' | 'removed' | 'modified' | 'renamed' | 'copied' | 'changed' | 'unchanged';
   previous_path?: string;
+  sha?: string;
 };
 
 export const DEFAULT_PROFILE: DomainProfile = {

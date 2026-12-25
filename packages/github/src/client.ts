@@ -11,7 +11,6 @@ import {
   parseRepositoryRulesets,
   type RepositoryRuleset,
   requiredCheckPinned,
-  rulesFromRulesets,
 } from './protection';
 
 export type GithubUser = {
@@ -30,6 +29,7 @@ export type PullRequestFile = {
   filename: string;
   status: 'added' | 'removed' | 'modified' | 'renamed' | 'copied' | 'changed' | 'unchanged';
   previous_filename?: string;
+  sha?: string;
 };
 
 export type CheckRunInput = {
@@ -39,17 +39,22 @@ export type CheckRunInput = {
   conclusion: 'success' | 'failure' | 'action_required';
   summary: string;
   checkRunId?: number | null;
+  checkName?: string;
 };
 
 export type BranchProtectionAudit = {
   ok: boolean;
   reasons: string[];
+  unknown?: boolean;
 };
 
 export type PullRequestHead = {
   number: number;
   head_sha: string;
   head_branch: string;
+  base_branch?: string;
+  state?: string;
+  updated_at?: string | null;
   html_url: string;
 };
 
@@ -122,6 +127,7 @@ export function createGithubAppJwt(
 async function githubFetch(url: string, token: string, init?: RequestInit): Promise<Response> {
   return fetch(url, {
     ...init,
+    signal: init?.signal ?? AbortSignal.timeout(30_000),
     headers: {
       Accept: 'application/vnd.github+json',
       Authorization: `Bearer ${token}`,
@@ -301,12 +307,14 @@ export class LiveGithubClient implements GithubClient {
         filename: string;
         status: PullRequestFile['status'];
         previous_filename?: string;
+        sha?: string;
       }>;
       files.push(
         ...batch.map((file) => ({
           filename: file.filename,
           status: file.status,
           ...(file.previous_filename ? { previous_filename: file.previous_filename } : {}),
+          ...(file.sha ? { sha: file.sha } : {}),
         })),
       );
       if (batch.length < 100) {
@@ -321,13 +329,14 @@ export class LiveGithubClient implements GithubClient {
 
   async upsertCheckRun(installationId: number, input: CheckRunInput): Promise<number> {
     const token = await this.installationToken(installationId);
+    const checkName = input.checkName ?? 'IntentMeans / Scope Gate';
     const payload = {
-      name: 'IntentMeans / Scope Gate',
+      name: checkName,
       head_sha: input.headSha,
       status: 'completed',
       conclusion: input.conclusion,
       output: {
-        title: 'IntentMeans / Scope Gate',
+        title: checkName,
         summary: input.summary,
       },
     };
@@ -505,15 +514,13 @@ export class LiveGithubClient implements GithubClient {
               strict?: boolean;
               checks?: Array<{ context: string; app_id?: number }>;
             };
+            required_pull_request_reviews?: unknown;
             enforce_admins?: { enabled?: boolean };
             allow_force_pushes?: { enabled?: boolean };
             allow_deletions?: { enabled?: boolean };
           })
         : null;
-    const effectiveRules = [
-      ...(rules.kind === 'ok' ? rules.value : []),
-      ...(rulesets.kind === 'ok' ? rulesFromRulesets(rulesets.value, defaultBranch) : []),
-    ];
+    const effectiveRules = [...(rules.kind === 'ok' ? rules.value : [])];
     const pinned = requiredCheckPinned({
       classic: classic.kind === 'ok' ? classic.value : null,
       rules: effectiveRules,
@@ -524,27 +531,95 @@ export class LiveGithubClient implements GithubClient {
       reasons.push('required check IntentMeans / Scope Gate is not pinned to this app_id');
     }
 
+    let unknown =
+      classic.kind === 'unavailable' ||
+      rules.kind === 'unavailable' ||
+      (rulesets !== undefined && rulesets.kind === 'unavailable');
+
+    const classicHasPrReviews = classicBody?.required_pull_request_reviews != null;
+    const rulesetHasPrRule = effectiveRules.some((rule) => rule.type === 'pull_request');
+    if (!classicHasPrReviews && !rulesetHasPrRule) {
+      reasons.push('required pull request reviews must be enabled');
+    }
+
     const classicStrict = classicBody?.required_status_checks?.strict === true;
     const rulesetStrict = effectiveRules.some(
       (rule) =>
         rule.type === 'required_status_checks' &&
         rule.parameters?.strict_required_status_checks_policy === true,
     );
-    if (!classicStrict && !rulesetStrict) {
+
+    const pinnedClassic =
+      (classic.kind === 'ok' &&
+        (classic.value?.required_status_checks?.checks ?? []).some(
+          (check) => check.context === 'IntentMeans / Scope Gate' && check.app_id === appId,
+        )) === true;
+    const pinnedRulesetIds = new Set<number>();
+    const pinnedRulesetStrict = new Map<number, boolean>();
+    let missingRulesetId = false;
+    for (const rule of effectiveRules) {
+      if (rule.type !== 'required_status_checks') continue;
+      const checks = rule.parameters?.required_status_checks;
+      if (!Array.isArray(checks)) continue;
+      if (
+        checks.some(
+          (check: unknown) =>
+            typeof check === 'object' &&
+            check !== null &&
+            (check as { context?: unknown }).context === 'IntentMeans / Scope Gate' &&
+            (check as { integration_id?: unknown }).integration_id === appId,
+        )
+      ) {
+        if (typeof rule.ruleset_id !== 'number') {
+          missingRulesetId = true;
+          unknown = true;
+          reasons.push('ruleset id missing');
+          continue;
+        }
+        pinnedRulesetIds.add(rule.ruleset_id);
+        const strict = rule.parameters?.strict_required_status_checks_policy === true;
+        const prev = pinnedRulesetStrict.get(rule.ruleset_id);
+        pinnedRulesetStrict.set(rule.ruleset_id, prev === undefined ? strict : prev && strict);
+      }
+    }
+    if (pinnedClassic && !classicStrict) {
       reasons.push('branches must be up to date');
+    }
+    for (const id of pinnedRulesetIds) {
+      if (pinnedRulesetStrict.get(id) !== true) {
+        reasons.push('branches must be up to date');
+      }
+    }
+    if (!pinnedClassic && pinnedRulesetIds.size === 0 && !missingRulesetId) {
+      if (!classicStrict && !rulesetStrict) {
+        reasons.push('branches must be up to date');
+      }
     }
 
     const classicAdmins = classicBody?.enforce_admins?.enabled === true;
-    const rulesetNoBypass =
-      rulesets.kind === 'ok' &&
-      rulesets.value.some(
-        (ruleset) =>
-          ruleset.enforcement === 'active' &&
-          Array.isArray(ruleset.bypass_actors) &&
-          ruleset.bypass_actors.length === 0,
-      );
-    if (!classicAdmins && !rulesetNoBypass) {
+    if (pinnedClassic && !classicAdmins) {
       reasons.push('enforce_admins must be enabled');
+    }
+
+    if (rulesets?.kind === 'ok') {
+      for (const id of pinnedRulesetIds) {
+        const rs = rulesets.value.find((r) => r.id === id);
+        if (!rs) {
+          unknown = true;
+          reasons.push('ruleset details unavailable');
+          continue;
+        }
+        if (!Array.isArray(rs.bypass_actors)) {
+          unknown = true;
+          reasons.push('ruleset bypass_actors must be present');
+          continue;
+        }
+        if (rs.bypass_actors.length > 0) {
+          reasons.push('ruleset bypass_actors must be empty');
+        }
+      }
+    } else if (pinnedRulesetIds.size > 0) {
+      unknown = true;
     }
 
     const classicForceBlocked =
@@ -564,7 +639,7 @@ export class LiveGithubClient implements GithubClient {
     if (!classicBody && effectiveRules.length === 0 && protection.status !== 'protected') {
       reasons.push('branch protection missing');
     }
-    return { ok: reasons.length === 0, reasons };
+    return { ok: reasons.length === 0, reasons, unknown };
   }
 
   async findMergedPullBySha(
@@ -613,25 +688,45 @@ export class LiveGithubClient implements GithubClient {
     sha: string,
   ): Promise<PullRequestFile[]> {
     const token = await this.installationToken(installationId);
-    const response = await githubFetch(
-      `https://api.github.com/repos/${repoFullName}/commits/${sha}`,
-      token,
-    );
-    if (!response.ok) {
-      throw new Error(`GitHub commit files failed: ${response.status}`);
+    const files: PullRequestFile[] = [];
+    const seen = new Set<string>();
+    for (let page = 1; page <= 30; page += 1) {
+      const response = await githubFetch(
+        `https://api.github.com/repos/${repoFullName}/commits/${sha}?per_page=100&page=${page}`,
+        token,
+      );
+      if (!response.ok) {
+        throw new Error(`GitHub commit files failed: ${response.status}`);
+      }
+      const body = (await response.json()) as {
+        files?: Array<{
+          filename: string;
+          status: PullRequestFile['status'];
+          previous_filename?: string;
+          sha?: string;
+        }>;
+      };
+      const batch = body.files ?? [];
+      let added = 0;
+      for (const file of batch) {
+        const key = `${file.status}:${file.previous_filename ?? ''}:${file.filename}:${file.sha ?? ''}`;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        files.push({
+          filename: file.filename,
+          status: file.status,
+          ...(file.previous_filename ? { previous_filename: file.previous_filename } : {}),
+          ...(file.sha ? { sha: file.sha } : {}),
+        });
+        added += 1;
+      }
+      if (batch.length < 100 || added === 0) {
+        break;
+      }
     }
-    const body = (await response.json()) as {
-      files?: Array<{
-        filename: string;
-        status: PullRequestFile['status'];
-        previous_filename?: string;
-      }>;
-    };
-    return (body.files ?? []).map((file) => ({
-      filename: file.filename,
-      status: file.status,
-      ...(file.previous_filename ? { previous_filename: file.previous_filename } : {}),
-    }));
+    return files;
   }
 
   async resolveRef(
@@ -662,17 +757,23 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return null;
+      throw new Error(`GitHub pull request lookup failed: ${response.status}`);
     }
     const body = (await response.json()) as {
       number: number;
       html_url: string;
+      state?: string;
+      base?: { ref?: string };
+      updated_at?: string;
       head: { sha: string; ref: string };
     };
     return {
       number: body.number,
       head_sha: body.head.sha,
       head_branch: body.head.ref,
+      base_branch: body.base?.ref,
+      state: body.state,
+      updated_at: body.updated_at ?? null,
       html_url: body.html_url,
     };
   }
