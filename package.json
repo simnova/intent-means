@@ -6,24 +6,27 @@
     "node": ">=26.0.0"
   },
   "scripts": {
-    "build": "turbo run build && next build && node scripts/migrate.mjs",
+    "build": "node scripts/agent-run.mjs turbo -- turbo run build && next build && node scripts/migrate.mjs",
     "dev": "pnpm --filter @intentmeans/api dev",
     "start": "next start --port 3000",
-    "lint": "biome check .",
+    "lint": "node scripts/agent-run.mjs biome -- biome check .",
     "lint:fix": "biome check --write .",
-    "typecheck": "turbo run typecheck && tsc --noEmit -p tsconfig.json",
-    "test": "turbo run test",
+    "typecheck": "node scripts/agent-run.mjs turbo -- turbo run typecheck && tsc --noEmit -p tsconfig.json",
+    "test": "node scripts/agent-run.mjs turbo -- turbo run test",
     "db:migrate": "pnpm --filter @intentmeans/db migrate",
-    "audit": "pnpm audit --audit-level=high",
-    "knip": "knip",
-    "e18e": "e18e-cli analyze --log-level=error --report-level=info",
+    "audit": "node scripts/agent-run.mjs audit -- pnpm audit --audit-level=high",
+    "knip": "node scripts/agent-run.mjs knip -- knip",
+    "e18e": "node scripts/agent-run.mjs e18e -- e18e-cli analyze --log-level=error --report-level=info",
     "hygiene": "pnpm run audit && pnpm knip && pnpm run e18e",
-    "build:affected": "turbo run build --affected",
-    "typecheck:affected": "turbo run typecheck --affected",
-    "test:affected": "turbo run test --affected"
+    "build:affected": "node scripts/agent-run.mjs turbo -- turbo run build --affected",
+    "typecheck:affected": "node scripts/agent-run.mjs turbo -- turbo run typecheck --affected",
+    "test:affected": "node scripts/agent-run.mjs turbo -- turbo run test --affected",
+    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
+    "hooks:install": "git config core.hooksPath .githooks"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",
+    "@intentmeans/api": "workspace:*",
     "@intentmeans/db": "workspace:*",
     "@intentmeans/engine": "workspace:*",
     "@intentmeans/github": "workspace:*",
@@ -31,21 +34,21 @@
     "next": "^16.5.3",
     "pg": "^8.23.1",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "@intentmeans/api": "workspace:*"
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
     "@e18e/cli": "0.7.0",
+    "@intentmeans/config-rolldown": "workspace:*",
+    "@intentmeans/config-typescript": "workspace:*",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "knip": "6.58.0",
+    "rolldown": "1.6.0",
+    "std-env": "^4.3.0",
     "turbo": "^2.11.17",
-    "typescript": "^7.1.2",
-    "@intentmeans/config-typescript": "workspace:*",
-    "@intentmeans/config-rolldown": "workspace:*",
-    "rolldown": "1.6.0"
+    "typescript": "^7.1.2"
   }
 }

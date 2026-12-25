@@ -52,6 +52,24 @@ Thresholds: audit fails on high/critical; knip fails on any unused file/dependen
 
 `src/lib/health.ts` and `src/lib/runtime.ts` are one-line re-export shims that are part of the intentional root hosting shim layer (root re-exports so Grok Build detects the Next.js app). They are listed as root entry files in `knip.json` rather than deleted; deleting them risks the Grok Build deployment. The root workspace keeps its runtime dependencies (`@electric-sql/pglite`, `@intentmeans/*`) even though knip cannot see them directly, because they are compiled through `apps/api` sources re-exported by `src/app`; they are listed in `knip.json` under `ignoreDependencies` for the root workspace.
 
+## AI-agent output and pre-commit hooks
+
+Root scripts (`build`, `typecheck`, `lint`, `test`, `audit`, `knip`, `e18e`, and the `*:affected` variants) and each package's `build`/`test` script run through `scripts/agent-run.mjs`. The wrapper detects an AI coding agent with `std-env`'s `detectAgent()` — the same detector Vitest 5 uses (Claude Code, Cursor, OpenCode, Codex, Gemini, Copilot, and `AI_AGENT`) — plus a fallback for bare `CODEX=1` / `AGENT=1`. `INTENTMEANS_AGENT_OUTPUT=1` forces agent output and `INTENTMEANS_AGENT_OUTPUT=0` forces human output.
+
+When an agent is detected, output is compacted automatically; humans and CI keep full output:
+
+| Tool       | Agent-mode output                                                                             |
+| ---------- | --------------------------------------------------------------------------------------------- |
+| Turborepo  | `--ui=stream --output-logs=errors-only` (successful task logs hidden, failures shown in full) |
+| Vitest     | `--reporter=agent` (same as Vitest's native agent default)                                    |
+| Biome      | `--reporter=summary`                                                                          |
+| Knip       | `--no-progress --reporter compact`                                                            |
+| e18e       | `--quiet` (errors only; exit code unchanged)                                                  |
+| Rolldown   | `--silent` (errors still printed)                                                             |
+| pnpm audit | `--json` summarized to one line of severity counts plus any high/critical advisories          |
+
+Git hooks live in `.githooks/`. `pnpm install` runs `prepare`, which sets `git config core.hooksPath .githooks` (or run `pnpm hooks:install`). `.githooks/pre-commit` runs every gate, fast-failing in this order: Biome lint, Knip, e18e, `pnpm audit --audit-level=high`, typecheck, tests (including ArchUnit), and build (Rolldown packages, Next.js, migrations). Turborepo caching keeps repeat runs fast. The hook uses the same scripts, so agent commits get agent-mode output.
+
 ## Quickstart (PGLite, no external database)
 
 ```bash

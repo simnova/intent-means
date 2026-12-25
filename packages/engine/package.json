@@ -11,8 +11,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "build": "rolldown -c rolldown.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly"
+    "test": "node ../../scripts/agent-run.mjs vitest -- vitest run",
+    "build": "node ../../scripts/agent-run.mjs rolldown -- rolldown -c rolldown.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly"
   },
   "dependencies": {
     "@intentmeans/db": "workspace:*",

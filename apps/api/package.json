@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start --port 3000",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "node ../../scripts/agent-run.mjs vitest -- vitest run"
   },
   "dependencies": {
     "@intentmeans/db": "workspace:*",

@@ -11,9 +11,9 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "node ../../scripts/agent-run.mjs vitest -- vitest run",
     "migrate": "node dist/migrate-cli.js",
-    "build": "rolldown -c rolldown.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly"
+    "build": "node ../../scripts/agent-run.mjs rolldown -- rolldown -c rolldown.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",

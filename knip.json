@@ -10,7 +10,8 @@
         "@intentmeans/github",
         "@intentmeans/kernel",
         "@intentmeans/config-typescript",
-        "@intentmeans/config-rolldown"
+        "@intentmeans/config-rolldown",
+        "@e18e/cli"
       ]
     },
     "apps/api": {},
