@@ -1,4 +1,5 @@
-import { createPgliteClient, migrate } from '@intentmeans/db';
+import { createHmac } from 'node:crypto';
+import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -7,9 +8,13 @@ import {
   type Runtime,
   reconcileOnce,
 } from '@intentmeans/engine';
-import { FakeGithubClient, signGithubPayload } from '@intentmeans/github';
+import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+function signGithubPayload(secret: string, payload: string): string {
+  return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
+}
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SHA2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -46,8 +51,7 @@ describe('M1 engine with PGLite', () => {
   let closerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({

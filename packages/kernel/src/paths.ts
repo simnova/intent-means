@@ -30,11 +30,7 @@ export function stripTrailingSlash(prefix: string): string {
   return prefix.endsWith('/') ? prefix.slice(0, -1) : prefix;
 }
 
-export function isDirectoryPrefix(prefix: string): boolean {
-  return prefix === '' || prefix.endsWith('/');
-}
-
-export function pathMatchesPrefix(path: string, prefix: string): boolean {
+function pathMatchesPrefix(path: string, prefix: string): boolean {
   const normalizedPath = path.replace(/\/+$/, '');
   if (prefix === '') {
     return true;

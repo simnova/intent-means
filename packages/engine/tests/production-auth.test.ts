@@ -1,4 +1,4 @@
-import { createPgliteClient, migrate } from '@intentmeans/db';
+import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -14,8 +14,7 @@ describe('production auth gates', () => {
   let github: FakeGithubClient;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     runtime = createRuntime(db, github, {

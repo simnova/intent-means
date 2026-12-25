@@ -47,7 +47,7 @@ export type FetchOutcome<T> =
 
 const DIRECT_PUSH_RULE_TYPES = new Set(['pull_request', 'update']);
 
-export function classicBlocksDirectPushes(
+function classicBlocksDirectPushes(
   protection: ClassicBranchProtection | null | undefined,
 ): boolean {
   if (!protection) {
@@ -62,7 +62,7 @@ export function classicBlocksDirectPushes(
   return protection.restrictions != null;
 }
 
-export function rulesBlockDirectPushes(rules: BranchRule[] | null | undefined): boolean {
+function rulesBlockDirectPushes(rules: BranchRule[] | null | undefined): boolean {
   return (rules ?? []).some((rule) => DIRECT_PUSH_RULE_TYPES.has(rule.type));
 }
 
@@ -91,60 +91,6 @@ export function parseRepositoryRulesets(body: unknown): RepositoryRuleset[] {
   return body.filter((entry): entry is RepositoryRuleset => {
     return Boolean(entry && typeof entry === 'object');
   });
-}
-
-function patternMatchesBranch(pattern: string, defaultBranch: string): boolean {
-  if (pattern === '~ALL' || pattern === '~DEFAULT_BRANCH') {
-    return true;
-  }
-  const stripped = pattern.replace(/^refs\/heads\//, '');
-  if (stripped === defaultBranch) {
-    return true;
-  }
-  if (!stripped.includes('*')) {
-    return false;
-  }
-  const escaped = stripped.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*');
-  return new RegExp(`^${escaped}$`).test(defaultBranch);
-}
-
-export function rulesetTargetsDefaultBranch(
-  ruleset: RepositoryRuleset,
-  defaultBranch: string,
-): boolean {
-  if (ruleset.target && ruleset.target !== 'branch') {
-    return false;
-  }
-  if (ruleset.enforcement && ruleset.enforcement !== 'active') {
-    return false;
-  }
-  const include = ruleset.conditions?.ref_name?.include ?? [];
-  const exclude = ruleset.conditions?.ref_name?.exclude ?? [];
-  if (include.length === 0) {
-    return false;
-  }
-  const included = include.some((pattern) => patternMatchesBranch(pattern, defaultBranch));
-  const excluded = exclude.some((pattern) => patternMatchesBranch(pattern, defaultBranch));
-  return included && !excluded;
-}
-
-export function rulesFromRulesets(
-  rulesets: RepositoryRuleset[],
-  defaultBranch: string,
-): BranchRule[] {
-  const rules: BranchRule[] = [];
-  for (const ruleset of rulesets) {
-    if (!rulesetTargetsDefaultBranch(ruleset, defaultBranch)) {
-      continue;
-    }
-    for (const rule of ruleset.rules ?? []) {
-      rules.push({
-        ...rule,
-        ...(typeof ruleset.id === 'number' ? { ruleset_id: ruleset.id } : {}),
-      });
-    }
-  }
-  return rules;
 }
 
 export function evaluateDefaultBranchProtection(args: {

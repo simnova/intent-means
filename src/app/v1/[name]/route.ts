@@ -1,2 +1,2 @@
 export const runtime = 'nodejs';
-export { POST } from '../../../../apps/api/src/app/v1/[name]/route';
+export { POST } from '@intentmeans/api/routes/v1';

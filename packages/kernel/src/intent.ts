@@ -28,7 +28,7 @@ function parseWatchPaths(value: unknown, field: string, required: boolean): Repo
   });
 }
 
-export function outcomeDefinitionSha256(outcome: {
+function outcomeDefinitionSha256(outcome: {
   id: string;
   observable: string;
   proof: string;
@@ -55,7 +55,7 @@ export function outcomeDefinitionSha256(outcome: {
   return rfc8785Sha256(payload);
 }
 
-export function constraintDefinitionSha256(constraint: {
+function constraintDefinitionSha256(constraint: {
   id: string;
   invariant: string;
   watch_paths: RepoPath[];

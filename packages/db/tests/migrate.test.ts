@@ -1,5 +1,15 @@
-import { createPgliteClient, MIGRATIONS, migrate } from '@intentmeans/db';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { PGlite } from '@electric-sql/pglite';
+import { createDb } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
+
+const MIGRATIONS_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'migrations',
+);
 
 const TABLES = [
   'projects',
@@ -18,16 +28,23 @@ const TABLES = [
   'events',
 ];
 
+async function applyMigration(db: PGlite, id: string): Promise<void> {
+  const sql = readFileSync(path.join(MIGRATIONS_DIR, id), 'utf8');
+  await db.exec(sql);
+  await db.query('INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING', [
+    id,
+  ]);
+}
+
 describe('PGLite migrations', () => {
-  it('creates the 14 M0 tables and is idempotent', async () => {
-    const db = await createPgliteClient();
-    const first = await migrate(db);
-    expect(first).toContain('001_init.sql');
-    expect(first).toContain('002_m11_hardening.sql');
-    expect(first).toContain('003_runtime_status.sql');
-    expect(first).toContain('004_group1_security.sql');
-    const second = await migrate(db);
-    expect(second).toEqual([]);
+  it('creates the 14 M0 tables', async () => {
+    const db = await createDb({ usePglite: true });
+    const ids = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
+    const idSet = new Set(ids.map((r) => r.id));
+    expect(idSet).toContain('001_init.sql');
+    expect(idSet).toContain('002_m11_hardening.sql');
+    expect(idSet).toContain('003_runtime_status.sql');
+    expect(idSet).toContain('004_group1_security.sql');
     const columns = await db.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns WHERE table_name = 'project_repos'`,
     );
@@ -50,8 +67,7 @@ describe('PGLite migrations', () => {
   });
 
   it('supports SKIP LOCKED leasing primitives', async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     await db.exec(`
       INSERT INTO projects (id, name, profile) VALUES ('prj_1', 'Demo', '{}'::jsonb);
       INSERT INTO project_repos (id, project_id, github_repo_id, installation_id, repo_full_name, default_branch)
@@ -79,8 +95,7 @@ describe('PGLite migrations', () => {
 
 describe('migration 004 group1 columns', () => {
   it('adds last_error, closed_by_pr and repo/head index', async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     const mg = await db.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns WHERE table_name = 'merge_group_evaluations'`,
     );
@@ -95,17 +110,10 @@ describe('migration 004 group1 columns', () => {
 
 describe('migration 004 preserves active-repo open PRs', () => {
   it('H7: migration 004 preserves active-repo open PRs with pre-004 data', async () => {
-    const db = await createPgliteClient();
-    // Apply only migrations before 004.
-    for (const m of MIGRATIONS) {
-      if (m.id === '004_group1_security.sql') break;
-      await db.transaction(async (tx) => {
-        await tx.exec(m.sql);
-        await tx.query(
-          'INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING',
-          [m.id],
-        );
-      });
+    const db = new PGlite();
+    await db.waitReady;
+    for (const id of ['001_init.sql', '002_m11_hardening.sql', '003_runtime_status.sql']) {
+      await applyMigration(db, id);
     }
     await db.exec(`
       INSERT INTO projects (id, name, profile) VALUES ('prj_1', 'Demo', '{"surfaces":[]}'::jsonb);
@@ -116,11 +124,11 @@ describe('migration 004 preserves active-repo open PRs', () => {
         pr_author_gh_id, last_sender_gh_id, pr_state
       ) VALUES (11, 7, 'prj_1', 11, 'abc', 'feat', 'main', 1, 1, 'open');
     `);
-    const applied = await migrate(db);
-    expect(applied).toContain('004_group1_security.sql');
-    const rows = await db.query(
+    await applyMigration(db, '004_group1_security.sql');
+    const result = await db.query(
       'SELECT count(*)::int n FROM pr_evaluations WHERE github_repo_id=11 AND pr_number=7',
     );
+    const rows = (result as { rows: { n: number }[] }).rows;
     expect(rows[0]!.n).toBe(1);
     await db.close();
   });

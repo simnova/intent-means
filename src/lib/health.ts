@@ -1,1 +1,1 @@
-export { getHealth, type HealthReport } from '../../apps/api/src/lib/health';
+export { getHealth, type HealthReport } from '@intentmeans/api';

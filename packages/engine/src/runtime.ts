@@ -2,7 +2,7 @@ import type { SqlClient } from '@intentmeans/db';
 import type { GithubClient } from '@intentmeans/github';
 import { LiveGithubClient } from '@intentmeans/github';
 
-export type RuntimeConfig = {
+type RuntimeConfig = {
   webhookSecret: string;
   operatorSecret?: string;
   githubAppId?: string;

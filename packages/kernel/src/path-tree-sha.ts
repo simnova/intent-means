@@ -12,7 +12,7 @@ export type PathTreeLookup = {
   getObject(githubRepoId: number, expression: string): Promise<GitObjectRef | null>;
 };
 
-export type PathTreeShaResult = {
+type PathTreeShaResult = {
   sha: string;
   allMissing: boolean;
   prefixes: string[];
@@ -21,20 +21,20 @@ export type PathTreeShaResult = {
 const MALFORMED_EXPRESSION = /[\0\n\r:]/;
 const HEAD_SHA = /^([0-9a-f]{7,40}|[0-9a-f]{64})$/i;
 
-export function assertHeadSha(headSha: string): void {
+function assertHeadSha(headSha: string): void {
   if (!HEAD_SHA.test(headSha)) {
     throw new IntentMeansError('VALIDATION_ERROR', 'Malformed head_sha for path_tree_sha');
   }
 }
 
-export function selectRepoPrefixes(prefixes: RepoPath[], githubRepoId: number): string[] {
+function selectRepoPrefixes(prefixes: RepoPath[], githubRepoId: number): string[] {
   return prefixes
     .filter((entry) => entry.github_repo_id === githubRepoId)
     .map((entry) => entry.prefix)
     .sort((left, right) => left.localeCompare(right));
 }
 
-export function graphqlExpression(headSha: string, prefix: string): string {
+function graphqlExpression(headSha: string, prefix: string): string {
   assertHeadSha(headSha);
   const normalized = stripTrailingSlash(prefix);
   if (normalized === '') {

@@ -1,10 +1,9 @@
 {
-  "extends": "../../tsconfig.base.json",
+  "extends": "@intentmeans/config-typescript/node",
   "compilerOptions": {
     "noEmit": true,
     "jsx": "preserve",
     "lib": ["ES2022", "DOM"],
-    "types": ["node"],
     "plugins": [{ "name": "next" }],
     "allowJs": true,
     "incremental": true

@@ -1,0 +1,17 @@
+{
+  "name": "@intentmeans/architecture-rules",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@intentmeans/config-typescript": "workspace:*",
+    "@types/node": "^26.6.12",
+    "archunit": "2.3.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

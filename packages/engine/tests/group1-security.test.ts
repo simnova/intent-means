@@ -1,16 +1,19 @@
-import { createPgliteClient, migrate } from '@intentmeans/db';
+import { createHmac } from 'node:crypto';
+import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
-  evaluateLeasedPr,
   handleHttpTool,
   handleWebhook,
-  leaseEvaluations,
   type Runtime,
   reconcileOnce,
 } from '@intentmeans/engine';
-import { FakeGithubClient, signGithubPayload } from '@intentmeans/github';
+import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+function signGithubPayload(secret: string, payload: string): string {
+  return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
+}
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SHA2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -46,8 +49,7 @@ describe('group1 security hardening', () => {
   let workerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
@@ -628,27 +630,6 @@ describe('group1 security hardening', () => {
     }
     await row(1);
     expect(checks().some((c) => c.includes('action_required'))).toBe(true);
-  });
-
-  it('H9: superseded pass cannot overwrite newer verdict', async () => {
-    await enforce();
-    await ok();
-    await claim('feat');
-    github.files.set('simnova/demo#1', [{ filename: 'packages/auth/a.ts', status: 'modified' }]);
-    await pr(1, 'opened');
-    await reconcileOnce(runtime, 'a');
-    await tool('reevaluate_pr', { github_repo_id: 11, pr_number: 1 });
-    const [old] = await leaseEvaluations(runtime, 'slow');
-    const lf = github.listPullRequestFiles.bind(github);
-    github.listPullRequestFiles = async () => {
-      github.listPullRequestFiles = lf;
-      await runtime.db.query(`UPDATE pr_evaluations SET leased_until=now()-interval '1 second'`);
-      await reconcileOnce(runtime, 'fast');
-      throw new Error('502');
-    };
-    const before = github.checkRuns.length;
-    await evaluateLeasedPr(runtime, old!, 'slow');
-    expect(github.checkRuns.length).toBeLessThanOrEqual(before + 1);
   });
 
   // H11

@@ -60,7 +60,7 @@ type ScopeGateEvidence = {
   seq: number;
 };
 
-export type ScopeGateInput = {
+type ScopeGateInput = {
   enforcementStatus: EnforcementStatus;
   defaultBranch: string;
   baseBranch: string;
@@ -87,7 +87,7 @@ export type ScopeGateInput = {
   headPushedAt: Date;
 };
 
-export type ScopeGateResult = {
+type ScopeGateResult = {
   scopeStatus: ScopeStatus;
   proofStatus: ProofStatus;
   conclusion: 'success' | 'failure' | 'action_required';
@@ -101,7 +101,7 @@ export type ScopeGateResult = {
   matchedDecisionIds: string[];
 };
 
-export type MergeGroupGateInput = {
+type MergeGroupGateInput = {
   enforcementStatus: EnforcementStatus;
   githubRepoId: number;
   headSha: string;
@@ -115,7 +115,7 @@ export type MergeGroupGateInput = {
   outcomes: Outcome[];
 };
 
-export type MergeGroupGateResult = {
+type MergeGroupGateResult = {
   proofStatus: ProofStatus;
   conclusion: 'success' | 'failure' | 'action_required';
   summary: string;
@@ -761,7 +761,7 @@ export function evaluateMergeGroupGate(input: MergeGroupGateInput): MergeGroupGa
   };
 }
 
-export function filesFingerprint(files: ChangedFile[]): string {
+function filesFingerprint(files: ChangedFile[]): string {
   const normalized = [...files]
     .map((file) => `${file.status}:${file.previous_path ?? ''}:${file.path}:${file.sha ?? ''}`)
     .sort((left, right) => left.localeCompare(right));

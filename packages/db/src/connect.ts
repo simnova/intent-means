@@ -30,14 +30,6 @@ export async function getDb(): Promise<SqlClient> {
   return singleton;
 }
 
-export async function resetDbForTests(): Promise<void> {
-  if (singleton) {
-    const db = await singleton;
-    await db.close();
-    singleton = undefined;
-  }
-}
-
 export async function pingDb(db: SqlClient): Promise<void> {
   await db.query('SELECT 1 AS ok');
 }

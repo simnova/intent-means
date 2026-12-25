@@ -23,7 +23,7 @@ export function isProductionRuntime(env: NodeJS.ProcessEnv = process.env): boole
   return env.NODE_ENV === 'production';
 }
 
-export class DatabaseConfigError extends Error {
+class DatabaseConfigError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DatabaseConfigError';

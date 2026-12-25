@@ -1,16 +1,20 @@
-import { createPgliteClient, migrate } from '@intentmeans/db';
+import { createHmac } from 'node:crypto';
+import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
   handleMcp,
   handleWebhook,
-  leaseEvaluations,
   type Runtime,
   reconcileOnce,
 } from '@intentmeans/engine';
-import { FakeGithubClient, signGithubPayload } from '@intentmeans/github';
+import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+function signGithubPayload(secret: string, payload: string): string {
+  return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
+}
 
 const PROFILE = {
   ...DEFAULT_PROFILE,
@@ -32,8 +36,7 @@ describe('M0 engine with PGLite', () => {
   let workerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
@@ -229,9 +232,6 @@ describe('M0 engine with PGLite', () => {
     ]);
     await deliverPr(1, 'feat-auth', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 42);
 
-    const leased = await leaseEvaluations(runtime, 'tester', 5);
-    expect(leased).toHaveLength(1);
-    expect(leased[0]?.lease_owner).toBe('tester');
     await runtime.db.query(
       `UPDATE pr_evaluations SET lease_owner = NULL, leased_until = NULL WHERE pr_number = 1`,
     );

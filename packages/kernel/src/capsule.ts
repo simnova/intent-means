@@ -31,7 +31,7 @@ type CapsuleScope = {
   paths: string[];
 };
 
-export type CapsuleRepoHealth = {
+type CapsuleRepoHealth = {
   github_repo_id: number;
   repo_full_name: string;
   default_branch: string;
@@ -50,7 +50,7 @@ export type CapsuleRepoHealth = {
   };
 };
 
-export type Capsule = {
+type Capsule = {
   etag: string;
   intent_version: number;
   truncated: boolean;

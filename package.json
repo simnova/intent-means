@@ -31,7 +31,8 @@
     "next": "^16.5.3",
     "pg": "^8.23.1",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "@intentmeans/api": "workspace:*"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
@@ -42,6 +43,7 @@
     "@types/react-dom": "^19.3.0",
     "knip": "6.58.0",
     "turbo": "^2.11.17",
-    "typescript": "^7.1.2"
+    "typescript": "^7.1.2",
+    "@intentmeans/config-typescript": "workspace:*"
   }
 }

@@ -16,7 +16,3 @@ export function verifyGithubSignature(
   }
   return timingSafeEqual(left, right);
 }
-
-export function signGithubPayload(secret: string, payload: string): string {
-  return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
-}

@@ -10,21 +10,12 @@ export {
   type PullRequestHead,
 } from './client.js';
 export { FakeGithubClient } from './fake.js';
-export { signGithubPayload, verifyGithubSignature } from './hmac.js';
-export {
-  type BranchRule,
-  type ClassicBranchProtection,
-  classicBlocksDirectPushes,
-  type DefaultBranchProtection,
-  evaluateDefaultBranchProtection,
-  type ProtectionStatus,
-  parseBranchRules,
-  parseClassicBranchProtection,
-  parseRepositoryRulesets,
-  type RepositoryRuleset,
-  requiredCheckPinned,
-  rulesBlockDirectPushes,
-  rulesetTargetsDefaultBranch,
-  rulesFromRulesets,
+export { verifyGithubSignature } from './hmac.js';
+export type {
+  BranchRule,
+  ClassicBranchProtection,
+  DefaultBranchProtection,
+  ProtectionStatus,
+  RepositoryRuleset,
 } from './protection.js';
 export { UnconfiguredGithubClient } from './unconfigured.js';

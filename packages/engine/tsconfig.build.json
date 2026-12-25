@@ -1,5 +1,5 @@
 {
-  "extends": "../../tsconfig.base.json",
+  "extends": "@intentmeans/config-typescript/node",
   "compilerOptions": {
     "composite": true,
     "incremental": true,

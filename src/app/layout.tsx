@@ -1,1 +1,1 @@
-export { default } from '../../apps/api/src/app/layout';
+export { default } from '@intentmeans/api/layout';

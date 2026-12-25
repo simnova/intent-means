@@ -1,0 +1,7 @@
+{
+  "extends": "@intentmeans/config-typescript/node",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": ["tests/**/*.ts"]
+}
