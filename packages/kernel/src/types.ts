@@ -1,8 +1,6 @@
-import type { RepoPath } from './paths';
+import type { RepoPath } from './paths.js';
 
 export type EnforcementStatus = 'notify_only' | 'enforced' | 'unprotected';
-export type DefaultBranchProtectionStatus = 'protected' | 'unprotected' | 'unknown';
-export type CiHealthStatus = 'green' | 'red' | 'unknown';
 export type PrincipalRole = 'owner' | 'worker' | 'delegated_closer';
 type OutcomeStatus = 'active' | 'achieved' | 'retired';
 type ConstraintStatus = 'active' | 'retired';
@@ -11,9 +9,7 @@ export type ProofStatus = 'verified' | 'pending';
 type EvidenceTier = 'agent_harness' | 'real_surface_verdict';
 export type DecisionStatus =
   'open' | 'awaiting_real_surface' | 'certified' | 'revisit_flagged' | 'retired';
-export type DecisionAction =
-  'open' | 'finish' | 'mark_provisional' | 'flag_revisit' | 'reopen' | 'retire';
-export type SelectWinnerResult = 'pass' | 'fail' | 'tweak';
+type SelectWinnerResult = 'pass' | 'fail' | 'tweak';
 
 export type Surface = {
   id: string;

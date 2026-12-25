@@ -1,7 +1,7 @@
 import { IntentMeansError, publicDecision } from '@intentmeans/kernel';
-import { type AuthPrincipal, requireRole } from './auth';
-import { asIso, asJson, asNumber, asString, rowDecision, rowProfile } from './json';
-import type { Runtime } from './runtime';
+import { type AuthPrincipal, requireRole } from './auth.js';
+import { asIso, asJson, asNumber, asString, rowDecision, rowProfile } from './json.js';
+import type { Runtime } from './runtime.js';
 
 type Json = Record<string, unknown>;
 

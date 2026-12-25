@@ -1,0 +1,17 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      "inputs": [
+        "../../packages/*/src/**",
+        "../../packages/*/tests/**",
+        "../../apps/*/src/**",
+        "../../apps/*/tests/**",
+        "../../src/**",
+        "tests/**",
+        "vitest.config.ts",
+        "package.json"
+      ]
+    }
+  }
+}

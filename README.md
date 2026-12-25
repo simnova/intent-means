@@ -24,6 +24,21 @@ packages/engine          Auth, M0/M1 tools, webhook ingest, leased reconciliatio
 DESIGN.md                Locked v7 specification
 ```
 
+## Toolchain
+
+- **Node 26 LTS** (`.nvmrc` contains `26`; `engines.node` is `>=26.0.0`).
+- **TypeScript 7.1** compiled workspace packages: `packages/kernel`, `packages/db`, `packages/github`, and `packages/engine` build to `dist/` via `tsconfig.build.json` (`tsc -p tsconfig.build.json`). Tests and consumers import only their public package interfaces (`@intentmeans/*`).
+- **Turborepo cached compilation**: `turbo.json` caches `build`/`typecheck`/`test` outputs. `--affected` runs (`pnpm build:affected`, `pnpm typecheck:affected`, `pnpm test:affected`) rebuild/re-test only affected packages; editing a test file does not invalidate the build cache.
+- **Separated public-interface tests**: all `*.test.ts` live under each workspace's `tests/` directory and import exclusively from exported package interfaces.
+
+## Shared configuration and architecture rules
+
+- **@intentmeans/config-typescript** (`packages/config-typescript`): shared TypeScript base (`/base`) and Node (`/node`) configs consumed via `extends` in every package and app tsconfig.
+- **@intentmeans/architecture-rules** (`packages/architecture-rules`): ArchUnit rules (archunit 2.3.0) enforced by `pnpm test`:
+  - (A) no test-only public exports: every exported symbol imported by tests must also have a non-test consumer.
+  - (B) no direct cross-package code references: use exported interfaces only; shared config packages are excepted.
+  - (C) ArchUnit `projectFiles()` boundary & cycle rules: no circular dependencies and tests do not import internal `../src/` files.
+
 ## Dependency and dead-code hygiene
 
 Run these locally (and in CI) to keep dependencies and dead code clean:

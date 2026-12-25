@@ -13,7 +13,7 @@ export function githubConfigured(): boolean {
   return Boolean(process.env.GITHUB_APP_ID?.trim() && process.env.GITHUB_APP_PRIVATE_KEY?.trim());
 }
 
-export function createGithub(): GithubClient {
+function createGithub(): GithubClient {
   if (!isPublishedHost() && process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1') {
     const fake = new FakeGithubClient();
     fake.seedUser('local-oauth', { id: 1, login: 'local-owner' });
@@ -105,7 +105,7 @@ export function createGithub(): GithubClient {
   return new UnconfiguredGithubClient();
 }
 
-export function resolveWebhookSecret(
+function resolveWebhookSecret(
   env: Record<string, string | undefined> = process.env,
   production = isProductionRuntime(env as NodeJS.ProcessEnv),
 ): string {
@@ -149,8 +149,4 @@ export async function getRuntime(): Promise<Runtime> {
     });
   }
   return runtimePromise;
-}
-
-export async function resetRuntimeForTests(): Promise<void> {
-  runtimePromise = undefined;
 }

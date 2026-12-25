@@ -1,1 +1,1 @@
-export { getRuntime, githubConfigured, resetRuntimeForTests } from '../../apps/api/src/lib/runtime';
+export { getRuntime, githubConfigured } from '@intentmeans/api';

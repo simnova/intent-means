@@ -1,5 +1,5 @@
-import { filterRepoPrefixes, prefixesOverlap } from './paths';
-import type { DecisionContender, DecisionRecord, DecisionStatus, HardConstraint } from './types';
+import { filterRepoPrefixes, prefixesOverlap } from './paths.js';
+import type { DecisionContender, DecisionRecord, DecisionStatus, HardConstraint } from './types.js';
 
 export const DECISION_STATUS_RANK: Record<DecisionStatus, number> = {
   awaiting_real_surface: 0,
@@ -9,7 +9,7 @@ export const DECISION_STATUS_RANK: Record<DecisionStatus, number> = {
   retired: 4,
 };
 
-export function isRuling(decision: Pick<DecisionRecord, 'contenders'>): boolean {
+function isRuling(decision: Pick<DecisionRecord, 'contenders'>): boolean {
   return decision.contenders.length <= 1;
 }
 
@@ -22,7 +22,7 @@ export function mintContenderIds(decisionId: string, count: number): string[] {
   return Array.from({ length: n }, (_, index) => `${decisionId}:opt-${index + 1}`);
 }
 
-export function decisionConstraintPaths(
+function decisionConstraintPaths(
   decision: Pick<DecisionRecord, 'constraint_ids'>,
   constraints: HardConstraint[],
   githubRepoId: number,

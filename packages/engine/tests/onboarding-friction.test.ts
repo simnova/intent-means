@@ -1,9 +1,8 @@
-import { createPgliteClient, migrate } from '@intentmeans/db';
+import { createDb } from '@intentmeans/db';
+import { createRuntime, handleHttpTool, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient, UnconfiguredGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { handleHttpTool } from './http';
-import { createRuntime, type Runtime } from './runtime';
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SHA64 = 'b'.repeat(64);
@@ -23,8 +22,7 @@ describe('worker principals', () => {
   let ownerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
@@ -101,8 +99,7 @@ describe('parent outcomes in engine', () => {
   let ownerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     runtime = createRuntime(db, github, {
@@ -236,8 +233,7 @@ describe('SHA-256 validation', () => {
   let ownerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
@@ -309,8 +305,7 @@ describe('claim_branch_scope overlaps', () => {
   let workerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
@@ -447,8 +442,7 @@ describe('advisory caps', () => {
   let ownerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     runtime = createRuntime(db, github, {

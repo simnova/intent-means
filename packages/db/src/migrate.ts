@@ -1,5 +1,5 @@
-import { MIGRATIONS } from './migration-sql';
-import type { SqlClient } from './types';
+import { MIGRATIONS } from './migration-sql.js';
+import type { SqlClient } from './types.js';
 
 const MIGRATION_LOCK_ID = 7272741;
 

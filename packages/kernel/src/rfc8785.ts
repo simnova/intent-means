@@ -1,8 +1,8 @@
 import canonicalize from 'canonicalize';
-import { IntentMeansError } from './errors';
-import { sha256Hex } from './hash';
+import { IntentMeansError } from './errors.js';
+import { sha256Hex } from './hash.js';
 
-export function rfc8785(value: unknown): string {
+function rfc8785(value: unknown): string {
   const encoded = canonicalize(value);
   if (encoded === undefined) {
     throw new IntentMeansError(

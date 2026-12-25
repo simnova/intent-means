@@ -1,6 +1,6 @@
 import type { SqlClient } from '@intentmeans/db';
 import type { DefaultBranchProtection, GithubClient } from '@intentmeans/github';
-import { asIsoOrNull, asJson, asNumber, asString, asStringOrNull } from './json';
+import { asIsoOrNull, asJson, asNumber, asString, asStringOrNull } from './json.js';
 
 type CiHealthStatus = 'green' | 'red' | 'unknown';
 
@@ -31,7 +31,7 @@ export type RepoHealth = {
 const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required', 'startup_failure']);
 const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 
-export function repoHealthFromRow(row: Record<string, unknown>): RepoHealth {
+function repoHealthFromRow(row: Record<string, unknown>): RepoHealth {
   const protection = asString(row.default_branch_protection ?? 'unknown');
   const ciStatus = asString(row.ci_health_status ?? 'unknown');
   return {

@@ -9,7 +9,7 @@ import {
   type HardConstraint,
   pathTreeSha,
 } from '@intentmeans/kernel';
-import { enqueuePrincipalPrs } from './events';
+import { enqueuePrincipalPrs } from './events.js';
 import {
   asBoolean,
   asIso,
@@ -22,9 +22,9 @@ import {
   rowDecision,
   rowIntent,
   rowProfile,
-} from './json';
-import { refreshDefaultBranchProtection } from './repo-health';
-import { pathLookupFor, type Runtime } from './runtime';
+} from './json.js';
+import { refreshDefaultBranchProtection } from './repo-health.js';
+import { pathLookupFor, type Runtime } from './runtime.js';
 
 const LEASE_MS_SQL = `now() + interval '2 minutes'`;
 
@@ -32,7 +32,7 @@ function backoffSeconds(attempts: number): number {
   return Math.min(30 * 2 ** attempts, 15 * 60);
 }
 
-export async function leaseEvaluations(runtime: Runtime, leaseOwner: string, limit = 10) {
+async function leaseEvaluations(runtime: Runtime, leaseOwner: string, limit = 10) {
   return runtime.db.transaction(async (tx) => {
     const rows = await tx.query(
       `SELECT github_repo_id, pr_number
@@ -159,7 +159,7 @@ async function publishRequiredOrAdvisoryCheck(
   }
 }
 
-export async function evaluateLeasedPr(
+async function evaluateLeasedPr(
   runtime: Runtime,
   row: Record<string, unknown>,
   leaseOwner: string,
@@ -798,7 +798,7 @@ export async function evaluateLeasedPr(
   );
 }
 
-export async function leaseMergeGroups(runtime: Runtime, leaseOwner: string, limit = 10) {
+async function leaseMergeGroups(runtime: Runtime, leaseOwner: string, limit = 10) {
   return runtime.db.transaction(async (tx) => {
     const rows = await tx.query(
       `SELECT github_repo_id, head_sha
@@ -828,7 +828,7 @@ export async function leaseMergeGroups(runtime: Runtime, leaseOwner: string, lim
   });
 }
 
-export async function evaluateLeasedMergeGroup(
+async function evaluateLeasedMergeGroup(
   runtime: Runtime,
   row: Record<string, unknown>,
   leaseOwner: string,

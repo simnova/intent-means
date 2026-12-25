@@ -8,10 +8,20 @@
         "@intentmeans/db",
         "@intentmeans/engine",
         "@intentmeans/github",
-        "@intentmeans/kernel"
+        "@intentmeans/kernel",
+        "@intentmeans/config-typescript"
       ]
     },
     "apps/api": {},
-    "packages/*": {}
+    "packages/db": {
+      "entry": ["src/index.ts", "src/migrate-cli.ts"]
+    },
+    "packages/*": {},
+    "packages/architecture-rules": {
+      "entry": []
+    },
+    "packages/config-typescript": {
+      "entry": []
+    }
   }
 }

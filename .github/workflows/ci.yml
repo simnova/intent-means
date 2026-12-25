@@ -12,20 +12,69 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      TURBO_SCM_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: pnpm/action-setup@v4
         with:
           version: 10.33.4
+
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: pnpm
+
+      - uses: actions/cache@v4
+        with:
+          path: .turbo
+          key: ${{ runner.os }}-turbo-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-turbo-
+
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm test
-      - run: pnpm build
-      - run: pnpm audit --audit-level=high
-      - run: pnpm knip
-      - run: pnpm run e18e
+
+      # Pull request: conditional affected Turbo tasks + cached package build for root Next.js
+      - name: typecheck (affected)
+        if: github.event_name == 'pull_request'
+        run: pnpm run typecheck:affected
+      - name: test (affected)
+        if: github.event_name == 'pull_request'
+        run: pnpm run test:affected
+      - name: build (affected)
+        if: github.event_name == 'pull_request'
+        run: pnpm run build:affected
+      - name: ensure workspace packages built (cached)
+        if: github.event_name == 'pull_request'
+        run: pnpm exec turbo run build --filter='./packages/*'
+      - name: root typecheck
+        if: github.event_name == 'pull_request'
+        run: pnpm exec tsc --noEmit -p tsconfig.json
+      - name: root next build
+        if: github.event_name == 'pull_request'
+        run: pnpm exec next build
+      - name: lint
+        if: github.event_name == 'pull_request'
+        run: pnpm lint
+      - name: hygiene
+        if: github.event_name == 'pull_request'
+        run: pnpm run hygiene
+
+      # Push to main: full verification
+      - name: typecheck
+        if: github.event_name == 'push'
+        run: pnpm typecheck
+      - name: lint (full)
+        if: github.event_name == 'push'
+        run: pnpm lint
+      - name: test (full)
+        if: github.event_name == 'push'
+        run: pnpm test
+      - name: build (full)
+        if: github.event_name == 'push'
+        run: pnpm build
+      - name: hygiene (full)
+        if: github.event_name == 'push'
+        run: pnpm run hygiene

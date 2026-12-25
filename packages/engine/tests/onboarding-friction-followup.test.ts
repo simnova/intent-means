@@ -1,11 +1,19 @@
-import { createPgliteClient, migrate } from '@intentmeans/db';
-import { FakeGithubClient, signGithubPayload } from '@intentmeans/github';
+import { createHmac } from 'node:crypto';
+import { createDb } from '@intentmeans/db';
+import {
+  createRuntime,
+  handleHttpTool,
+  handleWebhook,
+  type Runtime,
+  reconcileOnce,
+} from '@intentmeans/engine';
+import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { handleHttpTool } from './http';
-import { reconcileOnce } from './reconcile';
-import { createRuntime, type Runtime } from './runtime';
-import { handleWebhook } from './webhook';
+
+function signGithubPayload(secret: string, payload: string): string {
+  return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
+}
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -78,8 +86,7 @@ describe('worker principals without github_user_id - reconcile', () => {
   let workerToken: string;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({

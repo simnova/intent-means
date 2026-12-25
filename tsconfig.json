@@ -5,7 +5,11 @@
     "jsx": "preserve",
     "lib": ["ES2022", "DOM"],
     "types": ["node"],
-    "plugins": [{ "name": "next" }],
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
     "allowJs": true,
     "incremental": true
   },
@@ -15,6 +19,7 @@
     "src/**/*.tsx",
     "apps/api/src/**/*.ts",
     "apps/api/src/**/*.tsx",
+    "apps/api/tests/**/*.ts",
     ".next/types/**/*.ts"
   ],
   "exclude": ["node_modules"]

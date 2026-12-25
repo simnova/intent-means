@@ -5,7 +5,7 @@ import {
   IntentMeansError,
   type PrincipalRole,
 } from '@intentmeans/kernel';
-import { asIsoOrNull, asJson, asNumberOrNull, asString } from './json';
+import { asIsoOrNull, asJson, asNumberOrNull, asString } from './json.js';
 
 export type AuthPrincipal = {
   projectId: string;

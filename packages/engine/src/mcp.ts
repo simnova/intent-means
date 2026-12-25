@@ -1,7 +1,7 @@
 import { isIntentMeansError } from '@intentmeans/kernel';
-import { authenticateBearer } from './auth';
-import type { Runtime } from './runtime';
-import { CLOSER_MCP_TOOLS, dispatchTool, TOOL_NAMES, WORKER_MCP_TOOLS } from './tools';
+import { authenticateBearer } from './auth.js';
+import type { Runtime } from './runtime.js';
+import { CLOSER_MCP_TOOLS, dispatchTool, TOOL_NAMES, WORKER_MCP_TOOLS } from './tools.js';
 
 type JsonRpc = {
   jsonrpc?: string;

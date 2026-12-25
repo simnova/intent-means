@@ -1,5 +1,5 @@
+import { getHealth } from '@intentmeans/api';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getHealth } from './health';
 
 afterEach(() => {
   vi.unstubAllEnvs();

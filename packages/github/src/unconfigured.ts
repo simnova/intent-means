@@ -7,8 +7,8 @@ import type {
   GithubUser,
   PullRequestFile,
   PullRequestHead,
-} from './client';
-import type { DefaultBranchProtection } from './protection';
+} from './client.js';
+import type { DefaultBranchProtection } from './protection.js';
 
 async function githubFetch(url: string, token: string): Promise<Response> {
   return fetch(url, {

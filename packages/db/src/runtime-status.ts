@@ -1,4 +1,4 @@
-import type { SqlClient } from './types';
+import type { SqlClient } from './types.js';
 
 export async function recordReconcileSuccess(db: SqlClient): Promise<void> {
   await db.query(

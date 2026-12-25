@@ -1,7 +1,7 @@
-import { capsuleDecision, DECISION_STATUS_RANK } from './decision';
-import { anyPathMatches, filterRepoPrefixes, prefixesOverlap } from './paths';
-import { rfc8785Sha256 } from './rfc8785';
-import type { DecisionRecord, HardConstraint, IntentSnapshot, Outcome } from './types';
+import { capsuleDecision, DECISION_STATUS_RANK } from './decision.js';
+import { anyPathMatches, filterRepoPrefixes, prefixesOverlap } from './paths.js';
+import { rfc8785Sha256 } from './rfc8785.js';
+import type { DecisionRecord, HardConstraint, IntentSnapshot, Outcome } from './types.js';
 
 export type CapsuleRequest = {
   github_repo_id?: number;
@@ -15,7 +15,7 @@ export type CapsuleRequest = {
   if_none_match?: string;
 };
 
-export type CapsuleException = {
+type CapsuleException = {
   id: string;
   github_repo_id: number | null;
   scope_type: string;
@@ -23,7 +23,7 @@ export type CapsuleException = {
   expires_at: string;
 };
 
-export type CapsuleScope = {
+type CapsuleScope = {
   github_repo_id: number;
   branch: string;
   holder_id: string;
@@ -31,7 +31,7 @@ export type CapsuleScope = {
   paths: string[];
 };
 
-export type CapsuleRepoHealth = {
+type CapsuleRepoHealth = {
   github_repo_id: number;
   repo_full_name: string;
   default_branch: string;
@@ -50,7 +50,7 @@ export type CapsuleRepoHealth = {
   };
 };
 
-export type Capsule = {
+type Capsule = {
   etag: string;
   intent_version: number;
   truncated: boolean;

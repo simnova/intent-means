@@ -1,18 +1,20 @@
-import { createPgliteClient, migrate } from '@intentmeans/db';
+import { createDb } from '@intentmeans/db';
+import {
+  createRuntime,
+  handleHttpTool,
+  handleMcp,
+  handleWebhook,
+  type Runtime,
+} from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { handleHttpTool } from './http';
-import { handleMcp } from './mcp';
-import { createRuntime, type Runtime } from './runtime';
-import { handleWebhook } from './webhook';
 
 describe('production auth gates', () => {
   let runtime: Runtime;
   let github: FakeGithubClient;
 
   beforeEach(async () => {
-    const db = await createPgliteClient();
-    await migrate(db);
+    const db = await createDb({ usePglite: true });
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     runtime = createRuntime(db, github, {

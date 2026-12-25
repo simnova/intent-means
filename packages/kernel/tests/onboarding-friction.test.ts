@@ -1,8 +1,12 @@
+import {
+  buildCapsule,
+  DEFAULT_PROFILE,
+  type DecisionRecord,
+  type IntentSnapshot,
+  parseImCommand,
+  parseOutcomes,
+} from '@intentmeans/kernel';
 import { describe, expect, it } from 'vitest';
-import { buildCapsule } from './capsule';
-import { parseImCommand } from './im-commands';
-import { parseOutcomes } from './intent';
-import { DEFAULT_PROFILE, type DecisionRecord, type IntentSnapshot } from './types';
 
 const profile = DEFAULT_PROFILE;
 

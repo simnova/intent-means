@@ -1,7 +1,7 @@
 import pg from 'pg';
-import { isPublishedHost } from './production';
-import { postgresSslOption } from './ssl';
-import type { QueryResultRow, SqlClient } from './types';
+import { isPublishedHost } from './production.js';
+import { postgresSslOption } from './ssl.js';
+import type { QueryResultRow, SqlClient } from './types.js';
 
 class PgClient implements SqlClient {
   constructor(

@@ -1,4 +1,4 @@
-import { IntentMeansError } from './errors';
+import { IntentMeansError } from './errors.js';
 
 type ImVerdictCommand = {
   type: 'verdict';

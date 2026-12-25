@@ -1,6 +1,6 @@
+import { FakeGithubClient } from '@intentmeans/github';
 import { isIntentMeansError } from '@intentmeans/kernel';
 import { describe, expect, it } from 'vitest';
-import { FakeGithubClient } from './fake';
 
 describe('fake github repo lookup', () => {
   it('raises NOT_FOUND IntentMeansError for missing repo', async () => {

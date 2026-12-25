@@ -1,7 +1,7 @@
 import { IntentMeansError, randomId } from '@intentmeans/kernel';
-import { type AuthPrincipal, requireRole } from './auth';
-import { recordEvent } from './events';
-import type { Runtime } from './runtime';
+import { type AuthPrincipal, requireRole } from './auth.js';
+import { recordEvent } from './events.js';
+import type { Runtime } from './runtime.js';
 
 export async function recordNote(
   runtime: Runtime,

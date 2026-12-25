@@ -1,5 +1,10 @@
+import { createHmac } from 'node:crypto';
+import { verifyGithubSignature } from '@intentmeans/github';
 import { describe, expect, it } from 'vitest';
-import { signGithubPayload, verifyGithubSignature } from './hmac';
+
+function signGithubPayload(secret: string, payload: string): string {
+  return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
+}
 
 describe('GitHub webhook HMAC', () => {
   it('accepts a valid sha256 signature and rejects tampering', () => {

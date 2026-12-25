@@ -24,6 +24,17 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "typescript": "^7.1.2",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "@intentmeans/config-typescript": "workspace:*"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./routes/health": "./src/app/api/health/route.ts",
+    "./routes/mcp": "./src/app/api/mcp/route.ts",
+    "./routes/webhook": "./src/app/api/github/webhook/route.ts",
+    "./routes/reconcile": "./src/app/api/cron/reconcile/route.ts",
+    "./routes/v1": "./src/app/v1/[name]/route.ts",
+    "./layout": "./src/app/layout.tsx",
+    "./page": "./src/app/page.tsx"
   }
 }

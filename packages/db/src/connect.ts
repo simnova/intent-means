@@ -1,8 +1,8 @@
-import { migrate } from './migrate';
-import { createPgliteClient } from './pglite';
-import { createPostgresClient } from './postgres';
-import { resolveDatabaseTarget } from './production';
-import type { SqlClient } from './types';
+import { migrate } from './migrate.js';
+import { createPgliteClient } from './pglite.js';
+import { createPostgresClient } from './postgres.js';
+import { resolveDatabaseTarget } from './production.js';
+import type { SqlClient } from './types.js';
 
 let singleton: Promise<SqlClient> | undefined;
 
@@ -28,14 +28,6 @@ export async function getDb(): Promise<SqlClient> {
     });
   }
   return singleton;
-}
-
-export async function resetDbForTests(): Promise<void> {
-  if (singleton) {
-    const db = await singleton;
-    await db.close();
-    singleton = undefined;
-  }
 }
 
 export async function pingDb(db: SqlClient): Promise<void> {

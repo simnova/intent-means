@@ -1,17 +1,23 @@
-import { describe, expect, it } from 'vitest';
-import { blastRadius } from './blast-radius';
-import { buildCapsule } from './capsule';
-import { parseImCommand } from './im-commands';
-import { constraintDefinitionSha256, outcomeDefinitionSha256 } from './intent';
-import { graphqlExpression, type PathTreeLookup, pathTreeSha } from './path-tree-sha';
-import { globMatch, normalizePrefix, pathMatchesPrefix, stripTrailingSlash } from './paths';
 import {
+  buildCapsule,
+  DEFAULT_PROFILE,
+  type DecisionRecord,
   evaluateMergeGroupGate,
   evaluateScopeGate,
   filesFingerprintSha256,
-  type ScopeGateInput,
-} from './scope-gate';
-import { DEFAULT_PROFILE, type DecisionRecord, type HardConstraint, type Outcome } from './types';
+  type HardConstraint,
+  normalizePrefix,
+  type Outcome,
+  type PathTreeLookup,
+  parseConstraints,
+  parseImCommand,
+  parseOutcomes,
+  pathCoveredByPrefixes,
+  pathTreeSha,
+} from '@intentmeans/kernel';
+import { describe, expect, it } from 'vitest';
+
+type ScopeGateInput = Parameters<typeof evaluateScopeGate>[0];
 
 const outcome: Outcome = {
   id: 'O-1',
@@ -34,22 +40,15 @@ const constraint: HardConstraint = {
 
 describe('path rules', () => {
   it('matches prefixes on segment boundaries only', () => {
-    expect(pathMatchesPrefix('packages/auth/login.ts', 'packages/auth/')).toBe(true);
-    expect(pathMatchesPrefix('packages/authz/login.ts', 'packages/auth/')).toBe(false);
-    expect(pathMatchesPrefix('README.md', '')).toBe(true);
-    expect(pathMatchesPrefix('src/index.ts', 'src/index.ts')).toBe(true);
-  });
-
-  it('strips trailing slashes and matches globs', () => {
-    expect(stripTrailingSlash('packages/auth/')).toBe('packages/auth');
-    expect(stripTrailingSlash('')).toBe('');
-    expect(globMatch('packages/auth/src/index.ts', 'packages/**')).toBe(true);
-    expect(globMatch('tools/run.ts', 'packages/**')).toBe(false);
+    expect(pathCoveredByPrefixes('packages/auth/login.ts', ['packages/auth/'])).toBe(true);
+    expect(pathCoveredByPrefixes('packages/authz/login.ts', ['packages/auth/'])).toBe(false);
+    expect(pathCoveredByPrefixes('README.md', [''])).toBe(true);
+    expect(pathCoveredByPrefixes('src/index.ts', ['src/index.ts'])).toBe(true);
   });
 
   it('H10: slash-less watch paths match subtree', () => {
-    expect(pathMatchesPrefix('packages/auth/a.ts', 'packages/auth')).toBe(true);
-    expect(pathMatchesPrefix('packages/auth', 'packages/auth')).toBe(true);
+    expect(pathCoveredByPrefixes('packages/auth/a.ts', ['packages/auth'])).toBe(true);
+    expect(pathCoveredByPrefixes('packages/auth', ['packages/auth'])).toBe(true);
   });
 
   it('H10: globs rejected in normalizePrefix', () => {
@@ -60,33 +59,48 @@ describe('path rules', () => {
 
 describe('definition hashes', () => {
   it('excludes status and sorts watch_paths', () => {
-    const a = outcomeDefinitionSha256({
-      id: 'O-1',
-      observable: 'x',
-      proof: 'y',
-      watch_paths: [
-        { github_repo_id: 2, prefix: 'b/' },
-        { github_repo_id: 1, prefix: 'a/' },
+    const a = parseOutcomes(
+      [
+        {
+          id: 'O-1',
+          observable: 'x',
+          proof: 'y',
+          watch_paths: [
+            { github_repo_id: 2, prefix: 'b/' },
+            { github_repo_id: 1, prefix: 'a/' },
+          ],
+        },
       ],
-    });
-    const b = outcomeDefinitionSha256({
-      id: 'O-1',
-      observable: 'x',
-      proof: 'y',
-      watch_paths: [
-        { github_repo_id: 1, prefix: 'a/' },
-        { github_repo_id: 2, prefix: 'b/' },
+      DEFAULT_PROFILE,
+    )[0]!.definition_sha256;
+    const b = parseOutcomes(
+      [
+        {
+          id: 'O-1',
+          observable: 'x',
+          proof: 'y',
+          watch_paths: [
+            { github_repo_id: 1, prefix: 'a/' },
+            { github_repo_id: 2, prefix: 'b/' },
+          ],
+        },
       ],
-    });
+      DEFAULT_PROFILE,
+    )[0]!.definition_sha256;
     expect(a).toBe(b);
-    const constraintHash = constraintDefinitionSha256({
-      id: 'C-1',
-      invariant: 'keep',
-      watch_paths: [{ github_repo_id: 1, prefix: 'src/' }],
-      surface: null,
-      blocks_merge: false,
-    });
-    expect(constraintHash).toHaveLength(64);
+    const constraints = parseConstraints(
+      [
+        {
+          id: 'C-1',
+          invariant: 'keep',
+          watch_paths: [{ github_repo_id: 1, prefix: 'src/' }],
+          surface: null,
+          blocks_merge: false,
+        },
+      ],
+      DEFAULT_PROFILE,
+    );
+    expect(constraints[0]!.definition_sha256).toHaveLength(64);
   });
 });
 
@@ -130,7 +144,9 @@ describe('path_tree_sha', () => {
       lookup,
     );
     expect(missing.allMissing).toBe(true);
-    expect(() => graphqlExpression('ddddddd', 'bad:path')).toThrow(/Malformed/);
+    await expect(
+      pathTreeSha(11, 'ddddddd', [{ github_repo_id: 11, prefix: 'bad:path' }], lookup),
+    ).rejects.toThrow(/Malformed/);
     await expect(
       pathTreeSha(11, 'not-a-sha', [{ github_repo_id: 11, prefix: '' }], lookup),
     ).rejects.toThrow(/Malformed head_sha/);
@@ -220,27 +236,6 @@ describe('capsule and blast radius', () => {
     expect(capsule.repos[0]?.default_branch_protection.status).toBe('unprotected');
     expect(capsule.repos[0]?.default_branch_ci.status).toBe('red');
     expect(capsule.repos[0]?.default_branch_ci.consecutive_red_count).toBe(2);
-  });
-
-  it('computes blast radius across outcomes, constraints, and scopes', () => {
-    const radius = blastRadius({
-      githubRepoId: 11,
-      paths: ['packages/auth/login.ts'],
-      outcomes: [outcome],
-      constraints: [constraint],
-      branchScopes: [
-        {
-          github_repo_id: 11,
-          branch: 'feat-auth',
-          holder_id: 'wrk_1',
-          outcome_id: 'O-1',
-          paths: ['packages/auth/'],
-        },
-      ],
-    });
-    expect(radius.outcomes.map((item) => item.id)).toEqual(['O-1']);
-    expect(radius.constraints.map((item) => item.id)).toEqual(['C-1']);
-    expect(radius.branch_scopes).toHaveLength(1);
   });
 });
 
