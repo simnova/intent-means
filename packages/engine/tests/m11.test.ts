@@ -264,6 +264,7 @@ describe('M1.1 hardening with PGLite', () => {
         kind: 'owner_review',
         uri: 'https://example.test/review/1',
         result: 'pass',
+        tier: 'real_surface_verdict',
       },
       auth(ownerToken),
     );

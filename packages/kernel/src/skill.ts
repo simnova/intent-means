@@ -14,6 +14,8 @@ Call \`POST /api/mcp\` with \`Authorization: Bearer <worker-token>\`.
 - \`intentmeans_decision\` — open, finish, mark provisional, or reopen a Decision.
 - \`intentmeans_get_decision\` — fetch a Decision, including \`version\`.
 - \`intentmeans_record_note\` — record a blocker or adaptation note.
+- \`intentmeans_list_evidence\` — list recorded evidence for the project, newest first.
+- \`intentmeans_list_notes\` — list blocker and adaptation notes, newest first.
 
 ## Rules
 

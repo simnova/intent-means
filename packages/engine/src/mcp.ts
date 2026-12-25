@@ -22,6 +22,9 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   record_note: 'Record a blocker or adaptation note.',
   select_winner: 'Certify, tweak, or fail a Decision awaiting real-surface review.',
   get_tasting_flight: 'Return the batched real-surface review queue.',
+  list_evidence: 'List recorded evidence, newest first, with optional filters.',
+  list_notes: 'List blocker and adaptation notes, newest first, with optional filters.',
+  add_watch_paths: 'Append watch paths to an outcome or constraint (owner only).',
 };
 
 function rpcResult(id: JsonRpc['id'], result: unknown) {

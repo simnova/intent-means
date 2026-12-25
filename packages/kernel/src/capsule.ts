@@ -12,6 +12,7 @@ export type CapsuleRequest = {
   include_rationale?: boolean;
   include_all_matched?: boolean;
   include_all_decisions?: boolean;
+  include_all_outcomes?: boolean;
   if_none_match?: string;
 };
 
@@ -54,6 +55,7 @@ type Capsule = {
   etag: string;
   intent_version: number;
   truncated: boolean;
+  total_outcomes: number;
   total_constraints: number;
   purpose: string;
   end_state: string;
@@ -117,6 +119,8 @@ function publicOutcome(outcome: Outcome, includeRationale: boolean): Record<stri
     definition_sha256: outcome.definition_sha256,
     observable: outcome.observable,
     proof: outcome.proof,
+    surface: outcome.surface ?? null,
+    status: outcome.status,
   };
   if (outcome.watch_paths) {
     row.watch_paths = outcome.watch_paths;
@@ -195,7 +199,7 @@ export function buildCapsule(args: {
       return left.constraint.id.localeCompare(right.constraint.id);
     });
 
-  const outcomeCap = 5;
+  const outcomeCap = request.include_all_outcomes ? rankedOutcomes.length : 5;
   const constraintCap = request.include_all_matched ? rankedConstraints.length : 15;
   const truncatedOutcomes = rankedOutcomes.length > outcomeCap;
   const truncatedConstraints = rankedConstraints.length > constraintCap;
@@ -292,6 +296,16 @@ export function buildCapsule(args: {
       Array.isArray(decision.contenders) &&
       decision.contenders.some((contender) => contender.github_repo_id === githubRepoId)
     ) {
+      if (paths && paths.length > 0) {
+        const hasConstraintsWithWatchPaths =
+          Array.isArray(decision.constraint_ids) &&
+          decision.constraint_ids.some(
+            (id) => (constraintById.get(id)?.watch_paths?.length ?? 0) > 0,
+          );
+        if (!outcomeEmptyWatch || hasConstraintsWithWatchPaths) {
+          return false;
+        }
+      }
       return true;
     }
     return false;
@@ -319,6 +333,7 @@ export function buildCapsule(args: {
       truncatedRepos ||
       intent.forbidden.length > 25 ||
       intent.unlocked.length > 25,
+    total_outcomes: rankedOutcomes.length,
     total_constraints: rankedConstraints.length,
     purpose: intent.purpose,
     end_state: intent.end_state,
@@ -347,5 +362,7 @@ function requestForEtag(request: CapsuleRequest): Record<string, unknown> {
     params.include_all_matched = request.include_all_matched;
   if (request.include_all_decisions !== undefined)
     params.include_all_decisions = request.include_all_decisions;
+  if (request.include_all_outcomes !== undefined)
+    params.include_all_outcomes = request.include_all_outcomes;
   return params;
 }

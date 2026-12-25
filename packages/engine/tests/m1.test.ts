@@ -403,6 +403,7 @@ describe('M1 engine with PGLite', () => {
         kind: 'clinical_signoff',
         uri: 'https://example.test/clinic/1',
         result: 'pass',
+        tier: 'real_surface_verdict',
       },
       auth(closerToken),
     );

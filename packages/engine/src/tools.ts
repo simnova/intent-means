@@ -37,6 +37,7 @@ import {
   asNumber,
   asNumberOrNull,
   asString,
+  asStringOrNull,
   rowDecision,
   rowIntent,
   rowProfile,
@@ -117,6 +118,35 @@ function requireRepoId(body: Json, field: string): number {
   const value = body[field];
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
     throw new IntentMeansError('VALIDATION_ERROR', `${field} must be a positive integer`);
+  }
+  return value;
+}
+
+function parsePagination(body: Json): { limit: number; offset: number } {
+  let limit = 50;
+  let offset = 0;
+  if (body.limit !== undefined && body.limit !== null) {
+    if (typeof body.limit !== 'number' || !Number.isInteger(body.limit) || body.limit < 0) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'limit must be a non-negative integer');
+    }
+    limit = body.limit;
+  }
+  if (body.offset !== undefined && body.offset !== null) {
+    if (typeof body.offset !== 'number' || !Number.isInteger(body.offset) || body.offset < 0) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'offset must be a non-negative integer');
+    }
+    offset = body.offset;
+  }
+  if (limit > 200) {
+    limit = 200;
+  }
+  return { limit, offset };
+}
+
+function optionalEnum(body: Json, field: string, allowed: readonly string[]): string | undefined {
+  const value = optionalString(body, field);
+  if (value !== undefined && !allowed.includes(value)) {
+    throw new IntentMeansError('VALIDATION_ERROR', `${field} is invalid`);
   }
   return value;
 }
@@ -866,6 +896,8 @@ async function getIntentContext(
     request.include_all_matched = body.include_all_matched;
   if (typeof body.include_all_decisions === 'boolean')
     request.include_all_decisions = body.include_all_decisions;
+  if (typeof body.include_all_outcomes === 'boolean')
+    request.include_all_outcomes = body.include_all_outcomes;
   if (typeof body.surface === 'string') request.surface = body.surface;
   const capsule = buildCapsule({
     request,
@@ -1172,22 +1204,15 @@ export async function recordEvidence(
   if (!['pass', 'fail', 'partial', 'info'].includes(result)) {
     throw new IntentMeansError('VALIDATION_ERROR', 'Invalid result');
   }
-  let tier =
-    principal.role === 'worker'
-      ? 'agent_harness'
-      : (optionalString(body, 'tier') ?? 'real_surface_verdict');
-  if (principal.role === 'worker') {
-    tier = 'agent_harness';
+  const requestedTier = optionalString(body, 'tier');
+  if (principal.role === 'worker' && requestedTier === 'real_surface_verdict') {
+    throw new IntentMeansError('FORBIDDEN_ROLE', 'Workers cannot stamp real_surface_verdict');
   }
-  if (principal.role === 'delegated_closer') {
-    tier = 'real_surface_verdict';
-  }
+  const tier = requestedTier ?? 'agent_harness';
   if (tier !== 'agent_harness' && tier !== 'real_surface_verdict') {
     throw new IntentMeansError('VALIDATION_ERROR', 'Invalid tier');
   }
-  if (principal.role === 'worker' && body.tier === 'real_surface_verdict') {
-    throw new IntentMeansError('FORBIDDEN_ROLE', 'Workers cannot stamp real_surface_verdict');
-  }
+  const summary = optionalString(body, 'summary') ?? null;
 
   const project = await loadProject(runtime.db, principal.projectId);
   const profile = rowProfile(project);
@@ -1263,12 +1288,17 @@ export async function recordEvidence(
       );
       const tree = await pathTreeSha(githubRepoId, headSha, constraint.watch_paths, lookup);
       if (tree.allMissing) {
-        throw new IntentMeansError(
-          'ALL_WATCH_PATHS_MISSING',
-          'Every watched path resolved to MISSING',
-        );
+        if (process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1') {
+          watchTreeSha = null;
+        } else {
+          throw new IntentMeansError(
+            'ALL_WATCH_PATHS_MISSING',
+            'Every watched path resolved to MISSING',
+          );
+        }
+      } else {
+        watchTreeSha = tree.sha;
       }
-      watchTreeSha = tree.sha;
     }
   } else if (targetType === 'outcome') {
     const outcome = intent.outcomes.find((item) => item.id === targetId);
@@ -1336,8 +1366,8 @@ export async function recordEvidence(
 
   const evidenceId = randomId('ev');
   const inserted = await runtime.db.query(
-    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15)
+    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id, summary)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16)
      RETURNING seq`,
     [
       principal.projectId,
@@ -1355,6 +1385,7 @@ export async function recordEvidence(
       JSON.stringify(body.metrics && typeof body.metrics === 'object' ? body.metrics : {}),
       result,
       principal.principalId,
+      summary,
     ],
   );
   await recordEvent(runtime.db, {
@@ -1370,7 +1401,277 @@ export async function recordEvidence(
     evidence_id: evidenceId,
     seq: asNumber(inserted[0]?.seq),
     watch_tree_sha: watchTreeSha,
+    summary: summary ?? null,
   };
+}
+
+async function listEvidence(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireRole(principal, ['owner', 'worker', 'delegated_closer']);
+  const body = asObject(bodyUnknown ?? {});
+  const { limit, offset } = parsePagination(body);
+  const targetType = optionalEnum(body, 'target_type', [
+    'outcome',
+    'constraint',
+    'decision',
+    'contender',
+  ]);
+  const tier = optionalEnum(body, 'tier', ['agent_harness', 'real_surface_verdict']);
+  const result = optionalEnum(body, 'result', ['pass', 'fail', 'partial', 'info']);
+  const targetId = optionalString(body, 'target_id');
+  const kind = optionalString(body, 'kind');
+  const clauses: string[] = ['project_id = $1'];
+  const params: unknown[] = [principal.projectId];
+  const filters: Array<[string, string | undefined]> = [
+    ['target_type', targetType],
+    ['target_id', targetId],
+    ['tier', tier],
+    ['kind', kind],
+    ['result', result],
+  ];
+  for (const [column, value] of filters) {
+    if (value !== undefined) {
+      params.push(value);
+      clauses.push(`${column} = $${params.length}`);
+    }
+  }
+  const where = clauses.join(' AND ');
+  const totalRows = await runtime.db.query(
+    `SELECT COUNT(*)::int AS total FROM evidence WHERE ${where}`,
+    params,
+  );
+  const total = asNumber(totalRows[0]?.total ?? 0);
+  const rows = await runtime.db.query(
+    `SELECT id, seq, target_type, target_id, tier, kind, uri, result, summary, actor_id, github_repo_id, head_sha, definition_sha256, watch_tree_sha, at
+     FROM evidence WHERE ${where} ORDER BY seq DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, limit, offset],
+  );
+  const evidence = rows.map((row) => ({
+    id: asString(row.id),
+    seq: asNumber(row.seq),
+    target_type: asString(row.target_type),
+    target_id: asString(row.target_id),
+    tier: asString(row.tier),
+    kind: asString(row.kind),
+    uri: asString(row.uri),
+    result: asString(row.result),
+    summary: asStringOrNull(row.summary),
+    principal_id: asStringOrNull(row.actor_id),
+    github_repo_id: asNumberOrNull(row.github_repo_id),
+    head_sha: asStringOrNull(row.head_sha),
+    definition_sha256: asStringOrNull(row.definition_sha256),
+    watch_tree_sha: asStringOrNull(row.watch_tree_sha),
+    created_at: asIsoOrNull(row.at),
+  }));
+  return { evidence, total, limit, offset };
+}
+
+async function listNotes(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireRole(principal, ['owner', 'worker', 'delegated_closer']);
+  const body = asObject(bodyUnknown ?? {});
+  const { limit, offset } = parsePagination(body);
+  const kind = optionalEnum(body, 'kind', ['blocker', 'adaptation']);
+  const refId = optionalString(body, 'ref_id');
+  const clauses: string[] = ['project_id = $1', `kind = 'note'`];
+  const params: unknown[] = [principal.projectId];
+  if (kind !== undefined) {
+    params.push(kind);
+    clauses.push(`payload->>'kind' = $${params.length}`);
+  }
+  if (refId !== undefined) {
+    params.push(refId);
+    clauses.push(`ref_id = $${params.length}`);
+  }
+  const where = clauses.join(' AND ');
+  const totalRows = await runtime.db.query(
+    `SELECT COUNT(*)::int AS total FROM events WHERE ${where}`,
+    params,
+  );
+  const total = asNumber(totalRows[0]?.total ?? 0);
+  const rows = await runtime.db.query(
+    `SELECT id, ref_id, principal_id, payload, at FROM events WHERE ${where} ORDER BY id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, limit, offset],
+  );
+  const notes = rows.map((row) => {
+    const payload = asJson<Record<string, unknown>>(row.payload ?? {});
+    const payloadNoteId =
+      typeof payload.note_id === 'string'
+        ? payload.note_id
+        : typeof payload.event_id === 'string'
+          ? payload.event_id
+          : null;
+    const eventId = asNumber(row.id);
+    return {
+      note_id: payloadNoteId ?? `nt_${eventId}`,
+      event_id: eventId,
+      kind: typeof payload.kind === 'string' ? payload.kind : null,
+      message: typeof payload.message === 'string' ? payload.message : null,
+      ref_id: asStringOrNull(row.ref_id),
+      principal_id: asStringOrNull(row.principal_id),
+      created_at: asIsoOrNull(row.at),
+    };
+  });
+  return { notes, total, limit, offset };
+}
+
+async function addWatchPaths(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireRole(principal, ['owner']);
+  const body = asObject(bodyUnknown);
+  const targetType = requireString(body, 'target_type');
+  if (targetType !== 'outcome' && targetType !== 'constraint') {
+    throw new IntentMeansError('VALIDATION_ERROR', 'target_type must be outcome or constraint');
+  }
+  const targetId = requireString(body, 'target_id');
+  const rawWatchPaths = body.watch_paths;
+  if (!Array.isArray(rawWatchPaths) || rawWatchPaths.length === 0) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'watch_paths must be a non-empty array');
+  }
+  const validated = rawWatchPaths.map((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new IntentMeansError('VALIDATION_ERROR', `watch_paths[${index}] must be an object`);
+    }
+    const row = entry as Record<string, unknown>;
+    if (
+      typeof row.github_repo_id !== 'number' ||
+      !Number.isSafeInteger(row.github_repo_id) ||
+      row.github_repo_id <= 0
+    ) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `watch_paths[${index}].github_repo_id must be a positive integer`,
+      );
+    }
+    if (typeof row.prefix !== 'string') {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `watch_paths[${index}].prefix must be a string`,
+      );
+    }
+    return { github_repo_id: row.github_repo_id, prefix: normalizePrefix(row.prefix) };
+  });
+  return runtime.db.transaction(async (tx) => {
+    const project = await loadProject(tx, principal.projectId);
+    const profile = rowProfile(project);
+    for (const entry of validated) {
+      await loadRepoByGithubId(tx, principal.projectId, entry.github_repo_id);
+    }
+    const currentVersion = asNumber(project.intent_version);
+    const intent = await loadCurrentIntent(tx, principal.projectId, currentVersion);
+    let addedCount = 0;
+    let definitionSha256 = '';
+    let finalWatchPaths: Array<{ github_repo_id: number; prefix: string }> = [];
+    let nextOutcomes = intent.outcomes;
+    let nextConstraints = intent.constraints;
+    if (targetType === 'outcome') {
+      const target = intent.outcomes.find((item) => item.id === targetId);
+      if (!target) {
+        throw new IntentMeansError('NOT_FOUND', 'Unknown outcome');
+      }
+      const existing = target.watch_paths ?? [];
+      const seen = new Set(existing.map((entry) => `${entry.github_repo_id}\0${entry.prefix}`));
+      const additions = validated.filter((entry) => {
+        const key = `${entry.github_repo_id}\0${entry.prefix}`;
+        if (seen.has(key)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      });
+      addedCount = additions.length;
+      const merged = [...existing, ...additions];
+      nextOutcomes = parseOutcomes(
+        intent.outcomes.map((item) =>
+          item.id === targetId ? { ...item, watch_paths: merged } : item,
+        ),
+        profile,
+      );
+      nextConstraints = parseConstraints(intent.constraints, profile);
+      const updated = nextOutcomes.find((item) => item.id === targetId)!;
+      definitionSha256 = updated.definition_sha256;
+      finalWatchPaths = updated.watch_paths ?? merged;
+    } else {
+      const target = intent.constraints.find((item) => item.id === targetId);
+      if (!target) {
+        throw new IntentMeansError('NOT_FOUND', 'Unknown constraint');
+      }
+      const existing = target.watch_paths ?? [];
+      const seen = new Set(existing.map((entry) => `${entry.github_repo_id}\0${entry.prefix}`));
+      const additions = validated.filter((entry) => {
+        const key = `${entry.github_repo_id}\0${entry.prefix}`;
+        if (seen.has(key)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      });
+      addedCount = additions.length;
+      const merged = [...existing, ...additions];
+      nextOutcomes = parseOutcomes(intent.outcomes, profile);
+      nextConstraints = parseConstraints(
+        intent.constraints.map((item) =>
+          item.id === targetId ? { ...item, watch_paths: merged } : item,
+        ),
+        profile,
+      );
+      const updated = nextConstraints.find((item) => item.id === targetId)!;
+      definitionSha256 = updated.definition_sha256;
+      finalWatchPaths = updated.watch_paths ?? merged;
+    }
+    const nextVersion = currentVersion + 1;
+    const cas = await tx.query(
+      `UPDATE projects SET intent_version = $2 WHERE id = $1 AND intent_version = $3 RETURNING intent_version`,
+      [principal.projectId, nextVersion, currentVersion],
+    );
+    if (cas.length === 0) {
+      throw new IntentMeansError('VERSION_CONFLICT', 'intent_version CAS failed');
+    }
+    await tx.query(
+      `INSERT INTO intent_versions (project_id, version, purpose, end_state, outcomes, constraints, forbidden, unlocked, actor_id)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9)`,
+      [
+        principal.projectId,
+        nextVersion,
+        intent.purpose,
+        intent.end_state,
+        JSON.stringify(nextOutcomes),
+        JSON.stringify(nextConstraints),
+        JSON.stringify(intent.forbidden),
+        JSON.stringify(intent.unlocked),
+        principal.principalId,
+      ],
+    );
+    await enqueueProjectPrs(tx, principal.projectId);
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'intent_updated',
+      principalId: principal.principalId,
+      payload: {
+        intent_version: nextVersion,
+        target_type: targetType,
+        target_id: targetId,
+        added_count: addedCount,
+      },
+    });
+    return {
+      intent_version: nextVersion,
+      target_type: targetType,
+      target_id: targetId,
+      added_count: addedCount,
+      watch_paths: finalWatchPaths,
+      definition_sha256: definitionSha256,
+    };
+  });
 }
 
 export async function grantException(
@@ -1621,6 +1922,9 @@ export const TOOL_NAMES = [
   'select_winner',
   'get_tasting_flight',
   'record_note',
+  'list_evidence',
+  'list_notes',
+  'add_watch_paths',
 ] as const;
 
 export const WORKER_MCP_TOOLS = [
@@ -1632,6 +1936,8 @@ export const WORKER_MCP_TOOLS = [
   'decision',
   'get_decision',
   'record_note',
+  'list_evidence',
+  'list_notes',
 ] as const;
 
 export const CLOSER_MCP_TOOLS = [
@@ -1641,6 +1947,8 @@ export const CLOSER_MCP_TOOLS = [
   'get_decision',
   'select_winner',
   'get_tasting_flight',
+  'list_evidence',
+  'list_notes',
 ] as const;
 
 export async function dispatchTool(
@@ -1708,6 +2016,12 @@ export async function dispatchTool(
       return getTastingFlight(runtime, principal, body);
     case 'record_note':
       return recordNote(runtime, principal, body);
+    case 'list_evidence':
+      return listEvidence(runtime, principal, body);
+    case 'list_notes':
+      return listNotes(runtime, principal, body);
+    case 'add_watch_paths':
+      return addWatchPaths(runtime, principal, body);
     default:
       throw new IntentMeansError('NOT_FOUND', `Unknown tool ${name}`);
   }

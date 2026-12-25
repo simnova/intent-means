@@ -108,6 +108,37 @@ describe('migration 004 group1 columns', () => {
   });
 });
 
+describe('migration 006 api friction fixes', () => {
+  it('adds evidence.summary column and registers the migration id', async () => {
+    const db = await createDb({ usePglite: true });
+    const applied = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
+    expect(applied.map((row) => row.id)).toContain('006_api_friction_fixes.sql');
+    const columns = await db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'evidence'`,
+    );
+    expect(columns.map((row) => row.column_name)).toContain('summary');
+
+    const fileSql = readFileSync(path.join(MIGRATIONS_DIR, '006_api_friction_fixes.sql'), 'utf8');
+    expect(fileSql).toContain('ALTER TABLE evidence ADD COLUMN IF NOT EXISTS summary TEXT');
+
+    await db.query(
+      `INSERT INTO projects (id, name, profile) VALUES ('prj_1', 'Demo', '{"surfaces":[]}'::jsonb)`,
+    );
+    await db.query(
+      `INSERT INTO principals (project_id, id, role, github_user_id) VALUES ('prj_1', 'own_1', 'owner', 1)`,
+    );
+    await db.query(
+      `INSERT INTO evidence (project_id, id, target_type, target_id, tier, kind, uri, result, actor_id, summary)
+       VALUES ('prj_1', 'ev_1', 'outcome', 'O-1', 'agent_harness', 'unit', 'https://example.test/1', 'pass', 'own_1', 'hello summary')`,
+    );
+    const stored = await db.query<{ summary: string | null }>(
+      `SELECT summary FROM evidence WHERE project_id = 'prj_1' AND id = 'ev_1'`,
+    );
+    expect(stored[0]?.summary).toBe('hello summary');
+    await db.close();
+  });
+});
+
 describe('migration 004 preserves active-repo open PRs', () => {
   it('H7: migration 004 preserves active-repo open PRs with pre-004 data', async () => {
     const db = new PGlite();
