@@ -1,4 +1,4 @@
-import type { PathTreeLookup } from '@intentmeans/kernel';
+import { IntentMeansError, type PathTreeLookup } from '@intentmeans/kernel';
 import type {
   BranchProtectionAudit,
   CheckRunInput,
@@ -90,7 +90,7 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   async getRepo(_oauthToken: string, githubRepoId: number): Promise<GithubRepo> {
     const repo = this.repos.get(githubRepoId);
     if (!repo) {
-      throw new Error('repo not found');
+      throw new IntentMeansError('NOT_FOUND', 'repo not found');
     }
     return repo;
   }
@@ -230,7 +230,10 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
     if (this.failResolveRef) {
       throw new Error('github unavailable');
     }
-    return this.refs.get(`${repoFullName}:${ref}`) ?? (/^[0-9a-f]{40}$/i.test(ref) ? ref : null);
+    return (
+      this.refs.get(`${repoFullName}:${ref}`) ??
+      (/^([0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref) ? ref : null)
+    );
   }
 
   async getPullRequest(

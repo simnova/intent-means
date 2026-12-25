@@ -19,7 +19,8 @@ export type ErrorCode =
   | 'SHA_MISMATCH'
   | 'ALL_WATCH_PATHS_MISSING'
   | 'DEFAULT_BRANCH_UNPROTECTED'
-  | 'RATE_LIMITED';
+  | 'RATE_LIMITED'
+  | 'SERVICE_UNAVAILABLE';
 
 const STATUS_BY_CODE: Record<ErrorCode, number> = {
   UNAUTHORIZED: 401,
@@ -43,6 +44,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   ALL_WATCH_PATHS_MISSING: 422,
   DEFAULT_BRANCH_UNPROTECTED: 422,
   RATE_LIMITED: 429,
+  SERVICE_UNAVAILABLE: 503,
 };
 
 export class IntentMeansError extends Error {

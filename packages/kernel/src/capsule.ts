@@ -8,8 +8,10 @@ export type CapsuleRequest = {
   repo_full_name?: string;
   paths?: string[];
   outcome_ids?: string[];
+  surface?: string;
   include_rationale?: boolean;
   include_all_matched?: boolean;
+  include_all_decisions?: boolean;
   if_none_match?: string;
 };
 
@@ -119,6 +121,12 @@ function publicOutcome(outcome: Outcome, includeRationale: boolean): Record<stri
   if (outcome.watch_paths) {
     row.watch_paths = outcome.watch_paths;
   }
+  if (outcome.parent_outcome_id !== undefined) {
+    row.parent_outcome_id = outcome.parent_outcome_id;
+  }
+  if (outcome.domain !== undefined) {
+    row.domain = outcome.domain;
+  }
   if (includeRationale && outcome.rationale) {
     row.rationale = outcome.rationale;
   }
@@ -223,8 +231,74 @@ export function buildCapsule(args: {
     });
   const truncatedScopes = rankedScopes.length > 15;
 
+  const matchedOutcomeIds = new Set(rankedOutcomes.map((row) => row.outcome.id));
+  const matchedConstraintIds = new Set(rankedConstraints.map((row) => row.constraint.id));
+  const outcomeById = new Map(intent.outcomes.map((outcome) => [outcome.id, outcome]));
+  const constraintById = new Map(
+    intent.constraints.map((constraint) => [constraint.id, constraint]),
+  );
+  const includeAllDecisions = request.include_all_decisions === true;
+  const outcomeHasRepoScope = (outcome: Outcome | undefined): boolean => {
+    if (githubRepoId === undefined) {
+      return true;
+    }
+    if (!outcome?.watch_paths || outcome.watch_paths.length === 0) {
+      return false;
+    }
+    return outcome.watch_paths.some((entry) => entry.github_repo_id === githubRepoId);
+  };
+  const constraintInRepo = (constraint: HardConstraint | undefined): boolean => {
+    if (githubRepoId === undefined) {
+      return true;
+    }
+    if (!constraint || constraint.watch_paths.length === 0) {
+      return true;
+    }
+    return constraint.watch_paths.some((entry) => entry.github_repo_id === githubRepoId);
+  };
+  const decisionRelevant = (decision: DecisionRecord): boolean => {
+    if (includeAllDecisions) {
+      return true;
+    }
+    const outcome = outcomeById.get(decision.outcome_id);
+    const outcomeEmptyWatch = !outcome?.watch_paths || outcome.watch_paths.length === 0;
+    const noConstraints =
+      !Array.isArray(decision.constraint_ids) || decision.constraint_ids.length === 0;
+    const noContenders = !Array.isArray(decision.contenders) || decision.contenders.length === 0;
+    const projectWide = outcomeEmptyWatch && noConstraints && noContenders;
+    if (projectWide) {
+      return true;
+    }
+    const surfaceOk = request.surface === undefined || decision.surface === request.surface;
+    if (!surfaceOk) {
+      return false;
+    }
+    if (matchedOutcomeIds.has(decision.outcome_id) && outcomeHasRepoScope(outcome)) {
+      return true;
+    }
+    if (
+      Array.isArray(decision.constraint_ids) &&
+      decision.constraint_ids.some((id) => {
+        if (!matchedConstraintIds.has(id)) {
+          return false;
+        }
+        return constraintInRepo(constraintById.get(id));
+      })
+    ) {
+      return true;
+    }
+    if (
+      githubRepoId !== undefined &&
+      Array.isArray(decision.contenders) &&
+      decision.contenders.some((contender) => contender.github_repo_id === githubRepoId)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   const rankedDecisions = [...decisions]
-    .filter((decision) => decision.status !== 'retired')
+    .filter((decision) => decision.status !== 'retired' && decisionRelevant(decision))
     .sort((left, right) => {
       const rank = DECISION_STATUS_RANK[left.status] - DECISION_STATUS_RANK[right.status];
       if (rank !== 0) {
@@ -243,15 +317,15 @@ export function buildCapsule(args: {
       truncatedScopes ||
       truncatedDecisions ||
       truncatedRepos ||
-      intent.forbidden.length > 7 ||
-      intent.unlocked.length > 10,
+      intent.forbidden.length > 25 ||
+      intent.unlocked.length > 25,
     total_constraints: rankedConstraints.length,
     purpose: intent.purpose,
     end_state: intent.end_state,
     outcomes: selectedOutcomes,
     constraints: selectedConstraints,
-    forbidden: intent.forbidden.slice(0, 7),
-    unlocked: intent.unlocked.slice(0, 10),
+    forbidden: intent.forbidden.slice(0, 25),
+    unlocked: intent.unlocked.slice(0, 25),
     exceptions: activeExceptions,
     branch_scopes: rankedScopes.slice(0, 15),
     decisions: rankedDecisions.slice(0, 10).map((decision) => capsuleDecision(decision)),
@@ -271,6 +345,8 @@ function requestForEtag(request: CapsuleRequest): Record<string, unknown> {
   if (request.include_rationale !== undefined) params.include_rationale = request.include_rationale;
   if (request.include_all_matched !== undefined)
     params.include_all_matched = request.include_all_matched;
+  if (request.include_all_decisions !== undefined)
+    params.include_all_decisions = request.include_all_decisions;
   return params;
 }
 

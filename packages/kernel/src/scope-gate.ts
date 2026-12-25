@@ -22,7 +22,7 @@ import type {
 export type ScopeGatePrincipal = {
   id: string;
   role: 'owner' | 'worker' | 'delegated_closer';
-  github_user_id: number;
+  github_user_id: number | null;
   frozen_at: string | null;
   unfrozen_at: string | null;
   revoked_at: string | null;
@@ -30,7 +30,7 @@ export type ScopeGatePrincipal = {
 
 export type ScopeGateScope = {
   holder_id: string;
-  holder_github_user_id: number;
+  holder_github_user_id: number | null;
   outcome_id: string;
   paths: string[];
   decision_id?: string | null;
@@ -219,10 +219,10 @@ function matchingPrOverride(
     }
     // H3 hardening: require a full 40-char head SHA; reject overrides missing it.
     const overrideHead = exception.scope_value.head_sha;
-    if (typeof overrideHead !== 'string' || !/^[0-9a-f]{40}$/i.test(overrideHead)) {
+    if (typeof overrideHead !== 'string' || !/^([0-9a-f]{40}|[0-9a-f]{64})$/i.test(overrideHead)) {
       return false;
     }
-    if (!headSha || !/^[0-9a-f]{40}$/i.test(headSha)) {
+    if (!headSha || !/^([0-9a-f]{40}|[0-9a-f]{64})$/i.test(headSha)) {
       return false;
     }
     if (overrideHead.toLowerCase() !== headSha.toLowerCase()) {
@@ -379,7 +379,9 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
   const owners = input.principals.filter(
     (principal) => principal.role === 'owner' && !principal.revoked_at,
   );
-  const ownerIds = new Set(owners.map((principal) => principal.github_user_id));
+  const ownerIds = new Set(
+    owners.map((principal) => principal.github_user_id).filter((id): id is number => id !== null),
+  );
   const ownerExempt = ownerIds.has(input.prAuthorGhId) && ownerIds.has(input.lastSenderGhId);
   const bots = input.profile.provenance_policy.allowlisted_bots;
   const bot = bots.find(
@@ -425,7 +427,7 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     ...ownerIds,
     ...bots.map((entry) => entry.github_user_id),
   ]);
-  if (input.scope) {
+  if (input.scope && input.scope.holder_github_user_id !== null) {
     authorizedActors.add(input.scope.holder_github_user_id);
   }
   const identityMismatch =
