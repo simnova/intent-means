@@ -1,5 +1,5 @@
 import { capsuleDecision, DECISION_STATUS_RANK } from './decision';
-import { anyPathMatches, filterRepoPrefixes, prefixesOverlap, type RepoPath } from './paths';
+import { anyPathMatches, filterRepoPrefixes, prefixesOverlap } from './paths';
 import { rfc8785Sha256 } from './rfc8785';
 import type { DecisionRecord, HardConstraint, IntentSnapshot, Outcome } from './types';
 
@@ -348,14 +348,4 @@ function requestForEtag(request: CapsuleRequest): Record<string, unknown> {
   if (request.include_all_decisions !== undefined)
     params.include_all_decisions = request.include_all_decisions;
   return params;
-}
-
-export function watchPathsOverlapRequest(
-  watchPaths: RepoPath[] | undefined,
-  paths: string[],
-): boolean {
-  return anyPathMatches(
-    paths,
-    (watchPaths ?? []).map((entry) => entry.prefix),
-  );
 }

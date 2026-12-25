@@ -13,8 +13,7 @@
   "dependencies": {
     "@intentmeans/db": "workspace:*",
     "@intentmeans/github": "workspace:*",
-    "@intentmeans/kernel": "workspace:*",
-    "zod": "^4.6.7"
+    "@intentmeans/kernel": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

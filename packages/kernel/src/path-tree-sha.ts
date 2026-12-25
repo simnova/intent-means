@@ -2,7 +2,7 @@ import { IntentMeansError } from './errors';
 import { sha256Hex } from './hash';
 import { type RepoPath, stripTrailingSlash } from './paths';
 
-export type GitObjectRef = {
+type GitObjectRef = {
   oid: string;
   typename: string;
 };

@@ -1,6 +1,6 @@
 export type ProtectionStatus = 'protected' | 'unprotected' | 'unknown';
 
-export type ProtectionSource = 'classic' | 'ruleset';
+type ProtectionSource = 'classic' | 'ruleset';
 
 export type DefaultBranchProtection = {
   status: ProtectionStatus;

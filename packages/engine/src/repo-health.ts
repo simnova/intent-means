@@ -2,9 +2,9 @@ import type { SqlClient } from '@intentmeans/db';
 import type { DefaultBranchProtection, GithubClient } from '@intentmeans/github';
 import { asIsoOrNull, asJson, asNumber, asString, asStringOrNull } from './json';
 
-export type CiHealthStatus = 'green' | 'red' | 'unknown';
+type CiHealthStatus = 'green' | 'red' | 'unknown';
 
-export type FailingCheck = {
+type FailingCheck = {
   name: string;
   url?: string;
 };
@@ -54,7 +54,7 @@ export function repoHealthFromRow(row: Record<string, unknown>): RepoHealth {
   };
 }
 
-export async function persistDefaultBranchProtection(
+async function persistDefaultBranchProtection(
   db: SqlClient,
   repoId: string,
   protection: DefaultBranchProtection,

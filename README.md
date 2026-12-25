@@ -24,6 +24,18 @@ packages/engine          Auth, M0/M1 tools, webhook ingest, leased reconciliatio
 DESIGN.md                Locked v7 specification
 ```
 
+## Dependency and dead-code hygiene
+
+Run these locally (and in CI) to keep dependencies and dead code clean:
+
+- `pnpm audit --audit-level=high` — fails on high/critical vulnerabilities.
+- `pnpm knip` — fails on any unused file, dependency, or export.
+- `pnpm run e18e` — `@e18e/cli` analysis; fails only on errors. Warnings and suggestions (e.g. transitive duplicate `postcss`) are advisory.
+
+Thresholds: audit fails on high/critical; knip fails on any unused file/dependency/export; e18e fails only on errors, warnings/suggestions advisory.
+
+`src/lib/health.ts` and `src/lib/runtime.ts` are one-line re-export shims that are part of the intentional root hosting shim layer (root re-exports so Grok Build detects the Next.js app). They are listed as root entry files in `knip.json` rather than deleted; deleting them risks the Grok Build deployment. The root workspace keeps its runtime dependencies (`@electric-sql/pglite`, `@intentmeans/*`) even though knip cannot see them directly, because they are compiled through `apps/api` sources re-exported by `src/app`; they are listed in `knip.json` under `ignoreDependencies` for the root workspace.
+
 ## Quickstart (PGLite, no external database)
 
 ```bash

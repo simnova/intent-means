@@ -1,0 +1,17 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "workspaces": {
+    ".": {
+      "entry": ["src/lib/health.ts", "src/lib/runtime.ts", "vitest.workspace.ts"],
+      "ignoreDependencies": [
+        "@electric-sql/pglite",
+        "@intentmeans/db",
+        "@intentmeans/engine",
+        "@intentmeans/github",
+        "@intentmeans/kernel"
+      ]
+    },
+    "apps/api": {},
+    "packages/*": {}
+  }
+}

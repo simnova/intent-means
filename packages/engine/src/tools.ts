@@ -179,7 +179,7 @@ async function issueToken(
   return { token, expiresAt };
 }
 
-export async function createProject(
+async function createProject(
   runtime: Runtime,
   bodyUnknown: unknown,
   headers: Headers,
@@ -235,7 +235,7 @@ export async function createProject(
   };
 }
 
-export async function upsertProfile(
+async function upsertProfile(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -256,7 +256,7 @@ export async function upsertProfile(
   return { profile };
 }
 
-export async function registerRepo(
+async function registerRepo(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -406,7 +406,7 @@ export async function registerRepo(
   };
 }
 
-export async function unregisterRepo(
+async function unregisterRepo(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -446,7 +446,7 @@ export async function unregisterRepo(
   });
 }
 
-export async function setEnforcementStatus(
+async function setEnforcementStatus(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -534,7 +534,7 @@ export async function setEnforcementStatus(
   };
 }
 
-export async function getRepoStatus(
+async function getRepoStatus(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -575,7 +575,7 @@ export async function getRepoStatus(
   };
 }
 
-export async function createPrincipal(
+async function createPrincipal(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -643,7 +643,7 @@ export async function createPrincipal(
   };
 }
 
-export async function revokePrincipal(
+async function revokePrincipal(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -680,7 +680,7 @@ export async function revokePrincipal(
   });
 }
 
-export async function issueTokenTool(
+async function issueTokenTool(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -699,7 +699,7 @@ export async function issueTokenTool(
   return { principal_id: principalId, token: issued.token, expires_at: issued.expiresAt };
 }
 
-export async function revokeToken(
+async function revokeToken(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -714,7 +714,7 @@ export async function revokeToken(
   return { token_id: tokenId, revoked: true };
 }
 
-export async function upsertIntent(
+async function upsertIntent(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -800,7 +800,7 @@ export async function upsertIntent(
   };
 }
 
-export async function getIntentContext(
+async function getIntentContext(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -923,7 +923,7 @@ function overlappingBranchScopes(
     );
 }
 
-export async function claimBranchScope(
+async function claimBranchScope(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -1109,7 +1109,7 @@ export async function claimBranchScope(
   });
 }
 
-export async function releaseBranchScope(
+async function releaseBranchScope(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -1442,7 +1442,7 @@ export async function grantException(
   return { exception_id: exceptionId, expires_at: expiresAt };
 }
 
-export async function revokeException(
+async function revokeException(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
@@ -1460,7 +1460,7 @@ export async function revokeException(
   return { exception_id: exceptionId, revoked: true };
 }
 
-export async function reevaluatePr(
+async function reevaluatePr(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,

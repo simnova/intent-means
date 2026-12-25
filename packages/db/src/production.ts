@@ -6,7 +6,7 @@ export function isPublishedHost(env: NodeJS.ProcessEnv = process.env): boolean {
   return (env.CURSOR_APP_ID?.trim() ?? '') !== '' || env.VERCEL === '1';
 }
 
-export function wantsPglite(env: NodeJS.ProcessEnv = process.env, override?: boolean): boolean {
+function wantsPglite(env: NodeJS.ProcessEnv = process.env, override?: boolean): boolean {
   if (override !== undefined) {
     return override;
   }

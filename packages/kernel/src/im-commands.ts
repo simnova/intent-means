@@ -1,6 +1,6 @@
 import { IntentMeansError } from './errors';
 
-export type ImVerdictCommand = {
+type ImVerdictCommand = {
   type: 'verdict';
   targetId: string;
   result: 'pass' | 'fail' | 'tweak';
@@ -10,7 +10,7 @@ export type ImVerdictCommand = {
   note: string;
 };
 
-export type ImExceptCommand = {
+type ImExceptCommand = {
   type: 'except';
   ttlHours: number;
   paths?: string[];
@@ -18,7 +18,7 @@ export type ImExceptCommand = {
   reason: string;
 };
 
-export type ImPromoteCommand = {
+type ImPromoteCommand = {
   type: 'promote';
   sha: string;
   allowProtectedDeletions: boolean;
@@ -26,7 +26,7 @@ export type ImPromoteCommand = {
   reason: string;
 };
 
-export type ImUnfreezeCommand = {
+type ImUnfreezeCommand = {
   type: 'unfreeze';
   principalId: string;
   reason: string;
