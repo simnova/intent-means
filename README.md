@@ -112,6 +112,12 @@ If `INTENTMEANS_OPERATOR_SECRET` is set, also send `X-Operator-Secret`. In produ
 
 Advisory list caps: `forbidden` and `unlocked` accept up to 25 entries.
 
+Point one PGLite data directory at exactly one server process: two open instances on the same directory corrupt it. The shared client used by the API and health checks guards this in-process, but a second server process must use a different directory. For local PGLite pilots, set `NEXT_EXIT_TIMEOUT_MS=5000` so the clean shutdown can finish; correctness does not depend on it.
+
+Path-filtered Intent Capsules carry additive totals (`total_forbidden`, `total_unlocked`, `total_bounded_contexts`, `total_glossary_terms`) and `constraint_coverage` (`requested_paths` / `matched_paths`, present only when `paths` is given). Read empty lists against their totals: `forbidden: []` with a positive `total_forbidden` means the entries were trimmed for the token budget, while a zero total is genuinely empty. Zero matched constraint paths means no constraint is linked to those paths, not that the change is unconstrained. When a capsule is trimmed, matched-context glossary terms that do not fit as full entries appear in `glossary_aliases` (canonical term to its forbidden aliases); terms in `ubiquitous_language` always carry their complete definition and never a partial one. Rule text (constraint invariants, outcome observables/proofs) is never shortened; a capsule whose rules alone exceed the budget returns over budget rather than cut rules.
+
+Owner-only telemetry (`get_telemetry_summary`) classifies each stored call at read time as `setup` (project/intent administration, including calls made with a card id), `card_runs` (any other call carrying a card id), or `unattributed` (everything else). Each block carries the usual summary fields plus `errors_by_code`, with `availability: null` for an empty block; `card_runs.availability` is the pilot metric and the top-level fields are unchanged. Unauthenticated calls are not counted: a failed authentication has no project, so its card id is unverified and excluded from the owner view — harnesses must log 401s client-side.
+
 For local fake mode, `INTENTMEANS_LOCAL_FAKE_REPOS` may be set to a JSON array of fake repositories. Each entry has `id`, `full_name`, optional `default_branch`, optional `refs` (map of ref name to commit SHA), and optional `installation_id`:
 
 ```json
@@ -208,18 +214,19 @@ Agents announce personality and capabilities on `initialize` (`params.intentmean
 
 ### Environment variables
 
-| Variable                                    | Purpose                                                                       |
-| :------------------------------------------ | :---------------------------------------------------------------------------- |
-| `DATABASE_URL`                              | Postgres connection string (production; set by Grok Build when declared)      |
-| `DATABASE_URL_UNPOOLED`                     | Optional direct URL for build-time migrations                                 |
-| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only                                              |
-| `INTENTMEANS_PGLITE_DATA_DIR`               | Optional on-disk PGLite directory (default in-memory when unset during tests) |
-| `GITHUB_APP_ID`                             | GitHub App ID                                                                 |
-| `GITHUB_APP_PRIVATE_KEY`                    | GitHub App PEM private key (`\n` escaped)                                     |
-| `GITHUB_WEBHOOK_SECRET`                     | HMAC secret for `X-Hub-Signature-256` (required in production)                |
-| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth app credentials for hosted bootstrap                             |
-| `INTENTMEANS_OPERATOR_SECRET`               | Required in production for `create_project`                                   |
-| `CRON_SECRET`                               | Bearer secret for `/api/cron/reconcile` (required in production)              |
+| Variable                                    | Purpose                                                                                                         |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                              | Postgres connection string (production; set by Grok Build when declared)                                        |
+| `DATABASE_URL_UNPOOLED`                     | Optional direct URL for build-time migrations                                                                   |
+| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only                                                                                |
+| `INTENTMEANS_PGLITE_DATA_DIR`               | Optional on-disk PGLite directory (default in-memory when unset during tests); one directory per server process |
+| `NEXT_EXIT_TIMEOUT_MS`                      | Local PGLite pilots: `5000` recommended so clean DB shutdown can finish on SIGTERM                              |
+| `GITHUB_APP_ID`                             | GitHub App ID                                                                                                   |
+| `GITHUB_APP_PRIVATE_KEY`                    | GitHub App PEM private key (`\n` escaped)                                                                       |
+| `GITHUB_WEBHOOK_SECRET`                     | HMAC secret for `X-Hub-Signature-256` (required in production)                                                  |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth app credentials for hosted bootstrap                                                               |
+| `INTENTMEANS_OPERATOR_SECRET`               | Required in production for `create_project`                                                                     |
+| `CRON_SECRET`                               | Bearer secret for `/api/cron/reconcile` (required in production)                                                |
 
 `project_repos.enforcement_status` defaults to `notify_only`. After `set_enforcement_status('enforced')`, default-branch PRs post `failure` for `spill`, `fault`, or `pending` proof. Feature branches stay advisory.
 

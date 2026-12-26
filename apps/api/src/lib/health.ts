@@ -1,4 +1,4 @@
-import { createDb, isProductionRuntime, pingDb, readLastReconcileAt } from '@intentmeans/db';
+import { getDb, isProductionRuntime, pingDb, readLastReconcileAt } from '@intentmeans/db';
 import { githubConfigured } from './runtime';
 
 export type HealthReport = {
@@ -42,17 +42,13 @@ export async function getHealth(): Promise<HealthReport> {
   };
 
   try {
-    const db = await createDb();
-    try {
-      await pingDb(db);
-      report.database = {
-        ok: true,
-        backend: process.env.DATABASE_URL?.trim() ? 'postgres' : 'pglite',
-      };
-      report.reconcile.last_success_at = await readLastReconcileAt(db);
-    } finally {
-      await db.close();
-    }
+    const db = await getDb();
+    await pingDb(db);
+    report.database = {
+      ok: true,
+      backend: process.env.DATABASE_URL?.trim() ? 'postgres' : 'pglite',
+    };
+    report.reconcile.last_success_at = await readLastReconcileAt(db);
   } catch (error) {
     console.error(
       'intentmeans health database check failed',

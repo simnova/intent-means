@@ -1,4 +1,4 @@
-import { createDb, isProductionRuntime, isPublishedHost } from '@intentmeans/db';
+import { getDb, isProductionRuntime, isPublishedHost } from '@intentmeans/db';
 import { createRuntime, type Runtime, seedDemoGithub } from '@intentmeans/engine';
 import {
   FakeGithubClient,
@@ -141,7 +141,7 @@ export async function getRuntime(): Promise<Runtime> {
     runtimePromise = (async () => {
       const production = isProductionRuntime();
       const webhookSecret = resolveWebhookSecret(process.env, production);
-      const db = await createDb();
+      const db = await getDb();
       return createRuntime(db, createGithub(), {
         webhookSecret,
         operatorSecret: process.env.INTENTMEANS_OPERATOR_SECRET?.trim() || undefined,

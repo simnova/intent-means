@@ -13,7 +13,7 @@ type JsonRpc = {
 
 const TOOL_DESCRIPTIONS: Record<string, string> = {
   get_intent_context:
-    'Return the Intent Capsule for the authenticated project, including Bounded Contexts and Ubiquitous Language.',
+    'Return the Intent Capsule for the authenticated project, including Bounded Contexts, Ubiquitous Language, additive totals, constraint coverage, and glossary_aliases for terms trimmed to alias-only.',
   get_repo_status:
     'Return default-branch protection and advisory CI health for registered repositories.',
   claim_branch_scope: 'Claim or update a durable branch scope.',

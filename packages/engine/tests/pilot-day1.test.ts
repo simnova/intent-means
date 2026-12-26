@@ -20,9 +20,20 @@ function auth(token: string, extra: Record<string, string> = {}): Headers {
 
 type CapsuleBody = {
   outcomes: Array<{ id: string; observable?: string; proof?: string }>;
-  constraints: Array<{ id: string; invariant?: string }>;
+  constraints: Array<{
+    id: string;
+    invariant?: string;
+    watch_paths?: Array<{ github_repo_id: number; prefix: string }>;
+  }>;
   decisions?: Array<{ id: string; question?: unknown }>;
+  bounded_contexts?: Array<{ context_key?: unknown }>;
   ubiquitous_language?: Array<Record<string, unknown>>;
+  glossary_aliases?: Record<string, string[]>;
+  forbidden?: string[];
+  unlocked?: string[];
+  total_forbidden?: number;
+  total_unlocked?: number;
+  constraint_coverage?: { requested_paths: number; matched_paths: number };
   budget_trimmed?: string[];
   approx_tokens?: number;
 };
@@ -160,15 +171,52 @@ describe('A1/A2 pilot watch paths and capsule budget', () => {
         paths: ['packages/openclinxr/xr-station/src/station-api-client.ts'],
         expected: ['CON-PRIV-02'],
       },
+      {
+        name: 'PC-18 pilot card',
+        paths: [
+          'packages/openclinxr/rest/src/routes/scenario-proposal/store.ts',
+          'packages/openclinxr/rest/src/routes/scenario-proposal/routes.ts',
+          'packages/openclinxr/rest/src/api-types.ts',
+          'apps/api/src/api-bootstrap.ts',
+          'packages/openclinxr/data-mongodb/src/',
+        ],
+        expected: ['CON-CLIN-04'],
+      },
+      {
+        name: 'PC-17 pilot card',
+        paths: [
+          'packages/openclinxr/rest/src/built-bundle-resolution.ts',
+          'packages/openclinxr/rest/src/api-route-support.ts',
+          'packages/openclinxr/graphql/src/schema.graphql',
+          'packages/openclinxr/ui-route-admin/src/scenario-detail-workbench.tsx',
+        ],
+        expected: ['CON-CLIN-04', 'CON-CLIN-10'],
+      },
+      {
+        name: 'PC-14 pilot card',
+        paths: [
+          'packages/openclinxr/rest/src/routes/encounter-bundle-promotion/faculty-encounter-bundle-promotion.ts',
+          'packages/openclinxr/rest/src/routes/encounter-bundle-promotion/encounter-bundle-promotion-routes.ts',
+          'packages/openclinxr/rest/src/routes/encounter-bundle-promotion/encounter-bundle-promotion-routes.test.ts',
+          'packages/openclinxr/ui-route-admin/src/encounter-bundle-promotion/',
+          'packages/openclinxr/ui-route-admin/src/seed-blueprint-workbench.tsx',
+        ],
+        expected: [],
+      },
     ];
     // Source glossary, to prove every returned term keeps its
     // canonical_term and forbidden_aliases (drift detection, M6).
     const glossaryRows = await runtime.db.query<{
       term_key: string;
+      canonical_term: string;
+      definition: string;
+      bounded_context_key: string | null;
       forbidden_aliases: unknown;
-    }>(`SELECT term_key, forbidden_aliases FROM glossary_terms WHERE project_id = $1`, [
-      OPENCLINXR_PROJECT_ID,
-    ]);
+    }>(
+      `SELECT term_key, canonical_term, definition, bounded_context_key, forbidden_aliases
+       FROM glossary_terms WHERE project_id = $1`,
+      [OPENCLINXR_PROJECT_ID],
+    );
     const sourceAliases = new Map(
       glossaryRows.map((row) => [
         row.term_key,
@@ -176,6 +224,12 @@ describe('A1/A2 pilot watch paths and capsule budget', () => {
           ? (JSON.parse(row.forbidden_aliases) as string[])
           : (row.forbidden_aliases as string[])) ?? [],
       ]),
+    );
+    const sourceDefinitionByTermKey = new Map(
+      glossaryRows.map((row) => [row.term_key, row.definition]),
+    );
+    const sourceAliasesByCanonical = new Map(
+      glossaryRows.map((row) => [row.canonical_term, sourceAliases.get(row.term_key) ?? []]),
     );
     // Stored intent (G1): every returned constraint invariant and every
     // returned outcome observable/proof must equal the full stored text —
@@ -220,6 +274,8 @@ describe('A1/A2 pilot watch paths and capsule budget', () => {
       );
       expect(approxTokens, set.name).toBeLessThanOrEqual(1500);
       expect(body.approx_tokens, set.name).toBeLessThanOrEqual(1500);
+      expect(body.total_forbidden, set.name).toBe(19);
+      expect(body.total_unlocked, set.name).toBe(15);
       expect(constraintIds(body), set.name).toEqual(expect.arrayContaining(set.expected));
       expect(glossary.length, set.name).toBeGreaterThan(0);
       for (const term of glossary) {
@@ -228,6 +284,39 @@ describe('A1/A2 pilot watch paths and capsule budget', () => {
         const expected = sourceAliases.get(String(term.term_key));
         if (expected !== undefined) {
           expect(term.forbidden_aliases, `${set.name}:${String(term.term_key)}`).toEqual(expected);
+        }
+        // Definitions are whole or the term is alias-only; never partial.
+        const storedDefinition = sourceDefinitionByTermKey.get(String(term.term_key));
+        if (storedDefinition !== undefined) {
+          expect(term.definition, `${set.name}:${String(term.term_key)}`).toBe(storedDefinition);
+        }
+      }
+      // Alias-only terms keep every forbidden alias in glossary_aliases, and
+      // every matched-context term appears in one of the two glossary fields.
+      const aliasesByCanonical = body.glossary_aliases ?? {};
+      for (const [canonical, aliases] of Object.entries(aliasesByCanonical)) {
+        const expected = sourceAliasesByCanonical.get(canonical);
+        if (expected !== undefined) {
+          expect(aliases, `${set.name}:aliases:${canonical}`).toEqual(expected);
+        }
+      }
+      const capsuleContextKeys = new Set(
+        (body.bounded_contexts ?? []).map((context) => String(context.context_key)),
+      );
+      for (const source of glossaryRows) {
+        if (
+          source.bounded_context_key === null ||
+          !capsuleContextKeys.has(source.bounded_context_key)
+        ) {
+          continue;
+        }
+        const inRich = glossary.some((term) => term.term_key === source.term_key);
+        const aliasOnly = aliasesByCanonical[source.canonical_term];
+        expect(inRich || aliasOnly !== undefined, `${set.name}:${source.term_key}`).toBe(true);
+        if (!inRich && aliasOnly !== undefined) {
+          expect(aliasOnly, `${set.name}:${source.term_key}`).toEqual(
+            sourceAliases.get(source.term_key) ?? [],
+          );
         }
       }
       expect(body.budget_trimmed ?? [], set.name).not.toContain('ubiquitous_language');
@@ -261,6 +350,59 @@ describe('A1/A2 pilot watch paths and capsule budget', () => {
     const p95 = sorted[Math.max(0, Math.ceil(sorted.length * 0.95) - 1)] ?? 0;
     console.log(`pilot capsule p95 latency: ${Math.round(p95)}ms`);
     expect(p95).toBeLessThanOrEqual(1000);
+  });
+
+  it('returns the three pilot card capsules with ranked rules and explicit coverage', async () => {
+    const pc18Paths = [
+      'packages/openclinxr/rest/src/routes/scenario-proposal/store.ts',
+      'packages/openclinxr/rest/src/routes/scenario-proposal/routes.ts',
+      'packages/openclinxr/rest/src/api-types.ts',
+      'apps/api/src/api-bootstrap.ts',
+      'packages/openclinxr/data-mongodb/src/',
+    ];
+    const pc17Paths = [
+      'packages/openclinxr/rest/src/built-bundle-resolution.ts',
+      'packages/openclinxr/rest/src/api-route-support.ts',
+      'packages/openclinxr/graphql/src/schema.graphql',
+      'packages/openclinxr/ui-route-admin/src/scenario-detail-workbench.tsx',
+    ];
+    const pc14Paths = [
+      'packages/openclinxr/rest/src/routes/encounter-bundle-promotion/faculty-encounter-bundle-promotion.ts',
+      'packages/openclinxr/rest/src/routes/encounter-bundle-promotion/encounter-bundle-promotion-routes.ts',
+      'packages/openclinxr/rest/src/routes/encounter-bundle-promotion/encounter-bundle-promotion-routes.test.ts',
+      'packages/openclinxr/ui-route-admin/src/encounter-bundle-promotion/',
+      'packages/openclinxr/ui-route-admin/src/seed-blueprint-workbench.tsx',
+    ];
+
+    const pc18 = await capsuleFor(runtime, workerToken, pc18Paths);
+    expect(constraintIds(pc18)).toContain('CON-CLIN-04');
+    expect(
+      pc18.constraints.find((entry) => entry.id === 'CON-CLIN-04')?.watch_paths,
+    ).toContainEqual({
+      github_repo_id: REPO_ID,
+      prefix: 'packages/openclinxr/rest/src/routes/scenario-proposal/',
+    });
+    expect(pc18.forbidden?.[0]).toMatch(/^Administering scenarios that have not passed/);
+    expect(pc18.constraint_coverage?.requested_paths).toBe(5);
+    expect(pc18.total_forbidden).toBe(19);
+    expect(pc18.total_unlocked).toBe(15);
+
+    const pc17 = await capsuleFor(runtime, workerToken, pc17Paths);
+    expect(pc17.forbidden?.[0]).toMatch(/^Playing an unapproved, stale or damaged case build/);
+    const pc17Glossary = pc17.ubiquitous_language ?? [];
+    const approvedBuild =
+      pc17Glossary.find((term) => term.canonical_term === 'Approved Build')?.forbidden_aliases ??
+      pc17.glossary_aliases?.['Approved Build'];
+    expect(approvedBuild).toEqual(['latest build', 'current build']);
+
+    const pc14 = await capsuleFor(runtime, workerToken, pc14Paths);
+    expect(pc14.constraints).toEqual([]);
+    expect(pc14.constraint_coverage).toEqual({ requested_paths: 5, matched_paths: 0 });
+    const pc14Contexts = (pc14.bounded_contexts ?? []).map((context) => context.context_key);
+    expect(pc14Contexts).toEqual(
+      expect.arrayContaining(['clinical-review-evidence', 'encounter-authoring']),
+    );
+    expect(pc14Contexts).not.toContain('exam-encounter');
   });
 
   it('re-applies the seed exactly once from stored version 4 (A1)', async () => {
@@ -574,6 +716,132 @@ describe('A3 branch claims disabled and A4 telemetry', () => {
 
     const denied = await handleHttpTool(runtime, 'get_telemetry_summary', {}, auth(workerToken));
     expect(denied.status).toBe(403);
+  });
+
+  it('classifies telemetry into setup, card_runs and unattributed blocks', async () => {
+    type TelemetryBlock = {
+      count: number;
+      error_count: number;
+      availability: number | null;
+      errors_by_code: Record<string, number>;
+    };
+    type TelemetrySummary = {
+      total_calls: number;
+      error_count: number;
+      availability: number;
+      setup: TelemetryBlock;
+      card_runs: TelemetryBlock;
+      unattributed: TelemetryBlock;
+    };
+
+    await runtime.db.query(`DELETE FROM tool_telemetry WHERE project_id = $1`, [
+      OPENCLINXR_PROJECT_ID,
+    ]);
+    // Pair 1 shape: 8 setup calls (4 errors) plus 6 card calls (0 errors).
+    // One setup call carries a card id and must still classify as setup.
+    const seedRows: Array<{
+      tool: string;
+      card: string | null;
+      outcome: string;
+    }> = [
+      { tool: 'create_project', card: null, outcome: 'ok' },
+      { tool: 'init', card: null, outcome: 'ok' },
+      { tool: 'register_repo', card: 'PC-18', outcome: 'VALIDATION_ERROR' },
+      { tool: 'upsert_intent', card: 'PC-18', outcome: 'VALIDATION_ERROR' },
+      { tool: 'upsert_profile', card: null, outcome: 'NOT_FOUND' },
+      { tool: 'create_principal', card: null, outcome: 'VALIDATION_ERROR' },
+      { tool: 'issue_token', card: null, outcome: 'ok' },
+      { tool: 'get_telemetry_summary', card: null, outcome: 'ok' },
+      { tool: 'get_intent_context', card: 'PC-18', outcome: 'ok' },
+      { tool: 'get_intent_context', card: 'PC-18', outcome: 'ok' },
+      { tool: 'record_note', card: 'PC-18', outcome: 'ok' },
+      { tool: 'get_intent_context', card: 'PC-17', outcome: 'ok' },
+      { tool: 'record_evidence', card: 'PC-17', outcome: 'ok' },
+      { tool: 'list_notes', card: 'PC-17', outcome: 'ok' },
+    ];
+    for (const row of seedRows) {
+      await runtime.db.query(
+        `INSERT INTO tool_telemetry (project_id, tool_name, card_id, arm, latency_ms, approx_tokens, outcome)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [OPENCLINXR_PROJECT_ID, row.tool, row.card, 'sidecar', 12, 100, row.outcome],
+      );
+    }
+
+    const summaryFor = async (body: Record<string, unknown>): Promise<TelemetrySummary> => {
+      const res = await handleHttpTool(runtime, 'get_telemetry_summary', body, auth(ownerToken));
+      expect(res.status).toBe(200);
+      return res.body as TelemetrySummary;
+    };
+
+    const summary = await summaryFor({});
+    expect(summary.total_calls).toBe(14);
+    expect(summary.error_count).toBe(4);
+    expect(summary.availability).toBeCloseTo(10 / 14);
+    expect(summary.setup).toMatchObject({
+      count: 8,
+      error_count: 4,
+      errors_by_code: { NOT_FOUND: 1, VALIDATION_ERROR: 3 },
+    });
+    expect(summary.setup.availability).toBeCloseTo(0.5);
+    expect(summary.card_runs).toMatchObject({
+      count: 6,
+      error_count: 0,
+      availability: 1,
+      errors_by_code: {},
+    });
+    expect(summary.unattributed).toMatchObject({
+      count: 0,
+      error_count: 0,
+      availability: null,
+      errors_by_code: {},
+    });
+    expect(summary.setup.count + summary.card_runs.count + summary.unattributed.count).toBe(
+      summary.total_calls,
+    );
+
+    // The card filter applies before classification blocks are computed.
+    const pc18 = await summaryFor({ card_id: 'PC-18' });
+    expect(pc18.total_calls).toBe(5);
+    expect(pc18.setup).toMatchObject({ count: 2, error_count: 2 });
+    expect(pc18.card_runs).toMatchObject({ count: 3, error_count: 0, availability: 1 });
+    expect(pc18.unattributed.availability).toBeNull();
+
+    // A card call with an error lands in card_runs with its error code.
+    await runtime.db.query(
+      `INSERT INTO tool_telemetry (project_id, tool_name, card_id, arm, latency_ms, approx_tokens, outcome)
+       VALUES ($1, 'get_intent_context', 'PC-17', 'sidecar', 9, 40, 'NOT_FOUND')`,
+      [OPENCLINXR_PROJECT_ID],
+    );
+    // An untagged authenticated call is unattributed, not a card run.
+    await runtime.db.query(
+      `INSERT INTO tool_telemetry (project_id, tool_name, card_id, arm, latency_ms, approx_tokens, outcome)
+       VALUES ($1, 'list_notes', NULL, NULL, 3, 10, 'ok')`,
+      [OPENCLINXR_PROJECT_ID],
+    );
+    // The two summary calls above recorded themselves as setup rows after
+    // answering; remove those test-generated rows (keeping the seeded
+    // get_telemetry_summary row) so the extra-row counts below stay exact.
+    await runtime.db.query(
+      `DELETE FROM tool_telemetry
+       WHERE project_id = $1 AND tool_name = 'get_telemetry_summary'
+         AND id NOT IN (
+           SELECT MIN(id) FROM tool_telemetry
+           WHERE project_id = $1 AND tool_name = 'get_telemetry_summary'
+         )`,
+      [OPENCLINXR_PROJECT_ID],
+    );
+    const afterExtra = await summaryFor({});
+    expect(afterExtra.total_calls).toBe(16);
+    expect(afterExtra.card_runs).toMatchObject({
+      count: 7,
+      error_count: 1,
+      errors_by_code: { NOT_FOUND: 1 },
+    });
+    expect(afterExtra.card_runs.availability).toBeCloseTo(6 / 7);
+    expect(afterExtra.unattributed).toMatchObject({ count: 1, error_count: 0, availability: 1 });
+    expect(
+      afterExtra.setup.count + afterExtra.card_runs.count + afterExtra.unattributed.count,
+    ).toBe(afterExtra.total_calls);
   });
 
   it('never fails a tool call when telemetry storage is unavailable (A4)', async () => {
