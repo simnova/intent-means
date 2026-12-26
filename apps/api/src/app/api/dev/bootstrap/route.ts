@@ -1,4 +1,8 @@
 import {
+  OPENCLINXR_PROJECT_ID,
+  OPENCLINXR_REPO_ID,
+  OPENCLINXR_SEED_KEY,
+  OPENCLINXR_SEED_VERSION,
   SELF_MODEL_PROJECT_ID,
   SELF_MODEL_REPO_ID,
   SELF_MODEL_SEED_KEY,
@@ -18,7 +22,11 @@ export async function GET(request: Request): Promise<Response> {
   const tokens = await seedDevConsole(await getRuntime());
   return Response.json({
     enabled: true,
-    project_id: 'prj_openclinxr',
+    project_id: OPENCLINXR_PROJECT_ID,
+    github_repo_id: OPENCLINXR_REPO_ID,
+    repo_full_name: 'simnova/OpenClinXR',
+    seed_key: OPENCLINXR_SEED_KEY,
+    seed_version: OPENCLINXR_SEED_VERSION,
     personas: {
       engineer: {
         role: 'worker',

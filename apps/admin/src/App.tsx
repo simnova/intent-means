@@ -161,7 +161,7 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
         />
       </div>
       {(state?.personas ?? [])
-        .filter((persona) => persona.automated)
+        .filter((persona) => persona.automated && persona.harness !== 'human')
         .map((persona) => (
           <div key={persona.principal_id} style={{ marginTop: 8 }}>
             <UnsealedSocket>
@@ -191,6 +191,12 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           : 'How work moves from a pull request to a settled charter entry'}
       </h1>
       <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      {state?.intent.purpose ? (
+        <div className="card" data-testid="state-map-purpose" style={{ marginBottom: 12 }}>
+          <div className="kicker">DURABLE INTENT · PURPOSE</div>
+          <p>{state.intent.purpose}</p>
+        </div>
+      ) : null}
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
       {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? []).length > 0 ? (
         <div className="card" data-testid="crossed-contexts" style={{ marginTop: 12 }}>
@@ -258,7 +264,7 @@ function EngineerPage({ state }: { state: ConsoleState | null }) {
         <div className="card">
           <div className="kicker">02 / TRIGGERED CONSTRAINTS</div>
           {(pr?.triggered_constraints ?? [])
-            .filter((item) => item.touched || item.id === 'CON-POLICY-01')
+            .filter((item) => item.touched)
             .map((item) => (
               <div key={item.id} className="card amber">
                 <strong>{item.id}</strong>
@@ -451,7 +457,7 @@ function ConfirmPage({
         target_id: 'CON-CLIN-03',
         github_repo_id: state?.pull_requests[0]?.github_repo_id,
         head_sha: pinned,
-        kind: 'clinical_signoff',
+        kind: 'trace',
         uri: 'intentmeans://closer/quest3',
         tier: 'real_surface_verdict',
         result: outcome === 'pass' ? 'pass' : outcome === 'fail' ? 'fail' : 'partial',
@@ -546,66 +552,88 @@ function OwnerPage({
   onDone: () => Promise<void>;
 }) {
   const navigate = useNavigate();
-  const decision = state?.decisions.find((item) => item.id === 'D-2');
+  const decisions = state?.decisions ?? [];
+  const decision =
+    decisions.find((item) => item.status === 'awaiting_real_surface') ?? decisions[0];
   const unlocked = Boolean(decision?.settle_unlocked);
   return (
     <section>
-      <div className="kicker">PROJECT OWNER CONSOLE · DECISION D-2</div>
-      <h1>D-2 · Clinical XR Compositor Means</h1>
+      <div className="kicker">PROJECT OWNER CONSOLE · CAGE MATCH</div>
+      <h1>{decision ? `${decision.id} · Open Cage Match` : 'No open Cage Match decisions'}</h1>
       <p>
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
       </p>
-      <div className="grid-2">
-        {(decision?.contenders ?? []).map((contender, index) => (
-          <div key={contender.id} className={`card ${contender.proof_attached ? 'green' : ''}`}>
-            <div className="kicker">CONTENDER 0{index + 1}</div>
-            <h2>{contender.label}</h2>
-            {contender.proof_attached ? (
-              <StruckVerdictStamp
-                title="SEALED · HUMAN VERDICT"
-                quote={contender.human_verdict?.summary ?? 'Worn Quest 3 clinical test attached.'}
-                meta={contender.id}
-              />
-            ) : (
-              <UnsealedSocket>
-                AUTOMATED · UNSEALED — bench harness only, no worn Quest 3 review
-              </UnsealedSocket>
-            )}
-            {contender.automated_runs.map((run) => (
-              <UnsealedSocket key={run.summary ?? contender.id}>
-                AUTOMATED · {run.persona?.display_name ?? 'agent'} · {run.summary}
-              </UnsealedSocket>
+      {decisions.map((item) => (
+        <div
+          key={item.id}
+          className="card"
+          data-testid="cage-match-decision"
+          style={{ marginTop: 12 }}
+        >
+          <div className="kicker">
+            {item.id} · {item.status}
+          </div>
+          <p>{item.question}</p>
+          <div className="grid-2">
+            {item.contenders.map((contender, index) => (
+              <div key={contender.id} className={`card ${contender.proof_attached ? 'green' : ''}`}>
+                <div className="kicker">CONTENDER 0{index + 1}</div>
+                <h2>{contender.label}</h2>
+                {contender.proof_attached ? (
+                  <StruckVerdictStamp
+                    title="SEALED · HUMAN VERDICT"
+                    quote={contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'}
+                    meta={contender.id}
+                  />
+                ) : (
+                  <UnsealedSocket>
+                    AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
+                  </UnsealedSocket>
+                )}
+                {contender.automated_runs.map((run) => (
+                  <UnsealedSocket key={run.summary ?? contender.id}>
+                    AUTOMATED · {run.persona?.display_name ?? 'agent'} · {run.summary}
+                  </UnsealedSocket>
+                ))}
+              </div>
             ))}
           </div>
-        ))}
-      </div>
+        </div>
+      ))}
       <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
         <ThrowSwitch
           testId="request-human-proof"
           tone="primary"
+          disabled={!decision}
           onClick={() =>
             void callTool(token, 'record_note', {
               kind: 'blocker',
-              ref_id: 'D-2',
-              message: 'Request human proof for D-2',
+              ref_id: decision?.id ?? 'decision',
+              message: `Request human proof for ${decision?.id ?? 'decision'}`,
             }).then(onDone)
           }
         >
           REQUEST HUMAN PROOF
         </ThrowSwitch>
         {unlocked ? (
-          <ThrowSwitch testId="settle-d2" tone="go" onClick={() => navigate('/owner/settle')}>
-            SETTLE D-2 ON CONTENDER 1
+          <ThrowSwitch testId="settle-decision" tone="go" onClick={() => navigate('/owner/settle')}>
+            SETTLE {decision?.id} ON CONTENDER 1
           </ThrowSwitch>
         ) : (
-          <ThrowSwitch testId="settle-d2-locked" disabled>
-            SETTLE D-2 (LOCKED)
+          <ThrowSwitch testId="settle-decision-locked" disabled>
+            SETTLE {decision?.id ?? 'DECISION'} (LOCKED)
           </ThrowSwitch>
         )}
       </div>
-      <LockedIntentBar constraints={['CON-CLIN-03', 'CON-PERF-01']} />
-      <ProvenanceDrawer>decision D-2 version {decision?.version}</ProvenanceDrawer>
+      <LockedIntentBar
+        constraints={(decision?.constraint_ids ?? state?.locked_constraints ?? []).map((item) =>
+          typeof item === 'string' ? item : item.id,
+        )}
+      />
+      <ProvenanceDrawer>
+        decision {decision?.id} version {decision?.version}
+      </ProvenanceDrawer>
     </section>
   );
 }
@@ -619,7 +647,8 @@ function SettlePage({
   token: string;
   onDone: () => Promise<void>;
 }) {
-  const decision = state?.decisions.find((item) => item.id === 'D-2');
+  const decision =
+    state?.decisions.find((item) => item.status === 'awaiting_real_surface') ?? state?.decisions[0];
   const certified = decision?.status === 'certified' || Boolean(decision?.proof_attached);
   const [error, setError] = useState<string | null>(null);
   const [recorded, setRecorded] = useState(decision?.status === 'certified');
@@ -633,13 +662,13 @@ function SettlePage({
       }
       if (decision && decision.status === 'awaiting_real_surface') {
         await callTool(token, 'select_winner', {
-          decision_id: 'D-2',
+          decision_id: decision.id,
           expected_version: decision.version,
           result: 'pass',
-          winner_id: 'D-2:opt-1',
+          winner_id: `${decision.id}:opt-1`,
           head_sha: state?.pull_requests[0]?.head_sha,
-          kind: 'clinical_signoff',
-          rationale: 'Selected Contender 1 after confirmed zero judder and crisp chart legibility.',
+          kind: 'trace',
+          rationale: 'Selected Contender 1 after a SHA-pinned human verdict.',
           assumptions: ['worn Quest 3'],
         });
       }
@@ -674,58 +703,75 @@ function SettlePage({
   }
   return (
     <section>
-      <div className="kicker">OWNER SETTLEMENT · BEFORE → AFTER DIFF & CERTIFIED CHARTER ENTRY</div>
-      <h1>Confirm 5-row settlement diff and record D-2 in the Living Charter</h1>
-      <div className="grid-2">
-        <div className="card" data-testid="settlement-diff">
-          <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW (D-2)</div>
-          <p>Decision status: Active Cage Match → {certified ? 'Certified Means' : 'Pending'}</p>
-          <p>Active Means: Unassigned → Foveated OpenXR Compositor (v2.4)</p>
-          <p>Retired Means: Native Vulkan archived with benchmark notes</p>
-          <p>Human proof seal: {certified ? 'Sealed' : 'Pending worn Quest 3 review'}</p>
-          <p>Durable Intent: Unchanged · Locked in Carbon</p>
-          <ThrowSwitch
-            testId="confirm-record-charter"
-            tone="go"
-            disabled={!certified}
-            onClick={() => void recordCharter()}
-          >
-            CONFIRM & RECORD IN CHARTER
-          </ThrowSwitch>
-          {recorded ? (
-            <p data-testid="charter-recorded" role="status">
-              D-2 recorded in the Living Charter.
-            </p>
-          ) : null}
-          {error ? <p role="alert">{error}</p> : null}
-        </div>
-        <div className="card green">
-          <div className="kicker">CHARTER ENTRY · D-2 · CERTIFIED MEANS</div>
-          {certified ? (
-            <StruckVerdictStamp
-              title="SEALED · DR. MAYA CHEN"
-              quote="Selected Contender 1 after confirmed zero judder and crisp chart legibility."
-              meta="SHA 2a5c992"
-            />
-          ) : (
-            <UnsealedSocket>
-              Charter entry stays unsealed until human proof is attached.
-            </UnsealedSocket>
-          )}
-          <div className="card amber">
-            SEPARATE SUCCESSOR STEP · CON-ARENA-01. Settling Means does not auto-publish an
-            architectural decision record.
-          </div>
-          <ThrowSwitch testId="start-madr-promotion" tone="dark">
-            START MADR PROMOTION
-          </ThrowSwitch>
-        </div>
+      <div className="kicker">OPENCLINXR · LIVING CHARTER</div>
+      <h1>Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches</h1>
+      <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      <div className="card" data-testid="openclinxr-charter">
+        <div className="kicker">PURPOSE</div>
+        <p>{state?.intent.purpose}</p>
+        {state?.intent.end_state ? (
+          <>
+            <div className="kicker">END STATE</div>
+            <p>{state.intent.end_state}</p>
+          </>
+        ) : null}
+        {(state?.locked_constraints ?? []).map((constraint) => (
+          <p key={constraint.id}>
+            <strong>{constraint.id}</strong> {constraint.invariant}
+          </p>
+        ))}
       </div>
+      {(state?.settled_decisions ?? []).length > 0 ? (
+        <div className="card" data-testid="settled-decisions" style={{ marginTop: 12 }}>
+          <div className="kicker">SETTLED DECISIONS</div>
+          {(state?.settled_decisions ?? []).map((item) => (
+            <p key={item.id}>
+              <strong>{item.id}</strong> {item.settled_choice}
+            </p>
+          ))}
+        </div>
+      ) : null}
+      {decision ? (
+        <div className="grid-2" style={{ marginTop: 12 }}>
+          <div className="card" data-testid="settlement-diff">
+            <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
+            <p>Decision status: Active Cage Match → {certified ? 'Certified Means' : 'Pending'}</p>
+            <p>Human proof seal: {certified ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
+            <p>Durable Intent: Unchanged · Locked in Carbon</p>
+            <ThrowSwitch
+              testId="confirm-record-charter"
+              tone="go"
+              disabled={!certified}
+              onClick={() => void recordCharter()}
+            >
+              CONFIRM & RECORD IN CHARTER
+            </ThrowSwitch>
+            {recorded ? (
+              <p data-testid="charter-recorded" role="status">
+                {decision.id} recorded in the Living Charter.
+              </p>
+            ) : null}
+            {error ? <p role="alert">{error}</p> : null}
+          </div>
+          <div className="card">
+            <div className="kicker">CHARTER ENTRY · {decision.id}</div>
+            {certified ? (
+              <StruckVerdictStamp
+                title="SEALED · HUMAN VERDICT"
+                quote="Selected Contender 1 after a SHA-pinned human verdict."
+                meta={decision.id}
+              />
+            ) : (
+              <UnsealedSocket>
+                Charter entry stays unsealed until human proof is attached.
+              </UnsealedSocket>
+            )}
+          </div>
+        </div>
+      ) : null}
       <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-      <ProvenanceDrawer>
-        definition_sha256 · receipt EV-2026-1225-041 · arena audit log
-      </ProvenanceDrawer>
+      <ProvenanceDrawer>project {state?.project.id} · seed openclinxr-model-v4</ProvenanceDrawer>
     </section>
   );
 }
@@ -777,7 +823,17 @@ export function App() {
               ? stored
               : 'engineer';
           setPersona(initial);
-          await reload(initial, boot);
+          const storedProject = sessionStorage.getItem('im-project');
+          const initialProject = storedProject === 'intentmeans' ? 'intentmeans' : 'openclinxr';
+          const initialToken =
+            initialProject === 'intentmeans' && boot.self_model
+              ? initial === 'engineer'
+                ? boot.self_model.engineer.token
+                : boot.self_model.owner.token
+              : boot.personas[initial]?.token;
+          if (initialToken) {
+            setConsoleState(await fetchConsole(initialToken));
+          }
         } else if (session.authenticated) {
           setSessionNote(`Signed in as ${session.user?.login ?? 'GitHub user'}`);
         } else if (session.oauth_configured) {
@@ -789,7 +845,8 @@ export function App() {
         setSessionNote(error instanceof Error ? error.message : 'Failed to load');
       }
     })();
-  }, [reload]);
+    // Bootstrap once. Reloading whenever tokens remint invalidates in-flight console reads.
+  }, []);
 
   const token =
     dogfoodProject === 'intentmeans' && bootstrap?.self_model

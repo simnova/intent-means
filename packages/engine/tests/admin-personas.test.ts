@@ -85,7 +85,7 @@ describe('admin personas and console', () => {
       'confirm_human_verdict',
       {
         expected_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        github_repo_id: 4242,
+        github_repo_id: 1230462619,
         pr_number: 13,
       },
       new Headers({ authorization: `Bearer ${tokens.closer}` }),

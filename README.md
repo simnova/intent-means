@@ -12,7 +12,7 @@ M1 ships blocking Scope Gate enforcement on the default branch, `STOP_BUDGET` fr
 
 M1.1 adds a hard default-branch protection prerequisite before `enforced` mode, plus advisory default-branch CI health tracking. CI health never gates merges.
 
-Bounded Contexts and Ubiquitous Language are first-class Intent-layer primitives. Owners upsert them over HTTP/MCP; `get_intent_context` returns path-prioritized `bounded_contexts` and `ubiquitous_language`. Local PGLite dogfood seeds the IntentMeans self-model (`simnova/intent-means`) with UX Hard Constraints, six Bounded Contexts, and the canonical glossary.
+Bounded Contexts and Ubiquitous Language are first-class Intent-layer primitives. Owners upsert them over HTTP/MCP; `get_intent_context` returns path-prioritized `bounded_contexts` and `ubiquitous_language`. Local PGLite dogfood seeds OpenClinXR from the versioned `openclinxr-model-v4` charter (19 Outcomes, 27 Hard Constraints, 10 Bounded Contexts, 36 glossary terms, 5 agent personas, 5 open Decisions) and the IntentMeans self-model (`simnova/intent-means`) with UX Hard Constraints, six Bounded Contexts, and the canonical glossary.
 
 ## Workspace layout
 
@@ -92,7 +92,7 @@ pnpm --filter @intentmeans/admin dev
 - HTTP tools: `POST http://localhost:3000/v1/<tool>` (`POST /v1/context` aliases `get_intent_context`)
 - Webhook: `POST http://localhost:3000/api/github/webhook`
 - Cron: `GET http://localhost:3000/api/cron/reconcile`
-- Local dogfood bootstrap: `GET http://localhost:3000/api/dev/bootstrap` (PGLite / non-production only; seeds OpenClinXR and the IntentMeans self-model)
+- Local dogfood bootstrap: `GET http://localhost:3000/api/dev/bootstrap` (PGLite / non-production only; seeds OpenClinXR v4 and the IntentMeans self-model)
 
 The Admin UI is a pure client-side Vite SPA. `/` serves the static bundle and client routes fall back to `index.html`. `/api/*`, `/v1/*`, and `/mcp` stay on the Next.js host. Serving `/` does not run the health/database check; that work stays on `GET /api/health`.
 
@@ -170,7 +170,7 @@ The site must be published as **public**. GitHub webhooks and coding agents cann
 
 ## Admin UI access
 
-Production visibility is org-scoped GitHub OAuth: a signed-in user with read access to a registered repository can inspect the console. Mutations stay gated to explicit IntentMeans roles (`owner`, `delegated_closer`) or repository admins. Local dogfood mode (`INTENTMEANS_USE_PGLITE=1` or `INTENTMEANS_DEV_UI=1`, never on the published host unless `X-Operator-Secret` is sent) seeds OpenClinXR personas so Org Engineer, Delegated Closer, and Project Owner flows can be exercised before GitHub OAuth secrets exist. The same dogfood bootstrap also seeds the IntentMeans self-model so Charter and State Map can inspect this repository's Bounded Contexts and Ubiquitous Language.
+Production visibility is org-scoped GitHub OAuth: a signed-in user with read access to a registered repository can inspect the console. Mutations stay gated to explicit IntentMeans roles (`owner`, `delegated_closer`) or repository admins. Local dogfood mode (`INTENTMEANS_USE_PGLITE=1` or `INTENTMEANS_DEV_UI=1`, never on the published host unless `X-Operator-Secret` is sent) seeds the OpenClinXR v4 IntentMeans model so Org Engineer, Delegated Closer, and Project Owner flows can be exercised before GitHub OAuth secrets exist. Dogfood tokens are minted at runtime. The same bootstrap also seeds the IntentMeans self-model so Charter and State Map can inspect this repository's Bounded Contexts and Ubiquitous Language.
 
 ## On-Mac MCP setup
 

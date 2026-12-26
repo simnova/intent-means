@@ -243,6 +243,24 @@ export async function getConsoleState(
   const boundedContexts = await loadBoundedContexts(runtime.db, principal.projectId);
   const glossaryTerms = await loadGlossaryTerms(runtime.db, principal.projectId);
 
+  const settledRows = await runtime.db.query(
+    `SELECT ref_id, payload FROM events
+     WHERE project_id = $1 AND kind = 'note' AND ref_id LIKE 'SD-%'
+     ORDER BY ref_id ASC`,
+    [principal.projectId],
+  );
+  const settledDecisions = settledRows.map((row) => {
+    const payload = asJson<Record<string, unknown>>(row.payload ?? {});
+    const settled = payload.settled_decision;
+    if (settled && typeof settled === 'object' && !Array.isArray(settled)) {
+      return settled as Record<string, unknown>;
+    }
+    return {
+      id: asString(row.ref_id),
+      settled_choice: typeof payload.message === 'string' ? payload.message : '',
+    };
+  });
+
   const receipts = evidence
     .filter((row) => asString(row.tier) === 'real_surface_verdict')
     .map((row) => ({
@@ -286,6 +304,7 @@ export async function getConsoleState(
       .filter((persona) => persona !== null),
     pull_requests: pullRequests,
     decisions: decisionViews,
+    settled_decisions: settledDecisions,
     receipts,
   };
 }

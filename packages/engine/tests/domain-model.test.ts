@@ -90,7 +90,7 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
     const capsule = await handleHttpTool(
       runtime,
       'get_intent_context',
-      { paths: ['packages/kernel/src/context.ts'] },
+      { paths: ['apps/ui-xr/src/main.ts'] },
       auth(tokens.owner),
     );
     expect(capsule.status).toBe(200);
@@ -98,7 +98,7 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
       bounded_contexts: Array<{ context_key: string }>;
       ubiquitous_language: Array<{ term_key: string; forbidden_aliases: string[] }>;
     };
-    expect(body.bounded_contexts[0]?.context_key).toBe('clinical-xr');
+    expect(body.bounded_contexts[0]?.context_key).toBe('learner-xr-runtime');
     expect(body.ubiquitous_language.some((term) => term.term_key === 'sealed-human-verdict')).toBe(
       true,
     );
@@ -215,6 +215,6 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
       demo.pull_requests[0]?.blast_radius.crossed_bounded_contexts.map(
         (entry) => entry.context_key,
       ),
-    ).toEqual(expect.arrayContaining(['clinical-xr', 'scope-policy']));
+    ).toEqual(expect.arrayContaining(['learner-xr-runtime', 'clinical-review-evidence']));
   });
 });

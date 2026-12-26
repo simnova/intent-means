@@ -1,7 +1,12 @@
 export { handleHttpTool } from './http.js';
 export { handleMcp, handleMcpGet } from './mcp.js';
+export {
+  OPENCLINXR_PROJECT_ID,
+  OPENCLINXR_REPO_ID,
+  OPENCLINXR_SEED_KEY,
+  OPENCLINXR_SEED_VERSION,
+} from './openclinxr-model.js';
 export { reconcileOnce, runEnforcementAudit } from './reconcile.js';
-
 export { createRuntime, type Runtime } from './runtime.js';
 export {
   DEMO_REPO_ID,

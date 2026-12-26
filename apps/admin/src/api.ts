@@ -3,6 +3,8 @@ export type PersonaKey = 'engineer' | 'closer' | 'owner';
 export type Bootstrap = {
   enabled: boolean;
   project_id: string;
+  seed_key?: string;
+  seed_version?: number;
   personas: Record<PersonaKey, { role: string; display_name: string; token: string }>;
   self_model?: {
     project_id: string;
@@ -39,7 +41,8 @@ export type ConsoleState = {
   viewer: { principal_id: string; role: string };
   intent: {
     purpose: string;
-    constraints: Array<{ id: string; invariant: string }>;
+    end_state?: string;
+    constraints: Array<{ id: string; invariant: string; blocks_merge?: boolean }>;
     outcomes?: Array<{ id: string; observable: string }>;
     forbidden?: string[];
     unlocked?: string[];
@@ -93,6 +96,12 @@ export type ConsoleState = {
       human_verdict: { summary: string | null } | null;
     }>;
   }>;
+  settled_decisions?: Array<{
+    id: string;
+    original_question?: string;
+    settled_choice?: string;
+    settled_by?: string;
+  }>;
   receipts: Array<{
     id: string;
     summary: string | null;
@@ -113,12 +122,26 @@ async function parse(response: Response): Promise<unknown> {
   return body;
 }
 
+let bootstrapPromise: Promise<Bootstrap | null> | undefined;
+
+export function resetBootstrapCache(): void {
+  bootstrapPromise = undefined;
+}
+
 export async function fetchBootstrap(): Promise<Bootstrap | null> {
-  const response = await fetch('/api/dev/bootstrap');
-  if (response.status === 404) {
-    return null;
+  if (!bootstrapPromise) {
+    bootstrapPromise = (async () => {
+      const response = await fetch('/api/dev/bootstrap');
+      if (response.status === 404) {
+        return null;
+      }
+      return (await parse(response)) as Bootstrap;
+    })().catch((error: unknown) => {
+      bootstrapPromise = undefined;
+      throw error;
+    });
   }
-  return (await parse(response)) as Bootstrap;
+  return bootstrapPromise;
 }
 
 export async function fetchSession(): Promise<{
