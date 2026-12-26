@@ -78,6 +78,8 @@ Git hooks live in `.githooks/`. `pnpm install` runs `prepare`, which sets `git c
 ```bash
 pnpm install
 export INTENTMEANS_USE_PGLITE=1
+# Local dogfood endpoints (/api/dev/*) are off by default; opt in explicitly to use them:
+export INTENTMEANS_DEV_UI=1
 export GITHUB_WEBHOOK_SECRET=dev-webhook-secret
 # The development fallback is used only when this opt-in is set and GITHUB_WEBHOOK_SECRET is unset.
 # export INTENTMEANS_ALLOW_DEV_WEBHOOK_SECRET=1
@@ -92,7 +94,8 @@ pnpm --filter @intentmeans/admin dev
 - HTTP tools: `POST http://localhost:3000/v1/<tool>` (`POST /v1/context` aliases `get_intent_context`)
 - Webhook: `POST http://localhost:3000/api/github/webhook`
 - Cron: `GET http://localhost:3000/api/cron/reconcile`
-- Local dogfood bootstrap: `GET http://localhost:3000/api/dev/bootstrap` (PGLite / non-production only; seeds OpenClinXR v4 and the IntentMeans self-model)
+- Local dogfood bootstrap: `GET http://localhost:3000/api/dev/bootstrap` (off by default — PGLite / non-production alone no longer enables it; set `INTENTMEANS_DEV_UI=1` explicitly, or configure `INTENTMEANS_OPERATOR_SECRET` and send the matching `X-Operator-Secret` header; `INTENTMEANS_DEV_UI=0` forces it off. When enabled, seeds OpenClinXR v4 and the IntentMeans self-model)
+- Local dev servers bind to loopback: the API `dev`/`start` scripts, the root `start` script, and the Vite admin dev/preview servers all use `127.0.0.1`
 
 The Admin UI is a pure client-side Vite SPA. `/` serves the static bundle and client routes fall back to `index.html`. `/api/*`, `/v1/*`, and `/mcp` stay on the Next.js host. Serving `/` does not run the health/database check; that work stays on `GET /api/health`.
 
@@ -178,7 +181,7 @@ The site must be published as **public**. GitHub webhooks and coding agents cann
 
 ## Admin UI access
 
-Production visibility is org-scoped GitHub OAuth: a signed-in user with read access to a registered repository can inspect the console. Mutations stay gated to explicit IntentMeans roles (`owner`, `delegated_closer`) or repository admins. Local dogfood mode (`INTENTMEANS_USE_PGLITE=1` or `INTENTMEANS_DEV_UI=1`, never on the published host unless `X-Operator-Secret` is sent) seeds the OpenClinXR v4 IntentMeans model so Org Engineer, Delegated Closer, and Project Owner flows can be exercised before GitHub OAuth secrets exist. Dogfood tokens are minted at runtime. The same bootstrap also seeds the IntentMeans self-model so Charter and State Map can inspect this repository's Bounded Contexts and Ubiquitous Language.
+Production visibility is org-scoped GitHub OAuth: a signed-in user with read access to a registered repository can inspect the console. Mutations stay gated to explicit IntentMeans roles (`owner`, `delegated_closer`) or repository admins. Local dogfood mode is off by default: `INTENTMEANS_USE_PGLITE=1` or a non-production `NODE_ENV` alone no longer enables it — set `INTENTMEANS_DEV_UI=1` explicitly, or configure `INTENTMEANS_OPERATOR_SECRET` and send the matching `X-Operator-Secret` header (`INTENTMEANS_DEV_UI=0` forces it off; on the published host and in production the operator secret is always required). When enabled it seeds the OpenClinXR v4 IntentMeans model so Org Engineer, Delegated Closer, and Project Owner flows can be exercised before GitHub OAuth secrets exist. Dogfood tokens are minted at runtime. The same bootstrap also seeds the IntentMeans self-model so Charter and State Map can inspect this repository's Bounded Contexts and Ubiquitous Language. Local dev servers bind to `127.0.0.1` (API `dev`/`start`, root `start`, and the Vite admin dev/preview servers).
 
 ## On-Mac MCP setup
 
@@ -220,7 +223,8 @@ Agents announce personality and capabilities on `initialize` (`params.intentmean
 | :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- |
 | `DATABASE_URL`                              | Postgres connection string (production; set by Grok Build when declared)                                        |
 | `DATABASE_URL_UNPOOLED`                     | Optional direct URL for build-time migrations                                                                   |
-| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only                                                                                |
+| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only (does not by itself enable the local dogfood dev endpoints)                    |
+| `INTENTMEANS_DEV_UI`                        | Set to `1` to explicitly enable local dogfood dev endpoints; `0` forces them off                                |
 | `INTENTMEANS_PGLITE_DATA_DIR`               | Optional on-disk PGLite directory (default in-memory when unset during tests); one directory per server process |
 | `NEXT_EXIT_TIMEOUT_MS`                      | Local PGLite pilots: `5000` recommended so clean DB shutdown can finish on SIGTERM                              |
 | `GITHUB_APP_ID`                             | GitHub App ID                                                                                                   |

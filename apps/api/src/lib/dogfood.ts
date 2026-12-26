@@ -13,10 +13,10 @@ export function localDogfoodEnabled(
   if (env.INTENTMEANS_DEV_UI === '0') {
     return false;
   }
-  return (
-    env.INTENTMEANS_DEV_UI === '1' ||
-    env.INTENTMEANS_USE_PGLITE === '1' ||
-    env.INTENTMEANS_USE_PGLITE === 'true' ||
-    env.NODE_ENV !== 'production'
-  );
+  if (env.INTENTMEANS_DEV_UI === '1') {
+    return true;
+  }
+  const operator = env.INTENTMEANS_OPERATOR_SECRET?.trim();
+  const provided = headers?.get('x-operator-secret') ?? '';
+  return Boolean(operator && provided && safeEqual(provided, operator));
 }
