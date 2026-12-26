@@ -314,38 +314,6 @@ const SELF_MODEL_GLOSSARY = [
   },
 ] as const;
 
-const OPENCLINXR_CONTEXTS = [
-  {
-    context_key: 'clinical-xr',
-    name: 'Clinical XR',
-    purpose: 'Worn Quest 3 clinical compositor and optical comfort.',
-    watch_paths: ['packages/kernel/**'],
-    owned_concepts: ['compositor', 'judder', 'chart legibility'],
-    upstream_contexts: [],
-    downstream_contexts: ['scope-policy'],
-  },
-  {
-    context_key: 'scope-policy',
-    name: 'Scope Policy',
-    purpose: 'Path-group budgets and watched package boundaries.',
-    watch_paths: ['packages/server/**', 'packages/db/**'],
-    owned_concepts: ['path group', 'amber spill'],
-    upstream_contexts: ['clinical-xr'],
-    downstream_contexts: [],
-  },
-];
-
-const OPENCLINXR_GLOSSARY = [
-  {
-    term_key: 'sealed-human-verdict',
-    canonical_term: 'Sealed Human Verdict',
-    definition: 'SHA-pinned real-surface verdict. Automated runs stay unsealed.',
-    bounded_context_key: 'clinical-xr',
-    forbidden_aliases: ['sealed verdict for CI', 'agent pass'],
-    examples: ['Worn Quest 3 clinical check sealed at the reviewed SHA.'],
-  },
-];
-
 async function insertToken(
   runtime: Runtime,
   projectId: string,
@@ -369,7 +337,7 @@ async function insertToken(
   );
 }
 
-async function upsertContext(
+export async function upsertContext(
   runtime: Runtime,
   projectId: string,
   context: {
@@ -409,7 +377,7 @@ async function upsertContext(
   );
 }
 
-async function upsertTerm(
+export async function upsertTerm(
   runtime: Runtime,
   projectId: string,
   term: {
@@ -444,18 +412,6 @@ async function upsertTerm(
       JSON.stringify(term.examples),
     ],
   );
-}
-
-export async function seedOpenClinxrDomainModel(
-  runtime: Runtime,
-  projectId: string,
-): Promise<void> {
-  for (const context of OPENCLINXR_CONTEXTS) {
-    await upsertContext(runtime, projectId, context);
-  }
-  for (const term of OPENCLINXR_GLOSSARY) {
-    await upsertTerm(runtime, projectId, term);
-  }
 }
 
 function seedSelfModelGithub(github: FakeGithubClient): void {

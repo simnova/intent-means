@@ -7,17 +7,31 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const consoleState = {
   project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
   viewer: { principal_id: 'wrk_engineer', role: 'worker' },
-  intent: { purpose: 'locked', constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }] },
+  intent: {
+    purpose: 'OpenClinXR gives medical students repeatable, formative practice.',
+    end_state: 'A deterministic, blueprint-driven encounter factory.',
+    constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
+  },
   locked_constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
   bounded_contexts: [
     {
-      context_key: 'clinical-xr',
-      name: 'Clinical XR',
-      purpose: 'Worn Quest 3 clinical compositor.',
-      watch_paths: ['packages/kernel/**'],
-      owned_concepts: ['compositor'],
+      context_key: 'exam-encounter',
+      name: 'Exam and Encounter Runtime',
+      purpose: 'Turns reviewed cases into exam forms.',
+      watch_paths: ['packages/openclinxr/exam-assembly/**'],
+      owned_concepts: ['Exam Station'],
       upstream_contexts: [],
-      downstream_contexts: ['scope-policy'],
+      downstream_contexts: ['learner-xr-runtime'],
+      status: 'active',
+    },
+    {
+      context_key: 'learner-xr-runtime',
+      name: 'Learner XR Runtime',
+      purpose: 'The WebXR page the learner sees.',
+      watch_paths: ['apps/ui-xr/src/**'],
+      owned_concepts: ['Learner Path'],
+      upstream_contexts: ['exam-encounter'],
+      downstream_contexts: [],
       status: 'active',
     },
   ],
@@ -26,9 +40,18 @@ const consoleState = {
       term_key: 'sealed-human-verdict',
       canonical_term: 'Sealed Human Verdict',
       definition: 'SHA-pinned real-surface verdict.',
-      bounded_context_key: 'clinical-xr',
+      bounded_context_key: null,
       forbidden_aliases: ['agent pass'],
       examples: ['Worn Quest 3 seal'],
+      status: 'active',
+    },
+    {
+      term_key: 'exam-station',
+      canonical_term: 'Exam Station',
+      definition: 'One timed clinical encounter.',
+      bounded_context_key: 'exam-encounter',
+      forbidden_aliases: ['factory station'],
+      examples: ['A 15-minute encounter'],
       status: 'active',
     },
   ],
@@ -48,7 +71,7 @@ const consoleState = {
       head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       head_sha_short: '2a5c992',
       head_branch: 'feat/api-friction-fixes-v2',
-      github_repo_id: 4242,
+      github_repo_id: 1230462619,
       amber: true,
       cleared: false,
       path_group_limit: 2,
@@ -75,9 +98,9 @@ const consoleState = {
         crossed_context_count: 1,
         crossed_bounded_contexts: [
           {
-            context_key: 'clinical-xr',
-            name: 'Clinical XR',
-            matched_paths: ['packages/kernel/src/context.ts'],
+            context_key: 'learner-xr-runtime',
+            name: 'Learner XR Runtime',
+            matched_paths: ['apps/ui-xr/src/main.ts'],
           },
         ],
       },
@@ -85,18 +108,18 @@ const consoleState = {
   ],
   decisions: [
     {
-      id: 'D-2',
-      version: 3,
+      id: 'D-1',
+      version: 1,
       status: 'awaiting_real_surface',
-      question: 'Which compositor?',
+      question: 'Which live lip-sync tier?',
       proof_attached: false,
       settle_unlocked: false,
       current_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       constraint_ids: ['CON-CLIN-03'],
       contenders: [
         {
-          id: 'D-2:opt-1',
-          label: 'Foveated OpenXR Compositor (v2.4)',
+          id: 'D-1:opt-1',
+          label: 'Grok voice provider (cached turns, cloud candidate)',
           proof_attached: false,
           automated_runs: [
             { summary: 'Automated bench harness only', persona: { display_name: 'Claude' } },
@@ -104,8 +127,8 @@ const consoleState = {
           human_verdict: null,
         },
         {
-          id: 'D-2:opt-2',
-          label: 'Native Vulkan Single-Pass Stereo',
+          id: 'D-1:opt-2',
+          label: 'OpenClinXR MADR 0062 two-tier baked MFA',
           proof_attached: false,
           automated_runs: [],
           human_verdict: null,
@@ -183,7 +206,7 @@ describe('IntentMeans admin persona flows', () => {
 
   it('keeps owner settlement locked until human proof is attached', async () => {
     renderAt('/owner');
-    expect(await screen.findByTestId('settle-d2-locked')).toBeDisabled();
+    expect(await screen.findByTestId('settle-decision-locked')).toBeDisabled();
     expect(screen.getByTestId('request-human-proof')).toBeEnabled();
     expect(screen.getAllByTestId('unsealed-socket').length).toBeGreaterThan(0);
   });
@@ -201,13 +224,17 @@ describe('IntentMeans admin persona flows', () => {
 
   it('renders bounded contexts on the state map and glossary on the charter', async () => {
     renderAt('/map');
-    expect(await screen.findByTestId('bounded-contexts')).toHaveTextContent('clinical-xr');
-    expect(screen.getByTestId('crossed-contexts')).toHaveTextContent('clinical-xr');
+    expect(await screen.findByTestId('bounded-contexts')).toHaveTextContent('exam-encounter');
+    expect(screen.getByTestId('bounded-contexts')).toHaveTextContent('learner-xr-runtime');
+    expect(screen.getByTestId('crossed-contexts')).toHaveTextContent('learner-xr-runtime');
     renderAt('/owner/settle');
-    expect(await screen.findByTestId('glossary-term')).toHaveTextContent('Sealed Human Verdict');
-    expect(screen.getByTestId('glossary-term')).toHaveTextContent(
-      'Do not conflate with: agent pass',
+    const glossary = await screen.findAllByTestId('glossary-term');
+    expect(glossary[0]).toHaveTextContent('Sealed Human Verdict');
+    expect(screen.getByTestId('openclinxr-charter')).toHaveTextContent(
+      'OpenClinXR gives medical students',
     );
+    expect(screen.getByText('Do not conflate with: agent pass')).toBeInTheDocument();
+    expect(glossary[1]).toHaveTextContent('Exam Station');
   });
 
   it('lets dogfood switch to the IntentMeans self-model project', async () => {

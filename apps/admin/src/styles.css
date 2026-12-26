@@ -125,6 +125,11 @@ p {
 }
 .mono {
   font-family: "PT Mono", monospace;
+  overflow-wrap: anywhere;
+}
+.card {
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .locked {
@@ -136,6 +141,10 @@ p {
   gap: 16px;
   align-items: center;
   margin: 16px 0;
+  flex-wrap: wrap;
+}
+.locked > div {
+  min-width: 0;
 }
 .locked strong {
   color: var(--fi-orange);
@@ -333,5 +342,12 @@ summary:focus-visible {
   }
   h1 {
     font-size: 28px;
+  }
+  .main {
+    padding: 16px 14px 40px;
+  }
+  .locked {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }

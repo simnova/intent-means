@@ -1,0 +1,3715 @@
+{
+  "model_version": "v4",
+  "v4_meta": {
+    "generated_at": "2026-12-25",
+    "generated_by": "Claude Opus 5.6 consultation",
+    "base_model": "openclinxr-model.json (v3)",
+    "openclinxr_head": "d6478bb0d65129802af1dc2a8374d44ead462a52",
+    "opencloudxr_head": "815752ba34874ea2d4dd3fc523c066bd3a56f73469b857c0f238a8922806ed6f",
+    "heads_read_from": "last entry of each repo's .git/logs/HEAD; git commands were not available to this consultation"
+  },
+  "project": {
+    "name": "OpenClinXR"
+  },
+  "repos": [
+    {
+      "github_repo_id": 1230462619,
+      "full_name": "simnova/OpenClinXR",
+      "default_branch": "main",
+      "installation_id": 9001,
+      "enforcement_status": "notify_only",
+      "local_path": "/Volumes/files/src/openclinxr"
+    },
+    {
+      "github_repo_id": 1485145991,
+      "full_name": "simnova/open-cloudxr",
+      "default_branch": "main",
+      "installation_id": 9001,
+      "enforcement_status": "notify_only",
+      "local_path": "/Users/patrick/.gemini/antigravity/scratch/opencloudxr"
+    }
+  ],
+  "profile": {
+    "surfaces": [
+      {
+        "id": "quest3-webxr-runtime",
+        "accepted_kinds": ["screenshot", "trace", "benchmark", "unit_test"],
+        "metrics_schema": ["fps", "frame_time_ms", "triangles", "msaa", "memory_mb"]
+      },
+      {
+        "id": "cloudxr-streaming-transport",
+        "accepted_kinds": [
+          "benchmark",
+          "trace",
+          "golden_vector",
+          "unit_test",
+          "hil_cert",
+          "soak_test",
+          "visual_parity",
+          "security_smoke",
+          "replay_scorecard",
+          "integration_test",
+          "ci_check"
+        ],
+        "metrics_schema": [
+          "fps",
+          "app_draw_hz",
+          "deficiency_score_d",
+          "smooth_15ms_pct",
+          "encode_ms",
+          "wire_lat_p50_ms",
+          "wire_lat_p95_ms",
+          "dec_lat_p50_ms",
+          "age_at_sub_p50_ms",
+          "age_at_sub_p95_ms",
+          "pose_to_submit_ms",
+          "later_eye_gap_p95_ms",
+          "ingress_stalls_per_min",
+          "oor_pct",
+          "border_clip_pct",
+          "bitrate_mbps",
+          "packet_loss_pct",
+          "audio_underruns",
+          "audio_buffer_ms",
+          "draw_errors",
+          "expired_drops",
+          "mac_rss_mb_per_min",
+          "quest_heap_mb_per_min"
+        ]
+      },
+      {
+        "id": "clinical-encounter-engine",
+        "accepted_kinds": ["integration_test", "trace", "review_packet", "unit_test"],
+        "metrics_schema": ["turn_latency_ms", "stt_wer", "tts_first_audio_ms", "viseme_error_ms"]
+      },
+      {
+        "id": "avatar-hair-asset-pipeline",
+        "accepted_kinds": ["evidence", "benchmark", "screenshot", "unit_test"],
+        "metrics_schema": [
+          "triangle_count",
+          "texture_count",
+          "hair_strand_count",
+          "lod_level",
+          "clearance_mm"
+        ]
+      },
+      {
+        "id": "authoring-governance-ci",
+        "accepted_kinds": ["ci_check", "architecture_rule", "license_audit", "unit_test"],
+        "metrics_schema": [
+          "export_ceiling",
+          "public_api_count",
+          "consumes_count",
+          "license_clash_count"
+        ]
+      }
+    ],
+    "scope_gate": {
+      "path_groups": [
+        "apps/ui-xr/**",
+        "apps/ui-admin/**",
+        "apps/api/**",
+        "apps/arena/**",
+        "packages/openclinxr/**",
+        "packages/cellix/**",
+        "packages/openclinxr-verification/**",
+        "tools/openclinxr/**",
+        "tools/spine/**",
+        "docs/**",
+        "agents/**",
+        "internal/**",
+        "examples/clinical-exam-demo/**",
+        "cmd/opencloudxr/**",
+        "third_party/quic-go/**",
+        "scripts/**",
+        "bench/**",
+        "tools/**",
+        ".github/**"
+      ],
+      "amber_max_files": 20,
+      "amber_max_path_groups": 2,
+      "red_max_files": 50,
+      "protected_deletions": [
+        "LICENSE-CLASHES.md",
+        "AGENTS.md",
+        "docs/madr/*",
+        "agents/rules/GUARD_*",
+        "docs/openclinxr/blueprint-factory-drift-guardrails-2026-05-27.md",
+        "docs/openclinxr/doc-authority-registry-2026-05-27.*",
+        "docs/openclinxr/generated-artifact-registry-2026-05-27.*",
+        "docs/openclinxr/openclaw-runbook-2026-05-27.md",
+        "docs/openclinxr/openclaw-tool-adapters-2026-05-27.md",
+        "third_party/quic-go/OPENCLOUDXR_PATCHES.md",
+        "scripts/clinic-gate.sh",
+        "examples/clinical-exam-demo/assets/NOTICE.md",
+        "examples/clinical-exam-demo/assets/sha256.json"
+      ],
+      "max_exception_ttl_hours": 168,
+      "max_open_scopes_per_principal": 5
+    },
+    "provenance_policy": {
+      "allowlisted_bots": []
+    },
+    "attention_budget": {
+      "max_open_real_surface": 8,
+      "max_pending_prs_per_surface": 10
+    }
+  },
+  "intent": {
+    "purpose": "OpenClinXR gives medical students repeatable, formative practice in timed, multi-station XR clinical encounters inspired by Step 2 CS, and gives faculty the trace and replay evidence to review and score them, with an explicit eye on graduating this to a proper high-stakes exam. Reviewed case definitions drive the encounters. open-cloudxr renders them on a server GPU and streams them to the headset. Until that graduation is validated and approved by Patrick, it is not an exam-equivalence product and makes no clinical validity, licensure readiness, or production Quest certification claims.",
+    "end_state": "A deterministic, blueprint-driven encounter factory: an author reviews a case, optionally from an AI first draft, and catalogued stations build its rooms, actors, dialogue, motion and review packet with no handcrafted scenes. Assets are shared across encounters. Colyseus owns live exam state, MongoDB holds durable records, and open-cloudxr streams server-rendered stereo to a thin headset client. Candidate technologies reach production only through evidence gates. The clinical governance, psychometric, human-scoring, hidden-truth and deterministic-build foundation is built to exam-grade rigor so the formative platform can graduate to a proper high-stakes exam once validation evidence exists and Patrick approves.",
+    "outcomes": [
+      {
+        "id": "OUT-CLIN-01",
+        "observable": "Reviewed exam blueprints compile into ordered exam forms with station IDs/versions, breaks, actor/env versions, LLM/prompt policy versions, and rubric versions.",
+        "proof": "exam-assembly + scenario-runtime unit/integration tests and compiled exam form artifacts.",
+        "surface": "clinical-encounter-engine",
+        "status": "active",
+        "domain": "clinical",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/exam-assembly/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/scenario-runtime/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/scenario-fixtures/"
+          }
+        ],
+        "rationale": "I1.1 Exam blueprint -> form -> station assembly; grounded in docs/openclinxr/exam-scenario-architecture.md."
+      },
+      {
+        "id": "OUT-CLIN-02",
+        "observable": "Station runtime supports composable briefing channels (doorway optional), a phase clock, breaks, a note task and learner debrief with a review-safe trace.",
+        "proof": "xr-sync-server room and phase-clock tests, scenario-runtime context-channel tests, ui-xr learner-debrief smoke.",
+        "surface": "clinical-encounter-engine",
+        "status": "active",
+        "domain": "clinical",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-sync-server/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/scenario-runtime/src/context-channel/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-exam-flow/"
+          }
+        ],
+        "rationale": "MADR 0035 option B: doorway stops being a mandatory phase. Trace invariants in xr-sync-server/LEARNINGS.md."
+      },
+      {
+        "id": "OUT-CLIN-03",
+        "observable": "Bounded LLM actors deliver patient dialogue with hidden truth guarded, speech in/out, emotion as data, and review-safe traces.",
+        "proof": "model-gateway hidden-truth tests + voice-gateway turn execution tests + conversation-trace tests.",
+        "surface": "clinical-encounter-engine",
+        "status": "active",
+        "domain": "clinical",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/model-gateway/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/voice-gateway/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/conversation-policy/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/domain/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/capability-gateway/"
+          }
+        ],
+        "rationale": "I1.3/I1.4/I1.5; MADR 0012 bounded dialogue and MADR 0019 provider adapters."
+      },
+      {
+        "id": "OUT-CLIN-04",
+        "observable": "A completed station produces a trace, replay and review packet from which a faculty member can score and debrief the learner without the live session. Trace completeness and review records are kept to the standard needed to support later psychometric validation for a proper high-stakes exam.",
+        "proof": "spine exam-review and replay checks; required-event capture at or above 95 percent and safety-critical capture at 100 percent.",
+        "surface": "clinical-encounter-engine",
+        "status": "active",
+        "domain": "clinical",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/review-workflow/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-trace-readiness/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/data-mongodb/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tests/openclinxr/assembled-exam-learner-faculty.spec.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/api/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/data-sources-mongoose-models/"
+          }
+        ],
+        "rationale": "Pilot Evidence Spine (removed in 4562dee76a); thresholds from docs/openclinxr/psychometric-and-review-governance.md."
+      },
+      {
+        "id": "OUT-XR-01",
+        "observable": "The learner WebXR runtime renders clinical stations at full visual quality on a server GPU and is usable on Quest 3 through open-cloudxr, with locomotion, pose and asset loading working.",
+        "proof": "ui-xr unit tests, spine checks, and a streamed session on a physical Quest 3.",
+        "surface": "quest3-webxr-runtime",
+        "status": "active",
+        "domain": "xr-runtime",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/ui-xr/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-scene/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-asset-loading/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-locomotion/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-pose/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-station/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-station-room/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-runtime-state/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-runtime-wiring/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-scene-cues/"
+          }
+        ],
+        "rationale": "Operator order 2026-12-16: rendering streams from a server GPU, so Quest GPU budgets do not bind."
+      },
+      {
+        "id": "OUT-XR-02",
+        "observable": "Encounter blueprints and factory recipes compile into runtime bundles and station scenes without handcrafted one-offs.",
+        "proof": "recipe-graph compile/run-nodes tests + encounter-materialization tests + blueprint drift guard.",
+        "surface": "quest3-webxr-runtime",
+        "status": "active",
+        "domain": "xr-runtime",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/recipe-graph/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/factory/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/staging-solver/"
+          }
+        ],
+        "rationale": "I4.2/I4.3 factory recipe graph + world-compile; GUARD_BLUEPRINT Q1/Q4/Q5 slice gate."
+      },
+      {
+        "id": "OUT-XR-03",
+        "observable": "MPFB/hm08 actors matched to case phenotype carry strand hair where a hardware GPU renders, with card hair as fallback, and look the same in ui-xr and the open-cloudxr demo.",
+        "proof": "strand-hair unit tests, spine actor check, demo strand-hair tests, sha256 pins.",
+        "surface": "avatar-hair-asset-pipeline",
+        "status": "active",
+        "domain": "xr-assets",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-scene/src/strand-hair/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/asset-pipeline/hair/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/hair-groom/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/hair-groom-2/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-humanoid-animation/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/public/strand-hair.mjs"
+          }
+        ],
+        "rationale": "Body source settled by MADRs 0044, 0051, 0052 and D11. Hair frozen at its 2026-12-19 level by the operator."
+      },
+      {
+        "id": "OUT-XR-04",
+        "observable": "Actors move, speak and show emotion from case data: walk, turn, reach, gaze, lip-sync and affect hold up in the learner view during motion.",
+        "proof": "mouth-solver evaluator, per-event sync gates, per-frame motion metrics and a learner-path capture.",
+        "surface": "avatar-hair-asset-pipeline",
+        "status": "active",
+        "domain": "xr-assets",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/motion-compiler/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-dialogue/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-actor-dialogue/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/stations/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/mouth-solver/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/public/idle-clips.mjs"
+          }
+        ],
+        "rationale": "AGENTS.md Humanoid Emotion-Expression Loop; memory sync-gates-are-per-event-per-channel and grade-motion-not-only-stills."
+      },
+      {
+        "id": "OUT-XR-05",
+        "observable": "Bodies, garments, rooms, equipment and lighting are produced by catalogued factory stations and reused across encounters with provenance.",
+        "proof": "factory-station schema tests, spine actor and assets checks, and the multi-case count of fully deterministic cases.",
+        "surface": "avatar-hair-asset-pipeline",
+        "status": "active",
+        "domain": "xr-assets",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/factory-stations/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/factory-station-core/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/asset-registry/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/asset-pipeline/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/equipment-catalog.v1.json"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/asset-store/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/dark-factory/"
+          }
+        ],
+        "rationale": "Guardrail question 3 (reusable assets); operator 2026-12-19: every capability is a station plus a recipe node."
+      },
+      {
+        "id": "OUT-STREAM-01",
+        "observable": "Single self-contained opencloudxr binary renders stereo (native Metal PBR or headless Chromium --url WebXR bridge) and streams to Quest 3 Browser at 90 Hz class (Pareto frontier 1792x1792 4xMSAA -> 1536x1536 Mobius k=0.40 NV12, dual hevc.rtvc, persistent Q72S over patched quic-go, Web Worker decode, CaptureLaw 6-DoF reprojection, Touch v3/hands/haptics) with zero hot-path regressions.",
+        "proof": "make test (Go vet/race + 0-alloc benches + Node viewer/wire parity) + opencloudxr replay (45,418 poses/7 scenes) + Quest 3 certify.mjs 7/7 + G7 5/5 visual parity + 10-min Quest 3 90 Hz soak (headset_unworn caveats).",
+        "surface": "cloudxr-streaming-transport",
+        "status": "active",
+        "domain": "streaming",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "cmd/opencloudxr/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/shaders/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/controller/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/viewer/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/urlbridge/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "third_party/quic-go/"
+          }
+        ],
+        "rationale": "Pareto frontier HEAD 59a7abb (Ratchet #80: D=53.32, mean 55.22, 87.3-88.6 Hz, 96.3% <=15ms, wireP50=22.2ms, ageP95=48.7ms) + 601s soak at 6288ea9 (87.20 Hz, 0 errors/drops/underruns); see docs/ARCHITECTURE.md and CHANGELOG.md v0.2.0."
+      },
+      {
+        "id": "OUT-STREAM-02",
+        "observable": "Standalone bedside clinical demo integrates pinned OpenClinXR cast, Kimodo pre-baked idle/speaking motions, bundled .cxrhair strand hair, loopback MLX Whisper STT + local Qwen3 (thinking off) + Kokoro MLX TTS, onset-gaze actor routing, and reproducible setup/recording workflows with no OpenClinXR checkout required.",
+        "proof": "make demo-check (9 staged assets + 7 pinned models + offline harness) + make demo-doctor + examples/clinical-exam-demo test suite + make demo-record (quest-voice-e2e.mjs --max-response-ms 2000, replySource=llm, drawErrors=0) + assets/sha256.json & assets/NOTICE.md.",
+        "surface": "cloudxr-streaming-transport",
+        "status": "active",
+        "domain": "streaming",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/urlbridge/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/mic_stream.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/audio/"
+          }
+        ],
+        "rationale": "Cross-repo seam updated through f80c9c0/815752b (Kimodo idle/speaking clips, natural hands, bundled strand-hair worker, QUEST-TEST.md true-mic synthetic E2E)."
+      },
+      {
+        "id": "OUT-STREAM-03",
+        "observable": "Turnkey clinic provisioning, zero-URL-leak shift auth, clinician dashboard controls, and offline release/security gates protect clinical sessions without Quest hardware in CI.",
+        "proof": "make clinic-gate (scripts/clinic-gate.sh: make test + build + linux/windows cross-builds + init-clinic + 24-check HTTPS unlock/pair/replay-reject/logout/kick/mic-stream/RIFF-WAV/doc-hygiene smoke) + release.yml needs:clinic-gate + SonarQube Cloud Quality Gate OK (A/A/A/A, >=80% new coverage) + Snyk SCA/SAST.",
+        "surface": "cloudxr-streaming-transport",
+        "status": "active",
+        "domain": "streaming",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "cmd/opencloudxr/cmd_init_clinic.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/auth_sessions.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "scripts/clinic-gate.sh"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "docs/clinic-runbook.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/ci.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/release.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "sonar-project.properties"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/sonar.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/snyk.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".golangci.yml"
+          }
+        ],
+        "rationale": "Waves 1-5 (Phases 1/6/10/11A/12/14/16 + Tracks 1/4) + Dec 24-25 Sonar/Snyk hardening (ed619f8..5081078)."
+      },
+      {
+        "id": "OUT-STREAM-04",
+        "observable": "Bidirectional 48 kHz WebXR audio (Q72A spatial/system-tap/page speaker downlink + Q72M Quest mic uplink) delivers <=50 ms interactive playout, host RIFF/WAVE capture (--mic-out), clinician mute/RMS meter, and authenticated 16/48 kHz PCM fan-out (GET /api/mic/stream) for OpenClinXR STT agents.",
+        "proof": "go test -race ./internal/audio ./internal/transport + audio_wire.test.mjs + clinic-gate /api/mic/stream 401/0B & WAV flush checks + examples/mic-stream-client.mjs.",
+        "surface": "cloudxr-streaming-transport",
+        "status": "active",
+        "domain": "streaming",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/audio/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/mic_stream.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/viewer/web/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/mic-stream-client.mjs"
+          }
+        ],
+        "rationale": "Phases 2/8 + Track 2 (03cef10, 2d65516, 64c43ac); physical worn-headset mic/speaker audibility still requires human wear-test signoff."
+      },
+      {
+        "id": "OUT-STREAM-05",
+        "observable": "Cross-platform !darwin encoder backend preserves the frozen concrete encoder.Session contract with NVENC -> VA-API -> QSV -> libx265 -> pure-Go synthetic Annex-B fallback and clean CGO_ENABLED=0 linux/amd64 + windows/amd64 builds.",
+        "proof": "make cross-build (inside make clinic-gate) + go test -race ./internal/encoder + local libx265 smoke (real NVENC/VA-API/QSV hardware smoke still pending).",
+        "surface": "cloudxr-streaming-transport",
+        "status": "active",
+        "domain": "streaming",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/cross_platform.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/encoder_other.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/ffmpeg_encoder.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "docs/CROSS_PLATFORM_ENCODER.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "Makefile"
+          }
+        ],
+        "rationale": "Track 3 (4762c77) replaced encoder_stub.go with real !darwin FFmpeg HEVC backend; no GPU scene renderer on !darwin yet (LoadScene/SubmitScenePair return ErrUnsupportedPlatform)."
+      },
+      {
+        "id": "OUT-STREAM-06",
+        "observable": "90 Hz motion-comfort certification ladder and replay harness: opencloudxr replay over 45,418 real Quest 3 6-DoF poses across 7 engines, unified CaptureLaw reprojection, and G0-G7 certification/ratchet ladder with 10-min Quest 3 soak.",
+        "proof": "certify.mjs Pareto frontier 59a7abb D=53.32 + G7 5/5 visual parity + 10-min Quest 3 90 Hz soak 6288ea9.",
+        "surface": "cloudxr-streaming-transport",
+        "status": "active",
+        "domain": "streaming",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/viewer/web/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/shaders/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "third_party/quic-go/"
+          }
+        ],
+        "rationale": "Ratchets #01-#83; certification-ladder-log.md; production-viability-log.md."
+      },
+      {
+        "id": "OUT-PLAT-01",
+        "observable": "Faculty studio authors worldviews, compiles encounters, and reviews traces/packets with export ceilings respected.",
+        "proof": "ui-route-admin tests + ui-admin e2e + architecture rules + export-ceiling checks.",
+        "surface": "authoring-governance-ci",
+        "status": "active",
+        "domain": "platform-governance",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/ui-admin/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-shared/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-shared/"
+          }
+        ],
+        "rationale": "I4.1 faculty studio; Dec-2026 factory recipe front line and SeedWorldviewQueue."
+      },
+      {
+        "id": "OUT-PLAT-02",
+        "observable": "License hygiene, MADR 0046 gates, and multi-agent governance keep protected files and public surfaces intact.",
+        "proof": "spine licences check + architecture-rules + agent sync script + public-api/consumes ceilings.",
+        "surface": "authoring-governance-ci",
+        "status": "active",
+        "domain": "platform-governance",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "LICENSE-CLASHES.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/spine/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr-verification/"
+          }
+        ],
+        "rationale": "I4.7/I4.8 verification spine + licence hygiene; six protected blueprint-factory files."
+      },
+      {
+        "id": "OUT-XR-06",
+        "observable": "From a saved case, an author gets an optional AI first-draft recipe, reviews and changes it on the recipe checklist, and a model-free build from the saved picks produces that case's own person, hair and room.",
+        "proof": "recipe-graph draft, compile and run-nodes tests; shared-schemas factoryRecipe tests; ui-route-admin recipe-checklist tests; a built bundle whose recorded hashes match its files.",
+        "surface": "avatar-hair-asset-pipeline",
+        "status": "active",
+        "domain": "xr-assets",
+        "parent_outcome_id": "OUT-XR-02",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/recipe-graph/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/shared-schemas/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/recipe-checklist.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/factory-stations/src/hair_generate/"
+          }
+        ],
+        "rationale": "Operator 2026-12-19 (memory blueprint-first-draft-may-be-ai): every capability is a station plus a recipe node, and the first case-to-world draft may be AI. Draft, checklist and hair station are on main (ddbb8d001, 3ba4a409f, 58a15ccdc..8e1f9b57f). The one-button build reached main later on 2026-12-25: claude/factory-join was merged into claude/factory-play (ff3998dfb), and claude/factory-play into main (89a1aa71b, d6478bb0d)."
+      },
+      {
+        "id": "OUT-XR-07",
+        "observable": "An approved authored case plays its own built person, hair, room and equipment in the learner view, from the exact build its approval recorded. A case with no usable approved build shows the learner one plain not-ready message, while faculty preview can see the precise reason.",
+        "proof": "packages/openclinxr/rest/src/routes/the-built-bundle-plays-for-the-approved-case.test.ts and the-projected-lod-catalog-keeps-valid-values.test.ts; a learner-path capture of one approved authored case; a worn streamed session of the same case.",
+        "surface": "quest3-webxr-runtime",
+        "status": "active",
+        "domain": "xr-runtime",
+        "parent_outcome_id": "OUT-XR-06",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/built-bundle-resolution.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/the-built-bundle-plays-for-the-approved-case.test.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-scene/src/built-bundle-play.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/scenario-review-gate-panel.tsx"
+          }
+        ],
+        "rationale": "New in v4. OUT-XR-06 ends at the build; this is the play half, which landed on main with d6478bb0d. Code read on disk, tests not run by this consultation."
+      }
+    ],
+    "constraints": [
+      {
+        "id": "CON-CLIN-01",
+        "invariant": "OpenClinXR must not claim exam equivalence, clinical validity, licensure readiness, or production Quest certification; promotion gates stay false unless explicitly approved and evidenced.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "README.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "AGENTS.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/index.html"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/claims-consent-privacy-governance.md"
+          }
+        ],
+        "surface": null,
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "README.md claim control; AGENTS.md approved boundaries; blocked-claims list in the claims governance doc."
+      },
+      {
+        "id": "CON-CLIN-02",
+        "invariant": "The xr-sync review-safe trace and review index exclude learner sessionId, utterance text, reply text and timestamps; affect is a 4-value enum; captions and topic answers stay in the live room. Telemetry follows the same text exclusion. Durable conversation turns in MongoDB are a separate store and may hold utterances.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-sync-server/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/telemetry/"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "LEARNINGS.md C4, C23, C24; telemetry rule from the voice-simulation proposal removed in 4562dee76a."
+      },
+      {
+        "id": "CON-CLIN-03",
+        "invariant": "Quest readiness requires worn-headset human evidence; IWSDK/IWER emulation and synthetic-mic unattended Quest runs (proofKind: headset_unworn, PENDING_DEDICATED_LINK) cannot support readiness or human audio/comfort signoff claims.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/ui-xr/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/arena/ui-xr-iwsdk-spike/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "README.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/QUEST-TEST.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-capacity/src/claims.ts"
+          }
+        ],
+        "surface": "quest3-webxr-runtime",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "MADR 0027/0028; OpenClinXR AGENTS.md:108; open-cloudxr README.md:225; QUEST-TEST.md:14-18; .agent-to-agent/answers.md Q1-Q3."
+      },
+      {
+        "id": "CON-XR-01",
+        "invariant": "OpenClinXR is a blueprint-driven encounter factory: encounter spec/blueprint must drive environment, actors, dialogue, emotion, persistence, review packets; no handcrafted one-off scenes.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/factory/"
+          }
+        ],
+        "surface": "quest3-webxr-runtime",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "AGENTS.md:23-27; agents/rules/GUARD_BLUEPRINT.md; Q1/Q4/Q5 slice gate."
+      },
+      {
+        "id": "CON-PERF-01",
+        "invariant": "Do not optimize for on-headset performance: render on the server and stream via OpenCloudXR (operator order 2026-12-16). Visual quality is not lowered for headset frame time: no Quest triangle, texture, pixel-ratio or foveation caps in gates or presenting mode. Size optimisation is a separate later stage. An incomplete set of station triangle measurements still blocks readiness; the totals are reported only.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/asset-registry/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-scene/src/station-xr-renderer.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-scene/src/lod/"
+          }
+        ],
+        "surface": "quest3-webxr-runtime",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "Operator order 2026-12-16 (Patrick confirmed 2026-12-25): do not optimize for on-headset performance; render on server and stream via OpenCloudXR. docs/openclinxr/asset-generation-pipeline.md. Invisible distance LOD is still allowed. Action item AI-MADR-SERVER-RENDER: record this order as a MADR in OpenClinXR."
+      },
+      {
+        "id": "CON-STREAM-01",
+        "invariant": "The 48-byte feedback packet and its 12-byte gaze trailer stay byte-identical between Go and JS, held by golden vectors. The Mobius foveation warp keeps its exact analytical inverse in the viewer (round-trip error below 1e-12 f64 and 1e-5 f32).",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/controller/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/viewer/web/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/shaders/foveated_bgra_nv12.metal"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/viewer/web/foveated-unwarp.mjs"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/"
+          }
+        ],
+        "surface": "cloudxr-streaming-transport",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "CONTRIBUTING.md core invariants 2 and 3; docs/ARCHITECTURE.md section 5."
+      },
+      {
+        "id": "CON-LIC-01",
+        "invariant": "Shipped assets carry a recorded licence and any required credit in the file. Conflicts resolve by LICENSE-CLASHES.md: operator overrides first, then the more permissive of two disagreeing sources. Nothing that resolves to AGPL enters the runtime. Licence readings assume revenue under USD 1M, US-only operation and one self-hosted instance; a change to any of these reopens them.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "LICENSE-CLASHES.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/spine/checks/licences.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/third-party-asset-licence-ledger.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/ui-xr/public/xr-assets/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/assets/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/asset-pipeline/makeclothes/licence-precedence.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/asset-pipeline/makeclothes/licence_precedence.py"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/evidence/check-license-policy.ts"
+          }
+        ],
+        "surface": "authoring-governance-ci",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "MADR 0046 parameters stated by the operator 2026-08-07; clash rule 2026-08-21. An engineering reading, not legal advice."
+      },
+      {
+        "id": "CON-GOV-01",
+        "invariant": "Colyseus room state owns exam state; headset bundle must not contain @openclinxr/xr-sync-server, @colyseus/core, or authored reply text; session-state stays framework-free.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-sync-server/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-sync-client/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/session-state/"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "AGENTS.md scope expansion 2026-10-30; xr-sync-server/LEARNINGS.md bundle sentry."
+      },
+      {
+        "id": "CON-PRIV-01",
+        "invariant": "Zero-URL-leak clinical auth and privacy: long-lived session tokens (--token-file chmod 0600 or env) never enter URLs, browser history, headsets, stdout, logs, or docs; browsers use in-memory 8h host-only HttpOnly SameSite=Strict Secure ocx_session cookies and headsets pair via single-use 120s 8-char Crockford base32 codes (5-fail/60s 429); --metrics-token is read-only and rejected with bare 401/0B on /api/mic/stream; --url rejects remote http://; --no-trace disables flight recorder (503 on trace save) and redacts IPs/token/mic-out path.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "cmd/opencloudxr/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/auth_sessions.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/mic_stream.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/urlbridge/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/viewer/web/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "scripts/clinic-gate.sh"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "docs/clinic-runbook.md"
+          }
+        ],
+        "surface": "cloudxr-streaming-transport",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "Phases 1/6/10/11A/14/16 + Track 2; docs/ARCHITECTURE.md section 7; docs/clinic-runbook.md; enforced on every CI/release via scripts/clinic-gate.sh."
+      },
+      {
+        "id": "CON-ARENA-01",
+        "invariant": "Cage-match candidates remain outside production imports until promoted via MADR successor plus physical Quest evidence.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/arena/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/arena/"
+          }
+        ],
+        "surface": "authoring-governance-ci",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "docs/madr/README.md promotion rule; AGENTS.md arena-not-production."
+      },
+      {
+        "id": "CON-CLIN-04",
+        "invariant": "A scenario enters an exam form only after clinical, psychometric, legal/compliance and simulation QA review are all approved. Generated content never self-approves. This review gate is kept at exam-grade rigor so the platform can graduate from formative practice to a proper high-stakes exam.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/exam-assembly/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/review-workflow/"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "MADR 0015: do not reverse for high-stakes or assessment-adjacent use."
+      },
+      {
+        "id": "CON-CLIN-05",
+        "invariant": "Humans score learners. Automated checks may report trace completeness and flag moments for review; no model or metric issues a pass/fail or summative score. Scores are labelled formative or local. The platform is built with an eye on graduating to a proper high-stakes exam: scoring records, rubrics and review packets must stay auditable and psychometrically analysable (e.g. two-rater agreement) so that graduation is possible, but any summative or high-stakes scoring requires validation evidence, psychometric review and Patrick's explicit approval.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/review-workflow/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-sync-server/src/faculty-score.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/psychometric-and-review-governance.md"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "Score-use boundary; MADR 0012 rules out autonomous high-stakes scoring without validation."
+      },
+      {
+        "id": "CON-CLIN-06",
+        "invariant": "Authored hidden truth stays out of learner-visible state and actor prompts, and extraction attempts are refused locally before any provider call. Hidden-truth separation is an exam-security requirement for graduating to a proper high-stakes exam.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/model-gateway/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/conversation-policy/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/llm-actor.mjs"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/scenario-fixtures/src/scenario-bank-maturity.ts"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "MADR 0012; docs/openclinxr/claims-consent-privacy-governance.md separates hidden truth from learner state."
+      },
+      {
+        "id": "CON-CLIN-07",
+        "invariant": "Cases, traces, demos and fixtures use synthetic patients only. No real patient record or identifier enters either repo, and confidential exam content is not reproduced.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/scenario-fixtures/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "Privacy Defaults in the claims governance doc; MADR 0011; bedside demo README: synthetic cases only."
+      },
+      {
+        "id": "CON-CLIN-08",
+        "invariant": "No external pilot starts until the claims registry, consent matrix, retention schedule and data-flow appendix are approved, tenant isolation tests pass, and legal review is complete.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/claims-consent-privacy-governance.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/auth/"
+          }
+        ],
+        "surface": null,
+        "blocks_merge": false,
+        "status": "active",
+        "rationale": "A pilot gate. It should not stop ordinary merges."
+      },
+      {
+        "id": "CON-FACT-01",
+        "invariant": "The build from a saved blueprint is deterministic and calls no LLM. An LLM may draft the blueprint; its picks are recorded as data, reviewable, and replay without a model. Runtime dialogue is the only LLM use in production. Deterministic, replayable builds are required for exam-grade reproducibility as the platform graduates toward a proper high-stakes exam.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/recipe-graph/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/factory/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/factory-stations/"
+          }
+        ],
+        "surface": "authoring-governance-ci",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "GUARD_SAFETY D9 and D13; tools/openclinxr/recipe-graph/draft.ts states that replay needs no model."
+      },
+      {
+        "id": "CON-XR-02",
+        "invariant": "Production apps consume baked physics transforms only. A live physics engine stays in the arena until a human flips the promotion gate.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/physics-touch-artifacts/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/arena/physics-touch-contract/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/ui-xr/src/physics-touch/"
+          }
+        ],
+        "surface": "quest3-webxr-runtime",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "MADR 0031: runtimePromotionAllowed and liveEngineProductionAllowed are false."
+      },
+      {
+        "id": "CON-GOV-02",
+        "invariant": "The protected blueprint-factory files are not deleted, weakened, renamed or reinterpreted unless Patrick asks for the change.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/blueprint-factory-drift-guardrails-2026-05-27.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/openclaw-runbook-2026-05-27.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/openclaw-tool-adapters-2026-05-27.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/GUARD_BLUEPRINT.md"
+          }
+        ],
+        "surface": "authoring-governance-ci",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "GUARD_BLUEPRINT.md. The two registries it also names are regenerated by tooling, so they are left out here."
+      },
+      {
+        "id": "CON-STREAM-02",
+        "invariant": "Do not regress certified metrics (90 Hz-class motion comfort, latency, smoothness, visual parity) without new certification evidence from the certification ladder / replay harness / soak. Structural invariants from CONTRIBUTING.md Core Invariant 5 stay in force (concurrent dual-eye hevc.rtvc dispatch, never serialized). Current ratchet tunings (e.g. burst/cwnd, minPoseInterval, pairQueue drain, encode resolution, Mobius k) are the current certified baseline, recorded as context only, not frozen constants: they may change when new certification evidence shows no regression.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/dualvt_darwin.m"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/shaders/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/viewer/web/q72-decode-worker.mjs"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "third_party/quic-go/OPENCLOUDXR_PATCHES.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "third_party/quic-go/internal/congestion/pacer.go"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "third_party/quic-go/internal/congestion/reno_sender.go"
+          }
+        ],
+        "surface": "cloudxr-streaming-transport",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "Empirical Pareto frontier 59a7abb (Ratchets #01-#83); .agent-to-agent/answers.md Q1 DO-NOT-TOUCH invariants; CONTRIBUTING.md invariant 5; 848eae2 sticky BaseFrameQP fix."
+      },
+      {
+        "id": "CON-STREAM-03",
+        "invariant": "open-cloudxr must remain an MIT clean-room implementation (zero NVIDIA SDKs/binaries/code), compile as a single self-contained binary with //go:embed shaders and viewer, use live sysctl/Metal/VT probes (never hardcoded silicon tables), keep encoder.Session concrete/frozen across darwin and !darwin, and pass CGO_ENABLED=0 linux/amd64 + windows/amd64 cross-builds.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "README.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "CONTRIBUTING.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/encoder/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/viewer/"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "docs/CROSS_PLATFORM_ENCODER.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "Makefile"
+          }
+        ],
+        "surface": "cloudxr-streaming-transport",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "README.md:23; CONTRIBUTING.md invariants 1 & 4; docs/CROSS_PLATFORM_ENCODER.md section 6; Track 3-4 (4762c77, e967985)."
+      },
+      {
+        "id": "CON-STREAM-04",
+        "invariant": "The learner page stays drivable by the open-cloudxr --url bridge: it renders through XRWebGLLayer with a side-by-side canvas and session requestAnimationFrame, and its enter-VR control carries data-vr-button.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/ui-xr/src/main.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-scene/src/station-xr-renderer.ts"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/urlbridge/"
+          }
+        ],
+        "surface": "cloudxr-streaming-transport",
+        "blocks_merge": false,
+        "status": "active",
+        "rationale": "Surveyed 2026-12-17: the shim deletes XRWebGLBinding and offers no Layers API. Not an operator-declared merge block."
+      },
+      {
+        "id": "CON-GOV-03",
+        "invariant": "open-cloudxr operational hygiene: repo uses Git SHA-256 object format (64-hex SHAs, /usr/bin/git, SHA-256 CI checkout); local browser tests must use isolated temp Chromium profiles (--use-mock-keychain --password-store=basic, never Keychain/personal profile); coordinator owns lifecycles and never kills processes by name, pattern, or port; release publishing is gated by clinic-gate; bedside demo uses synthetic cases only with thinking-off local LLM and honest replySource.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "AGENTS.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/ci.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/release.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/README.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "examples/clinical-exam-demo/QUEST-TEST.md"
+          }
+        ],
+        "surface": "authoring-governance-ci",
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "open-cloudxr AGENTS.md (154c4a9); VALIDATION.md incident lessons; 0c509ea SHA-256 CI checkout; release.yml needs:clinic-gate; friction-report.md #5."
+      },
+      {
+        "id": "CON-POLICY-01",
+        "invariant": "Existing repo policies in both OpenClinXR and open-cloudxr (AGENTS.md approved boundaries, .claude rules, hooks, githooks, CI gates, CONTRIBUTING core invariants, golangci/biome, clinic-gate, release gates) are the NON-NEGOTIABLE ENFORCEMENT FLOOR. IntentMeans references them explicitly by file/policy name and adds cross-repo intent and blast-radius visibility on top; it never paraphrases them down, contradicts them, or compresses/drops rules to fit caps.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "AGENTS.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "CLAUDE.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".claude/hooks.json"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".claude/rules/GUARD_BLUEPRINT.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".claude/rules/GUARD_SAFETY.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".claude/rules/GUARD_DRIFT.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".claude/rules/EXEC_AUTONOMY.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/GUARD_BLUEPRINT.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".githooks/pre-commit"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".githooks/pre-push"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".github/workflows/ci.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "AGENTS.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "CONTRIBUTING.md"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".golangci.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "biome.json"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/ci.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/release.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "scripts/clinic-gate.sh"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "docs/clinic-runbook.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/GUARD_SAFETY.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/GUARD_DRIFT.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/EXEC_AUTONOMY.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/GUARD_STANDING_APPROVAL.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "agents/rules/GUARD_WORKTREE_PER_LANE.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".claude/settings.json"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/spine/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/thinning/check-thinning.ts"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/sonar.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/snyk.yml"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".grok/config.toml"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".grok/hooks/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".codex/config.toml"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "thinning-policy.json"
+          }
+        ],
+        "surface": null,
+        "blocks_merge": true,
+        "status": "active",
+        "rationale": "Policy non-dilution rule (Patrick, 2026-12-25); existing repo policies are the enforcement floor."
+      },
+      {
+        "id": "CON-CLIN-09",
+        "invariant": "A case's factoryRecipe (station picks, who set them, locks and the recorded AI draft) is authoring data and never appears in a learner view or on a learner route. The AI draft request carries only the facts allowed by the privacy contract at the top of tools/openclinxr/recipe-graph/draft.ts; that file and the learner sentinel tests are the authority.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/scenario-fixtures/src/scenario-bank-maturity.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/scenario-fixtures/src/the-factory-recipe-stays-out-of-learner-views.test.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/the-factory-recipe-never-reaches-learners.test.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "tools/openclinxr/recipe-graph/draft.ts"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": false,
+        "status": "active",
+        "rationale": "b73c0f743 (learner strip), ddbb8d001 (draft privacy contract), ad08007f7 (sentinel covers the recorded draft). The repo tests already block; not an operator-declared IntentMeans merge block."
+      },
+      {
+        "id": "CON-SEC-01",
+        "invariant": "Dependency and code-scanning floor: follow docs/openclinxr/security-audit-exceptions.md and the \"Security licenses\" and \"Security audit policy\" steps of .github/workflows/ci.yml in OpenClinXR, and .github/workflows/snyk.yml, sonar.yml and the lint-and-security job of ci.yml in open-cloudxr. Those files are the authority; this entry only points to them.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/security-audit-exceptions.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".github/workflows/ci.yml"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": ".github/workflows/codeql.yml"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "pnpm-workspace.yaml"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "pnpm-lock.yaml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/ci.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/snyk.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": ".github/workflows/sonar.yml"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "sonar-project.properties"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "go.mod"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "go.sum"
+          }
+        ],
+        "surface": "authoring-governance-ci",
+        "blocks_merge": false,
+        "status": "active",
+        "rationale": "e93f360a6 pinned parse5 8.1.1 because advisory GHSA-wp8c-jm64-5g84 fails the CI audit. Pointer only (non-dilution rule, Patrick 2026-12-25); the CI gates themselves do the blocking."
+      },
+      {
+        "id": "CON-CLIN-10",
+        "invariant": "An approved authored case plays only the build its newest approval recorded, with every recorded file hash checked, or it refuses. A learner never gets an unapproved, stale or damaged build, and never a shipped person, hair or room in its place; they see only the plain not-ready message. packages/openclinxr/rest/src/built-bundle-resolution.ts and its route test are the authority.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/built-bundle-resolution.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/scenario-review-promotion.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/the-built-bundle-plays-for-the-approved-case.test.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-scene/src/built-bundle-play.ts"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": false,
+        "status": "active",
+        "rationale": "New in v4. Faculty approve what they saw, so what plays must be what they approved. Read from the code on main at d6478bb0d. blocks_merge stays false until Patrick declares it."
+      },
+      {
+        "id": "CON-PRIV-02",
+        "invariant": "No learner session starts without accepted trace-recording consent. Audio, video, product analytics, research use and model training stay off unless enabled as the consent matrix in docs/openclinxr/claims-consent-privacy-governance.md requires. That file is the authority; this entry only points to it.",
+        "watch_paths": [
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "docs/openclinxr/claims-consent-privacy-governance.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/session-routes.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/assembled-exam-run-routes.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/scenario-runtime/src/scenario-runtime.ts"
+          },
+          {
+            "github_repo_id": 1485145991,
+            "prefix": "internal/transport/mic_stream.go"
+          }
+        ],
+        "surface": "clinical-encounter-engine",
+        "blocks_merge": false,
+        "status": "active",
+        "rationale": "New in v4. v3 covered consent only as an external-pilot gate (CON-CLIN-08). Both session routes already answer consent_required without it. The open-cloudxr microphone path carries learner speech, so it is watched too. blocks_merge stays false until Patrick declares it."
+      }
+    ],
+    "forbidden": [
+      "Handcrafting one-off XR scenes instead of driving them from encounter blueprints",
+      "Promoting IWSDK emulation or arena candidates to production without a MADR successor and physical Quest evidence",
+      "Letting AGPL-licensed code enter the runtime or cloud instance",
+      "Persisting learner sessionId, utterance text, reply text, or timestamps in the xr-sync review-safe trace or review index (MongoDB durable conversation turns are a separate store and may hold learner utterances by design)",
+      "Claiming clinical validity, licensure readiness, or exam equivalence for OpenClinXR",
+      "Rewriting operator-owned LICENSE-CLASHES.md section 2 overrides",
+      "Shipping CharMorph bodies without CC-BY credit and a clearance row",
+      "Lowering visual quality, texture resolution, or simulation rate to meet headset budgets",
+      "Using real patient data or real patient identifiers in cases, traces, demos or fixtures",
+      "Letting an LLM or automated metric score learners or issue pass/fail or summative scores",
+      "Administering scenarios that have not passed clinical, psychometric, legal/compliance and simulation QA review",
+      "Editing protected blueprint files without Patrick's request",
+      "Putting long-lived open-cloudxr session tokens in URLs, logs, headset, or docs, or bypassing fail-closed --url / clinic-gate release checks",
+      "Regressing open-cloudxr's frozen 90 Hz hot path (serializing dual hevc.rtvc eyes, breaking Go/JS 48B or Mobius parity, reverting quic-go burst/cwnd, adding texSubImage2D in onXRFrame)",
+      "Introducing NVIDIA proprietary SDKs/code, external non-embedded runtime assets, or hardcoded Apple Silicon chip tables into open-cloudxr",
+      "Requesting macOS Keychain / personal Chrome profiles during tests or killing host processes by name, pattern, or port",
+      "Bypassing hooks with --no-verify",
+      "Playing an unapproved, stale or damaged case build to a learner, or silently swapping in a shipped person, hair or room for it",
+      "Recording an agent, CI, emulated or unworn-headset result as a sealed human verdict"
+    ],
+    "unlocked": [
+      "Porting and compiling the unpushed hair-proof .cxrhair/Metal strand work into open-cloudxr main",
+      "Cage-matching TTS/STT providers in arena before promotion",
+      "Prototyping IWSDK managed-stereo sidecar features",
+      "Exploring generative motion and lip-sync in cagematch areas (agents/rules/GUARD_SAFETY.md, directive D14)",
+      "Exploring new room/equipment generators (TRELLIS, Hunyuan, Infinigen) in asset cagematch",
+      "Adding new exam station packs and case variants",
+      "Trying alternative lip-sync tiers (dictionary dwell, audio-clock) under MADR 0062",
+      "Extending open-cloudxr --url bridge to additional WebXR pages",
+      "Building new faculty studio worldview nodes",
+      "Prototyping physics-touch interactions in arena",
+      "Adding new voice-gateway adapters",
+      "Hardware-verifying !darwin Linux/Windows NVENC, VA-API, QSV, and D3D12 encoder backends behind frozen encoder.Session",
+      "Wiring Tier 2 WebXR eye-tracking gaze into q72-viewer.mjs over the 12-byte feedback_gaze trailer",
+      "Offline Kimodo idle/speaking clip generation (examples/clinical-exam-demo/public/idle-clips.mjs)",
+      "Tagging and notarizing open-cloudxr v0.2.0"
+    ]
+  },
+  "bounded_contexts": [
+    {
+      "context_key": "exam-encounter",
+      "name": "Exam and Encounter Runtime",
+      "purpose": "Turns reviewed cases into exam forms and runs each timed encounter. Owns live exam state, the phase clock, breaks and the case contract other contexts read.",
+      "watch_paths": [
+        "packages/openclinxr/domain/**",
+        "packages/openclinxr/shared-schemas/**",
+        "packages/openclinxr/exam-assembly/**",
+        "packages/openclinxr/scenario-fixtures/**",
+        "packages/openclinxr/scenario-runtime/**",
+        "packages/openclinxr/session-state/**",
+        "packages/openclinxr/xr-exam-flow/**",
+        "packages/openclinxr/xr-sync-server/**",
+        "packages/openclinxr/xr-sync-client/**",
+        "docs/openclinxr/exam-scenario-architecture.md"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "packages/openclinxr/domain/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/shared-schemas/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/exam-assembly/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/scenario-fixtures/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/scenario-runtime/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/session-state/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-exam-flow/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-sync-server/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-sync-client/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/exam-scenario-architecture.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        }
+      ],
+      "owned_concepts": [
+        "Exam Blueprint",
+        "Exam Form",
+        "Exam Station",
+        "Encounter Blueprint",
+        "Phase Clock",
+        "Context Channel",
+        "Colyseus Room State"
+      ],
+      "upstream_contexts": ["encounter-authoring", "clinical-review-evidence"],
+      "downstream_contexts": ["actor-dialogue", "learner-xr-runtime", "clinical-review-evidence"],
+      "status": "active"
+    },
+    {
+      "context_key": "actor-dialogue",
+      "name": "Actor Dialogue and Voice",
+      "purpose": "Produces bounded patient, nurse and family dialogue, speech in and out, and mouth timing, while keeping hidden truth away from prompts and learners.",
+      "watch_paths": [
+        "packages/openclinxr/model-gateway/**",
+        "packages/openclinxr/voice-gateway/**",
+        "packages/openclinxr/conversation-policy/**",
+        "packages/openclinxr/capability-gateway/**",
+        "packages/openclinxr/xr-dialogue/**",
+        "packages/openclinxr/xr-actor-dialogue/**",
+        "tools/openclinxr/mouth-solver/**"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "packages/openclinxr/model-gateway/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/voice-gateway/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/conversation-policy/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/capability-gateway/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-dialogue/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-actor-dialogue/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/openclinxr/mouth-solver/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        }
+      ],
+      "owned_concepts": [
+        "Hidden Truth",
+        "Bounded Actor Dialogue",
+        "Actor Turn",
+        "Lip-Sync Tier",
+        "Affect"
+      ],
+      "upstream_contexts": ["exam-encounter"],
+      "downstream_contexts": ["learner-xr-runtime", "clinical-review-evidence"],
+      "status": "active"
+    },
+    {
+      "context_key": "encounter-authoring",
+      "name": "Encounter Authoring and Factory",
+      "purpose": "Lets faculty author a case, review an optional AI first draft and build that case's world from recorded picks, with no model call in the build and no handcrafted scenes.",
+      "watch_paths": [
+        "tools/openclinxr/recipe-graph/**",
+        "tools/openclinxr/factory/**",
+        "tools/openclinxr/staging-solver/**",
+        "tools/openclinxr/dark-factory/**",
+        "packages/openclinxr/factory-station-core/**",
+        "packages/openclinxr/factory-stations/**",
+        "packages/openclinxr/stations/**",
+        "packages/openclinxr/compute-slots/**",
+        "packages/openclinxr/ui-route-admin/**",
+        "packages/openclinxr/ui-route-shared/**",
+        "packages/openclinxr/ui-shared/**",
+        "apps/ui-admin/**"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "tools/openclinxr/recipe-graph/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/openclinxr/factory/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/openclinxr/staging-solver/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/openclinxr/dark-factory/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/factory-station-core/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/factory-stations/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/stations/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/compute-slots/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/ui-route-admin/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/ui-route-shared/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/ui-shared/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "apps/ui-admin/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        }
+      ],
+      "owned_concepts": [
+        "Factory Recipe",
+        "Factory Station",
+        "AI First Draft",
+        "Built Bundle",
+        "World Compile Graph",
+        "Faculty Studio"
+      ],
+      "upstream_contexts": ["actor-asset-pipeline", "capability-arena"],
+      "downstream_contexts": ["exam-encounter", "learner-xr-runtime", "clinical-review-evidence"],
+      "status": "active"
+    },
+    {
+      "context_key": "actor-asset-pipeline",
+      "name": "Actor and Asset Pipeline",
+      "purpose": "Makes the reusable bodies, skin, garments, hair, equipment, rooms and motion clips that the factory picks from, each with provenance and a licence.",
+      "watch_paths": [
+        "tools/openclinxr/asset-pipeline/**",
+        "tools/openclinxr/asset-store/**",
+        "tools/openclinxr/hair-groom/**",
+        "tools/openclinxr/hair-groom-2/**",
+        "packages/openclinxr/asset-registry/**",
+        "packages/openclinxr/motion-compiler/**",
+        "packages/openclinxr/xr-humanoid-animation/**",
+        "packages/openclinxr/xr-humanoid-animation-evidence/**",
+        "apps/ui-xr/public/xr-assets/**",
+        "docs/openclinxr/equipment-catalog.v1.json",
+        "docs/openclinxr/humanoid-motion-ENTRYPOINT.md"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "tools/openclinxr/asset-pipeline/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/openclinxr/asset-store/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/openclinxr/hair-groom/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/openclinxr/hair-groom-2/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/asset-registry/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/motion-compiler/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-humanoid-animation/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-humanoid-animation-evidence/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "apps/ui-xr/public/xr-assets/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/equipment-catalog.v1.json",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/humanoid-motion-ENTRYPOINT.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        }
+      ],
+      "owned_concepts": [
+        "Runtime Body",
+        "Proportional Reference",
+        "Strand Hair",
+        "Prebuilt Dynamic Animation",
+        "Equipment Catalog",
+        "Asset Provenance"
+      ],
+      "upstream_contexts": ["capability-arena"],
+      "downstream_contexts": ["encounter-authoring", "learner-xr-runtime", "bedside-demo"],
+      "status": "active"
+    },
+    {
+      "context_key": "learner-xr-runtime",
+      "name": "Learner XR Runtime",
+      "purpose": "The WebXR page the learner sees: rooms, actors, locomotion, pose, lighting and cues at full visual quality, drivable by the open-cloudxr bridge.",
+      "watch_paths": [
+        "apps/ui-xr/src/**",
+        "packages/openclinxr/xr-scene/**",
+        "packages/openclinxr/xr-scene-cues/**",
+        "packages/openclinxr/xr-station/**",
+        "packages/openclinxr/xr-station-room/**",
+        "packages/openclinxr/xr-asset-loading/**",
+        "packages/openclinxr/xr-locomotion/**",
+        "packages/openclinxr/xr-pose/**",
+        "packages/openclinxr/xr-runtime-state/**",
+        "packages/openclinxr/xr-runtime-wiring/**",
+        "packages/openclinxr/physics-touch-artifacts/**",
+        "packages/openclinxr/xr-capacity/**",
+        "packages/openclinxr/xr-capture-evidence/**"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "apps/ui-xr/src/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-scene/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-scene-cues/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-station/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-station-room/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-asset-loading/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-locomotion/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-pose/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-runtime-state/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-runtime-wiring/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/physics-touch-artifacts/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-capacity/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-capture-evidence/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        }
+      ],
+      "owned_concepts": [
+        "Learner Path",
+        "Station Scene",
+        "Baked Physics Transform",
+        "Capacity Claim"
+      ],
+      "upstream_contexts": [
+        "exam-encounter",
+        "actor-dialogue",
+        "encounter-authoring",
+        "actor-asset-pipeline",
+        "clinical-review-evidence"
+      ],
+      "downstream_contexts": ["server-render-streaming", "clinical-review-evidence"],
+      "status": "active"
+    },
+    {
+      "context_key": "server-render-streaming",
+      "name": "Server Rendering and Streaming (open-cloudxr)",
+      "purpose": "Renders stereo on a host GPU and streams video, audio, pose, input and haptics to Quest Browser, with clinic pairing and authentication.",
+      "watch_paths": [
+        "cmd/opencloudxr/**",
+        "internal/encoder/**",
+        "internal/transport/**",
+        "internal/controller/**",
+        "internal/viewer/**",
+        "internal/urlbridge/**",
+        "internal/audio/**",
+        "third_party/quic-go/**",
+        "scripts/clinic-gate.sh",
+        "bench/**",
+        "docs/ARCHITECTURE.md",
+        "docs/CROSS_PLATFORM_ENCODER.md",
+        "docs/clinic-runbook.md"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "cmd/opencloudxr/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "internal/encoder/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "internal/transport/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "internal/controller/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "internal/viewer/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "internal/urlbridge/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "internal/audio/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "third_party/quic-go/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "scripts/clinic-gate.sh",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "bench/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "docs/ARCHITECTURE.md",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "docs/CROSS_PLATFORM_ENCODER.md",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "docs/clinic-runbook.md",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        }
+      ],
+      "owned_concepts": [
+        "Server-Side Rendering",
+        "URL Bridge",
+        "Feedback Packet",
+        "Certified Baseline",
+        "Clinic Pairing"
+      ],
+      "upstream_contexts": ["learner-xr-runtime"],
+      "downstream_contexts": ["bedside-demo"],
+      "status": "active"
+    },
+    {
+      "context_key": "bedside-demo",
+      "name": "Bedside Rounds Demo (open-cloudxr)",
+      "purpose": "A standalone, synthetic two-actor bedside scene that proves streaming, local voice and pinned OpenClinXR assets together. It is a proving ground, not the learner product.",
+      "watch_paths": ["examples/clinical-exam-demo/**", "examples/mic-stream-client.mjs"],
+      "watch_path_repos": [
+        {
+          "path": "examples/clinical-exam-demo/**",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "examples/mic-stream-client.mjs",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        }
+      ],
+      "owned_concepts": ["Onset-Gaze Routing", "Reply Source", "Pinned Demo Assets"],
+      "upstream_contexts": ["server-render-streaming", "actor-asset-pipeline"],
+      "downstream_contexts": ["capability-arena"],
+      "status": "active"
+    },
+    {
+      "context_key": "clinical-review-evidence",
+      "name": "Clinical Review, Scoring and Durable Evidence",
+      "purpose": "Holds the durable record: the four review gates, approvals, traces, replay, review packets, human scoring, consent and the API that serves them.",
+      "watch_paths": [
+        "packages/openclinxr/review-workflow/**",
+        "packages/openclinxr/xr-trace-readiness/**",
+        "packages/openclinxr/data-mongodb/**",
+        "packages/openclinxr/data-sources-mongoose-models/**",
+        "packages/openclinxr/rest/**",
+        "packages/openclinxr/graphql/**",
+        "packages/openclinxr/telemetry/**",
+        "packages/openclinxr/auth/**",
+        "packages/cellix/trace-ledger/**",
+        "apps/api/**",
+        "tests/openclinxr/assembled-exam-learner-faculty.spec.ts",
+        "docs/openclinxr/psychometric-and-review-governance.md",
+        "docs/openclinxr/claims-consent-privacy-governance.md"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "packages/openclinxr/review-workflow/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/xr-trace-readiness/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/data-mongodb/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/data-sources-mongoose-models/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/rest/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/graphql/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/telemetry/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/auth/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/cellix/trace-ledger/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "apps/api/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tests/openclinxr/assembled-exam-learner-faculty.spec.ts",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/psychometric-and-review-governance.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/claims-consent-privacy-governance.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        }
+      ],
+      "owned_concepts": [
+        "Review Gate",
+        "Approved Build",
+        "Review-Safe Trace",
+        "Review Packet",
+        "Formative Score",
+        "Consent Matrix"
+      ],
+      "upstream_contexts": [
+        "exam-encounter",
+        "actor-dialogue",
+        "encounter-authoring",
+        "learner-xr-runtime"
+      ],
+      "downstream_contexts": ["exam-encounter", "learner-xr-runtime"],
+      "status": "active"
+    },
+    {
+      "context_key": "capability-arena",
+      "name": "Capability Arena",
+      "purpose": "Where candidate technologies compete before production. Nothing here is imported by production until an accepted MADR and the required evidence promote it.",
+      "watch_paths": [
+        "apps/arena/**",
+        "packages/openclinxr/arena/**",
+        "docs/madr/**",
+        "docs/openclinxr/asset-cagematch/**"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "apps/arena/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/arena/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/madr/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/asset-cagematch/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        }
+      ],
+      "owned_concepts": ["Cage Match", "Contender", "MADR", "Promotion"],
+      "upstream_contexts": ["bedside-demo"],
+      "downstream_contexts": ["actor-asset-pipeline", "encounter-authoring"],
+      "status": "active"
+    },
+    {
+      "context_key": "governance-enforcement",
+      "name": "Governance and Enforcement Floor",
+      "purpose": "The policies, hooks, CI gates and licence rules both repos already enforce. Every other context conforms to it; IntentMeans points at it and never replaces it.",
+      "watch_paths": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "LICENSE-CLASHES.md",
+        "agents/**",
+        ".claude/settings.json",
+        ".claude/hooks.json",
+        ".grok/**",
+        ".codex/**",
+        ".githooks/**",
+        ".github/workflows/**",
+        "tools/spine/**",
+        "tools/thinning/**",
+        "tools/agent-factory/**",
+        "thinning-policy.json",
+        "packages/openclinxr-verification/**",
+        "docs/openclinxr/blueprint-factory-drift-guardrails-2026-05-27.md",
+        "docs/openclinxr/third-party-asset-licence-ledger.md",
+        "docs/openclinxr/security-audit-exceptions.md",
+        "CONTRIBUTING.md",
+        ".golangci.yml",
+        "sonar-project.properties"
+      ],
+      "watch_path_repos": [
+        {
+          "path": "AGENTS.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "CLAUDE.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "LICENSE-CLASHES.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "agents/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": ".claude/settings.json",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": ".claude/hooks.json",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": ".grok/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": ".codex/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": ".githooks/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": ".github/workflows/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/spine/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/thinning/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "tools/agent-factory/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "thinning-policy.json",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr-verification/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/blueprint-factory-drift-guardrails-2026-05-27.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/third-party-asset-licence-ledger.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "docs/openclinxr/security-audit-exceptions.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "CONTRIBUTING.md",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": ".golangci.yml",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        },
+        {
+          "path": "sonar-project.properties",
+          "github_repo_id": 1485145991,
+          "repo_full_name": "simnova/open-cloudxr"
+        }
+      ],
+      "owned_concepts": [
+        "Enforcement Floor",
+        "Spine",
+        "Standing Approval",
+        "Licence Clash",
+        "Protected Blueprint File"
+      ],
+      "upstream_contexts": [],
+      "downstream_contexts": [
+        "exam-encounter",
+        "actor-dialogue",
+        "encounter-authoring",
+        "actor-asset-pipeline",
+        "learner-xr-runtime",
+        "server-render-streaming",
+        "bedside-demo",
+        "clinical-review-evidence",
+        "capability-arena"
+      ],
+      "status": "active"
+    }
+  ],
+  "glossary_terms": [
+    {
+      "term_key": "exam-blueprint",
+      "canonical_term": "Exam Blueprint",
+      "definition": "The reviewed coverage plan for an exam: which skills, settings and case types its stations must cover. An exam form cannot be activated while required coverage is missing.",
+      "bounded_context_key": "exam-encounter",
+      "forbidden_aliases": ["test plan", "exam template"],
+      "examples": ["A 12-station blueprint is compiled into one exam form."],
+      "status": "active"
+    },
+    {
+      "term_key": "exam-form",
+      "canonical_term": "Exam Form",
+      "definition": "One ordered set of exam stations with pinned case, actor, environment, prompt-policy and rubric versions, plus its breaks.",
+      "bounded_context_key": "exam-encounter",
+      "forbidden_aliases": ["exam instance", "playlist"],
+      "examples": ["The form places breaks after stations 3, 6 and 9."],
+      "status": "active"
+    },
+    {
+      "term_key": "exam-station",
+      "canonical_term": "Exam Station",
+      "definition": "One timed clinical encounter and its post-encounter task within an exam form. Not a factory station; never write 'station' alone where both could be meant.",
+      "bounded_context_key": "exam-encounter",
+      "forbidden_aliases": ["level", "scene", "factory station"],
+      "examples": ["A 15-minute encounter followed by a 10-minute note."],
+      "status": "active"
+    },
+    {
+      "term_key": "encounter-blueprint",
+      "canonical_term": "Encounter Blueprint",
+      "definition": "The reviewed case definition that drives an encounter's environment, actors, dialogue, emotion, persistence and review packet. The runtime follows it; nobody handcrafts the scene.",
+      "bounded_context_key": "exam-encounter",
+      "forbidden_aliases": ["scene file", "level design"],
+      "examples": ["Changing the patient's phenotype in the blueprint changes the built actor."],
+      "status": "active"
+    },
+    {
+      "term_key": "phase-clock",
+      "canonical_term": "Phase Clock",
+      "definition": "The server-owned timer that moves an exam station through its phases. The headset displays it and never owns it.",
+      "bounded_context_key": "exam-encounter",
+      "forbidden_aliases": ["client timer"],
+      "examples": ["The learner view follows the phase held in the Colyseus room."],
+      "status": "active"
+    },
+    {
+      "term_key": "context-channel",
+      "canonical_term": "Context Channel",
+      "definition": "An optional, composable way to brief the learner before or during an encounter. The doorway is one channel, not a mandatory phase (MADR 0035, option B).",
+      "bounded_context_key": "exam-encounter",
+      "forbidden_aliases": ["mandatory doorway"],
+      "examples": ["A chart panel and a nurse handover are both context channels."],
+      "status": "active"
+    },
+    {
+      "term_key": "hidden-truth",
+      "canonical_term": "Hidden Truth",
+      "definition": "Authored clinical facts the learner must discover. They stay out of learner-visible state and actor prompts, and attempts to extract them are refused locally before any provider call.",
+      "bounded_context_key": "actor-dialogue",
+      "forbidden_aliases": ["answer key", "secret prompt"],
+      "examples": ["The diagnosis is hidden truth; the symptom the patient volunteers is not."],
+      "status": "active"
+    },
+    {
+      "term_key": "bounded-actor-dialogue",
+      "canonical_term": "Bounded Actor Dialogue",
+      "definition": "Model-generated speech limited by the actor's role, knowledge and disclosure rules (MADR 0012). It is the only model use in the production path.",
+      "bounded_context_key": "actor-dialogue",
+      "forbidden_aliases": ["free chat", "chatbot"],
+      "examples": ["A nurse actor reports vital signs but does not state the diagnosis."],
+      "status": "active"
+    },
+    {
+      "term_key": "lip-sync-tier",
+      "canonical_term": "Lip-Sync Tier",
+      "definition": "How a turn's mouth motion is timed: baked, aligned in advance for scripted lines, or live, for unscripted speech. The trace records which tier played (MADR 0062, still a draft).",
+      "bounded_context_key": "actor-dialogue",
+      "forbidden_aliases": ["lip-sync mode"],
+      "examples": ["An improvised answer uses the live tier."],
+      "status": "active"
+    },
+    {
+      "term_key": "factory-recipe",
+      "canonical_term": "Factory Recipe",
+      "definition": "The recorded picks, locks and pick sources from which the factory builds a case's person, hair, room and equipment. It is authoring data, never shown to a learner, and replays without a model.",
+      "bounded_context_key": "encounter-authoring",
+      "forbidden_aliases": ["build prompt", "scene script"],
+      "examples": ["A garment pick with source 'ai' that faculty then locked."],
+      "status": "active"
+    },
+    {
+      "term_key": "factory-station",
+      "canonical_term": "Factory Station",
+      "definition": "One catalogued production step that makes one kind of thing from recorded inputs, such as body_param, hair_generate or room_generate. Not an exam station.",
+      "bounded_context_key": "encounter-authoring",
+      "forbidden_aliases": ["exam station", "generator script"],
+      "examples": [
+        "packages/openclinxr/factory-station-core/src/catalog-mod.ts lists the production station ids."
+      ],
+      "status": "active"
+    },
+    {
+      "term_key": "ai-first-draft",
+      "canonical_term": "AI First Draft",
+      "definition": "Optional model-suggested picks for a factory recipe, made from an allow-listed set of non-clinical facts. A person reviews them, and generated content never approves itself.",
+      "bounded_context_key": "encounter-authoring",
+      "forbidden_aliases": ["AI-authored case", "auto-approved case"],
+      "examples": ["The draft proposes a hair style; faculty change it on the recipe checklist."],
+      "status": "active"
+    },
+    {
+      "term_key": "built-bundle",
+      "canonical_term": "Built Bundle",
+      "definition": "The person, hair, room and equipment files built for one case version, with a recorded hash for every file.",
+      "bounded_context_key": "encounter-authoring",
+      "forbidden_aliases": ["scene export"],
+      "examples": ["bundle-v1.json lists each file and its sha256."],
+      "status": "active"
+    },
+    {
+      "term_key": "approved-build",
+      "canonical_term": "Approved Build",
+      "definition": "The exact built bundle that the newest approval of a case recorded. It is the only build a learner may be shown for that case.",
+      "bounded_context_key": "clinical-review-evidence",
+      "forbidden_aliases": ["latest build", "current build"],
+      "examples": [
+        "Rebuilding after approval does not change what plays until the case is approved again."
+      ],
+      "status": "active"
+    },
+    {
+      "term_key": "review-gate",
+      "canonical_term": "Review Gate",
+      "definition": "One of the four human approvals a case needs before it can enter an exam form: clinical, psychometric, legal/compliance and simulation QA.",
+      "bounded_context_key": "clinical-review-evidence",
+      "forbidden_aliases": ["code review", "CI gate"],
+      "examples": ["Three approvals out of four leave the case out of the exam pool."],
+      "status": "active"
+    },
+    {
+      "term_key": "review-safe-trace",
+      "canonical_term": "Review-Safe Trace",
+      "definition": "The xr-sync event record that leaves out session ids, utterance text, reply text and timestamps, so a review can use it without exposing the learner's words. Durable conversation turns are a separate store.",
+      "bounded_context_key": "clinical-review-evidence",
+      "forbidden_aliases": ["transcript", "session log"],
+      "examples": ["It records that a topic was asked about, not the sentence spoken."],
+      "status": "active"
+    },
+    {
+      "term_key": "review-packet",
+      "canonical_term": "Review Packet",
+      "definition": "Everything a faculty member needs to score and debrief a completed exam station without the live session, including the score-use label.",
+      "bounded_context_key": "clinical-review-evidence",
+      "forbidden_aliases": ["score report", "transcript bundle"],
+      "examples": ["A packet with trace, replay, patient note and rubric."],
+      "status": "active"
+    },
+    {
+      "term_key": "formative-score",
+      "canonical_term": "Formative Score",
+      "definition": "A human rating used for feedback and local teaching only. It is not a pass/fail result and does not predict licensure or exam performance.",
+      "bounded_context_key": "clinical-review-evidence",
+      "forbidden_aliases": ["exam result", "pass mark", "licensure readiness score", "AI score"],
+      "examples": ["A faculty member ticks a rubric after watching the replay."],
+      "status": "active"
+    },
+    {
+      "term_key": "summative-score",
+      "canonical_term": "Summative Score",
+      "definition": "A score used for a pass/fail or high-stakes decision. OpenClinXR does not produce one. It would need validation evidence, psychometric review and Patrick's explicit approval.",
+      "bounded_context_key": "clinical-review-evidence",
+      "forbidden_aliases": ["final formative score", "provisional pass"],
+      "examples": ["Not available today: a pass/fail decision from a 12-station form."],
+      "status": "active"
+    },
+    {
+      "term_key": "trace-completeness",
+      "canonical_term": "Trace Completeness",
+      "definition": "The share of required events captured in a session: at least 95 percent overall and 100 percent of safety-critical events. It shows the record is usable, not that the exam is valid.",
+      "bounded_context_key": "clinical-review-evidence",
+      "forbidden_aliases": ["exam validity", "learner score"],
+      "examples": ["A complete trace can still come from an unvalidated case."],
+      "status": "active"
+    },
+    {
+      "term_key": "runtime-body",
+      "canonical_term": "Runtime Body",
+      "definition": "The MPFB/hm08 humanoid that ships and animates. Anny supplies proportions as a reference and is not the shipped mesh.",
+      "bounded_context_key": "actor-asset-pipeline",
+      "forbidden_aliases": ["Anny body", "avatar"],
+      "examples": ["An actor matched to a case phenotype on the hm08 topology."],
+      "status": "active"
+    },
+    {
+      "term_key": "strand-hair",
+      "canonical_term": "Strand Hair",
+      "definition": "Hair drawn as individual strands from a .cxrhair groom on a hardware GPU, with hair cards as the fallback. Its look is frozen at the 2026-12-19 level.",
+      "bounded_context_key": "actor-asset-pipeline",
+      "forbidden_aliases": ["hair mesh", "hair cards"],
+      "examples": ["The same groom should look the same in ui-xr and the bedside demo."],
+      "status": "active"
+    },
+    {
+      "term_key": "prebuilt-dynamic-animation",
+      "canonical_term": "Prebuilt Dynamic Animation",
+      "definition": "A catalog of prebuilt clips, including Kimodo-generated ones, that actors move between according to what happens in the encounter. It is Patrick's preferred direction and still an open decision.",
+      "bounded_context_key": "actor-asset-pipeline",
+      "forbidden_aliases": ["runtime text-to-motion", "baked encounter track"],
+      "examples": ["A patient moves from an idle clip to a speaking clip when a turn starts."],
+      "status": "active"
+    },
+    {
+      "term_key": "learner-path",
+      "canonical_term": "Learner Path",
+      "definition": "The real page and settings a learner gets. Defects and quality are judged here, not in the parity harness, isolated labs or arena apps.",
+      "bounded_context_key": "learner-xr-runtime",
+      "forbidden_aliases": ["parity harness", "test scene"],
+      "examples": [
+        "The November sclera bars appeared only in the parity harness, not on the learner path."
+      ],
+      "status": "active"
+    },
+    {
+      "term_key": "server-side-rendering",
+      "canonical_term": "Server-Side Rendering",
+      "definition": "Drawing the stereo scene on a host GPU and streaming it to the headset through open-cloudxr. By Patrick's 2026-12-16 order, visual quality is not lowered to suit the headset's own GPU. Not HTML server rendering.",
+      "bounded_context_key": "server-render-streaming",
+      "forbidden_aliases": ["on-headset rendering", "SSR", "NVIDIA CloudXR"],
+      "examples": ["The Mac renders apps/ui-xr and Quest Browser shows the stream."],
+      "status": "active"
+    },
+    {
+      "term_key": "url-bridge",
+      "canonical_term": "URL Bridge",
+      "definition": "The open-cloudxr --url mode that runs a WebXR page in host Chromium, feeds it headset pose and input, and streams what it draws.",
+      "bounded_context_key": "server-render-streaming",
+      "forbidden_aliases": ["iframe mode", "screen share"],
+      "examples": ["The page's enter-VR control must carry data-vr-button."],
+      "status": "active"
+    },
+    {
+      "term_key": "certified-baseline",
+      "canonical_term": "Certified Baseline",
+      "definition": "The current streaming measurements that new work must not worsen without fresh certification evidence. It is an engineering baseline, not a Quest or clinical certification.",
+      "bounded_context_key": "server-render-streaming",
+      "forbidden_aliases": ["Quest certified", "clinically certified"],
+      "examples": ["A transport change reruns the certification ladder and the replay harness."],
+      "status": "active"
+    },
+    {
+      "term_key": "enforcement-floor",
+      "canonical_term": "Enforcement Floor",
+      "definition": "The hooks, CI gates and written policies both repos already enforce. IntentMeans adds to them and points at them. It never weakens, paraphrases down or replaces them.",
+      "bounded_context_key": "governance-enforcement",
+      "forbidden_aliases": ["guidelines", "suggested policy"],
+      "examples": ["A green IntentMeans check does not excuse a red pnpm spine."],
+      "status": "active"
+    },
+    {
+      "term_key": "standing-approval",
+      "canonical_term": "Standing Approval",
+      "definition": "What agents may do without asking, as listed in agents/rules/GUARD_STANDING_APPROVAL.md. Section 2 of that file lists what always needs Patrick live.",
+      "bounded_context_key": "governance-enforcement",
+      "forbidden_aliases": ["blanket permission"],
+      "examples": ["Spending money or rewriting history always needs Patrick."],
+      "status": "active"
+    },
+    {
+      "term_key": "cage-match",
+      "canonical_term": "Cage Match",
+      "definition": "A bounded comparison of contenders on the same inputs, measures and conditions. It can end with no winner, and winning it does not by itself put anything in production.",
+      "bounded_context_key": "capability-arena",
+      "forbidden_aliases": ["spike", "demo"],
+      "examples": ["The first motion bake-off ended with the verdict 'other'."],
+      "status": "active"
+    },
+    {
+      "term_key": "contender",
+      "canonical_term": "Contender",
+      "definition": "One option in an open decision, tied to a repo and ref so that its evidence points at real code.",
+      "bounded_context_key": "capability-arena",
+      "forbidden_aliases": ["winner", "default"],
+      "examples": ["D-2:opt-1 is prebuilt dynamic animation."],
+      "status": "active"
+    },
+    {
+      "term_key": "sealed-human-verdict",
+      "canonical_term": "Sealed Human Verdict",
+      "definition": "A judgement by an authorised person from a real surface, pinned to the exact commit they judged (tier real_surface_verdict). For OpenClinXR that is a worn Quest 3 session or a clinical or faculty attestation.",
+      "bounded_context_key": null,
+      "forbidden_aliases": ["agent verdict", "CI pass", "auto-approval"],
+      "examples": [
+        "A wearer confirms that a live reply is audible and free of echo at a named commit."
+      ],
+      "status": "active"
+    },
+    {
+      "term_key": "unsealed-automated-evidence",
+      "canonical_term": "Unsealed Automated Evidence",
+      "definition": "Results from CI, tests, benchmarks, emulation or a headset nobody is wearing (tier agent_harness). It can reject an option or make it ready for a person, but cannot certify it.",
+      "bounded_context_key": null,
+      "forbidden_aliases": ["certification", "proof of readiness"],
+      "examples": ["A 601-second soak on an unworn Quest 3."],
+      "status": "active"
+    },
+    {
+      "term_key": "worn-headset-evidence",
+      "canonical_term": "Worn-Headset Evidence",
+      "definition": "Evidence from a person wearing a physical Quest 3 during the run. IWER or IWSDK emulation, synthetic microphones and unworn devices do not count, even on real hardware.",
+      "bounded_context_key": null,
+      "forbidden_aliases": [
+        "device test",
+        "hardware-in-the-loop certification",
+        "emulated headset test"
+      ],
+      "examples": ["make demo-record on a real but unworn Quest is not worn-headset evidence."],
+      "status": "active"
+    },
+    {
+      "term_key": "delegated-closer",
+      "canonical_term": "Delegated Closer",
+      "definition": "A person the Project Owner has authorised to give sealed verdicts within named constraints and surfaces. An agent cannot be one.",
+      "bounded_context_key": null,
+      "forbidden_aliases": ["reviewer agent", "approver bot"],
+      "examples": ["A clinical reviewer scoped to the clinical-encounter-engine surface."],
+      "status": "active"
+    },
+    {
+      "term_key": "stale-head-guard",
+      "canonical_term": "Stale-Head Guard",
+      "definition": "The rule that evidence and verdicts count only for the commit they were recorded against. When the head moves, they must be renewed before they support a decision.",
+      "bounded_context_key": null,
+      "forbidden_aliases": ["branch protection"],
+      "examples": ["The green CI run at 4ddd3cf93 does not cover d6478bb0d."],
+      "status": "active"
+    }
+  ],
+  "agent_personas": [
+    {
+      "agent_id": "claude",
+      "display_name": "Claude",
+      "harness": "Claude Code",
+      "model": "claude-opus-5-6",
+      "personality": "Orchestrator. Plans slices, briefs workers, checks their claims against real output and looks at pixels before calling anything good. Decides routine matters without asking; brings owner-only calls to Patrick.",
+      "capabilities": [
+        "orchestration",
+        "worker briefing",
+        "diff review",
+        "visual grading",
+        "evidence verification",
+        "consultation"
+      ],
+      "suggested_role": "worker",
+      "recommended_bounded_contexts": [
+        "encounter-authoring",
+        "actor-asset-pipeline",
+        "learner-xr-runtime",
+        "governance-enforcement"
+      ],
+      "rationale": "OpenClinXR CLAUDE.md; .claude/settings.json hooks; .claude/agents role pointers; AGENTS.md (main session is orchestrator only); memory full-autonomy-operating-mode, claude-manages-grok-implements and diff-review-and-edits-go-to-workers. The model is the one running this consultation, not a pin in the repo. Never seals a human verdict."
+    },
+    {
+      "agent_id": "codex",
+      "display_name": "Codex",
+      "harness": "Codex CLI",
+      "model": null,
+      "personality": "Direction-setter and integrator on open-cloudxr. Owns verification there, keeps browser and process hygiene strict, and gives independent second opinions on OpenClinXR.",
+      "capabilities": [
+        "open-cloudxr direction",
+        "integration",
+        "verification",
+        "independent review",
+        "relay and quality measurement"
+      ],
+      "suggested_role": "worker",
+      "recommended_bounded_contexts": [
+        "server-render-streaming",
+        "bedside-demo",
+        "learner-xr-runtime"
+      ],
+      "rationale": "open-cloudxr AGENTS.md (Codex leads); OpenClinXR .codex/config.toml and .codex/agents. GUARD_SAFETY.md D15 says no Codex model executes new work in OpenClinXR, so use it there for review. Memory names more than one GPT model by task, so model is null. Never seals a human verdict."
+    },
+    {
+      "agent_id": "grok",
+      "display_name": "Grok",
+      "harness": "Grok CLI",
+      "model": "grok-4.7",
+      "personality": "Adversarial reviewer. Looks for the claim the evidence does not support and says so plainly. Reviews; does not implement.",
+      "capabilities": [
+        "adversarial review",
+        "evidence audit",
+        "source research",
+        "reference images"
+      ],
+      "suggested_role": "worker",
+      "recommended_bounded_contexts": [
+        "capability-arena",
+        "server-render-streaming",
+        "governance-enforcement"
+      ],
+      "rationale": "GUARD_SAFETY.md D15 (Grok 4.7 may review, no Grok model executes); open-cloudxr AGENTS.md (Grok 4.7 reviews); .grok/config.toml and .grok/hooks. The Grok CLI also hosts Muse workers, which are the OpenCode persona's model, not Grok's. Never seals a human verdict."
+    },
+    {
+      "agent_id": "opencode",
+      "display_name": "OpenCode",
+      "harness": "OpenCode",
+      "model": "opencode-go/muse-ember-1.1",
+      "personality": "Implementation worker. Takes one narrow brief in its own worktree, builds it, runs the named checks and reports what passed and what did not.",
+      "capabilities": ["implementation", "tests", "measurement runs", "asset pipeline scripts"],
+      "suggested_role": "worker",
+      "recommended_bounded_contexts": [
+        "encounter-authoring",
+        "actor-asset-pipeline",
+        "actor-dialogue",
+        "server-render-streaming"
+      ],
+      "rationale": "GUARD_SAFETY.md D15 sets the route: opencode/muse-ember-1.1-free first, then opencode-go/muse-ember-1.1. open-cloudxr .agent-to-agent/opencode-go-agent.md verifies the same fallback and warns that a brief does not enforce a filesystem sandbox. Never seals a human verdict."
+    },
+    {
+      "agent_id": "antigravity",
+      "display_name": "Antigravity",
+      "harness": "Antigravity",
+      "model": null,
+      "personality": "Long-session builder with a history on open-cloudxr. Leaves dense handoffs. Treat its earlier results as unsealed until they are rerun at the current head.",
+      "capabilities": ["open-cloudxr implementation", "handoff notes"],
+      "suggested_role": "worker",
+      "recommended_bounded_contexts": ["server-render-streaming", "bedside-demo"],
+      "rationale": "Thin evidence. No Antigravity config or role policy was found in either repo. The open-cloudxr checkout sits under ~/.gemini/antigravity/scratch, and .agent-to-agent/answers.md cites Antigravity task logs from that work. Confirm its role with Patrick. Never seals a human verdict."
+    }
+  ],
+  "delegated_closer_scopes": [
+    {
+      "scope_id": "clinical-faculty-reviewer",
+      "label": "Clinical or faculty reviewer",
+      "closer_scope": {
+        "constraint_ids": ["CON-CLIN-04", "CON-CLIN-05", "CON-CLIN-06", "CON-CLIN-10"],
+        "surfaces": ["clinical-encounter-engine"]
+      },
+      "rationale": "Judges case accuracy, whether an actor reads as believable, and formative scoring. Roles faculty_reviewer and clinical_reviewer exist in docs/openclinxr/claims-consent-privacy-governance.md. Cannot approve summative use or any validity claim."
+    },
+    {
+      "scope_id": "psychometric-reviewer",
+      "label": "Psychometric reviewer",
+      "closer_scope": {
+        "constraint_ids": ["CON-CLIN-04", "CON-CLIN-05"],
+        "surfaces": ["clinical-encounter-engine"]
+      },
+      "rationale": "Second of the four review gates in docs/openclinxr/psychometric-and-review-governance.md: rubrics, rater agreement and score-use labels. Graduation to high-stakes scoring stays with Patrick."
+    },
+    {
+      "scope_id": "legal-compliance-reviewer",
+      "label": "Legal and compliance reviewer",
+      "closer_scope": {
+        "constraint_ids": ["CON-CLIN-04", "CON-CLIN-07", "CON-CLIN-08", "CON-PRIV-02"],
+        "surfaces": ["clinical-encounter-engine"]
+      },
+      "rationale": "Third review gate: consent, synthetic-only cases and pilot readiness. LICENSE-CLASHES.md section 2 overrides are operator-owned and are not delegated."
+    },
+    {
+      "scope_id": "simulation-qa-reviewer",
+      "label": "Simulation QA reviewer",
+      "closer_scope": {
+        "constraint_ids": ["CON-CLIN-04", "CON-CLIN-10", "CON-XR-01"],
+        "surfaces": ["clinical-encounter-engine", "avatar-hair-asset-pipeline"]
+      },
+      "rationale": "Fourth review gate: plays the approved build end to end and judges room, actors, motion and timing on the learner path."
+    },
+    {
+      "scope_id": "quest-wear-test-closer",
+      "label": "XR / Quest wear-test closer",
+      "closer_scope": {
+        "constraint_ids": ["CON-CLIN-03", "CON-PERF-01", "CON-STREAM-02", "CON-STREAM-04"],
+        "surfaces": ["quest3-webxr-runtime", "cloudxr-streaming-transport"]
+      },
+      "rationale": "Wears a physical Quest 3 and judges comfort, sharpness, audibility, echo and pairing at a named commit. Every open streaming and voice result is still waiting for this. Cannot claim production Quest certification."
+    }
+  ],
+  "decisions": [
+    {
+      "outcome_id": "OUT-CLIN-03",
+      "surface": "clinical-encounter-engine",
+      "question": "For the live (unscripted) lip-sync tier, which patient voice/TTS timing should be promoted: Grok voice provider word timestamps, dictionary dwell / audio-clock fallback, or the open-cloudxr bedside demo's live local Kokoro MLX direct viseme timing (live MLX Whisper + Qwen3, thinking off)? Scripted turns stay on OpenClinXR's baked MFA tier (MADR 0062); the bedside demo does not use frozen MFA-aligned turns.",
+      "constraint_ids": ["CON-CLIN-02", "CON-PRIV-01", "CON-CLIN-06"],
+      "budget": {
+        "max_rounds": 3
+      },
+      "contenders": [
+        {
+          "label": "Grok voice provider (cached turns, cloud candidate)",
+          "github_repo_id": 1230462619,
+          "ref": "main"
+        },
+        {
+          "label": "OpenClinXR MADR 0062 two-tier baked MFA FrozenActorTurnPlan + live audio-clock/dwell",
+          "github_repo_id": 1230462619,
+          "ref": "main"
+        },
+        {
+          "label": "Live local MLX Whisper + Qwen3 (thinking off) + Kokoro MLX direct viseme timing",
+          "github_repo_id": 1485145991,
+          "ref": "main",
+          "launch_handle": "examples/clinical-exam-demo"
+        }
+      ],
+      "triggers": [
+        {
+          "kind": "on_contradicting_evidence"
+        }
+      ],
+      "external_ref": "docs/madr/0062-two-tier-lip-sync-baked-clips-live-clock.md",
+      "owner_direction": "Patrick, 2026-10-08 (memory live-lip-sync-direction): Grok voice is the live lip-sync tier to iterate on, and fully dynamic beats pre-baking if it is good enough. Not a certified winner: the cached clock still misses the p95 bar (2.46 frames against 2).",
+      "evidence_tier_expectation": {
+        "automated_unsealed": {
+          "label": "AUTOMATED · UNSEALED",
+          "tier": "agent_harness",
+          "expected": [
+            "Viseme timing against the MFA reference on the fixed and held-out sets, p95 bar 2 frames, on cached replays",
+            "Hidden-truth and trace-exclusion tests in model-gateway, voice-gateway and xr-sync-server",
+            "Unworn Quest or IWER voice runs, including make demo-record"
+          ],
+          "limit": "Can reject a contender or make it ready for a human. Cannot certify one."
+        },
+        "sealed_human_verdict": {
+          "label": "SEALED · HUMAN VERDICT",
+          "tier": "real_surface_verdict",
+          "expected": [
+            "One worn Quest 3 session over open-cloudxr in which a person hears live replies and judges lip timing, audibility and echo",
+            "A clinical or faculty closer's judgement that the patient reads as believable for formative practice"
+          ],
+          "sha_pinned": true
+        }
+      },
+      "delegated_closer_scope": {
+        "constraint_ids": ["CON-CLIN-02", "CON-PRIV-01", "CON-CLIN-06"],
+        "surfaces": ["clinical-encounter-engine"]
+      }
+    },
+    {
+      "outcome_id": "OUT-XR-04",
+      "surface": "avatar-hair-asset-pipeline",
+      "question": "Should case-specific actor motion use prebuilt dynamic animation (catalog of prebuilt/Kimodo-generated clips transitioned dynamically per encounter interactions), baked tracks per encounter, or deterministic runtime goals with IK? The first bake-off returned 'other': no winner.",
+      "constraint_ids": ["CON-FACT-01"],
+      "budget": {
+        "max_rounds": 3
+      },
+      "contenders": [
+        {
+          "label": "Prebuilt dynamic animation (catalog of prebuilt/Kimodo-generated clips transitioned dynamically per encounter interactions)",
+          "github_repo_id": 1485145991,
+          "ref": "main",
+          "launch_handle": "examples/clinical-exam-demo/public/idle-clips.mjs"
+        },
+        {
+          "label": "Baked tracks per encounter",
+          "github_repo_id": 1230462619,
+          "ref": "main"
+        },
+        {
+          "label": "Deterministic runtime goals with IK",
+          "github_repo_id": 1230462619,
+          "ref": "main"
+        }
+      ],
+      "triggers": [
+        {
+          "kind": "on_contradicting_evidence"
+        }
+      ],
+      "external_ref": "docs/openclinxr/humanoid-motion-ENTRYPOINT.md",
+      "owner_direction": "Fluid Kimodo / prebuilt dynamic animation (opt-1) is the direction Patrick prefers. It is a preference, not a settlement: no memory file, MADR or rule records a winner, and the bake-off verdict is 'other'.",
+      "evidence_tier_expectation": {
+        "automated_unsealed": {
+          "label": "AUTOMATED · UNSEALED",
+          "tier": "agent_harness",
+          "expected": [
+            "Per-frame motion metrics on the bare body: foot slide, contact residual, joint limits, transition continuity",
+            "Both bake-off behaviours, with the hand reaching the chest within the declared target",
+            "A learner-path capture in motion, not stills and not the parity harness",
+            "Replay from the saved case with no model call (CON-FACT-01)"
+          ],
+          "limit": "Can reject a contender or make it ready for a human. Cannot certify one."
+        },
+        "sealed_human_verdict": {
+          "label": "SEALED · HUMAN VERDICT",
+          "tier": "real_surface_verdict",
+          "expected": [
+            "One worn Quest 3 session over open-cloudxr judging the same case-driven behaviours for every contender",
+            "A clinical or faculty closer's judgement that the movement shows the intended finding"
+          ],
+          "sha_pinned": true
+        }
+      },
+      "delegated_closer_scope": {
+        "constraint_ids": ["CON-FACT-01"],
+        "surfaces": ["avatar-hair-asset-pipeline"]
+      }
+    },
+    {
+      "outcome_id": "OUT-STREAM-05",
+      "surface": "cloudxr-streaming-transport",
+      "question": "For non-macOS Linux/Windows server hosts, should open-cloudxr keep the CGO-free FFmpeg subprocess HEVC backend (NVENC/VA-API/QSV/libx265) or graduate to native CGO NVENC/VA-API/D3D12 backends (and optional AV1)?",
+      "constraint_ids": ["CON-STREAM-02", "CON-STREAM-03"],
+      "budget": {
+        "max_rounds": 3
+      },
+      "contenders": [
+        {
+          "label": "FFmpeg subprocess !darwin HEVC backend (CGO_ENABLED=0, NVENC->VA-API->QSV->libx265->synthetic)",
+          "github_repo_id": 1485145991,
+          "ref": "main",
+          "launch_handle": "internal/encoder/encoder_other.go"
+        },
+        {
+          "label": "Native CGO Linux (NVENC/VA-API) and Windows (D3D12/NVENC/AMF/QSV) backends per CROSS_PLATFORM_ENCODER.md",
+          "github_repo_id": 1485145991,
+          "ref": "main",
+          "launch_handle": "docs/CROSS_PLATFORM_ENCODER.md"
+        }
+      ],
+      "triggers": [
+        {
+          "kind": "on_contradicting_evidence"
+        }
+      ],
+      "external_ref": "docs/CROSS_PLATFORM_ENCODER.md",
+      "evidence_tier_expectation": {
+        "automated_unsealed": {
+          "label": "AUTOMATED · UNSEALED",
+          "tier": "agent_harness",
+          "expected": [
+            "CGO-free linux/amd64 and windows/amd64 cross-builds and the encoder race tests in make clinic-gate",
+            "Encode latency, frame drops and visual parity on real NVENC, VA-API and QSV hardware",
+            "Certification ladder and replay results against the current certified baseline (CON-STREAM-02)"
+          ],
+          "limit": "Can reject a contender or make it ready for a human. Cannot certify one. Cross-builds alone say nothing about real GPU encoding."
+        },
+        "sealed_human_verdict": {
+          "label": "SEALED · HUMAN VERDICT",
+          "tier": "real_surface_verdict",
+          "expected": [
+            "One worn Quest 3 session streamed from a real Linux or Windows GPU host, judged for comfort, sharpness and stutter"
+          ],
+          "sha_pinned": true
+        }
+      },
+      "delegated_closer_scope": {
+        "constraint_ids": ["CON-STREAM-02", "CON-STREAM-03"],
+        "surfaces": ["cloudxr-streaming-transport"]
+      }
+    },
+    {
+      "outcome_id": "OUT-CLIN-03",
+      "surface": "clinical-encounter-engine",
+      "question": "Which local speech-to-text engine should transcribe live learner speech in the encounter? The 2026-08-05 cagematch spec sets the gates and leaves the decision TBD; the open-cloudxr bedside demo already runs MLX Whisper on loopback.",
+      "constraint_ids": ["CON-CLIN-02", "CON-PRIV-02", "CON-ARENA-01"],
+      "budget": {
+        "max_rounds": 3
+      },
+      "contenders": [
+        {
+          "label": "MLX Whisper on loopback (as run by the open-cloudxr bedside demo)",
+          "github_repo_id": 1485145991,
+          "ref": "main",
+          "launch_handle": "examples/clinical-exam-demo"
+        },
+        {
+          "label": "whisper.cpp on the host (spec engine S1, not yet built)",
+          "github_repo_id": 1230462619,
+          "ref": "main"
+        },
+        {
+          "label": "Moonshine medium streaming English on the host (spec engine S3, not yet built)",
+          "github_repo_id": 1230462619,
+          "ref": "main"
+        }
+      ],
+      "triggers": [
+        {
+          "kind": "on_contradicting_evidence"
+        }
+      ],
+      "external_ref": "docs/openclinxr/cagematch-spec-local-stt-and-quest-transport-2026-08-05.md",
+      "evidence_tier_expectation": {
+        "automated_unsealed": {
+          "label": "AUTOMATED · UNSEALED",
+          "tier": "agent_harness",
+          "expected": [
+            "Spec gates G1 to G3 on the fixed clinical phrase set: final transcript p95 at or below 1500 ms, medical word error rate at or below 12 percent, drug-term recall at or above 80 percent, silence hallucination at or below 10 percent",
+            "Spec gates G4 and G5: no external speech endpoint and a permitted licence"
+          ],
+          "limit": "Can reject a contender or make it ready for a human. Synthetic-mic runs do not prove pickup from a wearer."
+        },
+        "sealed_human_verdict": {
+          "label": "SEALED · HUMAN VERDICT",
+          "tier": "real_surface_verdict",
+          "expected": [
+            "Spec gate G0 with a wearer: a person speaks inside an immersive Quest 3 session, the microphone works on at least 9 of 10 attempts, and the transcripts are usable"
+          ],
+          "sha_pinned": true
+        }
+      },
+      "delegated_closer_scope": {
+        "constraint_ids": ["CON-CLIN-02", "CON-PRIV-02"],
+        "surfaces": ["clinical-encounter-engine"]
+      }
+    },
+    {
+      "outcome_id": "OUT-XR-01",
+      "surface": "quest3-webxr-runtime",
+      "question": "Which anti-aliasing setting should the server-rendered learner page use: the browser-chosen antialias on main, 2x MSAA, or 4x MSAA at 4096x2048 stereo? The November quality campaign kept 2x as its default and left 4x as an opt-in candidate at 90 Hz.",
+      "constraint_ids": ["CON-PERF-01", "CON-STREAM-02", "CON-STREAM-04"],
+      "budget": {
+        "max_rounds": 3
+      },
+      "contenders": [
+        {
+          "label": "Browser-chosen antialias as on main (antialias: true in apps/ui-xr/src/main.ts)",
+          "github_repo_id": 1230462619,
+          "ref": "main",
+          "launch_handle": "apps/ui-xr"
+        },
+        {
+          "label": "2x MSAA at 4096x2048 (campaign default)",
+          "github_repo_id": 1230462619,
+          "ref": "codex/aisha-relay-app"
+        },
+        {
+          "label": "4x MSAA at 4096x2048, 90 Hz (campaign opt-in candidate)",
+          "github_repo_id": 1230462619,
+          "ref": "codex/aisha-relay-app"
+        }
+      ],
+      "triggers": [
+        {
+          "kind": "on_contradicting_evidence"
+        }
+      ],
+      "external_ref": "PROJECT_STATUS.md",
+      "evidence_tier_expectation": {
+        "automated_unsealed": {
+          "label": "AUTOMATED · UNSEALED",
+          "tier": "agent_harness",
+          "expected": [
+            "Matched-pose reference error on door edge, hair fringe and lash crops, before and after HEVC",
+            "Host frame time p95 and p99 with room, strand hair, shadows and encoder running through the open-cloudxr --url bridge",
+            "Distinct source frames preserved over a sustained run"
+          ],
+          "limit": "Can reject a contender or make it ready for a human. The campaign measured its own relay, not open-cloudxr, so it must be repeated there."
+        },
+        "sealed_human_verdict": {
+          "label": "SEALED · HUMAN VERDICT",
+          "tier": "real_surface_verdict",
+          "expected": [
+            "One worn Quest 3 session over open-cloudxr comparing the settings for edge shimmer, sharpness and comfort"
+          ],
+          "sha_pinned": true
+        }
+      },
+      "delegated_closer_scope": {
+        "constraint_ids": ["CON-PERF-01", "CON-STREAM-02", "CON-STREAM-04"],
+        "surfaces": ["quest3-webxr-runtime"]
+      }
+    }
+  ],
+  "initial_evidence": [
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-XR-01",
+      "kind": "benchmark",
+      "uri": "apps/ui-xr/src/main.ts",
+      "result": "partial",
+      "summary": "Baseline learner runtime entrypoint; Quest measurements recorded in PROJECT_STATUS.md with unworn/emulated caveats.",
+      "tier": "agent_harness"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-STREAM-01",
+      "kind": "hil_cert",
+      "uri": "third_party/quic-go/OPENCLOUDXR_PATCHES.md",
+      "result": "partial",
+      "summary": "Ratchet #80 (59a7abb) Pareto frontier on M1 Max -> Quest 3 (headset_unworn/IWER): 1792^2 4xMSAA -> 1536^2 Mobius fovK=0.40 NV12 @ 18 Mbps/eye, D=53.32 (mean 55.22), 87.3-88.6 Hz, 96.3% <=15ms, wireP50=22.2ms, ageP95=48.7ms, 7/7 + G7 5/5 PASS; 601s soak at 6288ea9 PASS (87.20 Hz, 52,561 uploads, 0 errors/drops/underruns). Human physical wear-test still pending.",
+      "tier": "agent_harness"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-STREAM-01",
+      "kind": "replay_scorecard",
+      "uri": "docs/ARCHITECTURE.md",
+      "result": "pass",
+      "summary": "opencloudxr replay validated 45,418 real Quest 3 6-DoF poses across 7 scenes (3 native Metal + 4 --url WebXR engines) at 89.8-90.1 stereo FPS and 98.51-99.84% border-free comfort.",
+      "tier": "agent_harness"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-CLIN-02",
+      "kind": "integration_test",
+      "uri": "packages/openclinxr/xr-sync-server/src/room.ts",
+      "result": "partial",
+      "summary": "Colyseus authoritative room baseline for exam phase/turns; review-safe trace invariants enforced.",
+      "tier": "agent_harness"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-PLAT-02",
+      "kind": "license_audit",
+      "uri": "LICENSE-CLASHES.md",
+      "result": "partial",
+      "summary": "Operator-owned license clash ledger; three states CLASH/DECLARED/SILENT; section 2 overrides win.",
+      "tier": "agent_harness"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-STREAM-03",
+      "kind": "security_smoke",
+      "uri": "scripts/clinic-gate.sh",
+      "result": "pass",
+      "summary": "Offline Quest-free make clinic-gate (24-check HTTPS init-clinic/unlock/pair/replay-reject/logout/kick/mic-stream/WAV/doc-hygiene + linux/windows cross-builds) PASS; SonarQube Cloud Quality Gate OK (A/A/A/A, 81.9% new coverage) and Snyk SCA/SAST 0 High+ at 5081078; v0.2.0 tag still pending.",
+      "tier": "agent_harness"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-STREAM-02",
+      "kind": "integration_test",
+      "uri": "examples/clinical-exam-demo/QUEST-TEST.md",
+      "result": "partial",
+      "summary": "Clean-clone 6-turn synthetic-mic Quest 3 run passed (1.31s median end-of-question->decoded audio, 2176x2176/eye, 62.8 Hz Quest / 65.2 Hz Mac, 0 drawErrors, 5 underruns); Kimodo idle/speaking clips wired at f80c9c0; human physical wear-test (mic pickup/audibility/echo) still pending.",
+      "tier": "agent_harness"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-STREAM-05",
+      "kind": "ci_check",
+      "uri": "internal/encoder/encoder_other.go",
+      "result": "partial",
+      "summary": "CGO_ENABLED=0 linux/amd64 and windows/amd64 cross-builds + Go race tests + local libx265 smoke PASS; real Linux/Windows NVENC, VA-API, and QSV GPU hardware smoke unverified.",
+      "tier": "agent_harness"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-PLAT-02",
+      "kind": "ci_check",
+      "result": "pass",
+      "github_repo_id": 1230462619,
+      "head_sha": "4ddd3cf9322da9a911847332596b443dae3554ae",
+      "uri": "https://github.com/simnova/OpenClinXR/actions/runs/51746064311",
+      "metrics": {
+        "spine_checks_passed": 13,
+        "spine_checks_failed": 0
+      },
+      "summary": "OpenClinXR CI on main 4ddd3cf93 succeeded: thinning, security licences, 13 of 13 pnpm spine checks and the security audit policy. CI on e93f360a6, 32 minutes earlier, had failed.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-STREAM-03",
+      "kind": "ci_check",
+      "result": "partial",
+      "github_repo_id": 1485145991,
+      "head_sha": "815752ba34874ea2d4dd3fc523c066bd3a56f73469b857c0f238a8922806ed6f",
+      "uri": "https://github.com/simnova/open-cloudxr/actions/runs/51742808530",
+      "metrics": {
+        "clinic_gate": "success",
+        "build_and_test": "success",
+        "lint_and_security": "cancelled",
+        "consecutive_failed_main_ci_runs": 54
+      },
+      "summary": "At 815752b clinic-gate and build-and-test succeeded, Snyk and SonarQube workflows succeeded, and lint-and-security was cancelled, so the CI run failed.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "contender",
+      "target_id": "D-1:opt-1",
+      "kind": "trace",
+      "result": "fail",
+      "github_repo_id": 1230462619,
+      "head_sha": "e60c67ee1e67ab302538c8037b0290f673817583",
+      "uri": "apps/arena/viseme-audio-clock/grok-voice/score-sheet.md",
+      "content_sha256": "10e50404dff66cff5e00de227b02286e3814b5b2bfed4954df814fba3f6179e1",
+      "metrics": {
+        "pangram_median_abs_frames": 0.72,
+        "pangram_p95_abs_frames": 2.46,
+        "viseme_words_median_abs_frames": 0.6,
+        "viseme_words_p95_abs_frames": 1.9,
+        "bar_p95_abs_frames": 2,
+        "closures": "11/11",
+        "held_out_p95_pass": "2/10"
+      },
+      "summary": "Grok Voice cached clock rejected on pangram p95 only (2.46 frames against a bar of 2). Medians, viseme-words and 11/11 closures pass. Newer than the 2.67/3.33 figures in MADR 0062. Reference is MFA agreement, not ground truth.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "contender",
+      "target_id": "D-2:opt-2",
+      "kind": "evidence",
+      "result": "partial",
+      "github_repo_id": 1230462619,
+      "head_sha": "d6f460e5359883b08b3d83addc5ef7630d849f0c",
+      "uri": "docs/openclinxr/humanoid-motion-reassessment-2026-09-13/decision-ledger.md",
+      "metrics": {
+        "bakeoff_verdict": "other",
+        "behaviours_rendered": 2,
+        "hand_reached_chest": false
+      },
+      "summary": "First bake-off, verdict other: baked tracks rendered both behaviours but neither hand reached the chest. No winner.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "contender",
+      "target_id": "D-2:opt-3",
+      "kind": "evidence",
+      "result": "partial",
+      "github_repo_id": 1230462619,
+      "head_sha": "d6f460e5359883b08b3d83addc5ef7630d849f0c",
+      "uri": "docs/openclinxr/humanoid-motion-reassessment-2026-09-13/decision-ledger.md",
+      "metrics": {
+        "bakeoff_verdict": "other",
+        "rock_clutch_wrist_residual_m": 0,
+        "pulse_goal_declared": false
+      },
+      "summary": "First bake-off, verdict other: runtime goals solved the rock-plus-clutch wrist target, but the pulse descriptor declared no pulse goal. The ledger records that neither requested clutch succeeded. No winner.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-XR-06",
+      "kind": "evidence",
+      "result": "partial",
+      "uri": "/Volumes/files/openclinxr-assets/store/recipe-runs/g1_unknown_proof_v1/bundle-v1.json",
+      "content_sha256": "84113ba59bba92020f0614c755994d3189f5679e6ebfd75842243952d17431fd",
+      "metrics": {
+        "run_id": "run_edbbb1993158",
+        "nodes_ok": 8,
+        "nodes_reused": 1,
+        "nodes_failed": 0,
+        "file_hashes_rechecked": 8,
+        "file_hashes_matched": 8
+      },
+      "summary": "An unknown saved case built its own person, hair and room: 8 steps ok, 1 reused. All 8 file hashes in the bundle match the files on disk. Built from unmerged branch work; the draft provider was a recorded fake endpoint, so no live model draft is shown.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-XR-03",
+      "kind": "benchmark",
+      "result": "pass",
+      "github_repo_id": 1230462619,
+      "head_sha": "8e1f9b57f3b83306a4b1d6dcce266a354f2f7861",
+      "uri": "packages/openclinxr/factory-stations/src/hair_generate/menu.ts",
+      "metrics": {
+        "max_hue_error_deg": 3.2,
+        "hue_rule_deg": 8,
+        "max_neutral_chroma": 3,
+        "neutral_chroma_rule": 4
+      },
+      "summary": "Hair station S1d, as reported in the commit and its result file: every coloured name renders within 3.2 degrees of its name hue and neutrals stay at chroma 3.0 or less. Pale names render darker than their name colour. Colour only; hair shape stays frozen.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-XR-01",
+      "kind": "benchmark",
+      "result": "partial",
+      "uri": "/Volumes/files/openclinxr-assets/store/machine-baseline-2026-12-16/REPORT.md",
+      "content_sha256": "c12209833d7717bd45f0aa6488d6c75caa9afd9a9cb940a58d11938e71b4999d",
+      "metrics": {
+        "stereo_16_actors_full_cpu_ms": 9.2,
+        "stereo_16_actors_auto_cpu_ms": 7.8,
+        "stereo_24_actors_full_cpu_ms": 13,
+        "stereo_24_actors_auto_cpu_ms": 12.2,
+        "budget_ms_90hz": 11.1
+      },
+      "summary": "M1 Max render bench, 2x2048x1792: 16 actors fit 90 Hz on median CPU frame time and 24 do not. Actors only: no room, strand hair, shadows, skin shader, real XRSession or encoder.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-XR-05",
+      "kind": "evidence",
+      "result": "pass",
+      "github_repo_id": 1230462619,
+      "head_sha": "48c7efffdb0017813239fd70c13078701335e01e",
+      "uri": "/Volumes/files/openclinxr-assets/store/f3b/determinism/summary.json",
+      "content_sha256": "17d647bac495750683ad54c891931bd44ad15b77469821261632a88a379c1555",
+      "metrics": {
+        "stages_repeated": 3,
+        "stages_byte_identical": 3
+      },
+      "summary": "Body bake, case skin and garment refit each run twice for one adult gave byte-identical GLBs; the six files were re-hashed on 2026-12-25. One person, one machine, unmerged branch claude/factory-person.",
+      "tier": "agent_harness",
+      "recorded_by": "worker"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-STREAM-03",
+      "kind": "ci_check",
+      "result": "fail",
+      "github_repo_id": 1485145991,
+      "head_sha": "f80c9c037b9851094e740c0d97648899673e84a3444f47e024c860ff8ea97681",
+      "uri": "https://github.com/simnova/open-cloudxr/actions/runs/51741688100",
+      "metrics": {
+        "golangci_issues": 21,
+        "govet": 17,
+        "errcheck": 3,
+        "gocritic": 1,
+        "consecutive_failed_main_ci_runs": 54,
+        "last_green_main_sha": "1dbd4554d"
+      },
+      "summary": "open-cloudxr lint floor is red on main: golangci-lint reports 21 issues at f80c9c0. Every main CI run after 1dbd4554d (2026-12-07) has failed, 54 in a row as of 2026-12-25. Intended for CON-POLICY-01; local fake GitHub cannot take constraint evidence.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-XR-01",
+      "kind": "trace",
+      "result": "partial",
+      "github_repo_id": 1230462619,
+      "head_sha": "b718af1e4d10ebd3edcfc2e14922ebca8832cdb0",
+      "uri": "/Volumes/files/openclinxr-assets/store/opencloudxr-entry-2026-12-17/ocxr-entry-probe.json",
+      "content_sha256": "cd4c11cc15839b7dd3a1c32f1b8f3e4e50e9041b222f2c75983f4ffd93095604",
+      "metrics": {
+        "control_request_session_calls": 0,
+        "with_attribute_request_session_calls": 1,
+        "first_request_ms": 948
+      },
+      "summary": "Entry probe: without data-vr-button the bridge never requested a session in 30 ticks; with it, immersive-vr was requested on tick 1. Covers entry only. Intended for CON-STREAM-04; local fake GitHub cannot take constraint evidence.",
+      "tier": "agent_harness",
+      "recorded_by": "owner"
+    },
+    {
+      "target_type": "outcome",
+      "target_id": "OUT-STREAM-05",
+      "kind": "ci_check",
+      "result": "partial",
+      "github_repo_id": 1485145991,
+      "head_sha": "815752ba34874ea2d4dd3fc523c066bd3a56f73469b857c0f238a8922806ed6f",
+      "uri": "https://github.com/simnova/open-cloudxr/actions/runs/51742808530",
+      "metrics": {
+        "clinic_gate_job": "success"
+      },
+      "summary": "The clinic-gate CI job, which includes the CGO-free Linux and Windows cross-builds, succeeded at 815752b. No real NVENC, VA-API or QSV hardware was tested.",
+      "tier": "agent_harness",
+      "recorded_by": "worker"
+    }
+  ],
+  "sample_context_queries": [
+    {
+      "label": "XR Sync / Runtime",
+      "github_repo_id": 1230462619,
+      "paths": ["packages/openclinxr/xr-sync-server/src/room.ts"]
+    },
+    {
+      "label": "Quest 3 WebXR Entry",
+      "github_repo_id": 1230462619,
+      "paths": ["apps/ui-xr/src/main.ts"]
+    },
+    {
+      "label": "Hair Groom Design",
+      "github_repo_id": 1230462619,
+      "paths": ["tools/openclinxr/hair-groom-2/DESIGN.md"]
+    },
+    {
+      "label": "open-cloudxr Transport",
+      "github_repo_id": 1485145991,
+      "paths": ["internal/transport/server.go"]
+    },
+    {
+      "label": "open-cloudxr Encoder & Shaders",
+      "github_repo_id": 1485145991,
+      "paths": [
+        "internal/encoder/dualvt_darwin.m",
+        "internal/encoder/encoder_other.go",
+        "internal/encoder/shaders/foveated_bgra_nv12.metal"
+      ]
+    },
+    {
+      "label": "open-cloudxr Clinic Auth & Gate",
+      "github_repo_id": 1485145991,
+      "paths": ["internal/transport/auth_sessions.go", "scripts/clinic-gate.sh"]
+    },
+    {
+      "label": "open-cloudxr Bedside Demo & Strand Hair",
+      "github_repo_id": 1485145991,
+      "paths": [
+        "examples/clinical-exam-demo/public/strand-hair.mjs",
+        "examples/clinical-exam-demo/public/idle-clips.mjs"
+      ]
+    },
+    {
+      "label": "open-cloudxr QUIC Hot-Path Patches",
+      "github_repo_id": 1485145991,
+      "paths": [
+        "third_party/quic-go/OPENCLOUDXR_PATCHES.md",
+        "internal/viewer/web/q72-decode-worker.mjs"
+      ]
+    },
+    {
+      "label": "Approved build play (clinical-review-evidence + learner-xr-runtime)",
+      "github_repo_id": 1230462619,
+      "paths": [
+        "packages/openclinxr/rest/src/built-bundle-resolution.ts",
+        "packages/openclinxr/xr-scene/src/built-bundle-play.ts"
+      ]
+    },
+    {
+      "label": "Factory Recipe draft and privacy contract (encounter-authoring)",
+      "github_repo_id": 1230462619,
+      "paths": [
+        "tools/openclinxr/recipe-graph/draft.ts",
+        "packages/openclinxr/ui-route-admin/src/recipe-checklist.tsx"
+      ]
+    },
+    {
+      "label": "Exam Station vs Factory Station (exam-encounter + encounter-authoring)",
+      "github_repo_id": 1230462619,
+      "paths": [
+        "packages/openclinxr/exam-assembly/src/index.ts",
+        "packages/openclinxr/factory-station-core/src/catalog-mod.ts"
+      ]
+    },
+    {
+      "label": "Formative Score and claim language (clinical-review-evidence)",
+      "github_repo_id": 1230462619,
+      "paths": [
+        "packages/openclinxr/xr-sync-server/src/faculty-score.ts",
+        "docs/openclinxr/psychometric-and-review-governance.md"
+      ]
+    },
+    {
+      "label": "Enforcement Floor (governance-enforcement)",
+      "github_repo_id": 1230462619,
+      "paths": ["AGENTS.md", "agents/rules/GUARD_SAFETY.md", ".claude/settings.json"]
+    }
+  ],
+  "provenance": {
+    "historical_source_commit": "4562dee76a763baa89d8259fd8a83b99b6b0b04a",
+    "historical_source_parent": "fb12bc249ddb7f5a4fdf6f1f465766ab3a27b536",
+    "historical_source_usage": "git show \"4562dee76a^:<path>\" (read-only) used as authoritative historical source for enduring clinical, product, psychometric and legal intent.",
+    "archival_reference_tag": "archive/pre-carve-2026-12",
+    "archival_reference_commit": "76a6b7c45985814f0c12bf3df3a9c0d07c8bb969",
+    "archival_reference_note": "Archival reference only; not the authoritative historical source."
+  },
+  "settled_decisions": [
+    {
+      "id": "SD-RENDER-LOCATION",
+      "original_question": "Should Quest 3 delivery use standalone native WebXR in-headset (Colyseus thin client) or server-side rendering streamed via open-cloudxr?",
+      "settled_choice": "Server-side rendering streamed via open-cloudxr. Do not optimize for on-headset performance; render on the server and stream via OpenCloudXR (Patrick confirmed 2026-12-25).",
+      "settled_by": "Patrick operator order 2026-12-16 (server-rendering order)",
+      "source": "no-headset-perf-optimization-cloudxr.md; memory colyseus-server-headset-split.md",
+      "where_captured_in_intent": ["CON-PERF-01", "OUT-XR-01"],
+      "corrections": "Native WebXR and open-cloudxr streaming are NOT either/or: open-cloudxr --url streams WebXR pages such as apps/ui-xr; Colyseus keeps encounter state either way. docs/madr/0017 is the wrong design record (it is WebSocket vs WebTransport for exam sync)."
+    },
+    {
+      "id": "SD-HAIR",
+      "original_question": "Which hair representation should become canonical for runtime actors: procedural strand grooms (.cxrhair), hair cards, or library mesh hair?",
+      "settled_choice": "Strands on hardware GPU with cards fallback; hair frozen at 2026-12-19 level.",
+      "settled_by": "Shipped code (load-strand-hair.ts) + operator freeze 2026-12-19",
+      "source": "packages/openclinxr/xr-scene/src/strand-hair/load-strand-hair.ts; MADR 0066",
+      "where_captured_in_intent": ["OUT-XR-03"],
+      "corrections": ""
+    },
+    {
+      "id": "SD-PERSISTENCE",
+      "original_question": "Should encounter persistence use MongoDB durable records with Colyseus live state, or file-first/stateless bundles with optional Mongo?",
+      "settled_choice": "MongoDB durable records + Colyseus live state.",
+      "settled_by": "AGENTS.md product goal; MADR 0013",
+      "source": "AGENTS.md; MADR 0013; MADR 0026 (in-memory test server only)",
+      "where_captured_in_intent": ["end_state", "OUT-CLIN-04"],
+      "corrections": "File-first storage belongs to OpenClinXR (e.g. MADR 0055 file-first catalog/encounter bundles), not open-cloudxr. Persistence settled: MongoDB durable records + Colyseus live state."
+    },
+    {
+      "id": "SD-BODY-SOURCE",
+      "original_question": "Which humanoid body source should be canonical for shipped actors: MPFB/MakeHuman hm08, Anny-reference fits, or TRELLIS-generated meshes?",
+      "settled_choice": "MPFB/hm08 runtime body, Anny proportional reference.",
+      "settled_by": "MADRs 0044, 0051, 0052 and directive D11",
+      "source": "MADR 0044; MADR 0051; MADR 0052; directive D11",
+      "where_captured_in_intent": ["OUT-XR-03"],
+      "corrections": ""
+    }
+  ],
+  "action_items": [
+    {
+      "id": "AI-MADR-SERVER-RENDER",
+      "description": "Capture the 2026-12-16 server-rendering order as a MADR in OpenClinXR (none exists today).",
+      "source": "Patrick decision 3; no file in docs/madr/ mentions OpenCloudXR."
+    },
+    {
+      "id": "AI-CLAUDE-HOOKS-NOT-LOADED",
+      "description": "Decide whether the six PreToolUse guards in OpenClinXR .claude/hooks.json should move into .claude/settings.json. Claude Code reads only settings.json, so those guards do not run today.",
+      "source": "Memory claude-hooks-json-is-never-loaded; CON-POLICY-01 watches both files."
+    }
+  ],
+  "notes": [
+    "Candidate decisions (not opened): host render pipeline (headless Chromium --url vs native Metal .cxrscene vs future native OpenXR/UE5 host hook); strand hair runtime target (.cxrhair + hairbox vs Three.js strand renderer); foveation tier strategy (Tier 1 Adaptive Fixed Mobius vs Tier 2 WebXR Eye-Tracked).",
+    "Hair-proof-only paths (docs/HAIR_FORMAT.md, internal/hair/, internal/encoder/shaders/hair.metal, internal/encoder/hair_darwin.m, tools/hairbox/, tools/bake_hair.py, tools/hair_groom.py) exist only in the unpushed hair-proof worktree (40127e7); add to watch paths once merged to main.",
+    "Unpushed hair-proof worktree holds 23 commits over 6ae5e4e plus 2 dirty files; merging requires rebase over later ratchet/encoder changes.",
+    "v4: later candidates, not opened as decisions: ARDY motion (waits for a SOMA checkpoint), MiniMax H3 skin images (unprobed), and WebGPU or meshlet rendering (the --url bridge needs XRWebGLLayer).",
+    "v4: bounded-context watch_paths are plain strings with no repo, so a repo-agnostic matcher will also match the same path in the other repo. AGENTS.md, README.md, biome.json and .github/workflows/ci.yml exist in both repos. watch_path_repos holds the intended repo."
+  ],
+  "recorded_notes": [
+    {
+      "kind": "blocker",
+      "ref_id": "OUT-STREAM-03",
+      "message": "open-cloudxr main CI is red at 815752b. golangci-lint reports 21 issues (17 govet, 3 errcheck, 1 gocritic) in the last completed lint job, at f80c9c0. Last green main run: 1dbd4554d, 2026-12-07; 54 failed runs since. clinic-gate and build-and-test pass. Fix the lint findings; do not relax .golangci.yml.",
+      "recorded_by": "owner"
+    }
+  ]
+}
