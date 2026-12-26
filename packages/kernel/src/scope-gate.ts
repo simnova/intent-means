@@ -58,6 +58,12 @@ type ScopeGateEvidence = {
   kind: string;
   result: string;
   seq: number;
+  review_surface?: string | null;
+  // True only for rows recorded before migration 011 added review_surface;
+  // their NULL surface keeps the prior (legacy) meaning. Post-011 NULL rows
+  // (surface omitted by the caller) are unspecified and never satisfy a
+  // worn-headset requirement.
+  review_surface_legacy?: boolean;
 };
 
 type ScopeGateInput = {
@@ -231,6 +237,26 @@ function matchingPrOverride(
   });
 }
 
+export function reviewSurfaceSatisfies(
+  required: string | null | undefined,
+  actual: string | null | undefined,
+  options?: { legacyNull?: boolean },
+): boolean {
+  if (!required) {
+    return true;
+  }
+  // A NULL surface satisfies a requirement only for legacy rows recorded
+  // before review_surface existed (migration 011), which callers flag via
+  // legacyNull. A post-011 verdict whose caller omitted the surface is
+  // stored NULL/unspecified and must NOT satisfy a headset_worn
+  // requirement — only an explicit headset_worn verdict does. An explicit
+  // web_reviewed (or automated) verdict never satisfies headset_worn.
+  if (actual === null || actual === undefined) {
+    return options?.legacyNull === true;
+  }
+  return actual === required;
+}
+
 export function constraintSatisfied(
   constraint: HardConstraint,
   input: {
@@ -257,6 +283,13 @@ export function constraintSatisfied(
         return false;
       }
       if (row.tier !== 'real_surface_verdict' || row.result === 'info') {
+        return false;
+      }
+      if (
+        !reviewSurfaceSatisfies(constraint.requires_review_surface, row.review_surface, {
+          legacyNull: row.review_surface_legacy === true,
+        })
+      ) {
         return false;
       }
       if (!surface.accepted_kinds.includes(row.kind)) {

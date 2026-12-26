@@ -7,6 +7,7 @@ type ConstraintStatus = 'active' | 'retired';
 export type ScopeStatus = 'ok' | 'spill' | 'fault';
 export type ProofStatus = 'verified' | 'pending';
 type EvidenceTier = 'agent_harness' | 'real_surface_verdict';
+export type ReviewSurface = 'web_reviewed' | 'headset_worn' | 'automated';
 export type DecisionStatus =
   'open' | 'awaiting_real_surface' | 'certified' | 'revisit_flagged' | 'retired';
 type SelectWinnerResult = 'pass' | 'fail' | 'tweak';
@@ -55,6 +56,7 @@ export type Outcome = {
   rationale?: string;
   parent_outcome_id?: string;
   domain?: string;
+  requires_review_surface?: ReviewSurface;
 };
 
 export type HardConstraint = {
@@ -66,6 +68,7 @@ export type HardConstraint = {
   blocks_merge: boolean;
   status: ConstraintStatus;
   rationale?: string;
+  requires_review_surface?: ReviewSurface;
 };
 
 export type DecisionContender = {
@@ -92,6 +95,7 @@ export type DecisionVerdict = {
   tier: EvidenceTier;
   actor_id: string;
   at: string;
+  review_surface?: ReviewSurface;
 };
 
 export type DecisionTrigger = {

@@ -35,6 +35,7 @@ export {
   evaluateMergeGroupGate,
   evaluateScopeGate,
   filesFingerprintSha256,
+  reviewSurfaceSatisfies,
 } from './scope-gate.js';
 export { INTENTMEANS_SKILL_MD } from './skill.js';
 export {
@@ -52,4 +53,5 @@ export {
   type IntentSnapshot,
   type Outcome,
   type PrincipalRole,
+  type ReviewSurface,
 } from './types.js';

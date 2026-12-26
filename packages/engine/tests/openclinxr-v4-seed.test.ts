@@ -62,7 +62,7 @@ describe('OpenClinXR v4 seed', () => {
       [OPENCLINXR_PROJECT_ID],
     );
     expect(Number(counts[0]?.contexts)).toBe(10);
-    expect(Number(counts[0]?.glossary)).toBe(36);
+    expect(Number(counts[0]?.glossary)).toBe(37);
     expect(Number(counts[0]?.personas)).toBe(5);
     expect(Number(counts[0]?.closers)).toBe(5);
     expect(Number(counts[0]?.decisions)).toBe(5);
@@ -150,7 +150,14 @@ describe('OpenClinXR v4 seed', () => {
     expect(
       state.bounded_contexts.reduce((sum, context) => sum + context.watch_paths.length, 0),
     ).toBe(106);
-    expect(state.ubiquitous_language).toHaveLength(36);
+    expect(state.ubiquitous_language).toHaveLength(37);
+    expect(
+      state.ubiquitous_language.some(
+        (term) =>
+          term.canonical_term === 'Web-Reviewed Verdict' &&
+          term.forbidden_aliases.includes('headset-worn verdict'),
+      ),
+    ).toBe(true);
     expect(
       state.ubiquitous_language.some(
         (term) =>

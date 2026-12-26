@@ -9,7 +9,9 @@ import {
   mintContenderIds,
   pathTreeSha,
   publicDecision,
+  type ReviewSurface,
   randomId,
+  reviewSurfaceSatisfies,
 } from '@intentmeans/kernel';
 import {
   type AuthPrincipal,
@@ -20,6 +22,7 @@ import {
 } from './auth.js';
 import { enqueueProjectPrs, recordEvent } from './events.js';
 import { asJson, asNumber, asString, rowDecision, rowIntent, rowProfile } from './json.js';
+import { isLegacyNullReviewSurface, reviewSurfaceLegacyCutoffMs } from './review-surface.js';
 import { pathLookupFor, type Runtime } from './runtime.js';
 
 type Json = Record<string, unknown>;
@@ -119,6 +122,7 @@ async function verifyContenderRefs(
   db: SqlClient,
   projectId: string,
   contenders: Array<{ github_repo_id: number; ref: string }>,
+  allowUnconfigured = false,
 ): Promise<boolean[]> {
   const verified: boolean[] = [];
   for (const contender of contenders) {
@@ -130,11 +134,27 @@ async function verifyContenderRefs(
     if (!repo) {
       throw new IntentMeansError('NOT_FOUND', 'Unknown repo for contender');
     }
-    const sha = await runtime.github.resolveRef(
-      asNumber(repo.installation_id),
-      asString(repo.repo_full_name),
-      contender.ref,
-    );
+    let sha: string | null;
+    try {
+      sha = await runtime.github.resolveRef(
+        asNumber(repo.installation_id),
+        asString(repo.repo_full_name),
+        contender.ref,
+      );
+    } catch (error) {
+      // Opening a Decision is a note-grade write: without a GitHub App it may
+      // proceed unverified (ref_verified=false). Finishing and certifying a
+      // Decision re-verify strictly, so no correctness gate is bypassed.
+      if (
+        allowUnconfigured &&
+        error instanceof IntentMeansError &&
+        error.code === 'SERVICE_UNAVAILABLE'
+      ) {
+        verified.push(false);
+        continue;
+      }
+      throw error;
+    }
     if (!sha) {
       throw new IntentMeansError(
         'VALIDATION_ERROR',
@@ -414,8 +434,17 @@ async function openDecision(
         ...(typeof row.launch_handle === 'string' ? { launch_handle: row.launch_handle } : {}),
       };
     });
-    await verifyContenderRefs(runtime, tx, principal.projectId, contenders);
-    const verified = contenders.map((contender) => ({ ...contender, ref_verified: true }));
+    const verifiedFlags = await verifyContenderRefs(
+      runtime,
+      tx,
+      principal.projectId,
+      contenders,
+      true,
+    );
+    const verified = contenders.map((contender, contenderIndex) => ({
+      ...contender,
+      ref_verified: verifiedFlags[contenderIndex] ?? false,
+    }));
     await tx.query(
       `INSERT INTO decisions (
          project_id, id, outcome_id, surface, constraint_ids, status, question, budget, contenders,
@@ -480,6 +509,28 @@ export async function selectWinner(
   const assumptions = Array.isArray(body.assumptions)
     ? body.assumptions.filter((entry): entry is string => typeof entry === 'string')
     : [];
+  const requestedReviewSurface = optionalString(body, 'review_surface');
+  if (
+    requestedReviewSurface !== undefined &&
+    requestedReviewSurface !== 'web_reviewed' &&
+    requestedReviewSurface !== 'headset_worn' &&
+    requestedReviewSurface !== 'automated'
+  ) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'review_surface is invalid');
+  }
+  if (requestedReviewSurface === 'automated') {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'review_surface automated cannot select a winner',
+    );
+  }
+  // An omitted surface is stored unspecified (NULL), never silently
+  // headset_worn: it cannot satisfy a headset_worn requirement (the
+  // reviewSurfaceSatisfies call below defaults legacyNull to false for
+  // this new verdict). Only an explicit headset_worn verdict satisfies a
+  // worn requirement; a web-reviewed verdict must also be stated
+  // explicitly.
+  const reviewSurface: string | null = requestedReviewSurface ?? null;
   const decision = await loadDecision(runtime.db, principal.projectId, decisionId);
   if (decision.status !== 'awaiting_real_surface') {
     throw new IntentMeansError('VALIDATION_ERROR', 'select_winner requires awaiting_real_surface');
@@ -527,6 +578,24 @@ export async function selectWinner(
   }
 
   if (result === 'pass') {
+    const decisionOutcome = intent.outcomes.find((item) => item.id === decision.outcome_id);
+    const requiredSurfaces = [
+      decisionOutcome?.requires_review_surface,
+      ...decision.constraint_ids.map(
+        (id) => intent.constraints.find((item) => item.id === id)?.requires_review_surface,
+      ),
+    ].filter((value): value is ReviewSurface => typeof value === 'string');
+    for (const required of requiredSurfaces) {
+      if (!reviewSurfaceSatisfies(required, reviewSurface)) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `review_surface ${reviewSurface ?? 'unspecified'} cannot satisfy a ${required} requirement`,
+        );
+      }
+    }
+  }
+
+  if (result === 'pass') {
     const headSha = requireString(body, 'head_sha');
     const repos = await runtime.db.query(
       `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
@@ -548,6 +617,7 @@ export async function selectWinner(
       const evidence = await runtime.db.query(`SELECT * FROM evidence WHERE project_id = $1`, [
         principal.projectId,
       ]);
+      const legacyCutoff = await reviewSurfaceLegacyCutoffMs(runtime.db);
       const lookup = pathLookupFor(
         runtime.github,
         asNumber(repo.installation_id),
@@ -582,6 +652,8 @@ export async function selectWinner(
             kind: asString(item.kind),
             result: asString(item.result),
             seq: asNumber(item.seq),
+            review_surface: typeof item.review_surface === 'string' ? item.review_surface : null,
+            review_surface_legacy: isLegacyNullReviewSurface(item.at, legacyCutoff),
           })),
           githubRepoId: winner.github_repo_id,
           watchTreeShaByConstraint,
@@ -624,6 +696,9 @@ export async function selectWinner(
       tier: 'real_surface_verdict' as const,
       actor_id: principal.principalId,
       at: new Date().toISOString(),
+      ...(reviewSurface
+        ? { review_surface: reviewSurface as 'web_reviewed' | 'headset_worn' }
+        : {}),
     };
     const evidenceId = await insertDecisionEvidence(runtime, principal, {
       decision,
@@ -635,6 +710,7 @@ export async function selectWinner(
       kind,
       uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
       result: 'pass',
+      reviewSurface,
     });
     const updated = await casDecision(
       runtime.db,
@@ -662,6 +738,7 @@ export async function selectWinner(
     kind,
     uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
     result: evidenceResult,
+    reviewSurface,
   });
 
   if (result === 'tweak') {
@@ -693,6 +770,9 @@ export async function selectWinner(
       tier: 'real_surface_verdict',
       actor_id: principal.principalId,
       at: new Date().toISOString(),
+      ...(reviewSurface
+        ? { review_surface: reviewSurface as 'web_reviewed' | 'headset_worn' }
+        : {}),
     },
   });
   await afterDecisionChange(runtime, principal, updated);
@@ -712,12 +792,13 @@ async function insertDecisionEvidence(
     kind: string;
     uri: string;
     result: string;
+    reviewSurface?: string | null;
   },
 ): Promise<string> {
   const evidenceId = randomId('ev');
   await runtime.db.query(
-    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, metrics, result, actor_id)
-     VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,'real_surface_verdict',$8,$9,'{}'::jsonb,$10,$11)`,
+    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, metrics, result, actor_id, review_surface)
+     VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,'real_surface_verdict',$8,$9,'{}'::jsonb,$10,$11,$12)`,
     [
       principal.projectId,
       evidenceId,
@@ -730,6 +811,7 @@ async function insertDecisionEvidence(
       args.uri,
       args.result,
       principal.principalId,
+      args.reviewSurface ?? null,
     ],
   );
   return evidenceId;

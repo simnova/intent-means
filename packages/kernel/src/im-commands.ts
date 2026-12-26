@@ -1,4 +1,5 @@
 import { IntentMeansError } from './errors.js';
+import type { ReviewSurface } from './types.js';
 
 type ImVerdictCommand = {
   type: 'verdict';
@@ -7,6 +8,7 @@ type ImVerdictCommand = {
   sha?: string;
   winnerId?: string;
   kind?: string;
+  reviewSurface?: ReviewSurface;
   note: string;
 };
 
@@ -38,6 +40,7 @@ const QUOTED_TAIL = /'([^']*)'\s*$/;
 const SHA_TOKEN = /^sha:([0-9a-f]{7,40}|[0-9a-f]{64})$/i;
 const WINNER_TOKEN = /^winner:(.+)$/;
 const KIND_TOKEN = /^kind:(.+)$/;
+const SURFACE_TOKEN = /^surface:(web_reviewed|headset_worn|automated)$/;
 const PRINCIPAL_TOKEN = /^principal:(.+)$/;
 const PATHS_TOKEN = /^paths:(.*)$/;
 const OUTCOME_TOKEN = /^outcome:(.+)$/;
@@ -109,6 +112,11 @@ export function parseImCommand(raw: string, maxExceptionTtlHours = 168): ImComma
       const kind = token.match(KIND_TOKEN);
       if (kind?.[1]) {
         command.kind = kind[1];
+        continue;
+      }
+      const surface = token.match(SURFACE_TOKEN);
+      if (surface?.[1]) {
+        command.reviewSurface = surface[1] as ReviewSurface;
         continue;
       }
       throw new IntentMeansError('VALIDATION_ERROR', `unknown verdict token ${token}`);

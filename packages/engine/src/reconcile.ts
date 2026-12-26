@@ -25,6 +25,7 @@ import {
   rowProfile,
 } from './json.js';
 import { refreshDefaultBranchProtection } from './repo-health.js';
+import { isLegacyNullReviewSurface, reviewSurfaceLegacyCutoffMs } from './review-surface.js';
 import { pathLookupFor, type Runtime } from './runtime.js';
 
 const LEASE_MS_SQL = `now() + interval '2 minutes'`;
@@ -244,6 +245,7 @@ async function evaluateLeasedPr(
   let exceptions: any;
   // biome-ignore lint/suspicious/noExplicitAny: eval state
   let evidence: any;
+  let reviewSurfaceCutoff: number | null = null;
   // biome-ignore lint/suspicious/noExplicitAny: eval state
   let decisionRows: any;
   // biome-ignore lint/suspicious/noExplicitAny: eval state
@@ -327,6 +329,7 @@ async function evaluateLeasedPr(
       projectId,
     ]);
     evidence = await runtime.db.query(`SELECT * FROM evidence WHERE project_id = $1`, [projectId]);
+    reviewSurfaceCutoff = await reviewSurfaceLegacyCutoffMs(runtime.db);
     decisionRows = await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [
       projectId,
     ]);
@@ -516,6 +519,8 @@ async function evaluateLeasedPr(
       github_repo_id: asNumberOrNull(item.github_repo_id),
       head_sha: asStringOrNull(item.head_sha),
       watch_tree_sha: asStringOrNull(item.watch_tree_sha),
+      review_surface: asStringOrNull(item.review_surface),
+      review_surface_legacy: isLegacyNullReviewSurface(item.at, reviewSurfaceCutoff),
       tier: asString(item.tier),
       kind: asString(item.kind),
       result: asString(item.result),
@@ -871,6 +876,7 @@ async function evaluateLeasedMergeGroup(
   let profile: any;
   // biome-ignore lint/suspicious/noExplicitAny: eval state
   let evidence: any;
+  let reviewSurfaceCutoff: number | null = null;
   // biome-ignore lint/suspicious/noExplicitAny: eval state
   let decisions: any;
   // biome-ignore lint/suspicious/noExplicitAny: eval state
@@ -898,6 +904,7 @@ async function evaluateLeasedMergeGroup(
     intent = loaded.intent;
     profile = rowProfile(project);
     evidence = await runtime.db.query(`SELECT * FROM evidence WHERE project_id = $1`, [projectId]);
+    reviewSurfaceCutoff = await reviewSurfaceLegacyCutoffMs(runtime.db);
     decisions = (
       await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [projectId])
     ).map((item) => rowDecision(item));
@@ -1006,6 +1013,8 @@ async function evaluateLeasedMergeGroup(
       github_repo_id: asNumberOrNull(item.github_repo_id),
       head_sha: asStringOrNull(item.head_sha),
       watch_tree_sha: asStringOrNull(item.watch_tree_sha),
+      review_surface: asStringOrNull(item.review_surface),
+      review_surface_legacy: isLegacyNullReviewSurface(item.at, reviewSurfaceCutoff),
       tier: asString(item.tier),
       kind: asString(item.kind),
       result: asString(item.result),
