@@ -1,7 +1,22 @@
 import { IntentMeansError } from './errors.js';
 import { normalizePrefix, type RepoPath, sortRepoPaths } from './paths.js';
 import { rfc8785Sha256 } from './rfc8785.js';
-import type { DomainProfile, HardConstraint, Outcome } from './types.js';
+import type { DomainProfile, HardConstraint, Outcome, ReviewSurface } from './types.js';
+
+const REVIEW_SURFACES: ReviewSurface[] = ['web_reviewed', 'headset_worn', 'automated'];
+
+function parseRequiresReviewSurface(value: unknown, field: string): ReviewSurface | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || !(REVIEW_SURFACES as string[]).includes(value)) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      `${field} must be one of web_reviewed, headset_worn, automated`,
+    );
+  }
+  return value as ReviewSurface;
+}
 
 function parseWatchPaths(value: unknown, field: string, required: boolean): RepoPath[] {
   if (value === undefined) {
@@ -36,6 +51,7 @@ function outcomeDefinitionSha256(outcome: {
   surface?: string;
   parent_outcome_id?: string;
   domain?: string;
+  requires_review_surface?: ReviewSurface;
 }): string {
   const payload: Record<string, unknown> = {
     id: outcome.id,
@@ -52,6 +68,9 @@ function outcomeDefinitionSha256(outcome: {
   if (outcome.domain !== undefined) {
     payload.domain = outcome.domain;
   }
+  if (outcome.requires_review_surface !== undefined) {
+    payload.requires_review_surface = outcome.requires_review_surface;
+  }
   return rfc8785Sha256(payload);
 }
 
@@ -61,14 +80,19 @@ function constraintDefinitionSha256(constraint: {
   watch_paths: RepoPath[];
   surface: string | null;
   blocks_merge: boolean;
+  requires_review_surface?: ReviewSurface;
 }): string {
-  return rfc8785Sha256({
+  const payload: Record<string, unknown> = {
     id: constraint.id,
     invariant: constraint.invariant,
     watch_paths: sortRepoPaths(constraint.watch_paths),
     surface: constraint.surface,
     blocks_merge: constraint.blocks_merge,
-  });
+  };
+  if (constraint.requires_review_surface !== undefined) {
+    payload.requires_review_surface = constraint.requires_review_surface;
+  }
+  return rfc8785Sha256(payload);
 }
 
 export function parseOutcomes(input: unknown, profile: DomainProfile): Outcome[] {
@@ -139,6 +163,13 @@ export function parseOutcomes(input: unknown, profile: DomainProfile): Outcome[]
         );
       }
       outcome.domain = row.domain;
+    }
+    const outcomeReviewSurface = parseRequiresReviewSurface(
+      row.requires_review_surface,
+      `outcomes[${index}].requires_review_surface`,
+    );
+    if (outcomeReviewSurface !== undefined) {
+      outcome.requires_review_surface = outcomeReviewSurface;
     }
     return outcome;
   });
@@ -242,6 +273,13 @@ export function parseConstraints(input: unknown, profile: DomainProfile): HardCo
     };
     if (typeof row.rationale === 'string') {
       constraint.rationale = row.rationale;
+    }
+    const constraintReviewSurface = parseRequiresReviewSurface(
+      row.requires_review_surface,
+      `constraints[${index}].requires_review_surface`,
+    );
+    if (constraintReviewSurface !== undefined) {
+      constraint.requires_review_surface = constraintReviewSurface;
     }
     constraint.definition_sha256 = constraintDefinitionSha256(constraint);
     return constraint;

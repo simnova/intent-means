@@ -13,7 +13,7 @@ import { upsertContext, upsertTerm } from './self-model.js';
 
 export const OPENCLINXR_PROJECT_ID = 'prj_openclinxr';
 export const OPENCLINXR_SEED_KEY = 'openclinxr-model-v4';
-export const OPENCLINXR_SEED_VERSION = 4;
+export const OPENCLINXR_SEED_VERSION = 5;
 export const OPENCLINXR_REPO_ID = 1230462619;
 export const OPENCLOUDXR_REPO_ID = 1485145991;
 export const OPENCLINXR_HEAD_SHA = 'd6478bb0d65129802af1dc2a8374d44ead462a52';
@@ -328,11 +328,21 @@ async function replaceDecisions(
   projectId: string,
   decisions: ModelDecision[],
 ): Promise<void> {
+  // Re-seed preservation (F2): only seed-created evidence rows
+  // (ev_ocxr_v4_%) on decision/contender targets are removed; evidence
+  // recorded by agents/humans (any other id) is pilot data and survives.
+  // Seeded decisions (D-1..D-n) are upserted in place instead of deleted,
+  // so branch_scopes FK references stay intact and user-created decisions
+  // (ids outside the seeded D-1..D-n set, e.g. the next D-<max+1> minted
+  // by the decision tool) are never touched. On conflict only model-owned
+  // descriptive fields refresh (G2): status, verdict,
+  // provisional_contender_id, version and supersedes_id of an existing
+  // seeded decision are lifecycle state owned by the pilot and are never
+  // reset by a re-seed.
   await runtime.db.query(
-    `DELETE FROM evidence WHERE project_id = $1 AND target_type IN ('decision', 'contender')`,
+    `DELETE FROM evidence WHERE project_id = $1 AND id LIKE 'ev_ocxr_v4_%' AND target_type IN ('decision', 'contender')`,
     [projectId],
   );
-  await runtime.db.query(`DELETE FROM decisions WHERE project_id = $1`, [projectId]);
   for (const [index, decision] of decisions.entries()) {
     const decisionId = `D-${index + 1}`;
     const minted = mintContenderIds(decisionId, decision.contenders.length);
@@ -348,7 +358,16 @@ async function replaceDecisions(
       `INSERT INTO decisions (
          project_id, id, outcome_id, surface, constraint_ids, status, question, budget, contenders,
          provisional_contender_id, verdict, triggers, supersedes_id, external_ref, version
-       ) VALUES ($1,$2,$3,$4,$5::jsonb,'awaiting_real_surface',$6,$7::jsonb,$8::jsonb,NULL,NULL,$9::jsonb,NULL,$10,1)`,
+       ) VALUES ($1,$2,$3,$4,$5::jsonb,'awaiting_real_surface',$6,$7::jsonb,$8::jsonb,NULL,NULL,$9::jsonb,NULL,$10,1)
+       ON CONFLICT (project_id, id) DO UPDATE SET
+         outcome_id = EXCLUDED.outcome_id,
+         surface = EXCLUDED.surface,
+         constraint_ids = EXCLUDED.constraint_ids,
+         question = EXCLUDED.question,
+         budget = EXCLUDED.budget,
+         contenders = EXCLUDED.contenders,
+         triggers = EXCLUDED.triggers,
+         external_ref = EXCLUDED.external_ref`,
       [
         projectId,
         decisionId,
@@ -378,8 +397,8 @@ async function replaceEvidence(
     await runtime.db.query(
       `INSERT INTO evidence (
          project_id, id, target_type, target_id, tier, kind, uri, result, actor_id, summary,
-         github_repo_id, head_sha, metrics
-       ) VALUES ($1,$2,$3,$4,'agent_harness',$5,$6,$7,$8,$9,$10,$11,$12::jsonb)
+         github_repo_id, head_sha, metrics, review_surface
+       ) VALUES ($1,$2,$3,$4,'agent_harness',$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'automated')
        ON CONFLICT (project_id, id) DO UPDATE SET
          target_type = EXCLUDED.target_type,
          target_id = EXCLUDED.target_id,
@@ -391,7 +410,8 @@ async function replaceEvidence(
          summary = EXCLUDED.summary,
          github_repo_id = EXCLUDED.github_repo_id,
          head_sha = EXCLUDED.head_sha,
-         metrics = EXCLUDED.metrics`,
+         metrics = EXCLUDED.metrics,
+         review_surface = 'automated'`,
       [
         projectId,
         `ev_ocxr_v4_${String(index + 1).padStart(2, '0')}`,
@@ -415,38 +435,36 @@ async function replaceNotes(
   projectId: string,
   parsed: ParsedOpenClinxrModelV4,
 ): Promise<void> {
-  await runtime.db.query(
-    `DELETE FROM events WHERE project_id = $1 AND kind = 'note' AND (
-       ref_id LIKE 'SD-%' OR ref_id LIKE 'AI-%' OR ref_id LIKE 'OUT-%'
-     )`,
-    [projectId],
-  );
+  // Re-seed preservation (F2): delete only exact copies of the seeded
+  // notes (same ref_id AND same payload). User notes — including OUT-*
+  // refs, which the previous ref-pattern delete destroyed — carry a
+  // note_id/event_id payload (record_note) or different text and survive.
   for (const settled of parsed.raw.settled_decisions) {
+    const payload = JSON.stringify({
+      kind: 'adaptation',
+      message: `${settled.settled_choice} Settled by ${settled.settled_by}.`,
+      settled_decision: settled,
+    });
+    await runtime.db.query(
+      `DELETE FROM events WHERE project_id = $1 AND kind = 'note' AND ref_id = $2 AND payload = $3::jsonb`,
+      [projectId, settled.id, payload],
+    );
     await runtime.db.query(
       `INSERT INTO events (project_id, kind, ref_id, principal_id, payload)
        VALUES ($1, 'note', $2, $3, $4::jsonb)`,
-      [
-        projectId,
-        settled.id,
-        OWNER_ID,
-        JSON.stringify({
-          kind: 'adaptation',
-          message: `${settled.settled_choice} Settled by ${settled.settled_by}.`,
-          settled_decision: settled,
-        }),
-      ],
+      [projectId, settled.id, OWNER_ID, payload],
     );
   }
   for (const note of parsed.raw.recorded_notes) {
+    const payload = JSON.stringify({ kind: note.kind, message: note.message });
+    await runtime.db.query(
+      `DELETE FROM events WHERE project_id = $1 AND kind = 'note' AND ref_id = $2 AND payload = $3::jsonb`,
+      [projectId, note.ref_id, payload],
+    );
     await runtime.db.query(
       `INSERT INTO events (project_id, kind, ref_id, principal_id, payload)
        VALUES ($1, 'note', $2, $3, $4::jsonb)`,
-      [
-        projectId,
-        note.ref_id,
-        OWNER_ID,
-        JSON.stringify({ kind: note.kind, message: note.message }),
-      ],
+      [projectId, note.ref_id, OWNER_ID, payload],
     );
   }
 }
@@ -495,7 +513,16 @@ export async function seedOpenClinxrModelV4(runtime: Runtime): Promise<void> {
     );
   }
 
-  await runtime.db.query(`DELETE FROM evidence WHERE project_id = $1`, [projectId]);
+  // Day-1 pilot: OpenClinXR uses BothyBoard's lease system, not IntentMeans
+  // branch claims. Idempotent; other projects keep the column default (true).
+  await runtime.db.query(`UPDATE projects SET branch_claims_enabled = false WHERE id = $1`, [
+    projectId,
+  ]);
+
+  // NOTE (F2): deliberately no blanket evidence delete here. A re-seed
+  // must preserve pilot evidence recorded by agents/humans; only
+  // seed-created rows (ev_ocxr_v4_%) are replaced, in replaceEvidence /
+  // replaceDecisions below.
   await runtime.db.query(
     `DELETE FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = 4242`,
     [projectId],

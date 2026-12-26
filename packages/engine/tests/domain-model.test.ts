@@ -99,9 +99,13 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
       ubiquitous_language: Array<{ term_key: string; forbidden_aliases: string[] }>;
     };
     expect(body.bounded_contexts[0]?.context_key).toBe('learner-xr-runtime');
-    expect(body.ubiquitous_language.some((term) => term.term_key === 'sealed-human-verdict')).toBe(
-      true,
-    );
+    // Path-filtered capsules keep matched-context terms first (with their
+    // forbidden_aliases); shared null-context terms (e.g.
+    // sealed-human-verdict) are included only while they fit the budget.
+    expect(body.ubiquitous_language.some((term) => term.term_key === 'learner-path')).toBe(true);
+    expect(
+      body.ubiquitous_language.find((term) => term.term_key === 'learner-path')?.forbidden_aliases,
+    ).toEqual(['parity harness', 'test scene']);
 
     const mcp = await handleMcp(
       runtime,

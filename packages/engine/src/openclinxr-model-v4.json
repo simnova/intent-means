@@ -752,6 +752,7 @@
         "proof": "packages/openclinxr/rest/src/routes/the-built-bundle-plays-for-the-approved-case.test.ts and the-projected-lod-catalog-keeps-valid-values.test.ts; a learner-path capture of one approved authored case; a worn streamed session of the same case.",
         "surface": "quest3-webxr-runtime",
         "status": "active",
+        "requires_review_surface": "headset_worn",
         "domain": "xr-runtime",
         "parent_outcome_id": "OUT-XR-06",
         "watch_paths": [
@@ -813,6 +814,34 @@
           {
             "github_repo_id": 1230462619,
             "prefix": "packages/openclinxr/telemetry/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/faculty-assessment/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/rater-calibration/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/feedback-release/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/station-quality-review/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/faculty-adjudication-workspace.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/faculty-review-console.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/review-replay-workbench.tsx"
           }
         ],
         "surface": "clinical-encounter-engine",
@@ -848,6 +877,7 @@
         "surface": "quest3-webxr-runtime",
         "blocks_merge": true,
         "status": "active",
+        "requires_review_surface": "headset_worn",
         "rationale": "MADR 0027/0028; OpenClinXR AGENTS.md:108; open-cloudxr README.md:225; QUEST-TEST.md:14-18; .agent-to-agent/answers.md Q1-Q3."
       },
       {
@@ -1055,6 +1085,34 @@
           {
             "github_repo_id": 1230462619,
             "prefix": "packages/openclinxr/review-workflow/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/scenario-review-gate-panel.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/new-case-flow.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/new-case-model.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/recipe-checklist.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/scenario-detail-workbench.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/scenario-review-promotion.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/scenario-proposal/"
           }
         ],
         "surface": "clinical-encounter-engine",
@@ -1077,6 +1135,34 @@
           {
             "github_repo_id": 1230462619,
             "prefix": "docs/openclinxr/psychometric-and-review-governance.md"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/faculty-assessment/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/rater-calibration/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/feedback-release/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/station-quality-review/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/faculty-adjudication-workspace.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/faculty-review-console.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/review-replay-workbench.tsx"
           }
         ],
         "surface": "clinical-encounter-engine",
@@ -1103,6 +1189,34 @@
           {
             "github_repo_id": 1230462619,
             "prefix": "packages/openclinxr/scenario-fixtures/src/scenario-bank-maturity.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/faculty-assessment/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/rater-calibration/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/feedback-release/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/station-quality-review/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/faculty-adjudication-workspace.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/faculty-review-console.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/review-replay-workbench.tsx"
           }
         ],
         "surface": "clinical-encounter-engine",
@@ -1581,6 +1695,18 @@
           {
             "github_repo_id": 1230462619,
             "prefix": "packages/openclinxr/xr-scene/src/built-bundle-play.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/scenario-review-gate-panel.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/scenario-detail-workbench.tsx"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/built-bundle-routes.ts"
           }
         ],
         "surface": "clinical-encounter-engine",
@@ -1611,6 +1737,14 @@
           {
             "github_repo_id": 1485145991,
             "prefix": "internal/transport/mic_stream.go"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/xr-station/src/station-api-client.ts"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "apps/ui-xr/"
           }
         ],
         "surface": "clinical-encounter-engine",
@@ -2813,6 +2947,15 @@
         "emulated headset test"
       ],
       "examples": ["make demo-record on a real but unworn Quest is not worn-headset evidence."],
+      "status": "active"
+    },
+    {
+      "term_key": "web-reviewed-verdict",
+      "canonical_term": "Web-Reviewed Verdict",
+      "definition": "A judgement by an authorised person who reviewed the exact commit in a browser or admin screen (tier real_surface_verdict, review_surface web_reviewed). It means accepted in the browser at that commit only; it never means worn in the headset, clinically valid, or exam ready, and it must never satisfy a requirement for headset_worn proof.",
+      "bounded_context_key": "clinical-review-evidence",
+      "forbidden_aliases": ["headset-worn verdict", "worn-headset verdict", "Quest verdict"],
+      "examples": ["Patrick accepts the admin review screen at a named commit in the browser."],
       "status": "active"
     },
     {

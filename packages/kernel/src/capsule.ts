@@ -1,6 +1,7 @@
 import { capsuleDecision, DECISION_STATUS_RANK } from './decision.js';
 import {
   type BoundedContext,
+  crossedBoundedContexts,
   type GlossaryTerm,
   publicBoundedContext,
   publicGlossaryTerm,
@@ -61,6 +62,8 @@ type CapsuleRepoHealth = {
 
 type Capsule = {
   etag: string;
+  approx_tokens: number;
+  budget_trimmed: string[];
   intent_version: number;
   truncated: boolean;
   total_outcomes: number;
@@ -141,6 +144,9 @@ function publicOutcome(outcome: Outcome, includeRationale: boolean): Record<stri
   if (outcome.domain !== undefined) {
     row.domain = outcome.domain;
   }
+  if (outcome.requires_review_surface !== undefined) {
+    row.requires_review_surface = outcome.requires_review_surface;
+  }
   if (includeRationale && outcome.rationale) {
     row.rationale = outcome.rationale;
   }
@@ -159,6 +165,9 @@ function publicConstraint(
     surface: constraint.surface,
     blocks_merge: constraint.blocks_merge,
   };
+  if (constraint.requires_review_surface !== undefined) {
+    row.requires_review_surface = constraint.requires_review_surface;
+  }
   if (includeRationale && constraint.rationale) {
     row.rationale = constraint.rationale;
   }
@@ -247,7 +256,14 @@ export function buildCapsule(args: {
       }
       return left.branch.localeCompare(right.branch);
     });
-  const truncatedScopes = rankedScopes.length > 15;
+  // With paths, only scopes overlapping those paths are relevant.
+  const visibleScopes =
+    paths && paths.length > 0
+      ? rankedScopes.filter((scope) =>
+          paths.some((path) => scope.paths.some((prefix) => prefixesOverlap(path, prefix))),
+        )
+      : rankedScopes;
+  const truncatedScopes = visibleScopes.length > 15;
 
   const matchedOutcomeIds = new Set(rankedOutcomes.map((row) => row.outcome.id));
   const matchedConstraintIds = new Set(rankedConstraints.map((row) => row.constraint.id));
@@ -338,15 +354,59 @@ export function buildCapsule(args: {
 
   const pathsProvided = Boolean(paths && paths.length > 0);
   const rankedContexts = rankBoundedContexts(boundedContexts, paths);
+  // With paths, strictly filter contexts to those the paths touch. Glossary
+  // terms then follow via selectedContextKeys (shared null-context terms are
+  // project-wide and stay; see rankGlossaryTerms).
+  const matchedContextKeys = pathsProvided
+    ? new Set(crossedBoundedContexts(paths ?? [], boundedContexts).map((c) => c.context_key))
+    : null;
+  const visibleContexts =
+    matchedContextKeys === null
+      ? rankedContexts
+      : rankedContexts.filter((context) => matchedContextKeys.has(context.context_key));
   const contextCap = 10;
-  const truncatedContexts = rankedContexts.length > contextCap;
-  const selectedContexts = rankedContexts.slice(0, contextCap);
+  const truncatedContexts = visibleContexts.length > contextCap;
+  const selectedContexts = visibleContexts.slice(0, contextCap);
   const selectedContextKeys = new Set(selectedContexts.map((context) => context.context_key));
-  const rankedTerms = rankGlossaryTerms(glossaryTerms, selectedContextKeys, pathsProvided);
+  const rankedTermsUnsorted = rankGlossaryTerms(
+    glossaryTerms,
+    pathsProvided ? (matchedContextKeys ?? selectedContextKeys) : selectedContextKeys,
+    pathsProvided,
+  );
+  // Path-filtered capsules keep terms of the matched contexts first; shared
+  // (null-context) project-wide terms follow and are only kept while they
+  // fit the token budget (see the ubiquitous_language.shared_terms trim).
+  // Every kept term always carries canonical_term and forbidden_aliases so
+  // drift detection (forbidden aliases) keeps working under trimming.
+  const rankedTerms = pathsProvided
+    ? [...rankedTermsUnsorted].sort((left, right) => {
+        const leftShared = left.bounded_context_key === null;
+        const rightShared = right.bounded_context_key === null;
+        if (leftShared !== rightShared) {
+          return leftShared ? 1 : -1;
+        }
+        return left.term_key.localeCompare(right.term_key);
+      })
+    : rankedTermsUnsorted;
   const termCap = 25;
   const truncatedTerms = rankedTerms.length > termCap;
 
-  const body = {
+  const budgetTrimmed: string[] = [];
+  const body: Record<string, unknown> & {
+    truncated: boolean;
+    purpose: string;
+    end_state: string;
+    outcomes: Array<Record<string, unknown>>;
+    constraints: Array<Record<string, unknown>>;
+    forbidden: string[];
+    unlocked: string[];
+    exceptions: CapsuleException[];
+    branch_scopes: CapsuleScope[];
+    decisions: Array<Record<string, unknown>>;
+    repos: CapsuleRepoHealth[];
+    bounded_contexts: Array<Record<string, unknown>>;
+    ubiquitous_language: Array<Record<string, unknown>>;
+  } = {
     intent_version: intent.version,
     truncated:
       truncatedOutcomes ||
@@ -368,15 +428,286 @@ export function buildCapsule(args: {
     forbidden: intent.forbidden.slice(0, 25),
     unlocked: intent.unlocked.slice(0, 25),
     exceptions: activeExceptions,
-    branch_scopes: rankedScopes.slice(0, 15),
+    branch_scopes: visibleScopes.slice(0, 15),
     decisions: rankedDecisions.slice(0, 10).map((decision) => capsuleDecision(decision)),
     repos: repos.slice(0, 10),
     bounded_contexts: selectedContexts.map((context) => publicBoundedContext(context)),
     ubiquitous_language: rankedTerms.slice(0, termCap).map((term) => publicGlossaryTerm(term)),
+    budget_trimmed: budgetTrimmed,
   };
 
+  const approxTokens = (value: unknown): number => Math.ceil(JSON.stringify(value).length / 4);
+  // Path-filtered capsules carry a token budget (pilot target 1,500 approx
+  // tokens). Trimming only ever drops verbose fields / lower-priority lists;
+  // a constraint that matched the paths is never dropped. Explicit
+  // include_all_* requests are honoured without trimming.
+  // Internal target leaves headroom for the etag/approx_tokens fields that
+  // are added to the serialized capsule afterwards (pilot target: 1,500).
+  const tokenBudget = 1450;
+  const budgetApplies =
+    pathsProvided &&
+    request.include_all_matched !== true &&
+    request.include_all_outcomes !== true &&
+    request.include_all_decisions !== true;
+  const markTrimmed = (name: string): void => {
+    if (!budgetTrimmed.includes(name)) {
+      budgetTrimmed.push(name);
+    }
+  };
+  const truncateText = (value: string, max: number): string =>
+    value.length <= max ? value : `${value.slice(0, Math.max(0, max - 3))}...`;
+  if (budgetApplies) {
+    // Trimming order (low-value bulk first). Invariants: matched outcomes,
+    // matched constraints and relevant open decisions are NEVER dropped,
+    // and matched outcome observable/proof text and constraint invariant
+    // text are NEVER truncated (G1 — that text is exactly the rule the
+    // agent must see). Budget is freed instead from repos, advisory lists,
+    // contexts, outcome/constraint metadata, purpose/end_state and
+    // decision metadata; decision questions stay intact unless every
+    // other saving (including dropping repos entirely and shortening
+    // glossary definitions) has been exhausted. The glossary list is
+    // never dropped — every kept term always retains canonical_term and
+    // forbidden_aliases (drift detection). Shared null-context glossary
+    // terms may go only when no matched-context term remains at risk, and
+    // definitions are shortened only after the savings above.
+    const compactGlossaryExamples = (): void => {
+      body.ubiquitous_language = body.ubiquitous_language.map((term) => ({
+        term_key: term.term_key,
+        canonical_term: term.canonical_term,
+        definition: term.definition,
+        bounded_context_key: term.bounded_context_key,
+        forbidden_aliases: term.forbidden_aliases,
+      }));
+      markTrimmed('ubiquitous_language.examples');
+    };
+    const truncateDefinitions = (max: number): void => {
+      body.ubiquitous_language = body.ubiquitous_language.map((term) => ({
+        ...term,
+        definition:
+          typeof term.definition === 'string' && term.definition.length > max
+            ? truncateText(term.definition, max)
+            : term.definition,
+      }));
+      markTrimmed('ubiquitous_language.definition');
+    };
+    const steps: Array<() => void> = [
+      () => {
+        body.repos = body.repos.map((repo) => ({
+          github_repo_id: repo.github_repo_id,
+          repo_full_name: repo.repo_full_name,
+          default_branch: repo.default_branch,
+          enforcement_status: repo.enforcement_status,
+          default_branch_protection: repo.default_branch_protection,
+          default_branch_ci: {
+            status: repo.default_branch_ci.status,
+            last_green_sha: repo.default_branch_ci.last_green_sha,
+            last_checked_sha: repo.default_branch_ci.last_checked_sha,
+            consecutive_red_count: repo.default_branch_ci.consecutive_red_count,
+            failing_checks: [],
+            updated_at: repo.default_branch_ci.updated_at,
+          },
+        }));
+        markTrimmed('repos.detail');
+      },
+      () => {
+        // G1: shrink repos to name + enforcement (plus id) before any
+        // rule text is even considered for trimming.
+        body.repos = body.repos.map(
+          (repo) =>
+            ({
+              github_repo_id: repo.github_repo_id,
+              repo_full_name: repo.repo_full_name,
+              enforcement_status: repo.enforcement_status,
+            }) as unknown as CapsuleRepoHealth,
+        );
+        markTrimmed('repos');
+      },
+      () => {
+        if (body.unlocked.length > 0) {
+          body.unlocked = [];
+          markTrimmed('unlocked');
+        }
+      },
+      () => {
+        if (body.forbidden.length > 3) {
+          body.forbidden = body.forbidden.slice(0, 3);
+          markTrimmed('forbidden');
+        }
+      },
+      () => {
+        body.bounded_contexts = body.bounded_contexts.map((context) => ({
+          context_key: context.context_key,
+          name: context.name,
+          purpose: context.purpose,
+          owned_concepts: context.owned_concepts,
+        }));
+        markTrimmed('bounded_contexts.watch_paths');
+      },
+      () => {
+        body.bounded_contexts = body.bounded_contexts.map((context) => ({
+          context_key: context.context_key,
+          name: context.name,
+        }));
+        markTrimmed('bounded_contexts.purpose');
+      },
+      () => {
+        body.outcomes = body.outcomes.map((outcome) => {
+          const copy = { ...outcome };
+          delete copy.watch_paths;
+          return copy;
+        });
+        markTrimmed('outcomes.watch_paths');
+      },
+      () => {
+        body.constraints = body.constraints.map((constraint) => {
+          const copy = { ...constraint };
+          delete copy.watch_paths;
+          return copy;
+        });
+        markTrimmed('constraints.watch_paths');
+      },
+      () => {
+        // G1: drop agent-unneeded outcome/constraint metadata (hashes,
+        // domain/parent ids, rationale) rather than rule text.
+        body.outcomes = body.outcomes.map((outcome) => {
+          const copy = { ...outcome };
+          delete copy.definition_sha256;
+          delete copy.domain;
+          delete copy.parent_outcome_id;
+          delete copy.rationale;
+          return copy;
+        });
+        markTrimmed('outcomes.metadata');
+      },
+      () => {
+        body.constraints = body.constraints.map((constraint) => {
+          const copy = { ...constraint };
+          delete copy.definition_sha256;
+          delete copy.rationale;
+          return copy;
+        });
+        markTrimmed('constraints.metadata');
+      },
+      () => {
+        if (body.purpose.length > 200 || body.end_state.length > 200) {
+          body.purpose = truncateText(body.purpose, 200);
+          body.end_state = truncateText(body.end_state, 200);
+          markTrimmed('purpose');
+          markTrimmed('end_state');
+        }
+      },
+      () => {
+        // G1: purpose/end_state down to a short sentence early, before
+        // glossary definitions or decision questions are touched.
+        body.purpose = truncateText(body.purpose, 80);
+        body.end_state = truncateText(body.end_state, 80);
+        markTrimmed('purpose');
+        markTrimmed('end_state');
+      },
+      compactGlossaryExamples,
+      () => {
+        const matched = body.ubiquitous_language.filter(
+          (term) => term.bounded_context_key !== null && term.bounded_context_key !== undefined,
+        );
+        if (matched.length > 0 && matched.length < body.ubiquitous_language.length) {
+          body.ubiquitous_language = matched;
+          markTrimmed('ubiquitous_language.shared_terms');
+        }
+      },
+      () => {
+        // G1: compact decisions to id/status/question (plus badge when
+        // provisional) — the question text itself stays intact here.
+        body.decisions = body.decisions.map((decision) => {
+          const compact: Record<string, unknown> = {
+            id: decision.id,
+            status: decision.status,
+            question: decision.question,
+          };
+          if (decision.badge) {
+            compact.badge = decision.badge;
+          }
+          return compact;
+        });
+        markTrimmed('decisions.compact_fields');
+      },
+      () => {
+        if (body.forbidden.length > 0) {
+          body.forbidden = [];
+          markTrimmed('forbidden');
+        }
+      },
+      () => {
+        if (body.exceptions.length > 0) {
+          body.exceptions = [];
+          markTrimmed('exceptions');
+        }
+        if (body.branch_scopes.length > 0) {
+          body.branch_scopes = [];
+          markTrimmed('branch_scopes');
+        }
+      },
+      () => {
+        body.ubiquitous_language = body.ubiquitous_language.map((term) => ({
+          term_key: term.term_key,
+          canonical_term: term.canonical_term,
+          definition: term.definition,
+          forbidden_aliases: term.forbidden_aliases,
+        }));
+        markTrimmed('ubiquitous_language.compact_fields');
+      },
+      () => truncateDefinitions(140),
+      // G1: no outcome-text / constraint-text step — matched outcome
+      // observable/proof and constraint invariant text is never truncated.
+      // Glossary definitions shorten further before anything else gives.
+      () => truncateDefinitions(90),
+      () => truncateDefinitions(60),
+      () => {
+        // G1: as a near-last resort, drop repos entirely rather than cut
+        // rule text or decision questions.
+        if (body.repos.length > 0) {
+          body.repos = [];
+          markTrimmed('repos');
+        }
+      },
+      () => {
+        body.purpose = truncateText(body.purpose, 40);
+        body.end_state = truncateText(body.end_state, 40);
+        markTrimmed('purpose');
+        markTrimmed('end_state');
+      },
+      () => {
+        // Absolute last resort only: decision questions stay intact in
+        // every step above, so only a capsule still over budget after
+        // all other savings (including repos dropped entirely) reaches
+        // this truncation.
+        body.decisions = body.decisions.map((decision) => ({
+          ...decision,
+          question:
+            typeof decision.question === 'string'
+              ? truncateText(decision.question, 160)
+              : decision.question,
+        }));
+        markTrimmed('decisions.question');
+      },
+    ];
+    for (const step of steps) {
+      if (approxTokens(body) <= tokenBudget) {
+        break;
+      }
+      step();
+    }
+    if (budgetTrimmed.length > 0) {
+      body.truncated = true;
+    }
+  }
+
   const etag = `sha256:${rfc8785Sha256({ request_params: requestForEtag(request), capsule: body })}`;
-  return { etag, ...body };
+  const capsuleBody = { ...body } as unknown as Omit<Capsule, 'etag' | 'approx_tokens'>;
+  return {
+    etag,
+    approx_tokens: approxTokens({ etag, ...body }),
+    ...capsuleBody,
+  };
 }
 
 function requestForEtag(request: CapsuleRequest): Record<string, unknown> {

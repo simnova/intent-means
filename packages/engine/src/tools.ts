@@ -882,24 +882,25 @@ async function getIntentContext(
     }
     githubRepoId = asNumber(repos[0].github_repo_id);
   }
-  const exceptions = await runtime.db.query(
-    `SELECT id, github_repo_id, scope_type, scope_value, expires_at
-     FROM exceptions
-     WHERE project_id = $1 AND revoked_at IS NULL AND expires_at > now()
-     ORDER BY expires_at ASC`,
-    [principal.projectId],
-  );
-  const scopes = await runtime.db.query(
-    `SELECT github_repo_id, branch, holder_id, outcome_id, paths
-     FROM branch_scopes WHERE project_id = $1 AND closed_at IS NULL`,
-    [principal.projectId],
-  );
-  const decisions = await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [
-    principal.projectId,
-  ]);
-  const repoHealth = await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId);
-  const boundedContexts = await loadBoundedContexts(runtime.db, principal.projectId);
-  const glossaryTerms = await loadGlossaryTerms(runtime.db, principal.projectId);
+  const [exceptions, scopes, decisions, repoHealth, boundedContexts, glossaryTerms] =
+    await Promise.all([
+      runtime.db.query(
+        `SELECT id, github_repo_id, scope_type, scope_value, expires_at
+         FROM exceptions
+         WHERE project_id = $1 AND revoked_at IS NULL AND expires_at > now()
+         ORDER BY expires_at ASC`,
+        [principal.projectId],
+      ),
+      runtime.db.query(
+        `SELECT github_repo_id, branch, holder_id, outcome_id, paths
+         FROM branch_scopes WHERE project_id = $1 AND closed_at IS NULL`,
+        [principal.projectId],
+      ),
+      runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [principal.projectId]),
+      loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId),
+      loadBoundedContexts(runtime.db, principal.projectId),
+      loadGlossaryTerms(runtime.db, principal.projectId),
+    ]);
   const request: CapsuleRequest = {};
   if (githubRepoId !== undefined) request.github_repo_id = githubRepoId;
   if (typeof body.repo_full_name === 'string') request.repo_full_name = body.repo_full_name;
@@ -977,12 +978,29 @@ function overlappingBranchScopes(
     );
 }
 
+const BRANCH_CLAIMS_DISABLED_MESSAGE =
+  "Branch claims are disabled for this project; use the project's own lease system (e.g. BothyBoard).";
+
+async function branchClaimsDisabled(db: SqlClient, projectId: string): Promise<boolean> {
+  const rows = await db.query(`SELECT branch_claims_enabled FROM projects WHERE id = $1`, [
+    projectId,
+  ]);
+  return rows[0]?.branch_claims_enabled === false;
+}
+
 async function claimBranchScope(
   runtime: Runtime,
   principal: AuthPrincipal,
   bodyUnknown: unknown,
 ): Promise<unknown> {
   requireRole(principal, ['owner', 'worker']);
+  if (await branchClaimsDisabled(runtime.db, principal.projectId)) {
+    return {
+      branch_claims_enabled: false,
+      claimed: false,
+      message: BRANCH_CLAIMS_DISABLED_MESSAGE,
+    };
+  }
   const body = asObject(bodyUnknown);
   const githubRepoId = requireRepoId(body, 'github_repo_id');
   const branch = requireString(body, 'branch');
@@ -1169,6 +1187,14 @@ async function releaseBranchScope(
   bodyUnknown: unknown,
 ): Promise<unknown> {
   requireRole(principal, ['owner', 'worker']);
+  if (await branchClaimsDisabled(runtime.db, principal.projectId)) {
+    return {
+      branch_claims_enabled: false,
+      claimed: false,
+      released: false,
+      message: BRANCH_CLAIMS_DISABLED_MESSAGE,
+    };
+  }
   const body = asObject(bodyUnknown);
   const githubRepoId = requireRepoId(body, 'github_repo_id');
   const branch = requireString(body, 'branch');
@@ -1234,6 +1260,25 @@ export async function recordEvidence(
   if (tier !== 'agent_harness' && tier !== 'real_surface_verdict') {
     throw new IntentMeansError('VALIDATION_ERROR', 'Invalid tier');
   }
+  const requestedReviewSurface = optionalEnum(body, 'review_surface', [
+    'web_reviewed',
+    'headset_worn',
+    'automated',
+  ]);
+  if (tier === 'real_surface_verdict' && requestedReviewSurface === 'automated') {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'review_surface automated cannot be a real_surface_verdict',
+    );
+  }
+  // agent_harness defaults to automated unless explicitly given. A human
+  // verdict (real_surface_verdict) with an omitted surface is stored NULL
+  // (unspecified): it must never silently become headset_worn, and a
+  // post-011 unspecified verdict cannot satisfy a headset_worn
+  // requirement — only an explicit headset_worn verdict can. Legacy
+  // pre-011 NULL rows keep their prior meaning (see review-surface.ts).
+  const reviewSurface: string | null =
+    requestedReviewSurface ?? (tier === 'real_surface_verdict' ? null : 'automated');
   const summary = optionalString(body, 'summary') ?? null;
 
   const project = await loadProject(runtime.db, principal.projectId);
@@ -1308,22 +1353,37 @@ export async function recordEvidence(
         asNumber(repo.installation_id),
         asString(repo.repo_full_name),
       );
-      const tree = await pathTreeSha(githubRepoId, headSha, constraint.watch_paths, lookup);
-      if (tree.allMissing) {
+      try {
+        const tree = await pathTreeSha(githubRepoId, headSha, constraint.watch_paths, lookup);
+        if (tree.allMissing) {
+          if (
+            process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1' ||
+            process.env.INTENTMEANS_USE_PGLITE === '1' ||
+            process.env.INTENTMEANS_DEV_UI === '1'
+          ) {
+            watchTreeSha = null;
+          } else {
+            throw new IntentMeansError(
+              'ALL_WATCH_PATHS_MISSING',
+              'Every watched path resolved to MISSING',
+            );
+          }
+        } else {
+          watchTreeSha = tree.sha;
+        }
+      } catch (error) {
+        // Without a GitHub App we cannot compute a watch tree. agent_harness
+        // evidence never satisfies a gate, so it may be recorded with a null
+        // tree; real_surface_verdicts stay fail-closed.
         if (
-          process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1' ||
-          process.env.INTENTMEANS_USE_PGLITE === '1' ||
-          process.env.INTENTMEANS_DEV_UI === '1'
+          tier === 'agent_harness' &&
+          error instanceof IntentMeansError &&
+          error.code === 'SERVICE_UNAVAILABLE'
         ) {
           watchTreeSha = null;
         } else {
-          throw new IntentMeansError(
-            'ALL_WATCH_PATHS_MISSING',
-            'Every watched path resolved to MISSING',
-          );
+          throw error;
         }
-      } else {
-        watchTreeSha = tree.sha;
       }
     }
   } else if (targetType === 'outcome') {
@@ -1384,16 +1444,28 @@ export async function recordEvidence(
         .filter((constraint) => decision.constraint_ids.includes(constraint.id))
         .flatMap((constraint) => constraint.watch_paths);
       if (prefixes.length > 0) {
-        const tree = await pathTreeSha(githubRepoId, headSha, prefixes, lookup);
-        watchTreeSha = tree.sha;
+        try {
+          const tree = await pathTreeSha(githubRepoId, headSha, prefixes, lookup);
+          watchTreeSha = tree.sha;
+        } catch (error) {
+          if (
+            tier === 'agent_harness' &&
+            error instanceof IntentMeansError &&
+            error.code === 'SERVICE_UNAVAILABLE'
+          ) {
+            watchTreeSha = null;
+          } else {
+            throw error;
+          }
+        }
       }
     }
   }
 
   const evidenceId = randomId('ev');
   const inserted = await runtime.db.query(
-    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id, summary)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16)
+    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id, summary, review_surface)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17)
      RETURNING seq`,
     [
       principal.projectId,
@@ -1412,6 +1484,7 @@ export async function recordEvidence(
       result,
       principal.principalId,
       summary,
+      reviewSurface,
     ],
   );
   await recordEvent(runtime.db, {
@@ -1428,6 +1501,7 @@ export async function recordEvidence(
     seq: asNumber(inserted[0]?.seq),
     watch_tree_sha: watchTreeSha,
     summary: summary ?? null,
+    review_surface: reviewSurface,
   };
 }
 
@@ -1447,6 +1521,11 @@ async function listEvidence(
   ]);
   const tier = optionalEnum(body, 'tier', ['agent_harness', 'real_surface_verdict']);
   const result = optionalEnum(body, 'result', ['pass', 'fail', 'partial', 'info']);
+  const reviewSurface = optionalEnum(body, 'review_surface', [
+    'web_reviewed',
+    'headset_worn',
+    'automated',
+  ]);
   const targetId = optionalString(body, 'target_id');
   const kind = optionalString(body, 'kind');
   const clauses: string[] = ['project_id = $1'];
@@ -1457,6 +1536,7 @@ async function listEvidence(
     ['tier', tier],
     ['kind', kind],
     ['result', result],
+    ['review_surface', reviewSurface],
   ];
   for (const [column, value] of filters) {
     if (value !== undefined) {
@@ -1471,7 +1551,7 @@ async function listEvidence(
   );
   const total = asNumber(totalRows[0]?.total ?? 0);
   const rows = await runtime.db.query(
-    `SELECT id, seq, target_type, target_id, tier, kind, uri, result, summary, actor_id, github_repo_id, head_sha, definition_sha256, watch_tree_sha, at
+    `SELECT id, seq, target_type, target_id, tier, kind, uri, result, summary, actor_id, github_repo_id, head_sha, definition_sha256, watch_tree_sha, review_surface, at
      FROM evidence WHERE ${where} ORDER BY seq DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
     [...params, limit, offset],
   );
@@ -1487,6 +1567,7 @@ async function listEvidence(
     uri: asString(row.uri),
     result: asString(row.result),
     summary: asStringOrNull(row.summary),
+    review_surface: asStringOrNull(row.review_surface),
     principal_id: asStringOrNull(row.actor_id),
     github_repo_id: asNumberOrNull(row.github_repo_id),
     head_sha: asStringOrNull(row.head_sha),
@@ -1924,6 +2005,197 @@ export async function promotePr(
   return { exception_id: exceptionId, expires_at: expiresAt };
 }
 
+type TelemetryTags = {
+  cardId: string | null;
+  arm: 'sidecar' | 'control' | null;
+  body: unknown;
+};
+
+function telemetryTagsFrom(name: string, body: unknown, headers: Headers): TelemetryTags {
+  const record =
+    body && typeof body === 'object' && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : null;
+  const rawCard =
+    (typeof record?.card_id === 'string' ? record.card_id : undefined) ??
+    (typeof record?.cardId === 'string' ? record.cardId : undefined) ??
+    headers.get('x-intentmeans-card-id') ??
+    undefined;
+  const rawArm =
+    (typeof record?.arm === 'string' ? record.arm : undefined) ??
+    headers.get('x-intentmeans-arm') ??
+    undefined;
+  const cardId = rawCard && rawCard.trim().length > 0 ? rawCard.trim().slice(0, 128) : null;
+  const arm = rawArm === 'sidecar' || rawArm === 'control' ? rawArm : null;
+  if (!record || name === 'get_telemetry_summary') {
+    return { cardId, arm, body };
+  }
+  const stripped = { ...record };
+  delete stripped.card_id;
+  delete stripped.cardId;
+  delete stripped.arm;
+  return { cardId, arm, body: stripped };
+}
+
+function approxTokensOf(value: unknown): number {
+  try {
+    return Math.ceil(JSON.stringify(value ?? null).length / 4);
+  } catch {
+    return 0;
+  }
+}
+
+async function recordToolTelemetry(
+  runtime: Runtime,
+  entry: {
+    projectId: string | null;
+    toolName: string;
+    cardId: string | null;
+    arm: 'sidecar' | 'control' | null;
+    latencyMs: number;
+    approxTokens: number;
+    outcome: string;
+  },
+): Promise<void> {
+  try {
+    await runtime.db.query(
+      `INSERT INTO tool_telemetry (project_id, tool_name, card_id, arm, latency_ms, approx_tokens, outcome)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        entry.projectId,
+        entry.toolName,
+        entry.cardId,
+        entry.arm,
+        Math.max(0, Math.round(entry.latencyMs)),
+        Math.max(0, Math.round(entry.approxTokens)),
+        entry.outcome,
+      ],
+    );
+  } catch {
+    // Telemetry is append-only measurement; it must never fail a tool call.
+    return;
+  }
+}
+
+type TelemetryRow = {
+  tool_name: string;
+  card_id: string | null;
+  arm: string | null;
+  latency_ms: number;
+  approx_tokens: number;
+  outcome: string;
+};
+
+function percentile95(values: number[]): number {
+  if (values.length === 0) {
+    return 0;
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const index = Math.max(0, Math.ceil(sorted.length * 0.95) - 1);
+  return sorted[index] ?? 0;
+}
+
+function summariseTelemetryRows(rows: TelemetryRow[]) {
+  const errorCount = rows.filter((row) => row.outcome !== 'ok').length;
+  const tokens = rows.map((row) => row.approx_tokens);
+  return {
+    count: rows.length,
+    error_count: errorCount,
+    availability: rows.length === 0 ? 1 : (rows.length - errorCount) / rows.length,
+    p95_latency_ms: percentile95(rows.map((row) => row.latency_ms)),
+    avg_approx_tokens:
+      tokens.length === 0 ? 0 : tokens.reduce((sum, value) => sum + value, 0) / tokens.length,
+    max_approx_tokens: tokens.length === 0 ? 0 : Math.max(...tokens),
+  };
+}
+
+async function getTelemetrySummary(
+  runtime: Runtime,
+  principal: AuthPrincipal,
+  bodyUnknown: unknown,
+): Promise<unknown> {
+  requireOwner(principal);
+  const body = asObject(bodyUnknown ?? {});
+  const armFilter = optionalEnum(body, 'arm', ['sidecar', 'control']);
+  const cardFilter = optionalString(body, 'card_id');
+  const toolFilter = optionalString(body, 'tool_name');
+  const clauses: string[] = ['project_id = $1'];
+  const params: unknown[] = [principal.projectId];
+  const filters: Array<[string, string | undefined]> = [
+    ['arm', armFilter],
+    ['card_id', cardFilter],
+    ['tool_name', toolFilter],
+  ];
+  for (const [column, value] of filters) {
+    if (value !== undefined) {
+      params.push(value);
+      clauses.push(`${column} = $${params.length}`);
+    }
+  }
+  const rows = (
+    await runtime.db.query(
+      `SELECT tool_name, card_id, arm, latency_ms, approx_tokens, outcome
+       FROM tool_telemetry WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT 10000`,
+      params,
+    )
+  ).map((row) => ({
+    tool_name: asString(row.tool_name),
+    card_id: asStringOrNull(row.card_id),
+    arm: asStringOrNull(row.arm),
+    latency_ms: asNumber(row.latency_ms),
+    approx_tokens: asNumber(row.approx_tokens),
+    outcome: asString(row.outcome),
+  }));
+  const groupBy = (keyOf: (row: TelemetryRow) => string) => {
+    const groups = new Map<string, TelemetryRow[]>();
+    for (const row of rows) {
+      const key = keyOf(row);
+      const list = groups.get(key) ?? [];
+      list.push(row);
+      groups.set(key, list);
+    }
+    return [...groups.entries()]
+      .map(([key, groupRows]) => ({ key, ...summariseTelemetryRows(groupRows) }))
+      .sort((a, b) => a.key.localeCompare(b.key));
+  };
+  const overall = summariseTelemetryRows(rows);
+  return {
+    total_calls: overall.count,
+    error_count: overall.error_count,
+    availability: overall.availability,
+    p95_latency_ms: overall.p95_latency_ms,
+    avg_approx_tokens: overall.avg_approx_tokens,
+    max_approx_tokens: overall.max_approx_tokens,
+    tools: groupBy((row) => row.tool_name).map((entry) => ({
+      tool_name: entry.key,
+      count: entry.count,
+      error_count: entry.error_count,
+      availability: entry.availability,
+      p95_latency_ms: entry.p95_latency_ms,
+      avg_approx_tokens: entry.avg_approx_tokens,
+      max_approx_tokens: entry.max_approx_tokens,
+    })),
+    by_arm: groupBy((row) => row.arm ?? 'unspecified').map((entry) => ({
+      arm: entry.key,
+      count: entry.count,
+      error_count: entry.error_count,
+      availability: entry.availability,
+      p95_latency_ms: entry.p95_latency_ms,
+      avg_approx_tokens: entry.avg_approx_tokens,
+      max_approx_tokens: entry.max_approx_tokens,
+    })),
+    by_card: groupBy((row) => row.card_id ?? 'unspecified').map((entry) => ({
+      card_id: entry.key,
+      count: entry.count,
+      error_count: entry.error_count,
+      availability: entry.availability,
+      p95_latency_ms: entry.p95_latency_ms,
+      avg_approx_tokens: entry.avg_approx_tokens,
+      max_approx_tokens: entry.max_approx_tokens,
+    })),
+  };
+}
+
 const M2_TOOLS = new Set(['check_alignment']);
 
 export const TOOL_NAMES = [
@@ -1965,6 +2237,7 @@ export const TOOL_NAMES = [
   'list_glossary_terms',
   'upsert_glossary_term',
   'archive_glossary_term',
+  'get_telemetry_summary',
 ] as const;
 
 export const WORKER_MCP_TOOLS = [
@@ -2001,11 +2274,12 @@ export const CLOSER_MCP_TOOLS = [
   'list_glossary_terms',
 ] as const;
 
-export async function dispatchTool(
+async function dispatchToolCore(
   runtime: Runtime,
   name: string,
   body: unknown,
   headers: Headers,
+  onProject: (projectId: string) => void,
 ): Promise<unknown> {
   if (M2_TOOLS.has(name)) {
     throw new IntentMeansError('VALIDATION_ERROR', `${name} ships in M2`);
@@ -2014,6 +2288,7 @@ export async function dispatchTool(
     return createProject(runtime, body, headers);
   }
   const principal = await authenticateBearer(runtime.db, headers.get('authorization'));
+  onProject(principal.projectId);
   const persona = personaFromUnknown(body);
   if (persona && (principal.role === 'worker' || principal.role === 'owner')) {
     await applyAgentPersona(runtime.db, principal, persona);
@@ -2096,7 +2371,55 @@ export async function dispatchTool(
       return upsertGlossaryTerm(runtime, principal, body);
     case 'archive_glossary_term':
       return archiveGlossaryTerm(runtime, principal, body);
+    case 'get_telemetry_summary':
+      return getTelemetrySummary(runtime, principal, body);
     default:
       throw new IntentMeansError('NOT_FOUND', `Unknown tool ${name}`);
+  }
+}
+
+export async function dispatchTool(
+  runtime: Runtime,
+  name: string,
+  body: unknown,
+  headers: Headers,
+): Promise<unknown> {
+  const startedAt = Date.now();
+  const tags = telemetryTagsFrom(name, body, headers);
+  let projectId: string | null = null;
+  let outcome = 'ok';
+  let resultForTokens: unknown = null;
+  try {
+    const result = await dispatchToolCore(runtime, name, tags.body, headers, (id) => {
+      projectId = id;
+    });
+    resultForTokens = result;
+    if (
+      projectId === null &&
+      result &&
+      typeof result === 'object' &&
+      'project_id' in result &&
+      typeof (result as { project_id: unknown }).project_id === 'string'
+    ) {
+      projectId = (result as { project_id: string }).project_id;
+    }
+    return result;
+  } catch (error) {
+    outcome = error instanceof IntentMeansError ? error.code : 'INTERNAL';
+    resultForTokens = {
+      error: outcome,
+      message: error instanceof Error ? error.message : 'error',
+    };
+    throw error;
+  } finally {
+    await recordToolTelemetry(runtime, {
+      projectId,
+      toolName: name,
+      cardId: tags.cardId,
+      arm: tags.arm,
+      latencyMs: Date.now() - startedAt,
+      approxTokens: approxTokensOf(resultForTokens),
+      outcome,
+    });
   }
 }

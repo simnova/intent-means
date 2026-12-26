@@ -209,6 +209,31 @@ p {
   font-family: "PT Mono", monospace;
   font-size: 12px;
 }
+.review-surface-badge {
+  display: inline-block;
+  border: 1px solid var(--fi-carbon);
+  padding: 3px 8px;
+  font-family: "PT Mono", monospace;
+  font-size: 11px;
+  margin-top: 6px;
+}
+.review-surface-badge.web-reviewed {
+  border-style: dashed;
+  color: var(--fi-orange-ink);
+  background: transparent;
+}
+.review-surface-badge.headset-worn {
+  border: 2px solid var(--fi-green);
+  color: var(--fi-green);
+  background: var(--fi-green-wash);
+}
+.review-surface-badge.automated {
+  border-style: dashed;
+  color: var(--fi-orange-ink);
+}
+.review-surface-badge.unspecified {
+  color: var(--fi-carbon);
+}
 
 .switch {
   display: inline-flex;

@@ -13,6 +13,9 @@ import {
   CaliperMark,
   LockedIntentBar,
   ProvenanceDrawer,
+  ReviewSurfaceBadge,
+  ReviewSurfaceChoice,
+  type ReviewSurfaceChoiceValue,
   StaleHeadGuard,
   StruckVerdictStamp,
   ThrowSwitch,
@@ -443,8 +446,17 @@ function ConfirmPage({
   const stale = Boolean(pinned && current && pinned !== current);
   const [receipt, setReceipt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // No default: the reviewer must explicitly choose where the verdict
+  // happened. headset_worn is never assumed silently.
+  const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
+    null,
+  );
 
   async function seal() {
+    if (!reviewSurfaceChoice) {
+      setError('Choose the review surface (web-reviewed or headset-worn) before sealing.');
+      return;
+    }
     setError(null);
     try {
       await callTool(token, 'confirm_human_verdict', {
@@ -460,6 +472,7 @@ function ConfirmPage({
         kind: 'trace',
         uri: 'intentmeans://closer/quest3',
         tier: 'real_surface_verdict',
+        review_surface: reviewSurfaceChoice,
         result: outcome === 'pass' ? 'pass' : outcome === 'fail' ? 'fail' : 'partial',
         summary: notes,
       });
@@ -482,10 +495,15 @@ function ConfirmPage({
           <p>Before: Pending worn Quest 3 review</p>
           <p>After: Pass ({outcome ?? 'unset'})</p>
           <p className="serif">{notes}</p>
+          <ReviewSurfaceChoice
+            value={reviewSurfaceChoice}
+            onChange={setReviewSurfaceChoice}
+            testIdPrefix="review-surface-choice"
+          />
           <ThrowSwitch
             testId="confirm-strike-seal"
             tone="go"
-            disabled={stale || !outcome}
+            disabled={stale || !outcome || !reviewSurfaceChoice}
             onClick={() => void seal()}
           >
             CONFIRM & STRIKE VERDICT SEAL
@@ -526,11 +544,29 @@ function ConfirmPage({
         <div className="card green" data-testid="sealed-receipt">
           <div className="kicker">02 / RECORDED RECEIPT</div>
           {receipt || state?.receipts[0] ? (
-            <StruckVerdictStamp
-              title="SEALED · REAL-SURFACE PASS"
-              quote={notes || state?.receipts[0]?.summary || 'Verdict sealed'}
-              meta={`SHA ${(pinned || '').slice(0, 7)}`}
-            />
+            <>
+              <StruckVerdictStamp
+                title={
+                  state?.receipts[0]?.review_surface === 'web_reviewed'
+                    ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+                    : 'SEALED · REAL-SURFACE PASS'
+                }
+                quote={notes || state?.receipts[0]?.summary || 'Verdict sealed'}
+                meta={`SHA ${(pinned || '').slice(0, 7)}`}
+              />
+              <ReviewSurfaceBadge
+                reviewSurface={
+                  receipt
+                    ? reviewSurfaceChoice
+                    : (state?.receipts[0]?.review_surface as
+                        | 'web_reviewed'
+                        | 'headset_worn'
+                        | 'automated'
+                        | null
+                        | undefined)
+                }
+              />
+            </>
           ) : (
             <UnsealedSocket>Receipt issues only after a SHA-pinned human seal.</UnsealedSocket>
           )}
@@ -581,11 +617,29 @@ function OwnerPage({
                 <div className="kicker">CONTENDER 0{index + 1}</div>
                 <h2>{contender.label}</h2>
                 {contender.proof_attached ? (
-                  <StruckVerdictStamp
-                    title="SEALED · HUMAN VERDICT"
-                    quote={contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'}
-                    meta={contender.id}
-                  />
+                  <>
+                    <StruckVerdictStamp
+                      title={
+                        contender.human_verdict?.review_surface === 'web_reviewed'
+                          ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+                          : 'SEALED · HUMAN VERDICT'
+                      }
+                      quote={
+                        contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'
+                      }
+                      meta={contender.id}
+                    />
+                    <ReviewSurfaceBadge
+                      reviewSurface={
+                        contender.human_verdict?.review_surface as
+                          | 'web_reviewed'
+                          | 'headset_worn'
+                          | 'automated'
+                          | null
+                          | undefined
+                      }
+                    />
+                  </>
                 ) : (
                   <UnsealedSocket>
                     AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
@@ -652,6 +706,9 @@ function SettlePage({
   const certified = decision?.status === 'certified' || Boolean(decision?.proof_attached);
   const [error, setError] = useState<string | null>(null);
   const [recorded, setRecorded] = useState(decision?.status === 'certified');
+  const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
+    null,
+  );
   const selfModel = state?.project.id === 'prj_intentmeans';
 
   async function recordCharter() {
@@ -661,6 +718,11 @@ function SettlePage({
         throw new Error('Owner session token missing');
       }
       if (decision && decision.status === 'awaiting_real_surface') {
+        if (!reviewSurfaceChoice) {
+          throw new Error(
+            'Choose the review surface (web-reviewed or headset-worn) before settling.',
+          );
+        }
         await callTool(token, 'select_winner', {
           decision_id: decision.id,
           expected_version: decision.version,
@@ -669,7 +731,10 @@ function SettlePage({
           head_sha: state?.pull_requests[0]?.head_sha,
           kind: 'trace',
           rationale: 'Selected Contender 1 after a SHA-pinned human verdict.',
-          assumptions: ['worn Quest 3'],
+          assumptions: [
+            reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
+          ],
+          review_surface: reviewSurfaceChoice,
         });
       }
       setRecorded(true);
@@ -738,10 +803,17 @@ function SettlePage({
             <p>Decision status: Active Cage Match → {certified ? 'Certified Means' : 'Pending'}</p>
             <p>Human proof seal: {certified ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
             <p>Durable Intent: Unchanged · Locked in Carbon</p>
+            <ReviewSurfaceChoice
+              value={reviewSurfaceChoice}
+              onChange={setReviewSurfaceChoice}
+              testIdPrefix="settle-review-surface-choice"
+            />
             <ThrowSwitch
               testId="confirm-record-charter"
               tone="go"
-              disabled={!certified}
+              disabled={
+                !certified || (decision.status === 'awaiting_real_surface' && !reviewSurfaceChoice)
+              }
               onClick={() => void recordCharter()}
             >
               CONFIRM & RECORD IN CHARTER

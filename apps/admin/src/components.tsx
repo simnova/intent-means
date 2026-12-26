@@ -34,6 +34,83 @@ export function StruckVerdictStamp({
   );
 }
 
+export type ReviewSurface = 'web_reviewed' | 'headset_worn' | 'automated' | null | undefined;
+
+export function ReviewSurfaceBadge({ reviewSurface }: { reviewSurface: ReviewSurface }) {
+  if (reviewSurface === 'web_reviewed') {
+    return (
+      <span className="review-surface-badge web-reviewed" data-testid="review-surface-web-reviewed">
+        WEB-REVIEWED VERDICT · BROWSER ONLY — NOT HEADSET-WORN
+      </span>
+    );
+  }
+  if (reviewSurface === 'headset_worn') {
+    return (
+      <span className="review-surface-badge headset-worn" data-testid="review-surface-headset-worn">
+        HEADSET-WORN VERDICT · QUEST 3
+      </span>
+    );
+  }
+  if (reviewSurface === 'automated') {
+    return (
+      <span className="review-surface-badge automated" data-testid="review-surface-automated">
+        AUTOMATED · UNSEALED
+      </span>
+    );
+  }
+  return (
+    <span className="review-surface-badge unspecified" data-testid="review-surface-unspecified">
+      HUMAN VERDICT · SURFACE UNSPECIFIED
+    </span>
+  );
+}
+
+export type ReviewSurfaceChoiceValue = 'web_reviewed' | 'headset_worn';
+
+// Explicit review-surface choice for recording a human verdict. Starts
+// unset (null): nothing is pre-selected, and headset_worn is never the
+// silent default — the reviewer must state where the verdict actually
+// happened. A web-reviewed (browser-only) verdict is recorded as
+// web_reviewed and can never satisfy a headset-worn requirement.
+export function ReviewSurfaceChoice({
+  value,
+  onChange,
+  testIdPrefix,
+}: {
+  value: ReviewSurfaceChoiceValue | null;
+  onChange: (value: ReviewSurfaceChoiceValue) => void;
+  testIdPrefix: string;
+}) {
+  return (
+    <fieldset data-testid={`${testIdPrefix}-group`}>
+      <legend className="kicker">REVIEW SURFACE · WHERE DID THIS VERDICT HAPPEN?</legend>
+      <div className="grid-2">
+        <button
+          type="button"
+          className="choice"
+          data-testid={`${testIdPrefix}-web-reviewed`}
+          aria-pressed={value === 'web_reviewed'}
+          onClick={() => onChange('web_reviewed')}
+        >
+          Web-reviewed (browser only)
+        </button>
+        <button
+          type="button"
+          className="choice"
+          data-testid={`${testIdPrefix}-headset-worn`}
+          aria-pressed={value === 'headset_worn'}
+          onClick={() => onChange('headset_worn')}
+        >
+          Headset-worn (Quest 3)
+        </button>
+      </div>
+      {value === 'web_reviewed' ? (
+        <p>Browser-only verdict: counts as web-reviewed, never as headset-worn proof.</p>
+      ) : null}
+    </fieldset>
+  );
+}
+
 export function LockedIntentBar({ constraints }: { constraints: string[] }) {
   return (
     <section className="locked" data-testid="locked-intent-bar" aria-label="Locked durable intent">

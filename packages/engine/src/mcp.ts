@@ -37,6 +37,8 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   list_glossary_terms: 'List Ubiquitous Language glossary terms for the authenticated project.',
   upsert_glossary_term: 'Create or update a Ubiquitous Language glossary term (owner only).',
   archive_glossary_term: 'Archive a Ubiquitous Language glossary term (owner only).',
+  get_telemetry_summary:
+    'Return owner-only per-tool call telemetry: counts, errors, availability, p95 latency, and token sizes.',
 };
 
 const sessions = new Map<string, { persona: ReturnType<typeof personaFromUnknown> }>();

@@ -89,10 +89,12 @@ describe('DDD domain model primitives', () => {
       glossaryTerms: [intentTerm, sharedTerm],
     });
     expect(capsule.bounded_contexts[0]?.context_key).toBe('admin-surface');
-    expect(capsule.ubiquitous_language.map((term) => term.term_key)).toEqual([
-      'project-owner',
-      'intent',
+    // Path-filtered capsules strictly filter contexts (and their terms) to
+    // what the paths touch; shared null-context terms stay project-wide.
+    expect(capsule.bounded_contexts.map((context) => context.context_key)).toEqual([
+      'admin-surface',
     ]);
+    expect(capsule.ubiquitous_language.map((term) => term.term_key)).toEqual(['project-owner']);
     expect(capsule.etag.startsWith('sha256:')).toBe(true);
   });
 });

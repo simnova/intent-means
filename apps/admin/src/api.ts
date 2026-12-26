@@ -92,8 +92,12 @@ export type ConsoleState = {
       id: string;
       label: string;
       proof_attached: boolean;
-      automated_runs: Array<{ summary: string | null; persona: { display_name: string } | null }>;
-      human_verdict: { summary: string | null } | null;
+      automated_runs: Array<{
+        summary: string | null;
+        review_surface?: string | null;
+        persona: { display_name: string } | null;
+      }>;
+      human_verdict: { summary: string | null; review_surface?: string | null } | null;
     }>;
   }>;
   settled_decisions?: Array<{
@@ -105,6 +109,7 @@ export type ConsoleState = {
   receipts: Array<{
     id: string;
     summary: string | null;
+    review_surface?: string | null;
     head_sha: string | null;
     actor_id: string;
   }>;

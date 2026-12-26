@@ -1,4 +1,9 @@
-import { IntentMeansError, pathGroupFor, publicDecision } from '@intentmeans/kernel';
+import {
+  IntentMeansError,
+  pathGroupFor,
+  publicDecision,
+  reviewSurfaceSatisfies,
+} from '@intentmeans/kernel';
 import { type AuthPrincipal, requireRole } from './auth.js';
 import { blastRadiusForPaths, loadBoundedContexts, loadGlossaryTerms } from './domain-model.js';
 import {
@@ -12,6 +17,7 @@ import {
   rowProfile,
 } from './json.js';
 import { loadProjectPersonas, publicPersonaFromRow } from './personas.js';
+import { isLegacyNullReviewSurface, reviewSurfaceLegacyCutoffMs } from './review-surface.js';
 import type { Runtime } from './runtime.js';
 
 type Json = Record<string, unknown>;
@@ -87,6 +93,9 @@ export async function getConsoleState(
     `SELECT * FROM evidence WHERE project_id = $1 ORDER BY seq DESC`,
     [principal.projectId],
   );
+  const legacyCutoff = await reviewSurfaceLegacyCutoffMs(runtime.db);
+  const rowLegacyNull = (row: Record<string, unknown>): boolean =>
+    isLegacyNullReviewSurface(row.at, legacyCutoff);
 
   const pullRequests: Array<Record<string, unknown>> = [];
   for (const pr of prs) {
@@ -147,7 +156,15 @@ export async function getConsoleState(
       (row) =>
         asString(row.tier) === 'real_surface_verdict' &&
         asStringOrNull(row.head_sha) === asString(pr.head_sha) &&
-        asString(row.result) === 'pass',
+        asString(row.result) === 'pass' &&
+        touched.every((constraintId) => {
+          const constraint = intent.constraints.find((item) => item.id === constraintId);
+          return reviewSurfaceSatisfies(
+            constraint?.requires_review_surface,
+            asStringOrNull(row.review_surface),
+            { legacyNull: rowLegacyNull(row) },
+          );
+        }),
     );
     pullRequests.push({
       github_repo_id: githubRepoId,
@@ -172,13 +189,35 @@ export async function getConsoleState(
   }
 
   const decisionViews = decisions.map((decision) => {
+    const decisionOutcome = intent.outcomes.find((item) => item.id === decision.outcome_id);
+    const rowSatisfiesDecision = (row: Record<string, unknown>): boolean => {
+      const rowSurface = asStringOrNull(row.review_surface);
+      const legacyNull = rowLegacyNull(row);
+      if (
+        !reviewSurfaceSatisfies(decisionOutcome?.requires_review_surface, rowSurface, {
+          legacyNull,
+        })
+      ) {
+        return false;
+      }
+      return decision.constraint_ids.every((constraintId) => {
+        if (asString(row.target_id) !== constraintId) {
+          return true;
+        }
+        const constraint = intent.constraints.find((item) => item.id === constraintId);
+        return reviewSurfaceSatisfies(constraint?.requires_review_surface, rowSurface, {
+          legacyNull,
+        });
+      });
+    };
     const constraintProof = decision.constraint_ids.every((constraintId) =>
       evidence.some(
         (row) =>
           asString(row.target_type) === 'constraint' &&
           asString(row.target_id) === constraintId &&
           asString(row.tier) === 'real_surface_verdict' &&
-          asString(row.result) === 'pass',
+          asString(row.result) === 'pass' &&
+          rowSatisfiesDecision(row),
       ),
     );
     const constraintHuman = evidence.find(
@@ -186,14 +225,17 @@ export async function getConsoleState(
         asString(row.target_type) === 'constraint' &&
         decision.constraint_ids.includes(asString(row.target_id)) &&
         asString(row.tier) === 'real_surface_verdict' &&
-        asString(row.result) === 'pass',
+        asString(row.result) === 'pass' &&
+        rowSatisfiesDecision(row),
     );
     const contenders = decision.contenders.map((contender, index) => {
       const rows = evidence.filter(
         (row) =>
           asString(row.target_type) === 'contender' && asString(row.target_id) === contender.id,
       );
-      const human = rows.find((row) => asString(row.tier) === 'real_surface_verdict');
+      const human = rows.find(
+        (row) => asString(row.tier) === 'real_surface_verdict' && rowSatisfiesDecision(row),
+      );
       const automated = rows.filter((row) => asString(row.tier) === 'agent_harness');
       const linkedHuman = human ?? (index === 0 && constraintProof ? constraintHuman : undefined);
       return {
@@ -203,6 +245,7 @@ export async function getConsoleState(
           ? {
               result: asString(linkedHuman.result),
               summary: asStringOrNull(linkedHuman.summary),
+              review_surface: asStringOrNull(linkedHuman.review_surface),
               actor_id: asString(linkedHuman.actor_id),
               head_sha: asStringOrNull(linkedHuman.head_sha),
               persona: personaByPrincipal.get(asString(linkedHuman.actor_id)) ?? null,
@@ -212,6 +255,7 @@ export async function getConsoleState(
           id: asString(row.id),
           result: asString(row.result),
           kind: asString(row.kind),
+          review_surface: asStringOrNull(row.review_surface),
           summary: asStringOrNull(row.summary),
           actor_id: asString(row.actor_id),
           persona: personaByPrincipal.get(asString(row.actor_id)) ?? null,
@@ -222,6 +266,7 @@ export async function getConsoleState(
     const winnerHuman = evidence.find(
       (row) =>
         asString(row.tier) === 'real_surface_verdict' &&
+        rowSatisfiesDecision(row) &&
         ((asString(row.target_type) === 'decision' && asString(row.target_id) === decision.id) ||
           (asString(row.target_type) === 'contender' &&
             decision.contenders.some((contender) => contender.id === asString(row.target_id)))),
@@ -269,6 +314,7 @@ export async function getConsoleState(
       target_id: asString(row.target_id),
       result: asString(row.result),
       summary: asStringOrNull(row.summary),
+      review_surface: asStringOrNull(row.review_surface),
       actor_id: asString(row.actor_id),
       head_sha: asStringOrNull(row.head_sha),
       created_at: asIso(row.at),
