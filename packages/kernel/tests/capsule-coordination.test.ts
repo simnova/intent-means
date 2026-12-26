@@ -461,4 +461,51 @@ describe('active_work coordination', () => {
     }
     expect(capsule.approx_tokens).toBeLessThanOrEqual(1500);
   });
+
+  it('accounts for the branch_scopes trim marker inside the budget check', () => {
+    // Regression: the marker used to be pushed into budget_trimmed only
+    // after the size check had passed, when the legacy budget block did
+    // not run (its recompute is a no-op). That pushed this capsule to
+    // 1501 approx tokens. The marker is now added inside the surrender
+    // step, before the size check, and restored if the step is undone.
+    const scopes: CapsuleScopeSnapshot[] = Array.from({ length: 14 }, (_, index) =>
+      scope({
+        github_repo_id: 1,
+        branch: `wt/p${index}`,
+        holder_id: `peer-${index}`,
+        paths: [`src/${'d'.repeat(60)}/a.ts`],
+        external_ref: `PC-${index}`,
+        host: 'mac',
+        expires_at: '2026-12-27T00:00:00.000Z',
+      }),
+    );
+    const capsule = buildCapsule({
+      request: {
+        github_repo_id: 1,
+        paths: ['src/'],
+        viewer_principal_id: 'me',
+        now: NOW,
+      },
+      intent: {
+        version: 1,
+        purpose: 'p',
+        end_state: 'e',
+        outcomes: [],
+        constraints: [],
+        forbidden: Array.from({ length: 26 }, (_, index) =>
+          index === 0 ? `f${index}${'x'.repeat(2313)}` : `f${index}`,
+        ),
+        unlocked: [],
+      },
+      exceptions: [],
+      branchScopes: scopes,
+      decisions: [],
+      boundedContexts: [],
+      glossaryTerms: [],
+    });
+    expect(capsule.approx_tokens).toBeLessThanOrEqual(1500);
+    if (capsule.branch_scopes.length < scopes.length) {
+      expect(capsule.budget_trimmed).toContain('branch_scopes');
+    }
+  });
 });

@@ -90,6 +90,7 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
 
   const add = (apply: () => void, undo: () => void, maySurrender: boolean): boolean => {
     const snap = snapshotLegacy(body);
+    const budgetTrimmedBefore = [...body.budget_trimmed];
     apply();
     recompute();
     if (fin()) {
@@ -106,6 +107,8 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
     }
     undo();
     Object.assign(body, snap);
+    body.budget_trimmed.length = 0;
+    body.budget_trimmed.push(...budgetTrimmedBefore);
     recompute();
     return false;
   };
@@ -114,7 +117,6 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
   if (args.activeWork.length > 0) {
     const entries = args.activeWork;
     const baseSurrenders = args.getSurrenders();
-    const branchScopesBefore = body.branch_scopes.length;
     // Repo id per entry object, so a legacy row is surrendered only when
     // active_work shows the same repo+branch.
     const repoIdByEntry = new Map<ActiveWorkEntry, number>();
@@ -136,6 +138,7 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
             shownBranchOnly.add(entry.branch);
           }
         }
+        const branchScopesBeforeStep = body.branch_scopes.length;
         body.branch_scopes = body.branch_scopes.filter((row) => {
           const record = row as { branch?: unknown; github_repo_id?: unknown };
           const branch = String(record.branch);
@@ -147,6 +150,17 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
             shownRepoBranch.has(`${record.github_repo_id}\0${branch}`)
           );
         });
+        // Mark the surrender here, before the caller's fin() check, so
+        // the marker's own size is accounted for. When the legacy budget
+        // block ran, recompute() re-derives the same marker from the
+        // trimmed rows; when it did not, this push is the only marker.
+        // add() restores budget_trimmed if the placement is undone.
+        if (
+          body.branch_scopes.length < branchScopesBeforeStep &&
+          !body.budget_trimmed.includes('branch_scopes')
+        ) {
+          body.budget_trimmed.push('branch_scopes');
+        }
       },
       ...baseSurrenders,
     ]);
@@ -225,14 +239,6 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
         },
         true,
       );
-    }
-    // Mark removed branch_scopes rows even when the legacy budget block
-    // did not run (its recompute would otherwise be a no-op).
-    if (body.branch_scopes.length < branchScopesBefore) {
-      if (!body.budget_trimmed.includes('branch_scopes')) {
-        body.budget_trimmed.push('branch_scopes');
-      }
-      recompute();
     }
     args.setSurrenders(baseSurrenders);
   }
