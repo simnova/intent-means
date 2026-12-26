@@ -31,10 +31,9 @@ Call \`POST /api/mcp\` with \`Authorization: Bearer <worker-token>\`.
 - Capsule \`repos[].default_branch_ci\` is advisory default-branch CI health and never merge-gating.
 - Capsule \`repos[].default_branch_protection\` shows whether the default branch blocks direct pushes.
 - \`provisional_contender_id\` is a badge only and never waives proof on the default branch.
-- On a first query, pass \`include_session: true\`: the \`session\` block carries purpose, end_state, forbidden and unlocked in full plus provisional operating means, and is never trimmed. Later queries carry only \`session_ref\`.
-- \`related_constraints\` are labelled \`same_bounded_context\` with \`path_matched: false\`: nearby rules, not matches. They never change totals, coverage or gates.
-- \`related_contexts\` names declared upstream/downstream neighbours of matched contexts not covered by your paths.
-- \`active_work\` shows peer branch claims overlapping your paths, with the exact shared paths; \`mine\` marks your own claim and \`stale: true\` marks an expired one. Claim before editing and re-query when paths change.
-- Under budget pressure a decision matched only via a constraint may appear compacted as \`{id, status, relation: 'via_constraint'}\` with no question; its id is never lost.
+- On a first query, pass \`include_session: true\`: the \`session\` block carries purpose, end_state, forbidden and unlocked in full plus provisional operating means, and is never trimmed. Later plain queries may carry an etag-only \`session_ref\` when it fits.
+- \`related_constraints\` appear only when no constraint matched: labelled \`same_bounded_context\` with \`path_matched: false\`, nearby rules, not matches. They never change totals, coverage or gates.
+- \`related_contexts\` lists declared neighbour context keys of matched contexts not covered by your paths.
+- \`active_work\` shows peer branch claims overlapping your paths, with the exact shared paths (at most five per peer); \`mine\` marks your own claim and \`stale: true\` marks an expired one. Claim before editing and re-query when paths change.
 - Ask the project owner for Intent changes, exceptions, enforcement, and winner selection.
 `;

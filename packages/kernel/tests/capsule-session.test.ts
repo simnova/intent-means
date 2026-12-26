@@ -136,19 +136,13 @@ describe('session block', () => {
     ]);
     // Task capsule defers the shared fields and keeps the legacy signal.
     expect(capsule.purpose).toBe('');
-    expect(capsule.deferred?.map((row) => row.field)).toEqual([
-      'purpose',
-      'end_state',
-      'forbidden',
-      'unlocked',
-    ]);
-    expect(capsule.deferred?.every((row) => String(row.fetch).includes('session'))).toBe(true);
+    expect(capsule.deferred).toEqual(['purpose', 'end_state', 'forbidden', 'unlocked']);
     expect(capsule.truncated_legacy).toBe(true);
     expect(capsule.budget_trimmed).not.toContain('purpose');
     expect(capsule.budget_trimmed).not.toContain('forbidden');
   });
 
-  it('session_ref etag matches the session block and plain re-queries', () => {
+  it('omits session_ref with the session block and sends etag-only on plain re-queries', () => {
     const withSession = capsuleFor({
       github_repo_id: REPO_ID,
       paths: ['packages/billing/invoice.ts'],
@@ -156,8 +150,7 @@ describe('session block', () => {
       now: '2026-12-26T00:00:00.000Z',
     });
     const session = withSession.session as unknown as SessionShape;
-    expect(withSession.session_ref?.etag).toBe(session.etag);
-    expect(withSession.session_ref?.approx_tokens).toBe(session.approx_tokens);
+    expect(withSession.session_ref).toBeUndefined();
 
     const plain = capsuleFor({
       github_repo_id: REPO_ID,
@@ -165,7 +158,7 @@ describe('session block', () => {
       now: '2026-12-26T00:00:00.000Z',
     });
     expect(plain.session).toBeUndefined();
-    expect(plain.session_ref?.etag).toBe(session.etag);
+    expect(plain.session_ref).toEqual({ etag: session.etag });
     expect(plain.etag).not.toBe(withSession.etag);
     // Legacy clients keep the old truncated meaning.
     expect(plain.truncated_legacy).toBeUndefined();

@@ -108,10 +108,11 @@ function capsuleFor(
 
 type WorkRow = {
   branch: string;
-  holder_id: string;
+  holder_id?: string;
   external_ref?: string;
   mine: boolean;
-  shared: string[];
+  shared?: string[];
+  shared_omitted?: number;
   stale?: boolean;
 };
 
@@ -201,5 +202,151 @@ describe('active_work coordination', () => {
     expect(second.etag).toBe(first.etag);
     const withPeer = capsuleFor([...scopes, scope({ branch: 'wt/another', holder_id: 'peer-2' })]);
     expect(withPeer.etag).not.toBe(first.etag);
+  });
+
+  it('reduces the viewer entry and caps shared paths at five', () => {
+    const many = Array.from({ length: 8 }, (_, index) => `packages/billing/file-${index}.ts`);
+    const capsule = capsuleFor(
+      [
+        scope({
+          branch: 'wt/mine-big',
+          holder_id: 'me',
+          external_ref: 'PC-MINE',
+          paths: many,
+          advisory_paths: many,
+        }),
+        scope({ branch: 'wt/peer-big', holder_id: 'peer-big', paths: many }),
+      ],
+      {
+        github_repo_id: REPO_ID,
+        paths: many,
+        viewer_principal_id: 'me',
+        now: NOW,
+      },
+    );
+    const rows = work(capsule);
+    const mine = rows.find((row) => row.branch === 'wt/mine-big');
+    expect(mine).toEqual({ branch: 'wt/mine-big', mine: true });
+    const peer = rows.find((row) => row.branch === 'wt/peer-big');
+    expect(peer?.shared).toHaveLength(5);
+    expect(peer?.shared_omitted).toBeGreaterThanOrEqual(1);
+  });
+
+  it('new fields do not reduce definitions, aliases or decision questions', () => {
+    const decision = {
+      id: 'D-BILL',
+      outcome_id: 'O-BILL',
+      surface: 'owner_review',
+      constraint_ids: ['C-BILL'],
+      status: 'open' as const,
+      question: 'Should billing migrations require owner review before merge?',
+      budget: null,
+      contenders: [],
+      provisional_contender_id: null,
+      verdict: null,
+      triggers: [],
+      supersedes_id: null,
+      external_ref: null,
+      version: 1,
+    };
+    const build = (scopes: CapsuleScopeSnapshot[]) =>
+      buildCapsule({
+        request: {
+          github_repo_id: REPO_ID,
+          paths: ['packages/billing/invoice.ts'],
+          viewer_principal_id: 'me',
+          now: NOW,
+        },
+        intent,
+        exceptions: [],
+        branchScopes: scopes,
+        decisions: [decision],
+        boundedContexts: [billingContext],
+        glossaryTerms: terms,
+      });
+    const baseline = build([]);
+    expect(baseline.ubiquitous_language.length).toBeGreaterThan(0);
+    expect(baseline.decisions[0]?.question).toContain('owner review');
+
+    const glossaryOf = (capsule: ReturnType<typeof build>) =>
+      JSON.stringify({
+        terms: capsule.ubiquitous_language,
+        aliases: capsule.glossary_aliases ?? null,
+        decisions: capsule.decisions,
+      });
+
+    // One peer claim, and a peer claiming 100 advisory paths.
+    const withPeers = build([
+      scope({ branch: 'wt/peer', holder_id: 'peer-1', external_ref: 'PC-2' }),
+      scope({ branch: 'wt/mine', holder_id: 'me', external_ref: 'PC-1' }),
+    ]);
+    expect(glossaryOf(withPeers)).toBe(glossaryOf(baseline));
+
+    const manyPaths = Array.from(
+      { length: 100 },
+      (_, index) => `packages/billing/file-${index}.ts`,
+    );
+    const noisyRequest = {
+      github_repo_id: REPO_ID,
+      paths: manyPaths,
+      viewer_principal_id: 'me',
+      now: NOW,
+    };
+    const manyBaseline = buildCapsule({
+      request: noisyRequest,
+      intent,
+      exceptions: [],
+      branchScopes: [],
+      decisions: [decision],
+      boundedContexts: [billingContext],
+      glossaryTerms: terms,
+    });
+    const noisy = buildCapsule({
+      request: noisyRequest,
+      intent,
+      exceptions: [],
+      branchScopes: [
+        scope({
+          branch: 'wt/noisy',
+          holder_id: 'peer-noisy',
+          paths: ['packages/billing/other/'],
+          advisory_paths: manyPaths,
+        }),
+      ],
+      decisions: [decision],
+      boundedContexts: [billingContext],
+      glossaryTerms: terms,
+    });
+    expect(glossaryOf(noisy)).toBe(glossaryOf(manyBaseline));
+    const noisyPeer = work(noisy).find((row) => row.branch === 'wt/noisy');
+    expect(noisyPeer?.shared).toHaveLength(5);
+    expect(noisyPeer?.shared_omitted).toBe(95);
+  });
+
+  it('an untruncated capsule stays untruncated when new fields are added', () => {
+    const small = buildCapsule({
+      request: {
+        github_repo_id: REPO_ID,
+        paths: ['packages/billing/invoice.ts'],
+        viewer_principal_id: 'me',
+        now: NOW,
+      },
+      intent: {
+        version: 1,
+        purpose: 'Billing works.',
+        end_state: 'Billing is done.',
+        outcomes: intent.outcomes,
+        constraints: [],
+        forbidden: [],
+        unlocked: [],
+      },
+      exceptions: [],
+      branchScopes: [scope({ branch: 'wt/small-peer', holder_id: 'peer-1' })],
+      decisions: [],
+      boundedContexts: [billingContext],
+      glossaryTerms: [],
+    });
+    expect(small.truncated).toBe(false);
+    expect(small.budget_trimmed).toEqual([]);
   });
 });

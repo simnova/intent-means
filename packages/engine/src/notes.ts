@@ -74,6 +74,10 @@ export async function recordNote(
     if (typeof body.source_ref !== 'string' || body.source_ref.trim().length === 0) {
       throw validationError('source_ref is required');
     }
+    const sourceRef = body.source_ref.trim();
+    if (sourceRef.length > 512) {
+      throw validationError('source_ref must be 512 characters or fewer');
+    }
     const status = body.status === undefined ? 'active' : body.status;
     if (status !== 'active' && status !== 'retired') {
       throw validationError('status must be active or retired');
@@ -82,15 +86,18 @@ export async function recordNote(
       body.host === undefined || body.host === null
         ? undefined
         : typeof body.host === 'string' && body.host.trim().length > 0
-          ? body.host
+          ? body.host.trim()
           : (() => {
               throw validationError('host must be a non-empty string');
             })();
+    if (host !== undefined && host.length > 128) {
+      throw validationError('host must be 128 characters or fewer');
+    }
     const payload: Record<string, unknown> = {
       kind: 'means',
       message,
       means_key: meansKey,
-      source_ref: body.source_ref,
+      source_ref: sourceRef,
       status,
       standing: 'provisional',
     };

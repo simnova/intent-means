@@ -952,10 +952,14 @@ async function getIntentContext(
     request.include_all_outcomes = body.include_all_outcomes;
   if (typeof body.surface === 'string') request.surface = body.surface;
   if (typeof body.include_session === 'boolean') request.include_session = body.include_session;
-  if (Array.isArray(body.context_keys)) {
-    request.context_keys = body.context_keys.filter(
-      (entry): entry is string => typeof entry === 'string',
-    );
+  if (body.context_keys !== undefined) {
+    if (
+      !Array.isArray(body.context_keys) ||
+      body.context_keys.some((entry) => typeof entry !== 'string')
+    ) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'context_keys must be a string array');
+    }
+    request.context_keys = [...body.context_keys];
   }
   // The viewer always comes from the authenticated token; any
   // viewer_principal_id in the request body is ignored.
@@ -1056,6 +1060,38 @@ function parseOptionalShortString(body: Json, field: string): string | null {
   return trimmed;
 }
 
+/** Coordination fields reach other agents' capsules, so keep them short and structured. */
+function parseBaseSha(body: Json): string | null {
+  const value = parseOptionalShortString(body, 'base_sha');
+  if (value !== null && !/^[0-9a-fA-F]{7,64}$/u.test(value)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'base_sha must be a hex string');
+  }
+  return value;
+}
+
+function parseHostSlug(body: Json): string | null {
+  const value = parseOptionalShortString(body, 'host');
+  if (value !== null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(value)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'host must be a simple slug');
+  }
+  return value;
+}
+
+function parseExternalRef(body: Json): string | undefined {
+  const value = optionalString(body, 'external_ref');
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'external_ref must be a non-empty string of 128 characters or fewer',
+    );
+  }
+  return trimmed;
+}
+
 function sharedPathsBetween(mine: string[], theirs: string[]): string[] {
   const shared: string[] = [];
   for (const left of mine) {
@@ -1138,14 +1174,16 @@ async function claimBranchScope(
   const advisoryPaths = parseAdvisoryPaths(body.advisory_paths);
   const hasAdvisory = body.advisory_paths !== undefined && body.advisory_paths !== null;
   const expiresAt = parseOptionalIsoField(body, 'expires_at');
-  const hasExpires = body.expires_at !== undefined && body.expires_at !== null;
-  const baseSha = parseOptionalShortString(body, 'base_sha');
+  // An explicit null expires_at on a re-claim clears the expiry; omitting
+  // the field leaves the stored value unchanged.
+  const hasExpires = body.expires_at !== undefined;
+  const baseSha = parseBaseSha(body);
   const hasBaseSha = body.base_sha !== undefined && body.base_sha !== null;
-  const host = parseOptionalShortString(body, 'host');
+  const host = parseHostSlug(body);
   const hasHost = body.host !== undefined && body.host !== null;
   const decisionId = optionalString(body, 'decision_id');
   const contenderId = optionalString(body, 'contender_id');
-  const externalRef = optionalString(body, 'external_ref');
+  const externalRef = parseExternalRef(body);
   if (decisionId && !contenderId) {
     throw new IntentMeansError(
       'VALIDATION_ERROR',

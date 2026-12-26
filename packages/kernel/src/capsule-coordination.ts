@@ -18,13 +18,14 @@ export type CapsuleScope = {
 
 export type ActiveWorkEntry = {
   branch: string;
-  holder_id: string;
+  holder_id?: string;
   external_ref?: string;
   host?: string;
   base_sha?: string;
   expires_at?: string;
   mine: boolean;
-  shared: string[];
+  shared?: string[];
+  shared_omitted?: number;
   stale?: boolean;
 };
 
@@ -57,7 +58,10 @@ function sharedPathsFor(requestPaths: string[], scopePaths: string[]): string[] 
 }
 
 function specificity(entry: ActiveWorkEntry): number {
-  return entry.shared.reduce((max, path) => Math.max(max, stripTrailingSlash(path).length), 0);
+  return (entry.shared ?? []).reduce(
+    (max, path) => Math.max(max, stripTrailingSlash(path).length),
+    0,
+  );
 }
 
 /**
@@ -116,10 +120,29 @@ export function computeActiveWork(args: {
     if (bySpecificity !== 0) {
       return bySpecificity;
     }
-    if (left.shared.length !== right.shared.length) {
-      return right.shared.length - left.shared.length;
+    if ((left.shared?.length ?? 0) !== (right.shared?.length ?? 0)) {
+      return (right.shared?.length ?? 0) - (left.shared?.length ?? 0);
     }
     return left.branch.localeCompare(right.branch);
   });
-  return { activeWork, contextOnlyCount };
+  // Limit peer payloads: the viewer's own entry carries only identity
+  // flags, and peer entries show at most five shared paths.
+  const limited = activeWork.map((entry): ActiveWorkEntry => {
+    if (entry.mine) {
+      return {
+        branch: entry.branch,
+        mine: true,
+        ...(entry.stale ? { stale: true } : {}),
+      };
+    }
+    if ((entry.shared?.length ?? 0) > 5) {
+      return {
+        ...entry,
+        shared: (entry.shared ?? []).slice(0, 5),
+        shared_omitted: (entry.shared?.length ?? 0) - 5,
+      };
+    }
+    return entry;
+  });
+  return { activeWork: limited, contextOnlyCount };
 }

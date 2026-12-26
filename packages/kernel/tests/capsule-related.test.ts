@@ -85,7 +85,6 @@ type RelatedRow = {
   id: string;
   invariant: string;
   relation: string;
-  via: string[];
   path_matched: boolean;
 };
 
@@ -95,13 +94,12 @@ function related(capsule: ReturnType<typeof buildCapsule>): RelatedRow[] {
 
 describe('related constraints', () => {
   it('labels a same-context constraint with verbatim text and changes nothing else', () => {
-    const direct = constraint('C-DIRECT', 'packages/billing/');
     const nearby = constraint('C-PAYMENTS', 'packages/billing/payments/');
-    const capsule = capsuleFor(intentWith([direct, nearby]));
+    const capsule = capsuleFor(intentWith([nearby]));
 
-    expect(capsule.constraints.map((row) => row.id)).toEqual(['C-DIRECT']);
-    expect(capsule.total_constraints).toBe(1);
-    expect(capsule.constraint_coverage).toEqual({ requested_paths: 1, matched_paths: 1 });
+    expect(capsule.constraints).toEqual([]);
+    expect(capsule.total_constraints).toBe(0);
+    expect(capsule.constraint_coverage).toEqual({ requested_paths: 1, matched_paths: 0 });
 
     const rows = related(capsule);
     expect(rows).toHaveLength(1);
@@ -109,9 +107,18 @@ describe('related constraints', () => {
       id: 'C-PAYMENTS',
       invariant: 'Invariant for C-PAYMENTS must hold verbatim.',
       relation: 'same_bounded_context',
-      via: ['billing-context'],
       path_matched: false,
     });
+    expect(rows[0]).not.toHaveProperty('via');
+    expect(capsule.related_constraint_ids).toBeUndefined();
+  });
+
+  it('omits related rules when a constraint matched', () => {
+    const direct = constraint('C-DIRECT', 'packages/billing/');
+    const nearby = constraint('C-PAYMENTS', 'packages/billing/payments/');
+    const capsule = capsuleFor(intentWith([direct, nearby]));
+    expect(capsule.constraints.map((row) => row.id)).toEqual(['C-DIRECT']);
+    expect(capsule.related_constraints).toBeUndefined();
     expect(capsule.related_constraint_ids).toBeUndefined();
   });
 
@@ -130,15 +137,42 @@ describe('related constraints', () => {
     expect(related(capsule)).toEqual([]);
   });
 
-  it('shows at most five and lists the remainder as ids', () => {
+  it('shows at most five and considers only the top five', () => {
     const constraints = Array.from({ length: 7 }, (_, index) =>
       constraint(`C-REL-${index}`, `packages/billing/area-${index}/`),
     );
     const capsule = capsuleFor(intentWith(constraints));
     expect(related(capsule)).toHaveLength(5);
-    expect(capsule.related_constraint_ids).toEqual(['C-REL-5', 'C-REL-6']);
+    expect(related(capsule).map((row) => row.id)).toEqual([
+      'C-REL-0',
+      'C-REL-1',
+      'C-REL-2',
+      'C-REL-3',
+      'C-REL-4',
+    ]);
+    expect(capsule.related_constraint_ids).toBeUndefined();
     expect(capsule.total_constraints).toBe(0);
     expect(capsule.constraint_coverage).toEqual({ requested_paths: 1, matched_paths: 0 });
+  });
+
+  it('session mode returns the top five verbatim outside the task budget', () => {
+    const constraints = Array.from({ length: 7 }, (_, index) =>
+      constraint(`C-REL-${index}`, `packages/billing/area-${index}/`),
+    );
+    const capsule = capsuleFor(intentWith(constraints), {
+      github_repo_id: REPO_ID,
+      paths: ['packages/billing/invoice.ts'],
+      include_session: true,
+    });
+    const rows = related(capsule);
+    expect(rows).toHaveLength(5);
+    for (const row of rows) {
+      expect(row.invariant).toBe(`Invariant for ${row.id} must hold verbatim.`);
+      expect(row).not.toHaveProperty('via');
+    }
+    expect(capsule.related_constraints_tokens).toBeGreaterThan(0);
+    expect(capsule.related_constraint_ids).toBeUndefined();
+    expect(capsule.session_ref).toBeUndefined();
   });
 
   it('gives no related constraints without paths', () => {

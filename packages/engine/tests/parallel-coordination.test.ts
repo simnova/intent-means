@@ -161,7 +161,8 @@ describe('parallel preparation coordination', () => {
     const mine = active.find((row) => row.branch === 'wt/one');
     const peer = active.find((row) => row.branch === 'wt/two');
     expect(mine?.mine).toBe(true);
-    expect(mine?.external_ref).toBe('PC-1');
+    // The viewer's own entry is reduced to branch/mine/stale.
+    expect(mine).toEqual({ branch: 'wt/one', mine: true });
     expect(peer?.mine).toBe(false);
     expect(peer?.shared).toContain('src/a/file.ts');
   });
@@ -402,5 +403,125 @@ describe('parallel preparation coordination', () => {
     );
     expect(claimed.status).toBe(200);
     expect(claimed.body.scope_id).toBeTruthy();
+  });
+
+  it('validates claim coordination fields', async () => {
+    const badSha = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'wt/bad-sha',
+        outcome_id: 'O-1',
+        paths: ['src/a/'],
+        base_sha: 'not hex at all!!',
+      },
+      workerToken,
+    );
+    expect(badSha.status).not.toBe(200);
+    expect(badSha.body.error).toBe('VALIDATION_ERROR');
+
+    const badHost = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'wt/bad-host',
+        outcome_id: 'O-1',
+        paths: ['src/a/'],
+        host: 'my mac with spaces',
+      },
+      workerToken,
+    );
+    expect(badHost.status).not.toBe(200);
+    expect(badHost.body.error).toBe('VALIDATION_ERROR');
+
+    const longRef = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'wt/long-ref',
+        outcome_id: 'O-1',
+        paths: ['src/a/'],
+        external_ref: 'x'.repeat(129),
+      },
+      workerToken,
+    );
+    expect(longRef.status).not.toBe(200);
+    expect(longRef.body.error).toBe('VALIDATION_ERROR');
+  });
+
+  it('a re-claim can clear expires_at explicitly', async () => {
+    const first = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'wt/expires',
+        outcome_id: 'O-1',
+        paths: ['src/a/'],
+        expires_at: '2999-01-01T00:00:00.000Z',
+      },
+      workerToken,
+    );
+    expect(first.status).toBe(200);
+    const cleared = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'wt/expires',
+        outcome_id: 'O-1',
+        paths: ['src/a/'],
+        expires_at: null,
+      },
+      workerToken,
+    );
+    expect(cleared.status).toBe(200);
+    const rows = await runtime.db.query(
+      `SELECT expires_at FROM branch_scopes WHERE branch = 'wt/expires'`,
+    );
+    expect(rows[0]?.expires_at).toBeNull();
+  });
+
+  it('rejects context_keys of the wrong type', async () => {
+    const asString = await call(
+      'get_intent_context',
+      { github_repo_id: 11, paths: ['src/a/file.ts'], context_keys: 'src-context' },
+      workerToken,
+    );
+    expect(asString.status).not.toBe(200);
+    expect(asString.body.error).toBe('VALIDATION_ERROR');
+
+    const badEntry = await call(
+      'get_intent_context',
+      { github_repo_id: 11, paths: ['src/a/file.ts'], context_keys: [123] },
+      workerToken,
+    );
+    expect(badEntry.status).not.toBe(200);
+    expect(badEntry.body.error).toBe('VALIDATION_ERROR');
+  });
+
+  it('limits source_ref and host length on means notes', async () => {
+    const longSource = await call(
+      'record_note',
+      {
+        kind: 'means',
+        means_key: 'long-source',
+        message: 'Guidance.',
+        source_ref: 'x'.repeat(513),
+      },
+      ownerToken,
+    );
+    expect(longSource.status).not.toBe(200);
+
+    const longHost = await call(
+      'record_note',
+      {
+        kind: 'means',
+        means_key: 'long-host',
+        message: 'Guidance.',
+        source_ref: 'docs/x.md',
+        host: 'h'.repeat(129),
+      },
+      ownerToken,
+    );
+    expect(longHost.status).not.toBe(200);
   });
 });

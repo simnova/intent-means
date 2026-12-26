@@ -92,31 +92,24 @@ export function computeRelatedConstraints(args: {
   return related;
 }
 
-export type RelatedContext = {
-  context_key: string;
-  direction: 'upstream' | 'downstream';
-};
-
 /**
  * Declared neighbours of the matched contexts (upstream/downstream links in
  * both directions), excluding contexts already matched or requested.
+ * Returns a sorted list of unique context keys with no direction.
  */
 export function computeRelatedContexts(args: {
   contexts: BoundedContext[];
   matchedContextKeys: ReadonlySet<string>;
   requestedContextKeys: ReadonlySet<string>;
-}): RelatedContext[] {
+}): string[] {
   const active = args.contexts.filter((context) => context.status === 'active');
   const byKey = new Map(active.map((context) => [context.context_key, context]));
-  const found = new Map<string, RelatedContext>();
-  const add = (key: string, direction: 'upstream' | 'downstream'): void => {
+  const found = new Set<string>();
+  const add = (key: string): void => {
     if (!byKey.has(key) || args.matchedContextKeys.has(key) || args.requestedContextKeys.has(key)) {
       return;
     }
-    const mapKey = `${direction}:${key}`;
-    if (!found.has(mapKey)) {
-      found.set(mapKey, { context_key: key, direction });
-    }
+    found.add(key);
   };
   for (const key of args.matchedContextKeys) {
     const matched = byKey.get(key);
@@ -124,24 +117,16 @@ export function computeRelatedContexts(args: {
       continue;
     }
     for (const upstream of matched.upstream_contexts) {
-      add(upstream, 'upstream');
+      add(upstream);
     }
     for (const downstream of matched.downstream_contexts) {
-      add(downstream, 'downstream');
+      add(downstream);
     }
     for (const other of active) {
-      if (other.downstream_contexts.includes(key)) {
-        add(other.context_key, 'upstream');
-      }
-      if (other.upstream_contexts.includes(key)) {
-        add(other.context_key, 'downstream');
+      if (other.downstream_contexts.includes(key) || other.upstream_contexts.includes(key)) {
+        add(other.context_key);
       }
     }
   }
-  return [...found.values()].sort((left, right) => {
-    if (left.context_key !== right.context_key) {
-      return left.context_key.localeCompare(right.context_key);
-    }
-    return left.direction.localeCompare(right.direction);
-  });
+  return [...found].sort((a, b) => a.localeCompare(b));
 }

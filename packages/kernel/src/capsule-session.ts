@@ -26,20 +26,6 @@ function approxTokensOf(value: unknown): number {
   return Math.ceil(JSON.stringify(value).length / 4);
 }
 
-const ETAG_PLACEHOLDER = `sha256:${'0'.repeat(64)}`;
-
-function finalApproxTokens(body: Record<string, unknown>): number {
-  let approx = approxTokensOf({ etag: ETAG_PLACEHOLDER, ...body });
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    const next = approxTokensOf({ etag: ETAG_PLACEHOLDER, approx_tokens: approx, ...body });
-    if (next === approx) {
-      return approx;
-    }
-    approx = next;
-  }
-  return approx;
-}
-
 /**
  * Keep the latest entry per means_key, drop retired/expired entries, and
  * label everything provisional. Delivery in the session block omits
@@ -109,7 +95,6 @@ export function buildSessionBlock(args: {
     unlocked: [...args.unlocked],
     operating_means: sessionOperatingMeans(args.operatingMeans),
   };
-  const approxTokens = finalApproxTokens(body);
   const etag = `sha256:${rfc8785Sha256({ session: body })}`;
   let approx = approxTokensOf({ etag, ...body });
   for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -119,7 +104,11 @@ export function buildSessionBlock(args: {
     }
     approx = next;
   }
-  void approxTokens;
+  if (approx > 1800) {
+    console.warn(
+      `IntentMeans session block is ${approx} approx tokens, over the 1800 target; consider trimming operating means.`,
+    );
+  }
   return {
     etag,
     approx_tokens: approx,
@@ -129,14 +118,5 @@ export function buildSessionBlock(args: {
     forbidden: [...args.forbidden],
     unlocked: [...args.unlocked],
     operating_means: sessionOperatingMeans(args.operatingMeans),
-  };
-}
-
-export function sessionRefFor(block: SessionBlock): Record<string, unknown> {
-  return {
-    etag: block.etag,
-    approx_tokens: block.approx_tokens,
-    intent_version: block.intent_version,
-    fetch: 'get_intent_context with include_session: true',
   };
 }

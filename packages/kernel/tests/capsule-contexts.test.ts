@@ -82,17 +82,12 @@ function capsuleFor(request: Parameters<typeof buildCapsule>[0]['request']) {
 }
 
 describe('related and requested contexts', () => {
-  it('reports declared neighbours with directions', () => {
+  it('reports declared neighbours as sorted unique keys', () => {
     const capsule = capsuleFor({
       github_repo_id: REPO_ID,
       paths: ['packages/billing/invoice.ts'],
     });
-    expect(capsule.related_contexts).toEqual(
-      expect.arrayContaining([
-        { context_key: 'ops-context', direction: 'upstream' },
-        { context_key: 'reporting-context', direction: 'downstream' },
-      ]),
-    );
+    expect(capsule.related_contexts).toEqual(['ops-context', 'reporting-context']);
     expect(capsule.bounded_contexts.map((row) => row.context_key)).toEqual(['billing-context']);
   });
 
@@ -107,9 +102,7 @@ describe('related and requested contexts', () => {
     expect(contexts.find((row) => row.context_key === 'ops-context')?.relation).toBe('requested');
     expect(capsule.ubiquitous_language.some((row) => row.term_key === 'ops-runbook')).toBe(true);
     expect(capsule.total_bounded_contexts).toBe(2);
-    expect(capsule.related_contexts).toEqual(
-      expect.not.arrayContaining([{ context_key: 'ops-context', direction: 'upstream' }]),
-    );
+    expect(capsule.related_contexts).not.toContain('ops-context');
   });
 
   it('does not duplicate a requested context that already matched', () => {
