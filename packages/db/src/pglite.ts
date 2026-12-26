@@ -1,8 +1,29 @@
+import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import type { QueryResultRow, SqlClient } from './types.js';
 
+const OPEN_DIRS_SYMBOL = Symbol.for('intentmeans.pglite.open');
+
+type GlobalWithOpenDirs = Record<symbol, Set<string> | undefined>;
+
+function openDataDirs(): Set<string> {
+  const globals = globalThis as unknown as GlobalWithOpenDirs;
+  let dirs = globals[OPEN_DIRS_SYMBOL];
+  if (!dirs) {
+    dirs = new Set<string>();
+    globals[OPEN_DIRS_SYMBOL] = dirs;
+  }
+  return dirs;
+}
+
 class PgliteClient implements SqlClient {
-  constructor(private readonly db: PGlite) {}
+  private closePromise: Promise<void> | undefined;
+
+  constructor(
+    private readonly db: PGlite,
+    private readonly onClose?: (resolvedDir: string) => void,
+    private readonly resolvedDir?: string,
+  ) {}
 
   async query<T extends QueryResultRow = QueryResultRow>(
     sql: string,
@@ -37,12 +58,51 @@ class PgliteClient implements SqlClient {
   }
 
   async close(): Promise<void> {
-    await this.db.close();
+    if (!this.closePromise) {
+      this.closePromise = (async () => {
+        try {
+          await this.db.close();
+        } finally {
+          if (this.resolvedDir !== undefined) {
+            this.onClose?.(this.resolvedDir);
+          }
+        }
+      })();
+    }
+    return this.closePromise;
   }
 }
 
 export async function createPgliteClient(dataDir?: string): Promise<SqlClient> {
-  const db = dataDir ? new PGlite(dataDir) : new PGlite();
-  await db.waitReady;
-  return new PgliteClient(db);
+  if (!dataDir) {
+    const db = new PGlite();
+    await db.waitReady;
+    return new PgliteClient(db);
+  }
+  const resolvedDir = path.resolve(dataDir);
+  const openDirs = openDataDirs();
+  if (openDirs.has(resolvedDir)) {
+    throw new Error('PGLite data directory is already open in this process; use getDb()');
+  }
+  openDirs.add(resolvedDir);
+  const db = new PGlite(dataDir);
+  try {
+    await db.waitReady;
+  } catch (error) {
+    openDirs.delete(resolvedDir);
+    try {
+      await db.close();
+    } catch {
+      // The failed instance may not be closable; releasing the guard above
+      // is what lets a later caller retry this directory.
+    }
+    throw error;
+  }
+  return new PgliteClient(
+    db,
+    (dir) => {
+      openDirs.delete(dir);
+    },
+    resolvedDir,
+  );
 }

@@ -2086,6 +2086,45 @@ type TelemetryRow = {
   outcome: string;
 };
 
+// Setup tools are typed against TOOL_NAMES (plus the `init` alias) so a
+// renamed tool fails typecheck instead of silently changing classification.
+// `get_telemetry_summary` itself is setup, even when called with a card id.
+const SETUP_TOOL_NAMES = [
+  'create_project',
+  'init',
+  'upsert_profile',
+  'register_repo',
+  'unregister_repo',
+  'set_enforcement_status',
+  'create_principal',
+  'revoke_principal',
+  'issue_token',
+  'revoke_token',
+  'unfreeze_principal',
+  'upsert_intent',
+  'add_watch_paths',
+  'upsert_bounded_context',
+  'archive_bounded_context',
+  'upsert_glossary_term',
+  'archive_glossary_term',
+  'register_agent_persona',
+  'get_telemetry_summary',
+] as const satisfies readonly ((typeof TOOL_NAMES)[number] | 'init')[];
+
+const SETUP_TOOLS: ReadonlySet<string> = new Set(SETUP_TOOL_NAMES);
+
+type TelemetryClass = 'setup' | 'card_runs' | 'unattributed';
+
+function classifyTelemetryRow(row: TelemetryRow): TelemetryClass {
+  if (SETUP_TOOLS.has(row.tool_name)) {
+    return 'setup';
+  }
+  if (row.card_id !== null && row.card_id.trim().length > 0) {
+    return 'card_runs';
+  }
+  return 'unattributed';
+}
+
 function percentile95(values: number[]): number {
   if (values.length === 0) {
     return 0;
@@ -2106,6 +2145,25 @@ function summariseTelemetryRows(rows: TelemetryRow[]) {
     avg_approx_tokens:
       tokens.length === 0 ? 0 : tokens.reduce((sum, value) => sum + value, 0) / tokens.length,
     max_approx_tokens: tokens.length === 0 ? 0 : Math.max(...tokens),
+  };
+}
+
+function summariseTelemetryBlock(rows: TelemetryRow[]) {
+  const summary = summariseTelemetryRows(rows);
+  const errorsByCode = new Map<string, number>();
+  for (const row of rows) {
+    if (row.outcome !== 'ok') {
+      errorsByCode.set(row.outcome, (errorsByCode.get(row.outcome) ?? 0) + 1);
+    }
+  }
+  const errors_by_code: Record<string, number> = {};
+  for (const code of [...errorsByCode.keys()].sort()) {
+    errors_by_code[code] = errorsByCode.get(code) ?? 0;
+  }
+  return {
+    ...summary,
+    availability: rows.length === 0 ? null : summary.availability,
+    errors_by_code,
   };
 }
 
@@ -2159,6 +2217,14 @@ async function getTelemetrySummary(
       .sort((a, b) => a.key.localeCompare(b.key));
   };
   const overall = summariseTelemetryRows(rows);
+  const rowsByClass: Record<TelemetryClass, TelemetryRow[]> = {
+    setup: [],
+    card_runs: [],
+    unattributed: [],
+  };
+  for (const row of rows) {
+    rowsByClass[classifyTelemetryRow(row)].push(row);
+  }
   return {
     total_calls: overall.count,
     error_count: overall.error_count,
@@ -2166,6 +2232,9 @@ async function getTelemetrySummary(
     p95_latency_ms: overall.p95_latency_ms,
     avg_approx_tokens: overall.avg_approx_tokens,
     max_approx_tokens: overall.max_approx_tokens,
+    setup: summariseTelemetryBlock(rowsByClass.setup),
+    card_runs: summariseTelemetryBlock(rowsByClass.card_runs),
+    unattributed: summariseTelemetryBlock(rowsByClass.unattributed),
     tools: groupBy((row) => row.tool_name).map((entry) => ({
       tool_name: entry.key,
       count: entry.count,

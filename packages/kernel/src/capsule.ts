@@ -8,7 +8,8 @@ import {
   rankBoundedContexts,
   rankGlossaryTerms,
 } from './domain-model.js';
-import { anyPathMatches, filterRepoPrefixes, prefixesOverlap } from './paths.js';
+import { anyPathMatches, filterRepoPrefixes, prefixesOverlap, type RepoPath } from './paths.js';
+import { rankByRelevance } from './relevance.js';
 import { rfc8785Sha256 } from './rfc8785.js';
 import type { DecisionRecord, HardConstraint, IntentSnapshot, Outcome } from './types.js';
 
@@ -60,6 +61,11 @@ type CapsuleRepoHealth = {
   };
 };
 
+type ConstraintCoverage = {
+  requested_paths: number;
+  matched_paths: number;
+};
+
 type Capsule = {
   etag: string;
   approx_tokens: number;
@@ -68,6 +74,11 @@ type Capsule = {
   truncated: boolean;
   total_outcomes: number;
   total_constraints: number;
+  total_forbidden: number;
+  total_unlocked: number;
+  total_bounded_contexts: number;
+  total_glossary_terms: number;
+  constraint_coverage?: ConstraintCoverage;
   purpose: string;
   end_state: string;
   outcomes: Array<Record<string, unknown>>;
@@ -80,6 +91,33 @@ type Capsule = {
   repos: CapsuleRepoHealth[];
   bounded_contexts: Array<Record<string, unknown>>;
   ubiquitous_language: Array<Record<string, unknown>>;
+  glossary_aliases?: Record<string, string[]>;
+};
+
+type CapsuleBody = {
+  intent_version: number;
+  truncated: boolean;
+  total_outcomes: number;
+  total_constraints: number;
+  total_forbidden: number;
+  total_unlocked: number;
+  total_bounded_contexts: number;
+  total_glossary_terms: number;
+  constraint_coverage?: ConstraintCoverage;
+  purpose: string;
+  end_state: string;
+  outcomes: Array<Record<string, unknown>>;
+  constraints: Array<Record<string, unknown>>;
+  forbidden: string[];
+  unlocked: string[];
+  exceptions: CapsuleException[];
+  branch_scopes: CapsuleScope[];
+  decisions: Array<Record<string, unknown>>;
+  repos: Array<Record<string, unknown>>;
+  bounded_contexts: Array<Record<string, unknown>>;
+  ubiquitous_language: Array<Record<string, unknown>>;
+  glossary_aliases?: Record<string, string[]>;
+  budget_trimmed: string[];
 };
 
 function outcomeMatches(
@@ -172,6 +210,77 @@ function publicConstraint(
     row.rationale = constraint.rationale;
   }
   return row;
+}
+
+/** Shorten to a sentence ending when one fits, else to a word boundary. */
+function shortenText(value: string, max: number): string {
+  if (value.length <= max) {
+    return value;
+  }
+  const sentence = value.slice(0, max + 1).match(/^[\s\S]*?[.!?](?=\s)/);
+  if (sentence) {
+    return sentence[0];
+  }
+  const sliced = value.slice(0, Math.max(0, max - 1));
+  const cut = Math.max(sliced.lastIndexOf(' '), 1);
+  return `${sliced.slice(0, cut)}…`;
+}
+
+function approxTokensOf(value: unknown): number {
+  return Math.ceil(JSON.stringify(value).length / 4);
+}
+
+const CAPSULE_KEY_ORDER = [
+  'intent_version',
+  'truncated',
+  'total_outcomes',
+  'total_constraints',
+  'total_forbidden',
+  'total_unlocked',
+  'total_bounded_contexts',
+  'total_glossary_terms',
+  'constraints',
+  'constraint_coverage',
+  'forbidden',
+  'outcomes',
+  'ubiquitous_language',
+  'glossary_aliases',
+  'purpose',
+  'end_state',
+  'unlocked',
+  'exceptions',
+  'branch_scopes',
+  'decisions',
+  'repos',
+  'bounded_contexts',
+  'budget_trimmed',
+] as const;
+
+/** Emit rules and totals first; the etag is canonicalized, so order is cosmetic. */
+function orderCapsuleBody(body: CapsuleBody): Record<string, unknown> {
+  const ordered: Record<string, unknown> = {};
+  const source = body as unknown as Record<string, unknown>;
+  for (const key of CAPSULE_KEY_ORDER) {
+    if (key in source && source[key] !== undefined) {
+      ordered[key] = source[key];
+    }
+  }
+  return ordered;
+}
+
+const ETAG_PLACEHOLDER = `sha256:${'0'.repeat(64)}`;
+
+/** Token estimate of the final capsule, including etag/approx_tokens itself. */
+function finalApproxTokens(orderedBody: Record<string, unknown>): number {
+  let approx = approxTokensOf({ etag: ETAG_PLACEHOLDER, ...orderedBody });
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const next = approxTokensOf({ etag: ETAG_PLACEHOLDER, approx_tokens: approx, ...orderedBody });
+    if (next === approx) {
+      return approx;
+    }
+    approx = next;
+  }
+  return approx;
 }
 
 export function buildCapsule(args: {
@@ -390,23 +499,28 @@ export function buildCapsule(args: {
     : rankedTermsUnsorted;
   const termCap = 25;
   const truncatedTerms = rankedTerms.length > termCap;
+  const selectedBodyTerms = rankedTerms.slice(0, termCap);
+
+  const constraintCoverage: ConstraintCoverage | undefined = pathsProvided
+    ? {
+        requested_paths: (paths ?? []).length,
+        matched_paths: (paths ?? []).filter((path) =>
+          rankedConstraints.some(
+            (row) =>
+              row.pathMatched &&
+              anyPathMatches(
+                [path],
+                githubRepoId === undefined
+                  ? row.constraint.watch_paths.map((entry) => entry.prefix)
+                  : filterRepoPrefixes(row.constraint.watch_paths, githubRepoId),
+              ),
+          ),
+        ).length,
+      }
+    : undefined;
 
   const budgetTrimmed: string[] = [];
-  const body: Record<string, unknown> & {
-    truncated: boolean;
-    purpose: string;
-    end_state: string;
-    outcomes: Array<Record<string, unknown>>;
-    constraints: Array<Record<string, unknown>>;
-    forbidden: string[];
-    unlocked: string[];
-    exceptions: CapsuleException[];
-    branch_scopes: CapsuleScope[];
-    decisions: Array<Record<string, unknown>>;
-    repos: CapsuleRepoHealth[];
-    bounded_contexts: Array<Record<string, unknown>>;
-    ubiquitous_language: Array<Record<string, unknown>>;
-  } = {
+  const body: CapsuleBody = {
     intent_version: intent.version,
     truncated:
       truncatedOutcomes ||
@@ -421,6 +535,11 @@ export function buildCapsule(args: {
       intent.unlocked.length > 25,
     total_outcomes: rankedOutcomes.length,
     total_constraints: rankedConstraints.length,
+    total_forbidden: intent.forbidden.length,
+    total_unlocked: intent.unlocked.length,
+    total_bounded_contexts: visibleContexts.length,
+    total_glossary_terms: rankedTerms.length,
+    ...(constraintCoverage ? { constraint_coverage: constraintCoverage } : {}),
     purpose: intent.purpose,
     end_state: intent.end_state,
     outcomes: selectedOutcomes,
@@ -432,17 +551,18 @@ export function buildCapsule(args: {
     decisions: rankedDecisions.slice(0, 10).map((decision) => capsuleDecision(decision)),
     repos: repos.slice(0, 10),
     bounded_contexts: selectedContexts.map((context) => publicBoundedContext(context)),
-    ubiquitous_language: rankedTerms.slice(0, termCap).map((term) => publicGlossaryTerm(term)),
+    ubiquitous_language: selectedBodyTerms.map((term) => publicGlossaryTerm(term)),
     budget_trimmed: budgetTrimmed,
   };
 
-  const approxTokens = (value: unknown): number => Math.ceil(JSON.stringify(value).length / 4);
+  const approxTokens = approxTokensOf;
   // Path-filtered capsules carry a token budget (pilot target 1,500 approx
-  // tokens). Trimming only ever drops verbose fields / lower-priority lists;
-  // a constraint that matched the paths is never dropped. Explicit
+  // tokens). Trimming builds a core that is never shortened (rule text,
+  // context/decision identity fields, shortened purpose/end state, and
+  // alias-only glossary entries), then refills by relevance. Explicit
   // include_all_* requests are honoured without trimming.
-  // Internal target leaves headroom for the etag/approx_tokens fields that
-  // are added to the serialized capsule afterwards (pilot target: 1,500).
+  // Internal target leaves headroom for the budget_trimmed list and the
+  // etag/approx_tokens fields added to the serialized capsule afterwards.
   const tokenBudget = 1450;
   const budgetApplies =
     pathsProvided &&
@@ -454,260 +574,551 @@ export function buildCapsule(args: {
       budgetTrimmed.push(name);
     }
   };
-  const truncateText = (value: string, max: number): string =>
-    value.length <= max ? value : `${value.slice(0, Math.max(0, max - 3))}...`;
-  if (budgetApplies) {
-    // Trimming order (low-value bulk first). Invariants: matched outcomes,
-    // matched constraints and relevant open decisions are NEVER dropped,
-    // and matched outcome observable/proof text and constraint invariant
-    // text are NEVER truncated (G1 — that text is exactly the rule the
-    // agent must see). Budget is freed instead from repos, advisory lists,
-    // contexts, outcome/constraint metadata, purpose/end_state and
-    // decision metadata; decision questions stay intact unless every
-    // other saving (including dropping repos entirely and shortening
-    // glossary definitions) has been exhausted. The glossary list is
-    // never dropped — every kept term always retains canonical_term and
-    // forbidden_aliases (drift detection). Shared null-context glossary
-    // terms may go only when no matched-context term remains at risk, and
-    // definitions are shortened only after the savings above.
-    const compactGlossaryExamples = (): void => {
-      body.ubiquitous_language = body.ubiquitous_language.map((term) => ({
-        term_key: term.term_key,
-        canonical_term: term.canonical_term,
-        definition: term.definition,
-        bounded_context_key: term.bounded_context_key,
-        forbidden_aliases: term.forbidden_aliases,
-      }));
-      markTrimmed('ubiquitous_language.examples');
-    };
-    const truncateDefinitions = (max: number): void => {
-      body.ubiquitous_language = body.ubiquitous_language.map((term) => ({
-        ...term,
-        definition:
-          typeof term.definition === 'string' && term.definition.length > max
-            ? truncateText(term.definition, max)
-            : term.definition,
-      }));
-      markTrimmed('ubiquitous_language.definition');
-    };
-    const steps: Array<() => void> = [
-      () => {
-        body.repos = body.repos.map((repo) => ({
-          github_repo_id: repo.github_repo_id,
-          repo_full_name: repo.repo_full_name,
-          default_branch: repo.default_branch,
-          enforcement_status: repo.enforcement_status,
-          default_branch_protection: repo.default_branch_protection,
-          default_branch_ci: {
-            status: repo.default_branch_ci.status,
-            last_green_sha: repo.default_branch_ci.last_green_sha,
-            last_checked_sha: repo.default_branch_ci.last_checked_sha,
-            consecutive_red_count: repo.default_branch_ci.consecutive_red_count,
-            failing_checks: [],
-            updated_at: repo.default_branch_ci.updated_at,
-          },
-        }));
-        markTrimmed('repos.detail');
-      },
-      () => {
-        // G1: shrink repos to name + enforcement (plus id) before any
-        // rule text is even considered for trimming.
-        body.repos = body.repos.map(
-          (repo) =>
-            ({
-              github_repo_id: repo.github_repo_id,
-              repo_full_name: repo.repo_full_name,
-              enforcement_status: repo.enforcement_status,
-            }) as unknown as CapsuleRepoHealth,
-        );
-        markTrimmed('repos');
-      },
-      () => {
-        if (body.unlocked.length > 0) {
-          body.unlocked = [];
-          markTrimmed('unlocked');
-        }
-      },
-      () => {
-        if (body.forbidden.length > 3) {
-          body.forbidden = body.forbidden.slice(0, 3);
-          markTrimmed('forbidden');
-        }
-      },
-      () => {
-        body.bounded_contexts = body.bounded_contexts.map((context) => ({
-          context_key: context.context_key,
-          name: context.name,
-          purpose: context.purpose,
-          owned_concepts: context.owned_concepts,
-        }));
-        markTrimmed('bounded_contexts.watch_paths');
-      },
-      () => {
-        body.bounded_contexts = body.bounded_contexts.map((context) => ({
-          context_key: context.context_key,
-          name: context.name,
-        }));
-        markTrimmed('bounded_contexts.purpose');
-      },
-      () => {
-        body.outcomes = body.outcomes.map((outcome) => {
-          const copy = { ...outcome };
-          delete copy.watch_paths;
-          return copy;
-        });
-        markTrimmed('outcomes.watch_paths');
-      },
-      () => {
-        body.constraints = body.constraints.map((constraint) => {
-          const copy = { ...constraint };
-          delete copy.watch_paths;
-          return copy;
-        });
-        markTrimmed('constraints.watch_paths');
-      },
-      () => {
-        // G1: drop agent-unneeded outcome/constraint metadata (hashes,
-        // domain/parent ids, rationale) rather than rule text.
-        body.outcomes = body.outcomes.map((outcome) => {
-          const copy = { ...outcome };
-          delete copy.definition_sha256;
-          delete copy.domain;
-          delete copy.parent_outcome_id;
-          delete copy.rationale;
-          return copy;
-        });
-        markTrimmed('outcomes.metadata');
-      },
-      () => {
-        body.constraints = body.constraints.map((constraint) => {
-          const copy = { ...constraint };
-          delete copy.definition_sha256;
-          delete copy.rationale;
-          return copy;
-        });
-        markTrimmed('constraints.metadata');
-      },
-      () => {
-        if (body.purpose.length > 200 || body.end_state.length > 200) {
-          body.purpose = truncateText(body.purpose, 200);
-          body.end_state = truncateText(body.end_state, 200);
-          markTrimmed('purpose');
-          markTrimmed('end_state');
-        }
-      },
-      () => {
-        // G1: purpose/end_state down to a short sentence early, before
-        // glossary definitions or decision questions are touched.
-        body.purpose = truncateText(body.purpose, 80);
-        body.end_state = truncateText(body.end_state, 80);
-        markTrimmed('purpose');
-        markTrimmed('end_state');
-      },
-      compactGlossaryExamples,
-      () => {
-        const matched = body.ubiquitous_language.filter(
-          (term) => term.bounded_context_key !== null && term.bounded_context_key !== undefined,
-        );
-        if (matched.length > 0 && matched.length < body.ubiquitous_language.length) {
-          body.ubiquitous_language = matched;
-          markTrimmed('ubiquitous_language.shared_terms');
-        }
-      },
-      () => {
-        // G1: compact decisions to id/status/question (plus badge when
-        // provisional) — the question text itself stays intact here.
-        body.decisions = body.decisions.map((decision) => {
-          const compact: Record<string, unknown> = {
-            id: decision.id,
-            status: decision.status,
-            question: decision.question,
-          };
-          if (decision.badge) {
-            compact.badge = decision.badge;
-          }
-          return compact;
-        });
-        markTrimmed('decisions.compact_fields');
-      },
-      () => {
-        if (body.forbidden.length > 0) {
-          body.forbidden = [];
-          markTrimmed('forbidden');
-        }
-      },
-      () => {
-        if (body.exceptions.length > 0) {
-          body.exceptions = [];
-          markTrimmed('exceptions');
-        }
-        if (body.branch_scopes.length > 0) {
-          body.branch_scopes = [];
-          markTrimmed('branch_scopes');
-        }
-      },
-      () => {
-        body.ubiquitous_language = body.ubiquitous_language.map((term) => ({
-          term_key: term.term_key,
-          canonical_term: term.canonical_term,
-          definition: term.definition,
-          forbidden_aliases: term.forbidden_aliases,
-        }));
-        markTrimmed('ubiquitous_language.compact_fields');
-      },
-      () => truncateDefinitions(140),
-      // G1: no outcome-text / constraint-text step — matched outcome
-      // observable/proof and constraint invariant text is never truncated.
-      // Glossary definitions shorten further before anything else gives.
-      () => truncateDefinitions(90),
-      () => truncateDefinitions(60),
-      () => {
-        // G1: as a near-last resort, drop repos entirely rather than cut
-        // rule text or decision questions.
-        if (body.repos.length > 0) {
-          body.repos = [];
-          markTrimmed('repos');
-        }
-      },
-      () => {
-        body.purpose = truncateText(body.purpose, 40);
-        body.end_state = truncateText(body.end_state, 40);
-        markTrimmed('purpose');
-        markTrimmed('end_state');
-      },
-      () => {
-        // Absolute last resort only: decision questions stay intact in
-        // every step above, so only a capsule still over budget after
-        // all other savings (including repos dropped entirely) reaches
-        // this truncation.
-        body.decisions = body.decisions.map((decision) => ({
-          ...decision,
-          question:
-            typeof decision.question === 'string'
-              ? truncateText(decision.question, 160)
-              : decision.question,
-        }));
-        markTrimmed('decisions.question');
+
+  if (budgetApplies && approxTokens(body) > tokenBudget) {
+    body.truncated = true;
+    const full = structuredClone(body);
+    const fits = (): boolean => approxTokens(body) <= tokenBudget - 80;
+
+    const matchedWatchPaths = (watchPaths: RepoPath[]): RepoPath[] =>
+      watchPaths.filter(
+        (entry) =>
+          (githubRepoId === undefined || entry.github_repo_id === githubRepoId) &&
+          anyPathMatches(paths ?? [], [entry.prefix]),
+      );
+
+    const relevanceQuery = [
+      { text: (paths ?? []).join(' '), weight: 4 },
+      {
+        text: rankedConstraints
+          .filter((row) => row.pathMatched)
+          .map((row) => row.constraint.invariant)
+          .join(' '),
+        weight: 2,
       },
     ];
-    for (const step of steps) {
-      if (approxTokens(body) <= tokenBudget) {
+    const rankedRelevantTerms = rankByRelevance(selectedBodyTerms, relevanceQuery, (term) => [
+      { text: `${term.term_key} ${term.canonical_term}`, weight: 3 },
+      { text: term.definition, weight: 1 },
+    ]);
+    const ownRankedTerms = rankedRelevantTerms.filter(
+      (row) => row.item.bounded_context_key !== null,
+    );
+    const sharedRankedTerms = rankedRelevantTerms.filter(
+      (row) => row.item.bounded_context_key === null,
+    );
+    const rankedForbidden = rankByRelevance(full.forbidden, relevanceQuery, (entry) => [
+      { text: entry, weight: 1 },
+    ]);
+    const rankedUnlocked = rankByRelevance(full.unlocked, relevanceQuery, (entry) => [
+      { text: entry, weight: 1 },
+    ]);
+
+    // Core: rule text is kept verbatim; only metadata is dropped.
+    body.outcomes = full.outcomes.map((outcome) => {
+      const row: Record<string, unknown> = {
+        id: outcome.id,
+        observable: outcome.observable,
+        proof: outcome.proof,
+        surface: outcome.surface,
+        status: outcome.status,
+      };
+      if (outcome.requires_review_surface !== undefined) {
+        row.requires_review_surface = outcome.requires_review_surface;
+      }
+      return row;
+    });
+    body.constraints = full.constraints.map((constraint) => {
+      const row: Record<string, unknown> = {
+        id: constraint.id,
+        invariant: constraint.invariant,
+        surface: constraint.surface,
+        blocks_merge: constraint.blocks_merge,
+      };
+      if (constraint.requires_review_surface !== undefined) {
+        row.requires_review_surface = constraint.requires_review_surface;
+      }
+      const watchPaths = Array.isArray(constraint.watch_paths)
+        ? (constraint.watch_paths as RepoPath[])
+        : [];
+      row.watch_paths = matchedWatchPaths(watchPaths);
+      return row;
+    });
+    body.bounded_contexts = full.bounded_contexts.map((context) => ({
+      context_key: context.context_key,
+      name: context.name,
+    }));
+    body.decisions = full.decisions.map((decision) => {
+      const row: Record<string, unknown> = {
+        id: decision.id,
+        status: decision.status,
+        question: decision.question,
+      };
+      if (decision.badge !== undefined) {
+        row.badge = decision.badge;
+      }
+      return row;
+    });
+    body.repos = [];
+    body.forbidden = [];
+    body.unlocked = [];
+    body.exceptions = [];
+    body.branch_scopes = [];
+    body.ubiquitous_language = [];
+    body.purpose = shortenText(full.purpose, 80);
+    body.end_state = shortenText(full.end_state, 80);
+
+    // Alias-only view of every selected matched-context term. Terms sharing
+    // a canonical name merge their aliases, and building the object with
+    // defineProperty keeps a canonical term such as "__proto__" an ordinary
+    // enumerable key instead of mutating the object's prototype.
+    type RankedTerm = (typeof rankedRelevantTerms)[number];
+    type AliasContribution = { ranked: RankedTerm; aliases: string[] };
+    const aliasContributions = new Map<string, AliasContribution[]>();
+    for (const ranked of ownRankedTerms) {
+      const canonical = ranked.item.canonical_term;
+      const contributions = aliasContributions.get(canonical) ?? [];
+      contributions.push({ ranked, aliases: [...ranked.item.forbidden_aliases] });
+      aliasContributions.set(canonical, contributions);
+    }
+    const richTerm = (term: GlossaryTerm): Record<string, unknown> => ({
+      term_key: term.term_key,
+      canonical_term: term.canonical_term,
+      definition: term.definition,
+      bounded_context_key: term.bounded_context_key,
+      forbidden_aliases: [...term.forbidden_aliases],
+    });
+    const promotedTerms = new Set<RankedTerm>();
+    const renderGlossaryAliases = (): Record<string, string[]> => {
+      const rendered: Record<string, string[]> = {};
+      for (const [canonical, contributions] of aliasContributions) {
+        const remaining = contributions.filter((entry) => !promotedTerms.has(entry.ranked));
+        if (remaining.length === 0) {
+          continue;
+        }
+        const aliases: string[] = [];
+        for (const contribution of remaining) {
+          for (const alias of contribution.aliases) {
+            if (!aliases.includes(alias)) {
+              aliases.push(alias);
+            }
+          }
+        }
+        Object.defineProperty(rendered, canonical, {
+          value: aliases,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+      return rendered;
+    };
+    body.glossary_aliases = renderGlossaryAliases();
+
+    const dropAliasContribution = (ranked: RankedTerm): boolean => {
+      const canonical = ranked.item.canonical_term;
+      const contributions = aliasContributions.get(canonical);
+      if (!contributions) {
+        return false;
+      }
+      const index = contributions.findIndex((entry) => entry.ranked === ranked);
+      if (index < 0) {
+        return false;
+      }
+      contributions.splice(index, 1);
+      if (contributions.length === 0) {
+        aliasContributions.delete(canonical);
+      }
+      body.glossary_aliases = renderGlossaryAliases();
+      return true;
+    };
+
+    // Reserve the best-ranked matched term as a complete entry in the core,
+    // before the fallback drops alias entries to make room for it.
+    const reservedTerm = ownRankedTerms[0] ?? sharedRankedTerms[0];
+    if (reservedTerm) {
+      promotedTerms.add(reservedTerm);
+      body.ubiquitous_language = [richTerm(reservedTerm.item)];
+      body.glossary_aliases = renderGlossaryAliases();
+    }
+
+    // Over-budget core fallback: shorten prose, then surrender alias-only
+    // entries from lowest rank, then decision questions. Rule text is never
+    // cut, so a capsule whose rules alone exceed the budget returns over
+    // budget rather than truncated rules.
+    let droppedAliasEntries = false;
+    if (!fits()) {
+      body.purpose = shortenText(full.purpose, 40);
+      body.end_state = shortenText(full.end_state, 40);
+      for (const ranked of [...ownRankedTerms].reverse()) {
+        if (fits()) {
+          break;
+        }
+        if (ranked === reservedTerm) {
+          continue;
+        }
+        if (dropAliasContribution(ranked)) {
+          droppedAliasEntries = true;
+        }
+      }
+      if (!fits()) {
+        body.decisions = body.decisions.map((decision) =>
+          typeof decision.question === 'string'
+            ? { ...decision, question: shortenText(decision.question, 160) }
+            : decision,
+        );
+      }
+      if (!fits() && reservedTerm) {
+        // Rule text alone leaves no room for a full definition; omit the
+        // reserved term (its alias entry returns) and keep the trim marker.
+        body.ubiquitous_language = body.ubiquitous_language.filter(
+          (entry) => entry.term_key !== reservedTerm.item.term_key,
+        );
+        promotedTerms.delete(reservedTerm);
+        body.glossary_aliases = renderGlossaryAliases();
+      }
+    }
+
+    const appliedUndos: Array<() => void> = [];
+    const tryApply = (apply: () => () => void): boolean => {
+      const undo = apply();
+      if (!fits()) {
+        undo();
+        return false;
+      }
+      appliedUndos.push(undo);
+      return true;
+    };
+    const appendString = (field: 'forbidden' | 'unlocked', value: string): boolean =>
+      tryApply(() => {
+        const previous = body[field];
+        body[field] = [...previous, value];
+        return () => {
+          body[field] = previous;
+        };
+      });
+    const addRankedStrings = (
+      field: 'forbidden' | 'unlocked',
+      ranked: Array<{ item: string; score: number }>,
+      cap: number,
+    ): void => {
+      for (const row of ranked) {
+        if (body[field].length >= cap) {
+          break;
+        }
+        if (row.score === 0 || body[field].includes(row.item)) {
+          continue;
+        }
+        appendString(field, row.item);
+      }
+    };
+    const addTerm = (ranked: RankedTerm): boolean => {
+      if (body.ubiquitous_language.some((term) => term.term_key === ranked.item.term_key)) {
+        return false;
+      }
+      return tryApply(() => {
+        const previousTerms = body.ubiquitous_language;
+        const previousAliases = body.glossary_aliases;
+        const wasPromoted = promotedTerms.has(ranked);
+        body.ubiquitous_language = [...previousTerms, richTerm(ranked.item)];
+        promotedTerms.add(ranked);
+        body.glossary_aliases = renderGlossaryAliases();
+        return () => {
+          body.ubiquitous_language = previousTerms;
+          body.glossary_aliases = previousAliases;
+          if (!wasPromoted) {
+            promotedTerms.delete(ranked);
+          }
+        };
+      });
+    };
+
+    for (const row of full.exceptions) {
+      const added = tryApply(() => {
+        const previous = body.exceptions;
+        body.exceptions = [...previous, row];
+        return () => {
+          body.exceptions = previous;
+        };
+      });
+      if (!added) {
         break;
       }
-      step();
     }
-    if (budgetTrimmed.length > 0) {
-      body.truncated = true;
+    for (const row of full.branch_scopes) {
+      const added = tryApply(() => {
+        const previous = body.branch_scopes;
+        body.branch_scopes = [...previous, row];
+        return () => {
+          body.branch_scopes = previous;
+        };
+      });
+      if (!added) {
+        break;
+      }
+    }
+
+    const firstTermByContext: RankedTerm[] = [];
+    for (const context of full.bounded_contexts) {
+      const contextKey = typeof context.context_key === 'string' ? context.context_key : undefined;
+      const found = ownRankedTerms.find(
+        (row) =>
+          row.item.bounded_context_key !== null && row.item.bounded_context_key === contextKey,
+      );
+      if (found && !firstTermByContext.includes(found)) {
+        firstTermByContext.push(found);
+      }
+    }
+    const primaryTerms =
+      ownRankedTerms.length > 0
+        ? [
+            ...firstTermByContext,
+            ...ownRankedTerms.filter((row) => !firstTermByContext.includes(row)),
+          ]
+        : sharedRankedTerms;
+
+    addRankedStrings('forbidden', rankedForbidden, 2);
+    for (const ranked of firstTermByContext) {
+      addTerm(ranked);
+    }
+    if (body.ubiquitous_language.length === 0 && primaryTerms[0]) {
+      addTerm(primaryTerms[0]);
+    }
+    tryApply(() => {
+      const previous = body.purpose;
+      body.purpose = shortenText(full.purpose, 300);
+      return () => {
+        body.purpose = previous;
+      };
+    });
+    tryApply(() => {
+      const previous = body.end_state;
+      body.end_state = shortenText(full.end_state, 300);
+      return () => {
+        body.end_state = previous;
+      };
+    });
+    addRankedStrings('forbidden', rankedForbidden, 3);
+    for (const ranked of primaryTerms) {
+      addTerm(ranked);
+    }
+    addRankedStrings('forbidden', rankedForbidden, 6);
+    if (primaryTerms !== sharedRankedTerms) {
+      for (const ranked of sharedRankedTerms) {
+        addTerm(ranked);
+      }
+    }
+    tryApply(() => {
+      const previous = body.bounded_contexts;
+      body.bounded_contexts = full.bounded_contexts.map((context) => {
+        const row: Record<string, unknown> = {
+          context_key: context.context_key,
+          name: context.name,
+        };
+        if (context.purpose !== undefined) {
+          row.purpose = context.purpose;
+        }
+        return row;
+      });
+      return () => {
+        body.bounded_contexts = previous;
+      };
+    });
+    tryApply(() => {
+      const previous = body.repos;
+      body.repos = full.repos.map((repo) => {
+        const row: Record<string, unknown> = {};
+        for (const key of [
+          'github_repo_id',
+          'repo_full_name',
+          'default_branch',
+          'enforcement_status',
+        ]) {
+          if (repo[key] !== undefined) {
+            row[key] = repo[key];
+          }
+        }
+        return row;
+      });
+      return () => {
+        body.repos = previous;
+      };
+    });
+    addRankedStrings('unlocked', rankedUnlocked, 3);
+    tryApply(() => {
+      const previous = body.purpose;
+      body.purpose = full.purpose;
+      return () => {
+        body.purpose = previous;
+      };
+    });
+    tryApply(() => {
+      const previous = body.end_state;
+      body.end_state = full.end_state;
+      return () => {
+        body.end_state = previous;
+      };
+    });
+
+    const sameJson = (left: unknown, right: unknown): boolean =>
+      JSON.stringify(left) === JSON.stringify(right);
+    const hasDroppedKeys = (
+      fullRows: Array<Record<string, unknown>>,
+      bodyRows: Array<Record<string, unknown>>,
+      keptKeys: ReadonlySet<string>,
+    ): boolean =>
+      fullRows.some((row, index) =>
+        Object.keys(row).some(
+          (key) =>
+            !keptKeys.has(key) &&
+            row[key] !== undefined &&
+            !sameJson(row[key], bodyRows[index]?.[key]),
+        ),
+      );
+
+    const computeBudgetTrimmed = (): void => {
+      budgetTrimmed.length = 0;
+      if (body.purpose !== full.purpose) {
+        markTrimmed('purpose');
+      }
+      if (body.end_state !== full.end_state) {
+        markTrimmed('end_state');
+      }
+      if (!sameJson(body.forbidden, full.forbidden)) {
+        markTrimmed('forbidden');
+      }
+      if (!sameJson(body.unlocked, full.unlocked)) {
+        markTrimmed('unlocked');
+      }
+      if (!sameJson(body.repos, full.repos)) {
+        markTrimmed('repos');
+      }
+      if (!sameJson(body.exceptions, full.exceptions)) {
+        markTrimmed('exceptions');
+      }
+      if (!sameJson(body.branch_scopes, full.branch_scopes)) {
+        markTrimmed('branch_scopes');
+      }
+
+      const outcomeKept = new Set([
+        'id',
+        'observable',
+        'proof',
+        'surface',
+        'status',
+        'requires_review_surface',
+        'watch_paths',
+      ]);
+      if (
+        full.outcomes.some((row) => Array.isArray(row.watch_paths) && row.watch_paths.length > 0) &&
+        full.outcomes.some(
+          (row, index) => !sameJson(row.watch_paths, body.outcomes[index]?.watch_paths),
+        )
+      ) {
+        markTrimmed('outcomes.watch_paths');
+      }
+      if (hasDroppedKeys(full.outcomes, body.outcomes, outcomeKept)) {
+        markTrimmed('outcomes.metadata');
+      }
+
+      const constraintKept = new Set([
+        'id',
+        'invariant',
+        'surface',
+        'blocks_merge',
+        'requires_review_surface',
+        'watch_paths',
+      ]);
+      if (
+        full.constraints.some(
+          (row) => Array.isArray(row.watch_paths) && row.watch_paths.length > 0,
+        ) &&
+        full.constraints.some(
+          (row, index) => !sameJson(row.watch_paths, body.constraints[index]?.watch_paths),
+        )
+      ) {
+        markTrimmed('constraints.watch_paths');
+      }
+      if (hasDroppedKeys(full.constraints, body.constraints, constraintKept)) {
+        markTrimmed('constraints.metadata');
+      }
+
+      if (
+        full.bounded_contexts.some(
+          (row) => Array.isArray(row.watch_paths) && row.watch_paths.length > 0,
+        )
+      ) {
+        markTrimmed('bounded_contexts.watch_paths');
+      }
+      if (
+        full.bounded_contexts.some(
+          (row, index) =>
+            row.purpose !== undefined &&
+            !sameJson(row.purpose, body.bounded_contexts[index]?.purpose),
+        )
+      ) {
+        markTrimmed('bounded_contexts.purpose');
+      }
+
+      const countTerms = (rows: Array<Record<string, unknown>>, shared: boolean): number =>
+        rows.filter((row) => (row.bounded_context_key === null) === shared).length;
+      if (countTerms(body.ubiquitous_language, true) < countTerms(full.ubiquitous_language, true)) {
+        markTrimmed('ubiquitous_language.shared_terms');
+      }
+      if (
+        countTerms(body.ubiquitous_language, false) < countTerms(full.ubiquitous_language, false)
+      ) {
+        markTrimmed('ubiquitous_language.terms');
+      }
+      if (droppedAliasEntries) {
+        markTrimmed('ubiquitous_language.forbidden_aliases');
+      }
+      if (
+        full.ubiquitous_language.some(
+          (row) => Array.isArray(row.examples) && row.examples.length > 0,
+        )
+      ) {
+        markTrimmed('ubiquitous_language.examples');
+      }
+
+      const decisionKept = new Set(['id', 'status', 'question', 'badge']);
+      if (hasDroppedKeys(full.decisions, body.decisions, decisionKept)) {
+        markTrimmed('decisions.compact_fields');
+      }
+      if (
+        full.decisions.some(
+          (row, index) =>
+            row.question !== undefined && !sameJson(row.question, body.decisions[index]?.question),
+        )
+      ) {
+        markTrimmed('decisions.question');
+      }
+    };
+
+    computeBudgetTrimmed();
+    while (finalApproxTokens(orderCapsuleBody(body)) > 1500 && appliedUndos.length > 0) {
+      const undo = appliedUndos.pop();
+      if (!undo) {
+        break;
+      }
+      undo();
+      computeBudgetTrimmed();
     }
   }
 
-  const etag = `sha256:${rfc8785Sha256({ request_params: requestForEtag(request), capsule: body })}`;
-  const capsuleBody = { ...body } as unknown as Omit<Capsule, 'etag' | 'approx_tokens'>;
-  return {
-    etag,
-    approx_tokens: approxTokens({ etag, ...body }),
-    ...capsuleBody,
-  };
+  const orderedBody = orderCapsuleBody(body);
+  const etag = `sha256:${rfc8785Sha256({ request_params: requestForEtag(request), capsule: orderedBody })}`;
+  let approxTokensValue = approxTokensOf({ etag, ...orderedBody });
+  let capsule: Record<string, unknown> = { etag, approx_tokens: approxTokensValue, ...orderedBody };
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const next = approxTokensOf(capsule);
+    if (next === approxTokensValue) {
+      break;
+    }
+    approxTokensValue = next;
+    capsule = { etag, approx_tokens: approxTokensValue, ...orderedBody };
+  }
+  return capsule as unknown as Capsule;
 }
 
 function requestForEtag(request: CapsuleRequest): Record<string, unknown> {
