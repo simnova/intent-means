@@ -1,3 +1,16 @@
+import { applyAdditiveFields, isMetadataTrimmed } from './capsule-additive.js';
+import {
+  type ActiveWorkEntry,
+  type CapsuleScope,
+  computeActiveWork,
+} from './capsule-coordination.js';
+import { computeRelatedConstraints, computeRelatedContexts } from './capsule-related.js';
+import {
+  buildSessionBlock,
+  normalizeOperatingMeans,
+  type OperatingMeansEntry,
+  type SessionBlock,
+} from './capsule-session.js';
 import { capsuleDecision, DECISION_STATUS_RANK } from './decision.js';
 import {
   type BoundedContext,
@@ -8,6 +21,7 @@ import {
   rankBoundedContexts,
   rankGlossaryTerms,
 } from './domain-model.js';
+import { IntentMeansError } from './errors.js';
 import { anyPathMatches, filterRepoPrefixes, prefixesOverlap, type RepoPath } from './paths.js';
 import { rankByRelevance } from './relevance.js';
 import { rfc8785Sha256 } from './rfc8785.js';
@@ -23,6 +37,10 @@ export type CapsuleRequest = {
   include_all_matched?: boolean;
   include_all_decisions?: boolean;
   include_all_outcomes?: boolean;
+  include_session?: boolean;
+  context_keys?: string[];
+  viewer_principal_id?: string;
+  now?: string;
   if_none_match?: string;
 };
 
@@ -32,14 +50,6 @@ type CapsuleException = {
   scope_type: string;
   scope_value: unknown;
   expires_at: string;
-};
-
-type CapsuleScope = {
-  github_repo_id: number;
-  branch: string;
-  holder_id: string;
-  outcome_id: string;
-  paths: string[];
 };
 
 type CapsuleRepoHealth = {
@@ -92,6 +102,17 @@ type Capsule = {
   bounded_contexts: Array<Record<string, unknown>>;
   ubiquitous_language: Array<Record<string, unknown>>;
   glossary_aliases?: Record<string, string[]>;
+  related_constraints?: Array<Record<string, unknown>>;
+  related_constraint_ids?: string[];
+  related_constraints_tokens?: number;
+  related_contexts?: string[];
+  active_work?: ActiveWorkEntry[];
+  active_work_omitted?: number;
+  active_work_context_only_count?: number;
+  session?: SessionBlock;
+  session_ref?: Record<string, unknown>;
+  deferred?: string[];
+  truncated_legacy?: boolean;
 };
 
 type CapsuleBody = {
@@ -118,6 +139,17 @@ type CapsuleBody = {
   ubiquitous_language: Array<Record<string, unknown>>;
   glossary_aliases?: Record<string, string[]>;
   budget_trimmed: string[];
+  related_constraints?: Array<Record<string, unknown>>;
+  related_constraint_ids?: string[];
+  related_constraints_tokens?: number;
+  related_contexts?: string[];
+  active_work?: ActiveWorkEntry[];
+  active_work_omitted?: number;
+  active_work_context_only_count?: number;
+  session?: SessionBlock;
+  session_ref?: Record<string, unknown>;
+  deferred?: string[];
+  truncated_legacy?: boolean;
 };
 
 function outcomeMatches(
@@ -253,6 +285,17 @@ const CAPSULE_KEY_ORDER = [
   'decisions',
   'repos',
   'bounded_contexts',
+  'related_constraints',
+  'related_constraint_ids',
+  'related_constraints_tokens',
+  'related_contexts',
+  'active_work',
+  'active_work_omitted',
+  'active_work_context_only_count',
+  'session',
+  'session_ref',
+  'deferred',
+  'truncated_legacy',
   'budget_trimmed',
 ] as const;
 
@@ -292,6 +335,8 @@ export function buildCapsule(args: {
   repos?: CapsuleRepoHealth[];
   boundedContexts?: BoundedContext[];
   glossaryTerms?: GlossaryTerm[];
+  operatingMeans?: OperatingMeansEntry[];
+  now?: string;
 }): Capsule {
   const { request, intent, exceptions, branchScopes } = args;
   const decisions = args.decisions ?? [];
@@ -300,6 +345,30 @@ export function buildCapsule(args: {
   const includeRationale = request.include_rationale === true;
   const paths = request.paths;
   const githubRepoId = request.github_repo_id;
+  const nowIso = request.now ?? args.now;
+  const includeSession = request.include_session === true;
+  const operatingMeans = normalizeOperatingMeans(args.operatingMeans ?? [], nowIso);
+  const sessionBlock = buildSessionBlock({
+    intentVersion: intent.version,
+    purpose: intent.purpose,
+    endState: intent.end_state,
+    forbidden: intent.forbidden,
+    unlocked: intent.unlocked,
+    operatingMeans,
+  });
+  const requestedContextKeys = request.context_keys ?? [];
+  if (requestedContextKeys.length > 0) {
+    const known = new Set(
+      boundedContexts.filter((context) => context.status === 'active').map((c) => c.context_key),
+    );
+    const unknown = requestedContextKeys.filter((key) => !known.has(key));
+    if (unknown.length > 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `Unknown bounded context_key: ${unknown.join(', ')}`,
+      );
+    }
+  }
   const repos = [...(args.repos ?? [])]
     .filter((repo) => githubRepoId === undefined || repo.github_repo_id === githubRepoId)
     .sort((left, right) => left.repo_full_name.localeCompare(right.repo_full_name));
@@ -469,19 +538,39 @@ export function buildCapsule(args: {
   const matchedContextKeys = pathsProvided
     ? new Set(crossedBoundedContexts(paths ?? [], boundedContexts).map((c) => c.context_key))
     : null;
+  const matchedContextsList =
+    matchedContextKeys === null
+      ? []
+      : boundedContexts.filter(
+          (context) => context.status === 'active' && matchedContextKeys.has(context.context_key),
+        );
+  const requestedContexts =
+    matchedContextKeys === null
+      ? []
+      : boundedContexts
+          .filter(
+            (context) =>
+              context.status === 'active' &&
+              requestedContextKeys.includes(context.context_key) &&
+              !matchedContextKeys.has(context.context_key),
+          )
+          .sort((left, right) => left.context_key.localeCompare(right.context_key));
+  const requestedKeySet = new Set(requestedContextKeys);
   const visibleContexts =
     matchedContextKeys === null
       ? rankedContexts
-      : rankedContexts.filter((context) => matchedContextKeys.has(context.context_key));
+      : [
+          ...rankedContexts.filter((context) => matchedContextKeys.has(context.context_key)),
+          ...requestedContexts,
+        ];
   const contextCap = 10;
   const truncatedContexts = visibleContexts.length > contextCap;
   const selectedContexts = visibleContexts.slice(0, contextCap);
   const selectedContextKeys = new Set(selectedContexts.map((context) => context.context_key));
-  const rankedTermsUnsorted = rankGlossaryTerms(
-    glossaryTerms,
-    pathsProvided ? (matchedContextKeys ?? selectedContextKeys) : selectedContextKeys,
-    pathsProvided,
-  );
+  const termContextKeys = pathsProvided
+    ? new Set([...(matchedContextKeys ?? []), ...requestedContextKeys])
+    : selectedContextKeys;
+  const rankedTermsUnsorted = rankGlossaryTerms(glossaryTerms, termContextKeys, pathsProvided);
   // Path-filtered capsules keep terms of the matched contexts first; shared
   // (null-context) project-wide terms follow and are only kept while they
   // fit the token budget (see the ubiquitous_language.shared_terms trim).
@@ -519,20 +608,66 @@ export function buildCapsule(args: {
       }
     : undefined;
 
+  const relatedRanked = pathsProvided
+    ? computeRelatedConstraints({
+        constraints: intent.constraints,
+        matchedConstraintIds,
+        matchedContexts: matchedContextsList,
+        paths: paths ?? [],
+        githubRepoId,
+      })
+    : [];
+  const relatedTop = relatedRanked.slice(0, 5).map((row) => ({
+    id: row.constraint.id,
+    invariant: row.constraint.invariant,
+    relation: 'same_bounded_context',
+    path_matched: false,
+  }));
+  const relatedContexts = pathsProvided
+    ? computeRelatedContexts({
+        contexts: boundedContexts,
+        matchedContextKeys: matchedContextKeys ?? new Set(),
+        requestedContextKeys: requestedKeySet,
+      })
+    : [];
+  const activeWorkResult = pathsProvided
+    ? computeActiveWork({
+        scopes: rankedScopes,
+        paths: paths ?? [],
+        viewerPrincipalId: request.viewer_principal_id,
+        nowIso,
+        matchedContexts: matchedContextsList,
+      })
+    : {
+        activeWork: [] as ActiveWorkEntry[],
+        activeWorkRepoIds: [] as number[],
+        contextOnlyCount: 0,
+      };
+  const sessionTaskMode =
+    includeSession &&
+    pathsProvided &&
+    request.include_all_matched !== true &&
+    request.include_all_outcomes !== true &&
+    request.include_all_decisions !== true;
+  const capsTruncated =
+    truncatedOutcomes ||
+    truncatedConstraints ||
+    exceptions.length > 10 ||
+    truncatedScopes ||
+    truncatedDecisions ||
+    truncatedRepos ||
+    truncatedContexts ||
+    truncatedTerms;
+  const legacyTruncatedInitial =
+    capsTruncated || intent.forbidden.length > 25 || intent.unlocked.length > 25;
+  let legacyTruncated = legacyTruncatedInitial;
+
   const budgetTrimmed: string[] = [];
+  // Legacy fields only: additive parallel-prep fields are added after
+  // the legacy budget fill, so they can never displace legacy content.
   const body: CapsuleBody = {
     intent_version: intent.version,
-    truncated:
-      truncatedOutcomes ||
-      truncatedConstraints ||
-      exceptions.length > 10 ||
-      truncatedScopes ||
-      truncatedDecisions ||
-      truncatedRepos ||
-      truncatedContexts ||
-      truncatedTerms ||
-      intent.forbidden.length > 25 ||
-      intent.unlocked.length > 25,
+    truncated: legacyTruncatedInitial,
     total_outcomes: rankedOutcomes.length,
     total_constraints: rankedConstraints.length,
     total_forbidden: intent.forbidden.length,
@@ -547,10 +682,25 @@ export function buildCapsule(args: {
     forbidden: intent.forbidden.slice(0, 25),
     unlocked: intent.unlocked.slice(0, 25),
     exceptions: activeExceptions,
-    branch_scopes: visibleScopes.slice(0, 15),
+    branch_scopes: visibleScopes.slice(0, 15).map((scope) => ({
+      github_repo_id: scope.github_repo_id,
+      branch: scope.branch,
+      holder_id: scope.holder_id,
+      outcome_id: scope.outcome_id,
+      paths: scope.paths,
+    })),
     decisions: rankedDecisions.slice(0, 10).map((decision) => capsuleDecision(decision)),
     repos: repos.slice(0, 10),
-    bounded_contexts: selectedContexts.map((context) => publicBoundedContext(context)),
+    bounded_contexts: selectedContexts.map((context) => {
+      const row = publicBoundedContext(context);
+      if (
+        requestedKeySet.has(context.context_key) &&
+        !(matchedContextKeys?.has(context.context_key) ?? false)
+      ) {
+        row.relation = 'requested';
+      }
+      return row;
+    }),
     ubiquitous_language: selectedBodyTerms.map((term) => publicGlossaryTerm(term)),
     budget_trimmed: budgetTrimmed,
   };
@@ -575,8 +725,14 @@ export function buildCapsule(args: {
     }
   };
 
+  // Hooks for the additive stage, filled in by the legacy budget block.
+  let recompute: () => void = () => {};
+  let surrender: Array<() => void> = [];
+  let refill: () => void = () => {};
+
   if (budgetApplies && approxTokens(body) > tokenBudget) {
     body.truncated = true;
+    legacyTruncated = true;
     const full = structuredClone(body);
     const fits = (): boolean => approxTokens(body) <= tokenBudget - 80;
 
@@ -644,10 +800,16 @@ export function buildCapsule(args: {
       row.watch_paths = matchedWatchPaths(watchPaths);
       return row;
     });
-    body.bounded_contexts = full.bounded_contexts.map((context) => ({
-      context_key: context.context_key,
-      name: context.name,
-    }));
+    body.bounded_contexts = full.bounded_contexts.map((context) => {
+      const row: Record<string, unknown> = {
+        context_key: context.context_key,
+        name: context.name,
+      };
+      if (context.relation !== undefined) {
+        row.relation = context.relation;
+      }
+      return row;
+    });
     body.decisions = full.decisions.map((decision) => {
       const row: Record<string, unknown> = {
         id: decision.id,
@@ -857,7 +1019,6 @@ export function buildCapsule(args: {
         break;
       }
     }
-
     const firstTermByContext: RankedTerm[] = [];
     for (const context of full.bounded_contexts) {
       const contextKey = typeof context.context_key === 'string' ? context.context_key : undefined;
@@ -917,6 +1078,9 @@ export function buildCapsule(args: {
         };
         if (context.purpose !== undefined) {
           row.purpose = context.purpose;
+        }
+        if (context.relation !== undefined) {
+          row.relation = context.relation;
         }
         return row;
       });
@@ -1104,6 +1268,107 @@ export function buildCapsule(args: {
       undo();
       computeBudgetTrimmed();
     }
+
+    recompute = computeBudgetTrimmed;
+    surrender = [
+      () => {
+        body.unlocked = [];
+      },
+      () => {
+        body.repos = [];
+      },
+      () => {
+        body.bounded_contexts = body.bounded_contexts.map(({ purpose: _purpose, ...rest }) => rest);
+      },
+      () => {
+        body.end_state = shortenText(full.end_state, 80);
+      },
+      () => {
+        body.purpose = shortenText(full.purpose, 80);
+      },
+      () => {
+        body.forbidden = body.forbidden.slice(0, 2);
+      },
+      () => {
+        body.end_state = shortenText(full.end_state, 40);
+        body.purpose = shortenText(full.purpose, 40);
+      },
+      () => {
+        body.forbidden = body.forbidden.slice(0, 1);
+      },
+      () => {
+        body.forbidden = [];
+      },
+    ];
+    refill = (): void => {
+      for (const ranked of [...primaryTerms, ...sharedRankedTerms]) {
+        if (body.ubiquitous_language.some((term) => term.term_key === ranked.item.term_key)) {
+          continue;
+        }
+        const previousTerms = body.ubiquitous_language;
+        const previousAliases = body.glossary_aliases;
+        const wasPromoted = promotedTerms.has(ranked);
+        body.ubiquitous_language = [...previousTerms, richTerm(ranked.item)];
+        promotedTerms.add(ranked);
+        body.glossary_aliases = renderGlossaryAliases();
+        recompute();
+        if (finalApproxTokens(orderCapsuleBody(body)) > 1500) {
+          body.ubiquitous_language = previousTerms;
+          body.glossary_aliases = previousAliases;
+          if (!wasPromoted) {
+            promotedTerms.delete(ranked);
+          }
+          recompute();
+        }
+      }
+    };
+  }
+
+  if (sessionTaskMode) {
+    const innerRecompute = recompute;
+    recompute = (): void => {
+      innerRecompute();
+      const keep = budgetTrimmed.filter((name) => !isMetadataTrimmed(name));
+      budgetTrimmed.length = 0;
+      budgetTrimmed.push(...keep);
+      body.truncated = capsTruncated || keep.length > 0;
+    };
+    body.purpose = '';
+    body.end_state = '';
+    body.unlocked = [];
+    body.forbidden = body.truncated && surrender.length > 0 ? body.forbidden : [];
+    body.deferred = ['purpose', 'end_state', 'forbidden', 'unlocked'];
+    body.truncated_legacy = legacyTruncated;
+    // Prose/unlocked are already blanked; only repos, context purposes
+    // and forbidden surrenders remain meaningful.
+    surrender = surrender.filter((_, index) => [1, 2, 5, 7, 8].includes(index));
+    recompute();
+  }
+
+  applyAdditiveFields({
+    body,
+    fin: () => !budgetApplies || finalApproxTokens(orderCapsuleBody(body)) <= 1500,
+    recompute: () => recompute(),
+    getSurrenders: () => surrender,
+    setSurrenders: (steps) => {
+      surrender = steps;
+    },
+    canSurrender: body.truncated === true,
+    refill: () => refill(),
+    activeWork: activeWorkResult.activeWork,
+    activeWorkRepoIds: activeWorkResult.activeWorkRepoIds,
+    contextOnlyCount: activeWorkResult.contextOnlyCount,
+    relatedContextKeys: relatedContexts,
+    relatedTop,
+    noConstraintMatched: rankedConstraints.length === 0,
+    sessionTaskMode,
+    includeSession,
+    sessionEtag: sessionBlock.etag,
+    approxTokensOf,
+  });
+
+  if (includeSession) {
+    body.session = sessionBlock;
   }
 
   const orderedBody = orderCapsuleBody(body);
@@ -1134,5 +1399,7 @@ function requestForEtag(request: CapsuleRequest): Record<string, unknown> {
     params.include_all_decisions = request.include_all_decisions;
   if (request.include_all_outcomes !== undefined)
     params.include_all_outcomes = request.include_all_outcomes;
+  if (request.include_session !== undefined) params.include_session = request.include_session;
+  if (request.context_keys !== undefined) params.context_keys = request.context_keys;
   return params;
 }

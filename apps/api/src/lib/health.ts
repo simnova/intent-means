@@ -5,6 +5,7 @@ export type HealthReport = {
   ok: boolean;
   service: 'intentmeans';
   milestone: 'M1.1';
+  commit: string | null;
   database: {
     ok: boolean;
     backend: 'postgres' | 'pglite' | 'unconfigured';
@@ -33,6 +34,7 @@ export async function getHealth(): Promise<HealthReport> {
     ok: false,
     service: 'intentmeans',
     milestone: 'M1.1',
+    commit: process.env.INTENTMEANS_COMMIT?.trim() ? process.env.INTENTMEANS_COMMIT.trim() : null,
     database: { ok: false, backend: 'unconfigured' },
     github: { configured: githubConfigured() },
     webhook: { configured: Boolean(process.env.GITHUB_WEBHOOK_SECRET?.trim()) },

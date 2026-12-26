@@ -9,7 +9,7 @@
     "build": "node scripts/agent-run.mjs turbo -- turbo run build && pnpm --filter @intentmeans/admin build && node scripts/copy-admin.mjs && next build && node scripts/migrate.mjs",
     "dev": "pnpm --filter @intentmeans/api dev",
     "dev:admin": "pnpm --filter @intentmeans/admin dev",
-    "start": "next start --port 3000",
+    "start": "next start --port 3000 --hostname 127.0.0.1",
     "lint": "node scripts/agent-run.mjs biome -- biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "node scripts/agent-run.mjs turbo -- turbo run typecheck && tsc --noEmit -p tsconfig.json",

@@ -1,4 +1,5 @@
 export { buildCapsule, type CapsuleRequest } from './capsule.js';
+export type { OperatingMeansEntry } from './capsule-session.js';
 export {
   decisionCertifiedPrefixes,
   defaultWinnerId,

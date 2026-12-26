@@ -53,7 +53,7 @@ import {
   rowIntent,
   rowProfile,
 } from './json.js';
-import { recordNote } from './notes.js';
+import { loadOperatingMeans, recordNote } from './notes.js';
 import {
   applyAgentPersona,
   listAgentPersonas,
@@ -290,18 +290,48 @@ async function upsertProfile(
 ): Promise<unknown> {
   requireOwner(principal);
   const body = asObject(bodyUnknown);
-  const profile = validateProfile(body.profile);
-  await runtime.db.query('UPDATE projects SET profile = $2::jsonb WHERE id = $1', [
-    principal.projectId,
-    JSON.stringify(profile),
-  ]);
-  await enqueueProjectPrs(runtime.db, principal.projectId);
+  const hasProfile = body.profile !== undefined;
+  const hasClaimsFlag = body.branch_claims_enabled !== undefined;
+  if (!hasProfile && !hasClaimsFlag) {
+    // Preserve the previous behaviour: a profile is required unless the
+    // caller is only toggling branch claims.
+    validateProfile(body.profile);
+  }
+  if (hasClaimsFlag && typeof body.branch_claims_enabled !== 'boolean') {
+    throw new IntentMeansError('VALIDATION_ERROR', 'branch_claims_enabled must be a boolean');
+  }
+  let profile: unknown;
+  if (hasProfile) {
+    profile = validateProfile(body.profile);
+    await runtime.db.query('UPDATE projects SET profile = $2::jsonb WHERE id = $1', [
+      principal.projectId,
+      JSON.stringify(profile),
+    ]);
+  }
+  if (hasClaimsFlag) {
+    // Owner-only (requireOwner above). Note: re-seeding a project resets
+    // branch_claims_enabled to the seed default; enable claims again after
+    // any re-seed that should keep them on.
+    await runtime.db.query('UPDATE projects SET branch_claims_enabled = $2 WHERE id = $1', [
+      principal.projectId,
+      body.branch_claims_enabled,
+    ]);
+  }
+  if (hasProfile) {
+    await enqueueProjectPrs(runtime.db, principal.projectId);
+  }
   await recordEvent(runtime.db, {
     projectId: principal.projectId,
     kind: 'profile_updated',
     principalId: principal.principalId,
   });
-  return { profile };
+  const rows = await runtime.db.query('SELECT branch_claims_enabled FROM projects WHERE id = $1', [
+    principal.projectId,
+  ]);
+  return {
+    ...(hasProfile ? { profile } : {}),
+    branch_claims_enabled: rows[0]?.branch_claims_enabled !== false,
+  };
 }
 
 async function registerRepo(
@@ -892,7 +922,8 @@ async function getIntentContext(
         [principal.projectId],
       ),
       runtime.db.query(
-        `SELECT github_repo_id, branch, holder_id, outcome_id, paths
+        `SELECT github_repo_id, branch, holder_id, outcome_id, paths, advisory_paths,
+                external_ref, claimed_at, expires_at, base_sha, host
          FROM branch_scopes WHERE project_id = $1 AND closed_at IS NULL`,
         [principal.projectId],
       ),
@@ -920,6 +951,22 @@ async function getIntentContext(
   if (typeof body.include_all_outcomes === 'boolean')
     request.include_all_outcomes = body.include_all_outcomes;
   if (typeof body.surface === 'string') request.surface = body.surface;
+  if (typeof body.include_session === 'boolean') request.include_session = body.include_session;
+  if (body.context_keys !== undefined) {
+    if (
+      !Array.isArray(body.context_keys) ||
+      body.context_keys.some((entry) => typeof entry !== 'string')
+    ) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'context_keys must be a string array');
+    }
+    request.context_keys = [...body.context_keys];
+  }
+  // The viewer always comes from the authenticated token; any
+  // viewer_principal_id in the request body is ignored.
+  request.viewer_principal_id = principal.principalId;
+  const nowIso = new Date().toISOString();
+  request.now = nowIso;
+  const operatingMeans = await loadOperatingMeans(runtime.db, principal.projectId, nowIso);
   const capsule = buildCapsule({
     request,
     intent,
@@ -936,11 +983,19 @@ async function getIntentContext(
       holder_id: asString(row.holder_id),
       outcome_id: asString(row.outcome_id),
       paths: asJson<string[]>(row.paths),
+      advisory_paths: asJson<string[]>(row.advisory_paths ?? []),
+      external_ref: asStringOrNull(row.external_ref),
+      claimed_at: asIsoOrNull(row.claimed_at),
+      expires_at: asIsoOrNull(row.expires_at),
+      base_sha: asStringOrNull(row.base_sha),
+      host: asStringOrNull(row.host),
     })),
     decisions: decisions.map((row) => rowDecision(row)),
     repos: repoHealth,
     boundedContexts,
     glossaryTerms,
+    operatingMeans,
+    now: nowIso,
   });
   if (typeof body.if_none_match === 'string' && body.if_none_match === capsule.etag) {
     return { not_modified: true, etag: capsule.etag };
@@ -952,30 +1007,155 @@ function parsePaths(value: unknown): string[] {
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
     throw new IntentMeansError('VALIDATION_ERROR', 'paths must be a string array');
   }
-  return value.map((entry) => normalizePrefix(entry));
+  return value.map((entry) => {
+    const normalized = normalizePrefix(entry);
+    if (normalized.length > 512) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'paths entries must be 512 characters or fewer',
+      );
+    }
+    return normalized;
+  });
+}
+
+/**
+ * Advisory paths are coordination-only: they may fall outside the outcome's
+ * watch paths, must not be the repo root, and never affect the scope gate.
+ */
+function parseAdvisoryPaths(value: unknown): string[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'advisory_paths must be a string array');
+  }
+  if (value.length > 100) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'advisory_paths accepts at most 100 entries');
+  }
+  return value.map((entry) => {
+    const normalized = normalizePrefix(entry);
+    if (normalized.length > 512) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'advisory_paths entries must be 512 characters or fewer',
+      );
+    }
+    if (normalized === '') {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'advisory_paths must not include the repo root',
+      );
+    }
+    return normalized;
+  });
+}
+
+function parseOptionalIsoField(body: Json, field: string): string | null {
+  const value = optionalString(body, field);
+  if (value === undefined) {
+    return null;
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new IntentMeansError('VALIDATION_ERROR', `${field} must be an ISO timestamp`);
+  }
+  return parsed.toISOString();
+}
+
+function parseOptionalShortString(body: Json, field: string): string | null {
+  const value = optionalString(body, field);
+  if (value === undefined) {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) {
+    throw new IntentMeansError('VALIDATION_ERROR', `${field} must be a non-empty string`);
+  }
+  return trimmed;
+}
+
+/** Coordination fields reach other agents' capsules, so keep them short and structured. */
+function parseBaseSha(body: Json): string | null {
+  const value = parseOptionalShortString(body, 'base_sha');
+  if (value !== null && !/^[0-9a-fA-F]{7,64}$/u.test(value)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'base_sha must be a hex string');
+  }
+  return value;
+}
+
+function parseHostSlug(body: Json): string | null {
+  const value = parseOptionalShortString(body, 'host');
+  if (value !== null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(value)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'host must be a simple slug');
+  }
+  return value;
+}
+
+function parseExternalRef(body: Json): string | undefined {
+  const value = optionalString(body, 'external_ref');
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'external_ref must be a non-empty string of 128 characters or fewer',
+    );
+  }
+  return trimmed;
+}
+
+function sharedPathsBetween(mine: string[], theirs: string[]): string[] {
+  const shared: string[] = [];
+  for (const left of mine) {
+    for (const right of theirs) {
+      if (!prefixesOverlap(left, right)) {
+        continue;
+      }
+      const strip = (value: string): string => (value.endsWith('/') ? value.slice(0, -1) : value);
+      const candidate = strip(left).length >= strip(right).length ? left : right;
+      if (!shared.includes(candidate)) {
+        shared.push(candidate);
+      }
+    }
+  }
+  shared.sort((a, b) => {
+    const strip = (value: string): string => (value.endsWith('/') ? value.slice(0, -1) : value);
+    const byLength = strip(b).length - strip(a).length;
+    return byLength !== 0 ? byLength : a.localeCompare(b);
+  });
+  return shared;
 }
 
 function overlappingBranchScopes(
   peerRows: Array<Record<string, unknown>>,
   paths: string[],
+  advisoryPaths: string[] = [],
 ): Array<{
   scope_id: string;
   branch: string;
   paths: string[];
   holder_id: string;
   principal_id: string;
+  shared_paths: string[];
 }> {
+  const mine = [...paths, ...advisoryPaths];
   return peerRows
-    .map((row) => ({
-      scope_id: asString(row.id),
-      branch: asString(row.branch),
-      paths: asJson<string[]>(row.paths),
-      holder_id: asString(row.holder_id),
-      principal_id: asString(row.holder_id),
-    }))
-    .filter((peer) =>
-      paths.some((path) => peer.paths.some((peerPath) => prefixesOverlap(path, peerPath))),
-    );
+    .map((row) => {
+      const peerPaths = asJson<string[]>(row.paths);
+      const peerAdvisory = asJson<string[]>(row.advisory_paths ?? []);
+      return {
+        scope_id: asString(row.id),
+        branch: asString(row.branch),
+        paths: peerPaths,
+        holder_id: asString(row.holder_id),
+        principal_id: asString(row.holder_id),
+        shared_paths: sharedPathsBetween(mine, [...peerPaths, ...peerAdvisory]),
+      };
+    })
+    .filter((peer) => peer.shared_paths.length > 0);
 }
 
 const BRANCH_CLAIMS_DISABLED_MESSAGE =
@@ -1004,11 +1184,24 @@ async function claimBranchScope(
   const body = asObject(bodyUnknown);
   const githubRepoId = requireRepoId(body, 'github_repo_id');
   const branch = requireString(body, 'branch');
+  if (branch.length > 255) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'branch must be 255 characters or fewer');
+  }
   const outcomeId = requireString(body, 'outcome_id');
   const paths = parsePaths(body.paths);
+  const advisoryPaths = parseAdvisoryPaths(body.advisory_paths);
+  const hasAdvisory = body.advisory_paths !== undefined && body.advisory_paths !== null;
+  const expiresAt = parseOptionalIsoField(body, 'expires_at');
+  // An explicit null expires_at on a re-claim clears the expiry; omitting
+  // the field leaves the stored value unchanged.
+  const hasExpires = body.expires_at !== undefined;
+  const baseSha = parseBaseSha(body);
+  const hasBaseSha = body.base_sha !== undefined && body.base_sha !== null;
+  const host = parseHostSlug(body);
+  const hasHost = body.host !== undefined && body.host !== null;
   const decisionId = optionalString(body, 'decision_id');
   const contenderId = optionalString(body, 'contender_id');
-  const externalRef = optionalString(body, 'external_ref');
+  const externalRef = parseExternalRef(body);
   if (decisionId && !contenderId) {
     throw new IntentMeansError(
       'VALIDATION_ERROR',
@@ -1118,11 +1311,27 @@ async function claimBranchScope(
       } else {
         const oldPaths = asJson<string[]>(existing[0].paths);
         const pathsChanged = JSON.stringify(oldPaths) !== JSON.stringify(paths);
+        const oldAdvisory = asJson<string[]>(existing[0].advisory_paths ?? []);
+        const nextAdvisory = hasAdvisory ? advisoryPaths : oldAdvisory;
+        const nextExpires = hasExpires ? expiresAt : asIsoOrNull(existing[0].expires_at);
+        const nextBaseSha = hasBaseSha ? baseSha : asStringOrNull(existing[0].base_sha);
+        const nextHost = hasHost ? host : asStringOrNull(existing[0].host);
         await tx.query(
-          `UPDATE branch_scopes SET paths = $2::jsonb WHERE project_id = $1 AND id = $3`,
-          [principal.projectId, JSON.stringify(paths), asString(existing[0].id)],
+          `UPDATE branch_scopes
+           SET paths = $2::jsonb, advisory_paths = $3::jsonb, claimed_at = now(),
+               expires_at = $4, base_sha = $5, host = $6
+           WHERE project_id = $1 AND id = $7`,
+          [
+            principal.projectId,
+            JSON.stringify(paths),
+            JSON.stringify(nextAdvisory),
+            nextExpires,
+            nextBaseSha,
+            nextHost,
+            asString(existing[0].id),
+          ],
         );
-        if (pathsChanged) {
+        if (pathsChanged || JSON.stringify(oldAdvisory) !== JSON.stringify(nextAdvisory)) {
           await tx.query(
             `UPDATE pr_evaluations
              SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
@@ -1131,11 +1340,11 @@ async function claimBranchScope(
           );
         }
         const peerRows = await tx.query(
-          `SELECT id, branch, holder_id, paths FROM branch_scopes
+          `SELECT id, branch, holder_id, paths, advisory_paths FROM branch_scopes
            WHERE project_id = $1 AND github_repo_id = $2 AND closed_at IS NULL AND branch <> $3`,
           [principal.projectId, githubRepoId, branch],
         );
-        const overlaps = overlappingBranchScopes(peerRows, paths);
+        const overlaps = overlappingBranchScopes(peerRows, paths, nextAdvisory);
         return { scope_id: asString(existing[0].id), updated: true, overlaps, warnings: overlaps };
       }
     }
@@ -1144,8 +1353,8 @@ async function claimBranchScope(
     }
     const scopeId = randomId('scp');
     await tx.query(
-      `INSERT INTO branch_scopes (project_id, id, github_repo_id, branch, holder_id, outcome_id, decision_id, contender_id, external_ref, paths)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`,
+      `INSERT INTO branch_scopes (project_id, id, github_repo_id, branch, holder_id, outcome_id, decision_id, contender_id, external_ref, paths, advisory_paths, claimed_at, expires_at, base_sha, host)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,now(),$12,$13,$14)`,
       [
         principal.projectId,
         scopeId,
@@ -1157,6 +1366,10 @@ async function claimBranchScope(
         contenderId ?? null,
         externalRef ?? null,
         JSON.stringify(paths),
+        JSON.stringify(advisoryPaths),
+        expiresAt,
+        baseSha,
+        host,
       ],
     );
     await recordEvent(tx, {
@@ -1172,11 +1385,11 @@ async function claimBranchScope(
       [principal.projectId, githubRepoId, branch],
     );
     const peerRows = await tx.query(
-      `SELECT id, branch, holder_id, paths FROM branch_scopes
+      `SELECT id, branch, holder_id, paths, advisory_paths FROM branch_scopes
        WHERE project_id = $1 AND github_repo_id = $2 AND closed_at IS NULL AND branch <> $3 AND id <> $4`,
       [principal.projectId, githubRepoId, branch, scopeId],
     );
-    const overlaps = overlappingBranchScopes(peerRows, paths);
+    const overlaps = overlappingBranchScopes(peerRows, paths, advisoryPaths);
     return { scope_id: scopeId, updated: false, overlaps, warnings: overlaps };
   });
 }
@@ -1588,7 +1801,7 @@ async function listNotes(
   requireRole(principal, ['owner', 'worker', 'delegated_closer']);
   const body = asObject(bodyUnknown ?? {});
   const { limit, offset } = parsePagination(body);
-  const kind = optionalEnum(body, 'kind', ['blocker', 'adaptation']);
+  const kind = optionalEnum(body, 'kind', ['blocker', 'adaptation', 'means']);
   const refId = optionalString(body, 'ref_id');
   const clauses: string[] = ['project_id = $1', `kind = 'note'`];
   const params: unknown[] = [principal.projectId];
@@ -1627,6 +1840,17 @@ async function listNotes(
       ref_id: asStringOrNull(row.ref_id),
       principal_id: asStringOrNull(row.principal_id),
       created_at: asIsoOrNull(row.at),
+      ...(payload.kind === 'means'
+        ? {
+            means_key: asStringOrNull(payload.means_key),
+            source_ref: asStringOrNull(payload.source_ref),
+            activities: Array.isArray(payload.activities) ? payload.activities : [],
+            host: asStringOrNull(payload.host),
+            expires_at: asStringOrNull(payload.expires_at),
+            status: typeof payload.status === 'string' ? payload.status : 'active',
+            standing: 'provisional',
+          }
+        : {}),
     };
   });
   return { notes, total, limit, offset };

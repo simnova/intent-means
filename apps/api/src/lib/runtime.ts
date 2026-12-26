@@ -14,11 +14,7 @@ export function githubConfigured(): boolean {
 }
 
 function createGithub(): GithubClient {
-  const localFake =
-    !isPublishedHost() &&
-    (process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1' ||
-      process.env.INTENTMEANS_USE_PGLITE === '1' ||
-      process.env.INTENTMEANS_DEV_UI === '1');
+  const localFake = !isPublishedHost() && process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1';
   if (localFake && !githubConfigured()) {
     const fake = new FakeGithubClient();
     fake.seedUser('local-oauth', { id: 1, login: 'local-owner' });

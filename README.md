@@ -78,6 +78,11 @@ Git hooks live in `.githooks/`. `pnpm install` runs `prepare`, which sets `git c
 ```bash
 pnpm install
 export INTENTMEANS_USE_PGLITE=1
+# Local dogfood endpoints (/api/dev/*) are off by default; opt in explicitly to use them:
+export INTENTMEANS_DEV_UI=1
+# Local fake GitHub stub for exercising create_project / dogfood GitHub flows
+# without a real GitHub OAuth token. PGLite alone does not enable it:
+export INTENTMEANS_LOCAL_GITHUB_FAKE=1
 export GITHUB_WEBHOOK_SECRET=dev-webhook-secret
 # The development fallback is used only when this opt-in is set and GITHUB_WEBHOOK_SECRET is unset.
 # export INTENTMEANS_ALLOW_DEV_WEBHOOK_SECRET=1
@@ -92,7 +97,8 @@ pnpm --filter @intentmeans/admin dev
 - HTTP tools: `POST http://localhost:3000/v1/<tool>` (`POST /v1/context` aliases `get_intent_context`)
 - Webhook: `POST http://localhost:3000/api/github/webhook`
 - Cron: `GET http://localhost:3000/api/cron/reconcile`
-- Local dogfood bootstrap: `GET http://localhost:3000/api/dev/bootstrap` (PGLite / non-production only; seeds OpenClinXR v4 and the IntentMeans self-model)
+- Local dogfood bootstrap: `GET http://localhost:3000/api/dev/bootstrap` (off by default — PGLite / non-production alone no longer enables it; set `INTENTMEANS_DEV_UI=1` explicitly, or configure `INTENTMEANS_OPERATOR_SECRET` and send the matching `X-Operator-Secret` header; `INTENTMEANS_DEV_UI=0` forces it off. When enabled, seeds OpenClinXR v4 and the IntentMeans self-model)
+- Local dev servers bind to loopback: the API `dev`/`start` scripts, the root `start` script, and the Vite admin dev/preview servers all use `127.0.0.1`
 
 The Admin UI is a pure client-side Vite SPA. `/` serves the static bundle and client routes fall back to `index.html`. `/api/*`, `/v1/*`, and `/mcp` stay on the Next.js host. Serving `/` does not run the health/database check; that work stays on `GET /api/health`.
 
@@ -106,9 +112,11 @@ curl -s http://localhost:3000/v1/create_project \
 
 If `INTENTMEANS_OPERATOR_SECRET` is set, also send `X-Operator-Secret`. In production the operator secret is required.
 
-`INTENTMEANS_LOCAL_GITHUB_FAKE=1` is a local-only stub for exercising `create_project` without a GitHub OAuth token. The published host ignores it.
+`INTENTMEANS_LOCAL_GITHUB_FAKE=1` is a local-only stub for exercising `create_project` without a GitHub OAuth token. It is the explicit opt-in for the fake GitHub client: PGLite (`INTENTMEANS_USE_PGLITE=1`) or `INTENTMEANS_DEV_UI=1` alone no longer enables it, so built-in fake credentials such as `local-oauth` do not mint a token unless this flag is set. The published host ignores it, and it is also ignored when a GitHub App is configured.
 
-`claim_branch_scope` responses include an `overlaps` array (and `warnings` with the same entries) listing active scopes on other branches whose paths overlap the claimed paths. Each entry contains `scope_id`, `branch`, `paths`, `holder_id`, and `principal_id`. When there is no overlap the array is empty.
+`claim_branch_scope` responses include an `overlaps` array (and `warnings` with the same entries) listing active scopes on other branches whose paths overlap the claimed paths. Each entry contains `scope_id`, `branch`, `paths`, `holder_id`, `principal_id`, and `shared_paths` (the exact overlapping claimed/advisory paths). When there is no overlap the array is empty. Optional `advisory_paths` (coordination-only; may fall outside the outcome watch paths; never read by the scope gate), `expires_at`, `base_sha` and `host` are stored on the claim. Owners can enable claims per project with `upsert_profile({branch_claims_enabled: true})`; note that reseeding resets the flag to the seed default.
+
+Plain capsules may carry an etag-only `session_ref` when it fits the token budget; it is omitted when the session block itself is present. Pass `include_session: true` once per session to also receive the untrimmed `session` block (full `purpose`, `end_state`, `forbidden`, `unlocked`, and provisional owner-recorded operating means) with its own etag and `approx_tokens`; building the block warns when it exceeds 1,800 approx tokens. In that mode the task capsule defers those four fields to the block (`deferred` lists their names), `truncated` refers to task content only, and `truncated_legacy` keeps the previous meaning. `related_constraints` and `related_constraint_ids` appear only when no constraint matched (top five considered, labelled `same_bounded_context`, `path_matched: false`, verbatim invariant) and never affect matched constraints, totals, coverage, decisions or gates; in plain capsules ids are listed first and verbatim text is added only while it fits, while in session mode the top five are always included verbatim outside the 1,500 task budget with their size reported separately in `related_constraints_tokens` (not counted within 1,500). `related_contexts` is a sorted list of unique declared neighbour context keys, `context_keys` can request a named context, and `active_work` lists overlapping peer claims with exact shared paths (at most five per peer, plus `shared_omitted`; the viewer's own entry is reduced to `branch`, `mine` and `stale`). Under budget pressure a `branch_scopes` row may be replaced by the matching `active_work` entry (a row is removed only when `active_work` shows the same repo and branch, and the removal is marked in `budget_trimmed`), so read both fields: a peer claim may appear in either list. Operating means are recorded with `record_note` (`kind: 'means'`, owner only; latest per `means_key` wins). Claim coordination fields are validated: `base_sha` must be hex, `host` a simple slug, `external_ref` at most 128 characters, `branch` at most 255 characters, and each `paths`/`advisory_paths` entry at most 512 characters; a re-claim with explicit `expires_at: null` clears the expiry.
 
 Advisory list caps: `forbidden` and `unlocked` accept up to 25 entries.
 
@@ -176,7 +184,7 @@ The site must be published as **public**. GitHub webhooks and coding agents cann
 
 ## Admin UI access
 
-Production visibility is org-scoped GitHub OAuth: a signed-in user with read access to a registered repository can inspect the console. Mutations stay gated to explicit IntentMeans roles (`owner`, `delegated_closer`) or repository admins. Local dogfood mode (`INTENTMEANS_USE_PGLITE=1` or `INTENTMEANS_DEV_UI=1`, never on the published host unless `X-Operator-Secret` is sent) seeds the OpenClinXR v4 IntentMeans model so Org Engineer, Delegated Closer, and Project Owner flows can be exercised before GitHub OAuth secrets exist. Dogfood tokens are minted at runtime. The same bootstrap also seeds the IntentMeans self-model so Charter and State Map can inspect this repository's Bounded Contexts and Ubiquitous Language.
+Production visibility is org-scoped GitHub OAuth: a signed-in user with read access to a registered repository can inspect the console. Mutations stay gated to explicit IntentMeans roles (`owner`, `delegated_closer`) or repository admins. Local dogfood mode is off by default: `INTENTMEANS_USE_PGLITE=1` or a non-production `NODE_ENV` alone no longer enables it — set `INTENTMEANS_DEV_UI=1` explicitly, or configure `INTENTMEANS_OPERATOR_SECRET` and send the matching `X-Operator-Secret` header (`INTENTMEANS_DEV_UI=0` forces it off; on the published host and in production the operator secret is always required). When enabled it seeds the OpenClinXR v4 IntentMeans model so Org Engineer, Delegated Closer, and Project Owner flows can be exercised before GitHub OAuth secrets exist. Dogfood tokens are minted at runtime. The same bootstrap also seeds the IntentMeans self-model so Charter and State Map can inspect this repository's Bounded Contexts and Ubiquitous Language. Local dev servers bind to `127.0.0.1` (API `dev`/`start`, root `start`, and the Vite admin dev/preview servers).
 
 ## On-Mac MCP setup
 
@@ -218,7 +226,9 @@ Agents announce personality and capabilities on `initialize` (`params.intentmean
 | :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- |
 | `DATABASE_URL`                              | Postgres connection string (production; set by Grok Build when declared)                                        |
 | `DATABASE_URL_UNPOOLED`                     | Optional direct URL for build-time migrations                                                                   |
-| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only                                                                                |
+| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only (does not by itself enable dogfood or the fake GitHub stub)                    |
+| `INTENTMEANS_DEV_UI`                        | Set to `1` to explicitly enable local dogfood dev endpoints; `0` forces them off                                |
+| `INTENTMEANS_LOCAL_GITHUB_FAKE`             | Set to `1` to explicitly enable the local fake GitHub stub; ignored on the published host                       |
 | `INTENTMEANS_PGLITE_DATA_DIR`               | Optional on-disk PGLite directory (default in-memory when unset during tests); one directory per server process |
 | `NEXT_EXIT_TIMEOUT_MS`                      | Local PGLite pilots: `5000` recommended so clean DB shutdown can finish on SIGTERM                              |
 | `GITHUB_APP_ID`                             | GitHub App ID                                                                                                   |

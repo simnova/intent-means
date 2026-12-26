@@ -23,12 +23,17 @@ describe('SPA hosting', () => {
     expect(response?.headers.get('content-type')).toMatch(/javascript/);
   });
 
-  it('enables local dogfood outside production and disables it on the published host', () => {
+  it('keeps local dogfood off by default outside production and disables it on the published host', () => {
     vi.stubEnv('NODE_ENV', 'test');
     vi.stubEnv('INTENTMEANS_USE_PGLITE', '1');
+    vi.stubEnv('INTENTMEANS_DEV_UI', '');
+    vi.stubEnv('INTENTMEANS_OPERATOR_SECRET', '');
     vi.stubEnv('CURSOR_APP_ID', '');
     vi.stubEnv('VERCEL', '');
-    expect(localDogfoodEnabled()).toBe(true);
+    // Intentional security behaviour change: local PGLite / non-production
+    // alone no longer enables dogfood; INTENTMEANS_DEV_UI=1 or the
+    // operator secret is required (see dev-ui-gate.test.ts).
+    expect(localDogfoodEnabled()).toBe(false);
 
     vi.stubEnv('NODE_ENV', 'production');
     vi.stubEnv('CURSOR_APP_ID', 'app_published');
