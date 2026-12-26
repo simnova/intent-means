@@ -1,3 +1,20 @@
+import {
+  type ActiveWorkEntry,
+  type CapsuleScope,
+  computeActiveWork,
+} from './capsule-coordination.js';
+import {
+  computeRelatedConstraints,
+  computeRelatedContexts,
+  type RelatedContext,
+} from './capsule-related.js';
+import {
+  buildSessionBlock,
+  normalizeOperatingMeans,
+  type OperatingMeansEntry,
+  type SessionBlock,
+  sessionRefFor,
+} from './capsule-session.js';
 import { capsuleDecision, DECISION_STATUS_RANK } from './decision.js';
 import {
   type BoundedContext,
@@ -8,6 +25,7 @@ import {
   rankBoundedContexts,
   rankGlossaryTerms,
 } from './domain-model.js';
+import { IntentMeansError } from './errors.js';
 import { anyPathMatches, filterRepoPrefixes, prefixesOverlap, type RepoPath } from './paths.js';
 import { rankByRelevance } from './relevance.js';
 import { rfc8785Sha256 } from './rfc8785.js';
@@ -23,6 +41,10 @@ export type CapsuleRequest = {
   include_all_matched?: boolean;
   include_all_decisions?: boolean;
   include_all_outcomes?: boolean;
+  include_session?: boolean;
+  context_keys?: string[];
+  viewer_principal_id?: string;
+  now?: string;
   if_none_match?: string;
 };
 
@@ -32,14 +54,6 @@ type CapsuleException = {
   scope_type: string;
   scope_value: unknown;
   expires_at: string;
-};
-
-type CapsuleScope = {
-  github_repo_id: number;
-  branch: string;
-  holder_id: string;
-  outcome_id: string;
-  paths: string[];
 };
 
 type CapsuleRepoHealth = {
@@ -92,6 +106,17 @@ type Capsule = {
   bounded_contexts: Array<Record<string, unknown>>;
   ubiquitous_language: Array<Record<string, unknown>>;
   glossary_aliases?: Record<string, string[]>;
+  related_constraints?: Array<Record<string, unknown>>;
+  related_constraint_ids?: string[];
+  related_contexts?: RelatedContext[];
+  active_work?: ActiveWorkEntry[];
+  active_work_omitted?: number;
+  active_work_context_only_count?: number;
+  operating_means?: Array<Record<string, unknown>>;
+  session?: SessionBlock;
+  session_ref?: Record<string, unknown>;
+  deferred?: Array<Record<string, unknown>>;
+  truncated_legacy?: boolean;
 };
 
 type CapsuleBody = {
@@ -118,6 +143,17 @@ type CapsuleBody = {
   ubiquitous_language: Array<Record<string, unknown>>;
   glossary_aliases?: Record<string, string[]>;
   budget_trimmed: string[];
+  related_constraints?: Array<Record<string, unknown>>;
+  related_constraint_ids?: string[];
+  related_contexts?: RelatedContext[];
+  active_work?: ActiveWorkEntry[];
+  active_work_omitted?: number;
+  active_work_context_only_count?: number;
+  operating_means?: Array<Record<string, unknown>>;
+  session?: SessionBlock;
+  session_ref?: Record<string, unknown>;
+  deferred?: Array<Record<string, unknown>>;
+  truncated_legacy?: boolean;
 };
 
 function outcomeMatches(
@@ -253,6 +289,17 @@ const CAPSULE_KEY_ORDER = [
   'decisions',
   'repos',
   'bounded_contexts',
+  'related_constraints',
+  'related_constraint_ids',
+  'related_contexts',
+  'active_work',
+  'active_work_omitted',
+  'active_work_context_only_count',
+  'operating_means',
+  'session',
+  'session_ref',
+  'deferred',
+  'truncated_legacy',
   'budget_trimmed',
 ] as const;
 
@@ -292,6 +339,8 @@ export function buildCapsule(args: {
   repos?: CapsuleRepoHealth[];
   boundedContexts?: BoundedContext[];
   glossaryTerms?: GlossaryTerm[];
+  operatingMeans?: OperatingMeansEntry[];
+  now?: string;
 }): Capsule {
   const { request, intent, exceptions, branchScopes } = args;
   const decisions = args.decisions ?? [];
@@ -300,6 +349,30 @@ export function buildCapsule(args: {
   const includeRationale = request.include_rationale === true;
   const paths = request.paths;
   const githubRepoId = request.github_repo_id;
+  const nowIso = request.now ?? args.now;
+  const includeSession = request.include_session === true;
+  const operatingMeans = normalizeOperatingMeans(args.operatingMeans ?? [], nowIso);
+  const sessionBlock = buildSessionBlock({
+    intentVersion: intent.version,
+    purpose: intent.purpose,
+    endState: intent.end_state,
+    forbidden: intent.forbidden,
+    unlocked: intent.unlocked,
+    operatingMeans,
+  });
+  const requestedContextKeys = request.context_keys ?? [];
+  if (requestedContextKeys.length > 0) {
+    const known = new Set(
+      boundedContexts.filter((context) => context.status === 'active').map((c) => c.context_key),
+    );
+    const unknown = requestedContextKeys.filter((key) => !known.has(key));
+    if (unknown.length > 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `Unknown bounded context_key: ${unknown.join(', ')}`,
+      );
+    }
+  }
   const repos = [...(args.repos ?? [])]
     .filter((repo) => githubRepoId === undefined || repo.github_repo_id === githubRepoId)
     .sort((left, right) => left.repo_full_name.localeCompare(right.repo_full_name));
@@ -460,6 +533,22 @@ export function buildCapsule(args: {
       return left.id.localeCompare(right.id);
     });
   const truncatedDecisions = rankedDecisions.length > 10;
+  // Decisions matched only through a constraint (outcome did not match).
+  // They keep full questions normally; identity compaction is only a
+  // core-fallback step under budget pressure.
+  const viaConstraintDecisionIds = new Set(
+    rankedDecisions
+      .filter(
+        (decision) =>
+          !includeAllDecisions &&
+          !matchedOutcomeIds.has(decision.outcome_id) &&
+          Array.isArray(decision.constraint_ids) &&
+          decision.constraint_ids.some(
+            (id) => matchedConstraintIds.has(id) && constraintInRepo(constraintById.get(id)),
+          ),
+      )
+      .map((decision) => decision.id),
+  );
 
   const pathsProvided = Boolean(paths && paths.length > 0);
   const rankedContexts = rankBoundedContexts(boundedContexts, paths);
@@ -469,19 +558,39 @@ export function buildCapsule(args: {
   const matchedContextKeys = pathsProvided
     ? new Set(crossedBoundedContexts(paths ?? [], boundedContexts).map((c) => c.context_key))
     : null;
+  const matchedContextsList =
+    matchedContextKeys === null
+      ? []
+      : boundedContexts.filter(
+          (context) => context.status === 'active' && matchedContextKeys.has(context.context_key),
+        );
+  const requestedContexts =
+    matchedContextKeys === null
+      ? []
+      : boundedContexts
+          .filter(
+            (context) =>
+              context.status === 'active' &&
+              requestedContextKeys.includes(context.context_key) &&
+              !matchedContextKeys.has(context.context_key),
+          )
+          .sort((left, right) => left.context_key.localeCompare(right.context_key));
+  const requestedKeySet = new Set(requestedContextKeys);
   const visibleContexts =
     matchedContextKeys === null
       ? rankedContexts
-      : rankedContexts.filter((context) => matchedContextKeys.has(context.context_key));
+      : [
+          ...rankedContexts.filter((context) => matchedContextKeys.has(context.context_key)),
+          ...requestedContexts,
+        ];
   const contextCap = 10;
   const truncatedContexts = visibleContexts.length > contextCap;
   const selectedContexts = visibleContexts.slice(0, contextCap);
   const selectedContextKeys = new Set(selectedContexts.map((context) => context.context_key));
-  const rankedTermsUnsorted = rankGlossaryTerms(
-    glossaryTerms,
-    pathsProvided ? (matchedContextKeys ?? selectedContextKeys) : selectedContextKeys,
-    pathsProvided,
-  );
+  const termContextKeys = pathsProvided
+    ? new Set([...(matchedContextKeys ?? []), ...requestedContextKeys])
+    : selectedContextKeys;
+  const rankedTermsUnsorted = rankGlossaryTerms(glossaryTerms, termContextKeys, pathsProvided);
   // Path-filtered capsules keep terms of the matched contexts first; shared
   // (null-context) project-wide terms follow and are only kept while they
   // fit the token budget (see the ubiquitous_language.shared_terms trim).
@@ -519,20 +628,67 @@ export function buildCapsule(args: {
       }
     : undefined;
 
+  const relatedRanked = pathsProvided
+    ? computeRelatedConstraints({
+        constraints: intent.constraints,
+        matchedConstraintIds,
+        matchedContexts: matchedContextsList,
+        paths: paths ?? [],
+        githubRepoId,
+      })
+    : [];
+  const relatedTop = relatedRanked.slice(0, 5).map((row) => ({
+    id: row.constraint.id,
+    invariant: row.constraint.invariant,
+    relation: 'same_bounded_context',
+    via: row.via,
+    path_matched: false,
+  }));
+  const relatedRemainderIds = relatedRanked.slice(5).map((row) => row.constraint.id);
+  const relatedContexts = pathsProvided
+    ? computeRelatedContexts({
+        contexts: boundedContexts,
+        matchedContextKeys: matchedContextKeys ?? new Set(),
+        requestedContextKeys: requestedKeySet,
+      })
+    : [];
+  const activeWorkResult = pathsProvided
+    ? computeActiveWork({
+        scopes: rankedScopes,
+        paths: paths ?? [],
+        viewerPrincipalId: request.viewer_principal_id,
+        nowIso,
+        matchedContexts: matchedContextsList,
+      })
+    : { activeWork: [] as ActiveWorkEntry[], contextOnlyCount: 0 };
+  const sessionTaskMode =
+    includeSession &&
+    pathsProvided &&
+    request.include_all_matched !== true &&
+    request.include_all_outcomes !== true &&
+    request.include_all_decisions !== true;
+  const capsTruncated =
+    truncatedOutcomes ||
+    truncatedConstraints ||
+    exceptions.length > 10 ||
+    truncatedScopes ||
+    truncatedDecisions ||
+    truncatedRepos ||
+    truncatedContexts ||
+    truncatedTerms;
+  const legacyTruncatedInitial =
+    capsTruncated || intent.forbidden.length > 25 || intent.unlocked.length > 25;
+  let legacyTruncated = legacyTruncatedInitial;
+  const sessionDeferred = ['purpose', 'end_state', 'forbidden', 'unlocked'].map((field) => ({
+    field,
+    source: 'session',
+    fetch: 'session block in this capsule',
+  }));
+
   const budgetTrimmed: string[] = [];
   const body: CapsuleBody = {
     intent_version: intent.version,
-    truncated:
-      truncatedOutcomes ||
-      truncatedConstraints ||
-      exceptions.length > 10 ||
-      truncatedScopes ||
-      truncatedDecisions ||
-      truncatedRepos ||
-      truncatedContexts ||
-      truncatedTerms ||
-      intent.forbidden.length > 25 ||
-      intent.unlocked.length > 25,
+    truncated: sessionTaskMode ? capsTruncated : legacyTruncatedInitial,
     total_outcomes: rankedOutcomes.length,
     total_constraints: rankedConstraints.length,
     total_forbidden: intent.forbidden.length,
@@ -540,19 +696,47 @@ export function buildCapsule(args: {
     total_bounded_contexts: visibleContexts.length,
     total_glossary_terms: rankedTerms.length,
     ...(constraintCoverage ? { constraint_coverage: constraintCoverage } : {}),
-    purpose: intent.purpose,
-    end_state: intent.end_state,
+    purpose: sessionTaskMode ? '' : intent.purpose,
+    end_state: sessionTaskMode ? '' : intent.end_state,
     outcomes: selectedOutcomes,
     constraints: selectedConstraints,
-    forbidden: intent.forbidden.slice(0, 25),
-    unlocked: intent.unlocked.slice(0, 25),
+    forbidden: sessionTaskMode ? [] : intent.forbidden.slice(0, 25),
+    unlocked: sessionTaskMode ? [] : intent.unlocked.slice(0, 25),
     exceptions: activeExceptions,
     branch_scopes: visibleScopes.slice(0, 15),
     decisions: rankedDecisions.slice(0, 10).map((decision) => capsuleDecision(decision)),
     repos: repos.slice(0, 10),
-    bounded_contexts: selectedContexts.map((context) => publicBoundedContext(context)),
+    bounded_contexts: selectedContexts.map((context) => {
+      const row = publicBoundedContext(context);
+      if (
+        requestedKeySet.has(context.context_key) &&
+        !(matchedContextKeys?.has(context.context_key) ?? false)
+      ) {
+        row.relation = 'requested';
+      }
+      return row;
+    }),
     ubiquitous_language: selectedBodyTerms.map((term) => publicGlossaryTerm(term)),
     budget_trimmed: budgetTrimmed,
+    ...(relatedTop.length > 0 ? { related_constraints: relatedTop } : {}),
+    ...(relatedRemainderIds.length > 0 ? { related_constraint_ids: relatedRemainderIds } : {}),
+    ...(relatedContexts.length > 0 ? { related_contexts: relatedContexts } : {}),
+    ...(activeWorkResult.activeWork.length > 0 ? { active_work: activeWorkResult.activeWork } : {}),
+    ...(activeWorkResult.contextOnlyCount > 0
+      ? { active_work_context_only_count: activeWorkResult.contextOnlyCount }
+      : {}),
+    ...(!includeSession && operatingMeans.length > 0
+      ? {
+          operating_means: operatingMeans.map((entry) => ({
+            means_key: entry.means_key,
+            message: entry.message,
+          })),
+        }
+      : {}),
+    session_ref: sessionRefFor(sessionBlock),
+    ...(sessionTaskMode
+      ? { deferred: sessionDeferred, truncated_legacy: legacyTruncatedInitial }
+      : {}),
   };
 
   const approxTokens = approxTokensOf;
@@ -577,6 +761,7 @@ export function buildCapsule(args: {
 
   if (budgetApplies && approxTokens(body) > tokenBudget) {
     body.truncated = true;
+    legacyTruncated = true;
     const full = structuredClone(body);
     const fits = (): boolean => approxTokens(body) <= tokenBudget - 80;
 
@@ -607,12 +792,16 @@ export function buildCapsule(args: {
     const sharedRankedTerms = rankedRelevantTerms.filter(
       (row) => row.item.bounded_context_key === null,
     );
-    const rankedForbidden = rankByRelevance(full.forbidden, relevanceQuery, (entry) => [
-      { text: entry, weight: 1 },
-    ]);
-    const rankedUnlocked = rankByRelevance(full.unlocked, relevanceQuery, (entry) => [
-      { text: entry, weight: 1 },
-    ]);
+    const rankedForbidden = rankByRelevance(
+      sessionTaskMode ? intent.forbidden : full.forbidden,
+      relevanceQuery,
+      (entry) => [{ text: entry, weight: 1 }],
+    );
+    const rankedUnlocked = rankByRelevance(
+      sessionTaskMode ? intent.unlocked : full.unlocked,
+      relevanceQuery,
+      (entry) => [{ text: entry, weight: 1 }],
+    );
 
     // Core: rule text is kept verbatim; only metadata is dropped.
     body.outcomes = full.outcomes.map((outcome) => {
@@ -644,10 +833,16 @@ export function buildCapsule(args: {
       row.watch_paths = matchedWatchPaths(watchPaths);
       return row;
     });
-    body.bounded_contexts = full.bounded_contexts.map((context) => ({
-      context_key: context.context_key,
-      name: context.name,
-    }));
+    body.bounded_contexts = full.bounded_contexts.map((context) => {
+      const row: Record<string, unknown> = {
+        context_key: context.context_key,
+        name: context.name,
+      };
+      if (context.relation !== undefined) {
+        row.relation = context.relation;
+      }
+      return row;
+    });
     body.decisions = full.decisions.map((decision) => {
       const row: Record<string, unknown> = {
         id: decision.id,
@@ -659,6 +854,11 @@ export function buildCapsule(args: {
       }
       return row;
     });
+    body.related_constraints = [];
+    body.related_constraint_ids = [...relatedRemainderIds];
+    if (body.operating_means !== undefined) {
+      body.operating_means = [];
+    }
     body.repos = [];
     body.forbidden = [];
     body.unlocked = [];
@@ -747,6 +947,7 @@ export function buildCapsule(args: {
     // cut, so a capsule whose rules alone exceed the budget returns over
     // budget rather than truncated rules.
     let droppedAliasEntries = false;
+    let droppedActiveWorkCount = 0;
     if (!fits()) {
       body.purpose = shortenText(full.purpose, 40);
       body.end_state = shortenText(full.end_state, 40);
@@ -768,6 +969,13 @@ export function buildCapsule(args: {
             : decision,
         );
       }
+      if (!fits()) {
+        body.decisions = body.decisions.map((decision) =>
+          viaConstraintDecisionIds.has(String(decision.id))
+            ? { id: decision.id, status: decision.status, relation: 'via_constraint' }
+            : decision,
+        );
+      }
       if (!fits() && reservedTerm) {
         // Rule text alone leaves no room for a full definition; omit the
         // reserved term (its alias entry returns) and keep the trim marker.
@@ -777,6 +985,9 @@ export function buildCapsule(args: {
         promotedTerms.delete(reservedTerm);
         body.glossary_aliases = renderGlossaryAliases();
       }
+      // active_work stays reserved here; if the finished capsule still
+      // exceeds 1500 after refill undos, the least specific entries are
+      // surrendered there and counted in active_work_omitted.
     }
 
     const appliedUndos: Array<() => void> = [];
@@ -857,7 +1068,6 @@ export function buildCapsule(args: {
         break;
       }
     }
-
     const firstTermByContext: RankedTerm[] = [];
     for (const context of full.bounded_contexts) {
       const contextKey = typeof context.context_key === 'string' ? context.context_key : undefined;
@@ -884,6 +1094,37 @@ export function buildCapsule(args: {
     if (body.ubiquitous_language.length === 0 && primaryTerms[0]) {
       addTerm(primaryTerms[0]);
     }
+    for (const ranked of primaryTerms) {
+      addTerm(ranked);
+    }
+    for (const row of relatedTop) {
+      tryApply(() => {
+        const previous = body.related_constraints ?? [];
+        body.related_constraints = [...previous, row];
+        return () => {
+          body.related_constraints = previous;
+        };
+      });
+    }
+    if (primaryTerms !== sharedRankedTerms) {
+      for (const ranked of sharedRankedTerms) {
+        addTerm(ranked);
+      }
+    }
+    if (!includeSession && operatingMeans.length > 0) {
+      for (const entry of operatingMeans) {
+        tryApply(() => {
+          const previous = body.operating_means ?? [];
+          body.operating_means = [
+            ...previous,
+            { means_key: entry.means_key, message: entry.message },
+          ];
+          return () => {
+            body.operating_means = previous;
+          };
+        });
+      }
+    }
     tryApply(() => {
       const previous = body.purpose;
       body.purpose = shortenText(full.purpose, 300);
@@ -899,15 +1140,7 @@ export function buildCapsule(args: {
       };
     });
     addRankedStrings('forbidden', rankedForbidden, 3);
-    for (const ranked of primaryTerms) {
-      addTerm(ranked);
-    }
     addRankedStrings('forbidden', rankedForbidden, 6);
-    if (primaryTerms !== sharedRankedTerms) {
-      for (const ranked of sharedRankedTerms) {
-        addTerm(ranked);
-      }
-    }
     tryApply(() => {
       const previous = body.bounded_contexts;
       body.bounded_contexts = full.bounded_contexts.map((context) => {
@@ -917,6 +1150,9 @@ export function buildCapsule(args: {
         };
         if (context.purpose !== undefined) {
           row.purpose = context.purpose;
+        }
+        if (context.relation !== undefined) {
+          row.relation = context.relation;
         }
         return row;
       });
@@ -978,17 +1214,33 @@ export function buildCapsule(args: {
 
     const computeBudgetTrimmed = (): void => {
       budgetTrimmed.length = 0;
-      if (body.purpose !== full.purpose) {
+      if (!sessionTaskMode && body.purpose !== full.purpose) {
         markTrimmed('purpose');
       }
-      if (body.end_state !== full.end_state) {
+      if (!sessionTaskMode && body.end_state !== full.end_state) {
         markTrimmed('end_state');
       }
-      if (!sameJson(body.forbidden, full.forbidden)) {
+      if (!sessionTaskMode && !sameJson(body.forbidden, full.forbidden)) {
         markTrimmed('forbidden');
       }
-      if (!sameJson(body.unlocked, full.unlocked)) {
+      if (!sessionTaskMode && !sameJson(body.unlocked, full.unlocked)) {
         markTrimmed('unlocked');
+      }
+      if ((body.related_constraints?.length ?? 0) < relatedTop.length) {
+        markTrimmed('related_constraints');
+      }
+      if (relatedContexts.length > 0 && !body.related_contexts) {
+        markTrimmed('related_contexts');
+      }
+      if (droppedActiveWorkCount > 0) {
+        markTrimmed('active_work');
+      }
+      if (
+        !includeSession &&
+        operatingMeans.length > 0 &&
+        (body.operating_means?.length ?? 0) < operatingMeans.length
+      ) {
+        markTrimmed('operating_means');
       }
       if (!sameJson(body.repos, full.repos)) {
         markTrimmed('repos');
@@ -1081,7 +1333,7 @@ export function buildCapsule(args: {
         markTrimmed('ubiquitous_language.examples');
       }
 
-      const decisionKept = new Set(['id', 'status', 'question', 'badge']);
+      const decisionKept = new Set(['id', 'status', 'question', 'badge', 'relation']);
       if (hasDroppedKeys(full.decisions, body.decisions, decisionKept)) {
         markTrimmed('decisions.compact_fields');
       }
@@ -1104,6 +1356,49 @@ export function buildCapsule(args: {
       undo();
       computeBudgetTrimmed();
     }
+    while (
+      finalApproxTokens(orderCapsuleBody(body)) > 1500 &&
+      (body.active_work?.length ?? 0) > 0
+    ) {
+      body.active_work?.pop();
+      droppedActiveWorkCount += 1;
+      computeBudgetTrimmed();
+    }
+    const shownRelated = new Set((body.related_constraints ?? []).map((row) => String(row.id)));
+    const notShownRelated = relatedRanked
+      .map((row) => row.constraint.id)
+      .filter((id) => !shownRelated.has(id));
+    if (notShownRelated.length > 0) {
+      body.related_constraint_ids = notShownRelated;
+    } else {
+      delete body.related_constraint_ids;
+    }
+    if ((body.related_constraints?.length ?? 0) === 0) {
+      delete body.related_constraints;
+    }
+    if (droppedActiveWorkCount > 0) {
+      if ((body.active_work?.length ?? 0) === 0) {
+        delete body.active_work;
+      } else {
+        body.active_work_omitted = droppedActiveWorkCount;
+      }
+      markTrimmed('active_work');
+    }
+    if (!includeSession && operatingMeans.length > 0 && (body.operating_means?.length ?? 0) === 0) {
+      delete body.operating_means;
+    }
+    if (finalApproxTokens(orderCapsuleBody(body)) > 1500 && body.related_constraint_ids) {
+      delete body.related_constraint_ids;
+      markTrimmed('related_constraints');
+    }
+  }
+
+  if (sessionTaskMode) {
+    body.truncated_legacy = legacyTruncated;
+    body.truncated = capsTruncated || budgetTrimmed.length > 0;
+  }
+  if (includeSession) {
+    body.session = sessionBlock;
   }
 
   const orderedBody = orderCapsuleBody(body);
@@ -1134,5 +1429,7 @@ function requestForEtag(request: CapsuleRequest): Record<string, unknown> {
     params.include_all_decisions = request.include_all_decisions;
   if (request.include_all_outcomes !== undefined)
     params.include_all_outcomes = request.include_all_outcomes;
+  if (request.include_session !== undefined) params.include_session = request.include_session;
+  if (request.context_keys !== undefined) params.context_keys = request.context_keys;
   return params;
 }
