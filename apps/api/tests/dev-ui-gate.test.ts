@@ -7,6 +7,7 @@ import {
   POST as devBootstrapPost,
 } from '@intentmeans/api/routes/dev-bootstrap';
 import { POST as devReset } from '@intentmeans/api/routes/dev-reset';
+import { POST as devStaleHead } from '@intentmeans/api/routes/dev-stale-head';
 import { GET as uiSession } from '@intentmeans/api/routes/ui-session';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -21,6 +22,7 @@ function envWith(overrides: EnvOverrides = {}): NodeJS.ProcessEnv {
     NODE_ENV: 'test',
     INTENTMEANS_USE_PGLITE: '1',
     INTENTMEANS_DEV_UI: '',
+    INTENTMEANS_LOCAL_GITHUB_FAKE: '',
     INTENTMEANS_OPERATOR_SECRET: '',
     CURSOR_APP_ID: '',
     VERCEL: '',
@@ -121,13 +123,19 @@ describe('dev UI gate', () => {
     );
   });
 
-  it('applies the same gate to /api/dev/reset and the /api/ui/session dogfood flag', async () => {
+  it('applies the same gate to /api/dev/reset, /api/dev/stale-head and the /api/ui/session dogfood flag', async () => {
     stubLocalEnv();
     const resetResponse = await devReset(
       new Request('http://localhost:3000/api/dev/reset', { method: 'POST' }),
     );
     expect(resetResponse.status).toBe(404);
     expect(JSON.stringify(await resetResponse.json())).not.toContain('token');
+
+    const staleHeadResponse = await devStaleHead(
+      new Request('http://localhost:3000/api/dev/stale-head', { method: 'POST' }),
+    );
+    expect(staleHeadResponse.status).toBe(404);
+    expect(await staleHeadResponse.json()).toMatchObject({ error: 'NOT_FOUND' });
 
     const sessionResponse = await uiSession(new Request('http://localhost:3000/api/ui/session'));
     expect(sessionResponse.status).toBe(200);

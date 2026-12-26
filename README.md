@@ -80,6 +80,9 @@ pnpm install
 export INTENTMEANS_USE_PGLITE=1
 # Local dogfood endpoints (/api/dev/*) are off by default; opt in explicitly to use them:
 export INTENTMEANS_DEV_UI=1
+# Local fake GitHub stub for exercising create_project / dogfood GitHub flows
+# without a real GitHub OAuth token. PGLite alone does not enable it:
+export INTENTMEANS_LOCAL_GITHUB_FAKE=1
 export GITHUB_WEBHOOK_SECRET=dev-webhook-secret
 # The development fallback is used only when this opt-in is set and GITHUB_WEBHOOK_SECRET is unset.
 # export INTENTMEANS_ALLOW_DEV_WEBHOOK_SECRET=1
@@ -109,7 +112,7 @@ curl -s http://localhost:3000/v1/create_project \
 
 If `INTENTMEANS_OPERATOR_SECRET` is set, also send `X-Operator-Secret`. In production the operator secret is required.
 
-`INTENTMEANS_LOCAL_GITHUB_FAKE=1` is a local-only stub for exercising `create_project` without a GitHub OAuth token. The published host ignores it.
+`INTENTMEANS_LOCAL_GITHUB_FAKE=1` is a local-only stub for exercising `create_project` without a GitHub OAuth token. It is the explicit opt-in for the fake GitHub client: PGLite (`INTENTMEANS_USE_PGLITE=1`) or `INTENTMEANS_DEV_UI=1` alone no longer enables it, so built-in fake credentials such as `local-oauth` do not mint a token unless this flag is set. The published host ignores it, and it is also ignored when a GitHub App is configured.
 
 `claim_branch_scope` responses include an `overlaps` array (and `warnings` with the same entries) listing active scopes on other branches whose paths overlap the claimed paths. Each entry contains `scope_id`, `branch`, `paths`, `holder_id`, `principal_id`, and `shared_paths` (the exact overlapping claimed/advisory paths). When there is no overlap the array is empty. Optional `advisory_paths` (coordination-only; may fall outside the outcome watch paths; never read by the scope gate), `expires_at`, `base_sha` and `host` are stored on the claim. Owners can enable claims per project with `upsert_profile({branch_claims_enabled: true})`; note that reseeding resets the flag to the seed default.
 
@@ -223,8 +226,9 @@ Agents announce personality and capabilities on `initialize` (`params.intentmean
 | :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- |
 | `DATABASE_URL`                              | Postgres connection string (production; set by Grok Build when declared)                                        |
 | `DATABASE_URL_UNPOOLED`                     | Optional direct URL for build-time migrations                                                                   |
-| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only (does not by itself enable the local dogfood dev endpoints)                    |
+| `INTENTMEANS_USE_PGLITE`                    | Set to `1` for local PGLite only (does not by itself enable dogfood or the fake GitHub stub)                    |
 | `INTENTMEANS_DEV_UI`                        | Set to `1` to explicitly enable local dogfood dev endpoints; `0` forces them off                                |
+| `INTENTMEANS_LOCAL_GITHUB_FAKE`             | Set to `1` to explicitly enable the local fake GitHub stub; ignored on the published host                       |
 | `INTENTMEANS_PGLITE_DATA_DIR`               | Optional on-disk PGLite directory (default in-memory when unset during tests); one directory per server process |
 | `NEXT_EXIT_TIMEOUT_MS`                      | Local PGLite pilots: `5000` recommended so clean DB shutdown can finish on SIGTERM                              |
 | `GITHUB_APP_ID`                             | GitHub App ID                                                                                                   |
