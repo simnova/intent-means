@@ -149,7 +149,7 @@ describe('OpenClinXR v4 seed', () => {
     ]);
     expect(
       state.bounded_contexts.reduce((sum, context) => sum + context.watch_paths.length, 0),
-    ).toBe(106);
+    ).toBe(110);
     expect(state.ubiquitous_language).toHaveLength(37);
     expect(
       state.ubiquitous_language.some(

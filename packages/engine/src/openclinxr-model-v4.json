@@ -1113,6 +1113,14 @@
           {
             "github_repo_id": 1230462619,
             "prefix": "packages/openclinxr/rest/src/routes/scenario-proposal/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/rest/src/routes/encounter-bundle-promotion/"
+          },
+          {
+            "github_repo_id": 1230462619,
+            "prefix": "packages/openclinxr/ui-route-admin/src/encounter-bundle-promotion/"
           }
         ],
         "surface": "clinical-encounter-engine",
@@ -1807,7 +1815,9 @@
         "packages/openclinxr/xr-exam-flow/**",
         "packages/openclinxr/xr-sync-server/**",
         "packages/openclinxr/xr-sync-client/**",
-        "docs/openclinxr/exam-scenario-architecture.md"
+        "docs/openclinxr/exam-scenario-architecture.md",
+        "packages/openclinxr/rest/src/routes/encounter-bundle-promotion/**",
+        "packages/openclinxr/ui-route-admin/src/encounter-bundle-promotion/**"
       ],
       "watch_path_repos": [
         {
@@ -1857,6 +1867,16 @@
         },
         {
           "path": "docs/openclinxr/exam-scenario-architecture.md",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/rest/src/routes/encounter-bundle-promotion/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/ui-route-admin/src/encounter-bundle-promotion/**",
           "github_repo_id": 1230462619,
           "repo_full_name": "simnova/OpenClinXR"
         }
@@ -1951,7 +1971,9 @@
         "packages/openclinxr/ui-route-admin/**",
         "packages/openclinxr/ui-route-shared/**",
         "packages/openclinxr/ui-shared/**",
-        "apps/ui-admin/**"
+        "apps/ui-admin/**",
+        "packages/openclinxr/rest/src/routes/scenario-proposal/**",
+        "packages/openclinxr/rest/src/routes/encounter-bundle-promotion/**"
       ],
       "watch_path_repos": [
         {
@@ -2011,6 +2033,16 @@
         },
         {
           "path": "apps/ui-admin/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/rest/src/routes/scenario-proposal/**",
+          "github_repo_id": 1230462619,
+          "repo_full_name": "simnova/OpenClinXR"
+        },
+        {
+          "path": "packages/openclinxr/rest/src/routes/encounter-bundle-promotion/**",
           "github_repo_id": 1230462619,
           "repo_full_name": "simnova/OpenClinXR"
         }
