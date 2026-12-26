@@ -638,7 +638,11 @@ export function buildCapsule(args: {
         nowIso,
         matchedContexts: matchedContextsList,
       })
-    : { activeWork: [] as ActiveWorkEntry[], contextOnlyCount: 0 };
+    : {
+        activeWork: [] as ActiveWorkEntry[],
+        activeWorkRepoIds: [] as number[],
+        contextOnlyCount: 0,
+      };
   const sessionTaskMode =
     includeSession &&
     pathsProvided &&
@@ -1352,6 +1356,7 @@ export function buildCapsule(args: {
     canSurrender: body.truncated === true,
     refill: () => refill(),
     activeWork: activeWorkResult.activeWork,
+    activeWorkRepoIds: activeWorkResult.activeWorkRepoIds,
     contextOnlyCount: activeWorkResult.contextOnlyCount,
     relatedContextKeys: relatedContexts,
     relatedTop,

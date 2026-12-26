@@ -76,9 +76,14 @@ export function computeActiveWork(args: {
   viewerPrincipalId?: string;
   nowIso?: string;
   matchedContexts: BoundedContext[];
-}): { activeWork: ActiveWorkEntry[]; contextOnlyCount: number } {
+}): {
+  activeWork: ActiveWorkEntry[];
+  /** Repo id per active_work entry, aligned by index; internal matching only. */
+  activeWorkRepoIds: number[];
+  contextOnlyCount: number;
+} {
   const nowMs = args.nowIso ? Date.parse(args.nowIso) : Number.NaN;
-  const activeWork: ActiveWorkEntry[] = [];
+  const wrapped: Array<{ entry: ActiveWorkEntry; githubRepoId: number }> = [];
   let contextOnlyCount = 0;
   for (const scope of args.scopes) {
     const allScopePaths = [...scope.paths, ...(scope.advisory_paths ?? [])];
@@ -113,36 +118,40 @@ export function computeActiveWork(args: {
         entry.stale = true;
       }
     }
-    activeWork.push(entry);
+    wrapped.push({ entry, githubRepoId: scope.github_repo_id });
   }
-  activeWork.sort((left, right) => {
-    const bySpecificity = specificity(right) - specificity(left);
+  wrapped.sort((left, right) => {
+    const bySpecificity = specificity(right.entry) - specificity(left.entry);
     if (bySpecificity !== 0) {
       return bySpecificity;
     }
-    if ((left.shared?.length ?? 0) !== (right.shared?.length ?? 0)) {
-      return (right.shared?.length ?? 0) - (left.shared?.length ?? 0);
+    if ((left.entry.shared?.length ?? 0) !== (right.entry.shared?.length ?? 0)) {
+      return (right.entry.shared?.length ?? 0) - (left.entry.shared?.length ?? 0);
     }
-    return left.branch.localeCompare(right.branch);
+    return left.entry.branch.localeCompare(right.entry.branch);
   });
   // Limit peer payloads: the viewer's own entry carries only identity
   // flags, and peer entries show at most five shared paths.
-  const limited = activeWork.map((entry): ActiveWorkEntry => {
+  const limited = wrapped.map(({ entry, githubRepoId }) => {
+    let limitedEntry: ActiveWorkEntry = entry;
     if (entry.mine) {
-      return {
+      limitedEntry = {
         branch: entry.branch,
         mine: true,
         ...(entry.stale ? { stale: true } : {}),
       };
-    }
-    if ((entry.shared?.length ?? 0) > 5) {
-      return {
+    } else if ((entry.shared?.length ?? 0) > 5) {
+      limitedEntry = {
         ...entry,
         shared: (entry.shared ?? []).slice(0, 5),
         shared_omitted: (entry.shared?.length ?? 0) - 5,
       };
     }
-    return entry;
+    return { entry: limitedEntry, githubRepoId };
   });
-  return { activeWork: limited, contextOnlyCount };
+  return {
+    activeWork: limited.map((row) => row.entry),
+    activeWorkRepoIds: limited.map((row) => row.githubRepoId),
+    contextOnlyCount,
+  };
 }

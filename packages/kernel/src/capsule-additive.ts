@@ -41,6 +41,8 @@ export type AdditiveArgs = {
   canSurrender: boolean;
   refill: () => void;
   activeWork: ActiveWorkEntry[];
+  /** Repo id per activeWork entry, aligned by index; matches branch_scopes rows on repo+branch. */
+  activeWorkRepoIds?: number[];
   contextOnlyCount: number;
   relatedContextKeys: string[];
   /** Top-5 related rows without `via`, already in output shape. */
@@ -112,34 +114,104 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
   if (args.activeWork.length > 0) {
     const entries = args.activeWork;
     const baseSurrenders = args.getSurrenders();
+    const branchScopesBefore = body.branch_scopes.length;
+    // Repo id per entry object, so a legacy row is surrendered only when
+    // active_work shows the same repo+branch.
+    const repoIdByEntry = new Map<ActiveWorkEntry, number>();
+    entries.forEach((entry, index) => {
+      const repoId = args.activeWorkRepoIds?.[index];
+      if (repoId !== undefined) {
+        repoIdByEntry.set(entry, repoId);
+      }
+    });
     args.setSurrenders([
       () => {
-        body.branch_scopes = [];
+        const shownRepoBranch = new Set<string>();
+        const shownBranchOnly = new Set<string>();
+        for (const entry of body.active_work ?? []) {
+          const repoId = repoIdByEntry.get(entry);
+          if (repoId !== undefined) {
+            shownRepoBranch.add(`${repoId}\0${entry.branch}`);
+          } else {
+            shownBranchOnly.add(entry.branch);
+          }
+        }
+        body.branch_scopes = body.branch_scopes.filter((row) => {
+          const record = row as { branch?: unknown; github_repo_id?: unknown };
+          const branch = String(record.branch);
+          if (shownBranchOnly.has(branch)) {
+            return false;
+          }
+          return !(
+            typeof record.github_repo_id === 'number' &&
+            shownRepoBranch.has(`${record.github_repo_id}\0${branch}`)
+          );
+        });
       },
       ...baseSurrenders,
     ]);
     const total = entries.length;
-    let placed = false;
-    for (let keep = total; keep > 0; keep -= 1) {
-      if (
-        add(
-          () => {
-            body.active_work = entries.slice(0, keep);
-            if (keep < total) {
-              body.active_work_omitted = total - keep;
-            } else {
-              delete body.active_work_omitted;
-            }
-          },
-          () => {
-            delete body.active_work;
+    const capShared = (entry: ActiveWorkEntry, cap: number): ActiveWorkEntry => {
+      const shared = entry.shared ?? [];
+      if (shared.length <= cap) {
+        return entry;
+      }
+      const capped: ActiveWorkEntry = {
+        ...entry,
+        shared: shared.slice(0, cap),
+        shared_omitted: (entry.shared_omitted ?? 0) + shared.length - cap,
+      };
+      const repoId = repoIdByEntry.get(entry);
+      if (repoId !== undefined) {
+        repoIdByEntry.set(capped, repoId);
+      }
+      return capped;
+    };
+    const place = (rows: ActiveWorkEntry[]): boolean => {
+      const prev = body.active_work;
+      const prevOmitted = body.active_work_omitted;
+      return add(
+        () => {
+          body.active_work = rows;
+          if (rows.length < total) {
+            body.active_work_omitted = total - rows.length;
+          } else {
             delete body.active_work_omitted;
-          },
-          true,
-        )
-      ) {
-        placed = true;
-        break;
+          }
+        },
+        () => {
+          if (prev) {
+            body.active_work = prev;
+          } else {
+            delete body.active_work;
+          }
+          if (prevOmitted !== undefined) {
+            body.active_work_omitted = prevOmitted;
+          } else {
+            delete body.active_work_omitted;
+          }
+        },
+        true,
+      );
+    };
+    // Full entries first, then one shared path per entry, before any
+    // entry is dropped.
+    let placed = place(entries) || place(entries.map((entry) => capShared(entry, 1)));
+    if (!placed) {
+      // Add smallest first so one oversized claim cannot crowd out the
+      // others; the placed rows keep the current display order.
+      const small = entries.map((entry) => capShared(entry, 1));
+      const bySize = [...small].sort(
+        (left, right) => JSON.stringify(left).length - JSON.stringify(right).length,
+      );
+      const kept = new Set<ActiveWorkEntry>();
+      for (const entry of bySize) {
+        kept.add(entry);
+        if (place(small.filter((row) => kept.has(row)))) {
+          placed = true;
+        } else {
+          kept.delete(entry);
+        }
       }
     }
     if (!placed) {
@@ -153,6 +225,14 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
         },
         true,
       );
+    }
+    // Mark removed branch_scopes rows even when the legacy budget block
+    // did not run (its recompute would otherwise be a no-op).
+    if (body.branch_scopes.length < branchScopesBefore) {
+      if (!body.budget_trimmed.includes('branch_scopes')) {
+        body.budget_trimmed.push('branch_scopes');
+      }
+      recompute();
     }
     args.setSurrenders(baseSurrenders);
   }

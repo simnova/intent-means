@@ -120,6 +120,13 @@ function work(capsule: ReturnType<typeof buildCapsule>): WorkRow[] {
   return (capsule.active_work ?? []) as unknown as WorkRow[];
 }
 
+function visibleBranches(capsule: ReturnType<typeof buildCapsule>): Set<string> {
+  return new Set([
+    ...work(capsule).map((row) => row.branch),
+    ...capsule.branch_scopes.map((row) => row.branch),
+  ]);
+}
+
 describe('active_work coordination', () => {
   it('shows overlapping peers with exact shared paths and mine flags', () => {
     const capsule = capsuleFor([
@@ -348,5 +355,110 @@ describe('active_work coordination', () => {
     });
     expect(small.truncated).toBe(false);
     expect(small.budget_trimmed).toEqual([]);
+  });
+
+  it('five peers on a multi-path request stay visible in one of the two lists', () => {
+    const many = Array.from({ length: 8 }, (_, index) => `packages/billing/file-${index}.ts`);
+    const scopes: CapsuleScopeSnapshot[] = Array.from({ length: 5 }, (_, index) =>
+      scope({ branch: `wt/five-${index}`, holder_id: `peer-five-${index}`, paths: many }),
+    );
+    const capsule = capsuleFor(scopes, {
+      github_repo_id: REPO_ID,
+      paths: many,
+      viewer_principal_id: 'me',
+      now: NOW,
+    });
+    const visible = visibleBranches(capsule);
+    for (const peer of scopes) {
+      expect(visible.has(peer.branch)).toBe(true);
+    }
+    expect(capsule.approx_tokens).toBeLessThanOrEqual(1500);
+  });
+
+  it('a peer with long advisory paths does not hide honest peers', () => {
+    for (const pad of [200, 5000]) {
+      const longPaths = Array.from(
+        { length: 5 },
+        (_, index) => `packages/billing/${'x'.repeat(pad)}f${index}.ts`,
+      );
+      const capsule = capsuleFor(
+        [
+          scope({
+            branch: 'wt/long',
+            holder_id: 'peer-long',
+            paths: ['packages/other/'],
+            advisory_paths: longPaths,
+          }),
+          scope({
+            branch: 'wt/honest-1',
+            holder_id: 'peer-honest-1',
+            paths: ['packages/billing/invoice.ts'],
+          }),
+          scope({
+            branch: 'wt/honest-2',
+            holder_id: 'peer-honest-2',
+            paths: ['packages/billing/invoice.ts'],
+          }),
+        ],
+        {
+          github_repo_id: REPO_ID,
+          paths: ['packages/billing/'],
+          viewer_principal_id: 'me',
+          now: NOW,
+        },
+      );
+      const visible = visibleBranches(capsule);
+      expect(visible.has('wt/honest-1')).toBe(true);
+      expect(visible.has('wt/honest-2')).toBe(true);
+      expect(visible.has('wt/long') || (capsule.active_work_omitted ?? 0) > 0).toBe(true);
+      expect(capsule.approx_tokens).toBeLessThanOrEqual(1500);
+    }
+  });
+
+  it('marks branch_scopes when rows are surrendered without the legacy budget block', () => {
+    const longPath = `src/${'d'.repeat(200)}/a.ts`;
+    // Coordination fields appear only in active_work (not in the legacy
+    // five-field branch_scopes rows), pushing the capsule over budget so
+    // rows are surrendered while the legacy budget block does not run.
+    const scopes: CapsuleScopeSnapshot[] = Array.from({ length: 8 }, (_, index) =>
+      scope({
+        branch: `wt/tiny-${index}`,
+        holder_id: `peer-tiny-${index}`,
+        paths: [longPath],
+        external_ref: `PC-${index}`,
+        host: 'mac',
+        base_sha: 'd6478bb0d65129802af1dc2a8374d44ead462a52',
+        expires_at: '2026-12-27T00:00:00.000Z',
+      }),
+    );
+    const capsule = buildCapsule({
+      request: {
+        github_repo_id: REPO_ID,
+        paths: ['src/'],
+        viewer_principal_id: 'me',
+        now: NOW,
+      },
+      intent: {
+        version: 1,
+        purpose: 'p',
+        end_state: 'e',
+        outcomes: [],
+        constraints: [],
+        forbidden: Array.from({ length: 26 }, (_, index) => `f${index}`),
+        unlocked: [],
+      },
+      exceptions: [],
+      branchScopes: scopes,
+      decisions: [],
+      boundedContexts: [],
+      glossaryTerms: [],
+    });
+    expect(capsule.branch_scopes.length).toBeLessThan(scopes.length);
+    expect(capsule.budget_trimmed).toContain('branch_scopes');
+    const visible = visibleBranches(capsule);
+    for (const peer of scopes) {
+      expect(visible.has(peer.branch)).toBe(true);
+    }
+    expect(capsule.approx_tokens).toBeLessThanOrEqual(1500);
   });
 });

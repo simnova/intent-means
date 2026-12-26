@@ -449,6 +449,61 @@ describe('parallel preparation coordination', () => {
     expect(longRef.body.error).toBe('VALIDATION_ERROR');
   });
 
+  it('rejects overlong branch, paths and advisory_paths entries', async () => {
+    const longBranch = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'b'.repeat(256),
+        outcome_id: 'O-1',
+        paths: ['src/a/'],
+      },
+      workerToken,
+    );
+    expect(longBranch.status).not.toBe(200);
+    expect(longBranch.body.error).toBe('VALIDATION_ERROR');
+
+    const longPath = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'wt/long-path',
+        outcome_id: 'O-1',
+        paths: [`src/${'x'.repeat(509)}`],
+      },
+      workerToken,
+    );
+    expect(longPath.status).not.toBe(200);
+    expect(longPath.body.error).toBe('VALIDATION_ERROR');
+
+    const longAdvisory = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'wt/long-advisory',
+        outcome_id: 'O-1',
+        paths: ['src/a/'],
+        advisory_paths: [`src/${'y'.repeat(509)}`],
+      },
+      workerToken,
+    );
+    expect(longAdvisory.status).not.toBe(200);
+    expect(longAdvisory.body.error).toBe('VALIDATION_ERROR');
+
+    const atLimits = await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'b'.repeat(255),
+        outcome_id: 'O-1',
+        paths: [`src/${'x'.repeat(508)}`],
+        advisory_paths: [`elsewhere/${'y'.repeat(502)}`],
+      },
+      workerToken,
+    );
+    expect(atLimits.status).toBe(200);
+  });
+
   it('a re-claim can clear expires_at explicitly', async () => {
     const first = await call(
       'claim_branch_scope',

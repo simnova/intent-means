@@ -1007,7 +1007,16 @@ function parsePaths(value: unknown): string[] {
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
     throw new IntentMeansError('VALIDATION_ERROR', 'paths must be a string array');
   }
-  return value.map((entry) => normalizePrefix(entry));
+  return value.map((entry) => {
+    const normalized = normalizePrefix(entry);
+    if (normalized.length > 512) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'paths entries must be 512 characters or fewer',
+      );
+    }
+    return normalized;
+  });
 }
 
 /**
@@ -1026,6 +1035,12 @@ function parseAdvisoryPaths(value: unknown): string[] {
   }
   return value.map((entry) => {
     const normalized = normalizePrefix(entry);
+    if (normalized.length > 512) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'advisory_paths entries must be 512 characters or fewer',
+      );
+    }
     if (normalized === '') {
       throw new IntentMeansError(
         'VALIDATION_ERROR',
@@ -1169,6 +1184,9 @@ async function claimBranchScope(
   const body = asObject(bodyUnknown);
   const githubRepoId = requireRepoId(body, 'github_repo_id');
   const branch = requireString(body, 'branch');
+  if (branch.length > 255) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'branch must be 255 characters or fewer');
+  }
   const outcomeId = requireString(body, 'outcome_id');
   const paths = parsePaths(body.paths);
   const advisoryPaths = parseAdvisoryPaths(body.advisory_paths);
