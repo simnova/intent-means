@@ -1497,6 +1497,16 @@ async function runFullTest(ctx) {
     count: parsed.count,
     matchedPattern: parsed.matchedPattern,
     evidence: parsed.evidence,
+    // Polyglot breakdown, only when the parser produced one.
+    ...(parsed.runners
+      ? {
+          runners: parsed.runners.map((runner) => ({
+            matchedPattern: runner.matchedPattern,
+            evidence: runner.evidence,
+            count: runner.count,
+          })),
+        }
+      : {}),
     command: ctx.config.fullTestCommand,
     exitCode: result.code,
     minTestCount: ctx.config.minTestCount,

@@ -57,7 +57,26 @@ export interface TestCountResult {
   count: number;
   matchedPattern: string | null;
   evidence?: TestCountEvidence;
+  /**
+   * Per-runner breakdown of the detected result. Present whenever a
+   * runner is detected (single-runner results included), with one entry
+   * per runner that fired, ordered by first appearance in the output.
+   * `count`/`matchedPattern`/`evidence` always describe the counted
+   * total and keep their legacy values: only `test-count` entries (or
+   * `file-count` entries for a file-count result, or the package count
+   * for a package-only result) are summed into it, so a
+   * `package-count` entry reported alongside another runner is never
+   * mixed into the test total.
+   */
+  runners?: Array<{ matchedPattern: string; evidence: TestCountEvidence; count: number }>;
   timedOutPatterns?: string[];
+}
+
+interface RunnerEntry {
+  matchedPattern: string;
+  evidence: TestCountEvidence;
+  count: number;
+  firstIndex: number;
 }
 
 /**
@@ -649,7 +668,13 @@ function parseWithCustomPatterns(
       for (const token of tokens) {
         count += parseCountToken(token);
       }
-      return { detected: true, count, matchedPattern: source, evidence: 'test-count' };
+      return {
+        detected: true,
+        count,
+        matchedPattern: source,
+        evidence: 'test-count',
+        runners: [{ matchedPattern: source, evidence: 'test-count', count }],
+      };
     }
   }
   return null;
@@ -858,13 +883,20 @@ function parseGoTestEvent(line: string): GoTestEvent | null {
 // also says "[no tests to run]" is detected with count 0 for that package,
 // so the guard still fires when no package actually ran a test. Lines
 // like "?   pkg [no test files]" and FAIL summaries never match.
-function parseGoTestPackages(lines: readonly string[]): TestCountResult | null {
+function parseGoTestPackages(
+  lines: readonly string[],
+): { result: TestCountResult; firstIndex: number } | null {
   let found = false;
   let count = 0;
-  for (const rawLine of lines) {
+  let firstIndex = -1;
+  for (let index = 0; index < lines.length; index += 1) {
+    const rawLine = lines[index] ?? '';
     const line = stripTurboPrefix(rawLine).trim();
     if (!/^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/.test(line)) {
       continue;
+    }
+    if (!found) {
+      firstIndex = index;
     }
     found = true;
     if (!line.includes('[no tests to run]')) {
@@ -874,7 +906,15 @@ function parseGoTestPackages(lines: readonly string[]): TestCountResult | null {
   if (!found) {
     return null;
   }
-  return { detected: true, count, matchedPattern: 'go-test-packages', evidence: 'package-count' };
+  return {
+    result: {
+      detected: true,
+      count,
+      matchedPattern: 'go-test-packages',
+      evidence: 'package-count',
+    },
+    firstIndex,
+  };
 }
 
 function nodeTestDotCandidate(line: string): string | null {
@@ -906,22 +946,26 @@ function nodeTestDotCandidate(line: string): string | null {
  * (pytest -q dot lines like "....  [100%]" are not candidates and have a
  * summary line anyway.)
  */
-function countNodeTestDot(lines: readonly string[]): number | null {
+function countNodeTestDot(lines: readonly string[]): { count: number; firstIndex: number } | null {
   let total = 0;
-  let found = false;
+  let firstIndex = -1;
   let inRun = false;
   let runWidth: number | null = null;
   let runChars = 0;
   let runDots = 0;
+  let runStartIndex = -1;
   const flushRun = (): void => {
     if (inRun && runChars >= 4 && runDots > 0) {
-      found = true;
+      if (firstIndex < 0) {
+        firstIndex = runStartIndex;
+      }
       total += runDots;
     }
     inRun = false;
     runWidth = null;
     runChars = 0;
     runDots = 0;
+    runStartIndex = -1;
   };
   const addToRun = (candidate: string): void => {
     inRun = true;
@@ -932,14 +976,15 @@ function countNodeTestDot(lines: readonly string[]): number | null {
       }
     }
   };
-  for (const line of lines) {
-    const candidate = nodeTestDotCandidate(line);
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const candidate = nodeTestDotCandidate(lines[lineIndex] ?? '');
     if (candidate === null) {
       flushRun();
       continue;
     }
     const width = candidate.length;
     if (!inRun) {
+      runStartIndex = lineIndex;
       if (width >= 20) {
         runWidth = width;
         addToRun(candidate);
@@ -950,7 +995,7 @@ function countNodeTestDot(lines: readonly string[]): number | null {
       }
       continue;
     }
-    const currentWidth = runWidth ?? 0;
+    const currentWidth: number = runWidth ?? 0;
     if (width === currentWidth) {
       addToRun(candidate);
     } else if (width < currentWidth) {
@@ -959,12 +1004,13 @@ function countNodeTestDot(lines: readonly string[]): number | null {
     } else {
       // A different, larger width starts a new run.
       flushRun();
+      runStartIndex = lineIndex;
       runWidth = width;
       addToRun(candidate);
     }
   }
   flushRun();
-  return found ? total : null;
+  return firstIndex >= 0 ? { count: total, firstIndex } : null;
 }
 
 // Actual `pnpm spine` output (OpenClinXR): the runner prints only
@@ -977,46 +1023,56 @@ function countNodeTestDot(lines: readonly string[]): number | null {
 // evidence, labelled `spine-files`/`file-count` — never a test count.
 // Non-numeric values (`selectedTestFiles=unknown` in affected mode when the
 // runner's own regexes miss) contribute nothing.
-function countSpineFiles(text: string): number | null {
-  const sources = [
-    String.raw`\bselectedTestFiles=(${COUNT_TOKEN_SOURCE})\b`,
-    String.raw`\branTestFiles=(${COUNT_TOKEN_SOURCE})\b`,
-    String.raw`\bpython:\s*(${COUNT_TOKEN_SOURCE})\s+files\b`,
-    String.raw`(${COUNT_TOKEN_SOURCE})\s+of\s+(?:${COUNT_TOKEN_SOURCE})\s+files\b`,
-  ];
+const SPINE_FILE_SOURCES: readonly string[] = [
+  String.raw`\bselectedTestFiles=(${COUNT_TOKEN_SOURCE})\b`,
+  String.raw`\branTestFiles=(${COUNT_TOKEN_SOURCE})\b`,
+  String.raw`\bpython:\s*(${COUNT_TOKEN_SOURCE})\s+files\b`,
+  String.raw`(${COUNT_TOKEN_SOURCE})\s+of\s+(?:${COUNT_TOKEN_SOURCE})\s+files\b`,
+];
+
+function countSpineFiles(lines: readonly string[]): { count: number; firstIndex: number } | null {
+  const text = lines.join('\n');
   let total = 0;
   let found = false;
-  for (const source of sources) {
+  for (const source of SPINE_FILE_SOURCES) {
     for (const match of text.matchAll(new RegExp(source, 'gi'))) {
       found = true;
       total += parseCountToken(match[1]);
     }
   }
-  return found ? total : null;
+  if (!found) {
+    return null;
+  }
+  const firstIndex = lines.findIndex((line) =>
+    SPINE_FILE_SOURCES.some((source) => new RegExp(source, 'i').test(line)),
+  );
+  return { count: total, firstIndex: Math.max(firstIndex, 0) };
 }
 
 function scanLinesForTier(
   lines: readonly string[],
   classify: (line: string) => LineTierMatch | null,
-): TestCountResult {
+): TestCountResult & { firstIndex: number } {
   let label: string | null = null;
   let evidence: TestCountEvidence = 'none';
   let count = 0;
-  for (const line of lines) {
-    const match = classify(line);
+  let firstIndex = -1;
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = classify(lines[index] ?? '');
     if (!match) {
       continue;
     }
     if (label === null) {
       label = match.label;
       evidence = match.evidence;
+      firstIndex = index;
     }
     count += match.count;
   }
   if (label === null) {
-    return { detected: false, count: 0, matchedPattern: null, evidence: 'none' };
+    return { detected: false, count: 0, matchedPattern: null, evidence: 'none', firstIndex: -1 };
   }
-  return { detected: true, count, matchedPattern: label, evidence };
+  return { detected: true, count, matchedPattern: label, evidence, firstIndex };
 }
 
 const ZERO_TEST_MARKERS: readonly string[] = [
@@ -1063,77 +1119,167 @@ export function parseExecutedTestCount(
   // event lines are consumed here (one count per passing test event) and
   // removed from `filteredLines`, so every later built-in step sees only
   // the remaining text and cannot be misled by an event's Output field.
+  // Counts are accumulated per label so a polyglot aggregate can report
+  // each runner separately in `runners`.
   let hasGoTestEvent = false;
   const filteredLines: string[] = [];
-  let testLabel: string | null = null;
-  let testEvidence: TestCountEvidence = 'none';
-  let testCount = 0;
-  for (const line of lines) {
+  const filteredIndices: number[] = [];
+  const testEntriesByLabel = new Map<string, RunnerEntry>();
+  const addTestEntry = (
+    label: string,
+    evidence: TestCountEvidence,
+    count: number,
+    firstIndex: number,
+  ): void => {
+    const existing = testEntriesByLabel.get(label);
+    if (existing) {
+      existing.count += count;
+    } else {
+      testEntriesByLabel.set(label, { matchedPattern: label, evidence, count, firstIndex });
+    }
+  };
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex] ?? '';
     const goEvent = parseGoTestEvent(line);
     if (goEvent !== null) {
       hasGoTestEvent = true;
       if (goEvent.passingTest) {
-        if (testLabel === null) {
-          testLabel = 'go-test-json';
-          testEvidence = 'test-count';
-        }
-        testCount += 1;
+        addTestEntry('go-test-json', 'test-count', 1, lineIndex);
       }
       continue;
     }
     filteredLines.push(line);
+    filteredIndices.push(lineIndex);
     const match = classifyTestLevelLine(line);
     if (match !== null) {
-      if (testLabel === null) {
-        testLabel = match.label;
-        testEvidence = match.evidence;
-      }
-      testCount += match.count;
+      addTestEntry(match.label, match.evidence, match.count, lineIndex);
     }
   }
-  if (testLabel !== null) {
-    return withTimedOutPatterns({
-      detected: true,
-      count: testCount,
-      matchedPattern: testLabel,
-      evidence: testEvidence,
-    });
-  }
   const filteredText = filteredLines.join('\n');
+  const originalIndex = (filteredIndex: number): number =>
+    filteredIndices[filteredIndex] ?? filteredIndex;
+  // `runners` always reports every runner that fired (single-runner
+  // and same-tier multirunner results included), ordered by first
+  // appearance in the output. Legacy `count`/`matchedPattern`/
+  // `evidence` fields are unchanged.
+  const runnersFor = (
+    entries: readonly RunnerEntry[],
+  ): Array<{ matchedPattern: string; evidence: TestCountEvidence; count: number }> =>
+    entries.map((entry) => ({
+      matchedPattern: entry.matchedPattern,
+      evidence: entry.evidence,
+      count: entry.count,
+    }));
 
-  // Node dot-reporter output has no summary line; it runs only when there
-  // is no test-level evidence and comes before the file-level tier.
-  const dotCount = countNodeTestDot(filteredLines);
-  if (dotCount !== null) {
-    return withTimedOutPatterns({
-      detected: true,
-      count: dotCount,
+  // Node dot-reporter output has no summary line. It is a `test-count`
+  // runner like the test-level lines above and its lines cannot overlap
+  // theirs, so in polyglot output it aggregates with them (and still
+  // comes before the file-level tier when it is the only evidence).
+  const dot = countNodeTestDot(filteredLines);
+  const countedEntries: RunnerEntry[] = [...testEntriesByLabel.values()];
+  if (dot !== null) {
+    countedEntries.push({
       matchedPattern: 'node-test-dot',
       evidence: 'test-count',
+      count: dot.count,
+      firstIndex: originalIndex(dot.firstIndex),
     });
+  }
+  countedEntries.sort((a, b) => a.firstIndex - b.firstIndex);
+
+  // `go test` default summaries count packages, not tests. Alongside a
+  // non-Go runner they are reported in `runners` but never added to the
+  // counted test total. When a Go test-count runner is present the `ok`
+  // lines are the summaries of that same Go run (verbose output ends
+  // with them; json package passes are the same packages), so they are
+  // suppressed entirely rather than double-presenting the same results.
+  // A zero-pass go-json stream creates no entry above, so it neither
+  // suppresses packages nor masks dot/test evidence from other runners.
+  const goPackages = parseGoTestPackages(filteredLines);
+  const hasGoTestCountEntry = countedEntries.some(
+    (entry) =>
+      entry.matchedPattern === 'go-test-json' || entry.matchedPattern === 'go-test-verbose',
+  );
+  const packagesEntry: RunnerEntry | null =
+    goPackages !== null && !hasGoTestCountEntry
+      ? {
+          matchedPattern: 'go-test-packages',
+          evidence: 'package-count',
+          count: goPackages.result.count,
+          firstIndex: originalIndex(goPackages.firstIndex),
+        }
+      : null;
+
+  const firstCounted = countedEntries[0];
+  if (firstCounted !== undefined) {
+    const allEntries = packagesEntry
+      ? [...countedEntries, packagesEntry].sort((a, b) => a.firstIndex - b.firstIndex)
+      : countedEntries;
+    const result: TestCountResult = {
+      detected: true,
+      count: countedEntries.reduce((sum, entry) => sum + entry.count, 0),
+      matchedPattern: firstCounted.matchedPattern,
+      evidence: firstCounted.evidence,
+    };
+    result.runners = runnersFor(allEntries);
+    return withTimedOutPatterns(result);
   }
 
   const fileLevel = scanLinesForTier(filteredLines, classifyFileLevelLine);
-  const spineCount = countSpineFiles(filteredText);
-  if (fileLevel.detected || spineCount !== null) {
+  const spine = countSpineFiles(filteredLines);
+  if (fileLevel.detected || spine !== null) {
     // Disjoint file-count evidence (vitest `Test Files` lines and spine
     // per-check file counters) sums; the spine label wins when present so
-    // reports keep the `file-count` evidence explicit.
-    return withTimedOutPatterns({
+    // reports keep the `file-count` evidence explicit. Each source is
+    // reported as its own runner. Go packages next to file-count
+    // evidence are reported in `runners` only, never summed into the
+    // file total (different units).
+    const fileEntries: RunnerEntry[] = [];
+    if (fileLevel.detected) {
+      fileEntries.push({
+        matchedPattern: fileLevel.matchedPattern ?? 'vitest-files',
+        evidence: 'file-count',
+        count: fileLevel.count,
+        firstIndex: originalIndex(fileLevel.firstIndex),
+      });
+    }
+    if (spine !== null) {
+      fileEntries.push({
+        matchedPattern: 'spine-files',
+        evidence: 'file-count',
+        count: spine.count,
+        firstIndex: originalIndex(spine.firstIndex),
+      });
+    }
+    fileEntries.sort((a, b) => a.firstIndex - b.firstIndex);
+    const allEntries = packagesEntry
+      ? [...fileEntries, packagesEntry].sort((a, b) => a.firstIndex - b.firstIndex)
+      : fileEntries;
+    const result: TestCountResult = {
       detected: true,
-      count: (fileLevel.detected ? fileLevel.count : 0) + (spineCount ?? 0),
-      matchedPattern: spineCount !== null ? 'spine-files' : fileLevel.matchedPattern,
+      count: fileEntries.reduce((sum, entry) => sum + entry.count, 0),
+      matchedPattern: spine !== null ? 'spine-files' : (fileLevel.matchedPattern ?? 'none'),
       evidence: 'file-count',
-    });
+      runners: runnersFor(allEntries),
+    };
+    return withTimedOutPatterns(result);
   }
 
-  // `go test` default summaries: reached only when no test-level, dot or
-  // file-level evidence was detected above, and checked before the
-  // zero-test markers so a `[no tests to run]` package is package-count
-  // evidence with count 0 rather than a generic marker hit.
-  const goPackages = parseGoTestPackages(filteredLines);
+  // `go test` default summaries alone: checked before the zero-test
+  // markers so a `[no tests to run]` package is package-count evidence
+  // with count 0 rather than a generic marker hit.
   if (goPackages !== null) {
-    return withTimedOutPatterns(goPackages);
+    return withTimedOutPatterns({
+      ...goPackages.result,
+      runners: runnersFor([
+        {
+          matchedPattern: 'go-test-packages',
+          evidence: 'package-count',
+          count: goPackages.result.count,
+          firstIndex: goPackages.firstIndex,
+        },
+      ]),
+    });
   }
 
   if (hasGoTestEvent) {
@@ -1152,6 +1298,7 @@ export function parseExecutedTestCount(
       count: 0,
       matchedPattern: 'go-test-json',
       evidence: 'test-count',
+      runners: [{ matchedPattern: 'go-test-json', evidence: 'test-count', count: 0 }],
     });
   }
 
@@ -1161,6 +1308,7 @@ export function parseExecutedTestCount(
       count: 0,
       matchedPattern: 'no-tests',
       evidence: 'test-count',
+      runners: [{ matchedPattern: 'no-tests', evidence: 'test-count', count: 0 }],
     });
   }
 
@@ -1171,6 +1319,7 @@ export function parseExecutedTestCount(
       count: genericCount,
       matchedPattern: 'generic-passed',
       evidence: 'test-count',
+      runners: [{ matchedPattern: 'generic-passed', evidence: 'test-count', count: genericCount }],
     });
   }
 
@@ -1290,6 +1439,14 @@ export function summarizeIntegrationReport(report: IntegrationReport): string {
 
   lines.push(formatTestsLine(report.tests));
 
+  const runners = report.tests?.runners;
+  if (runners && runners.length > 0) {
+    lines.push(
+      `Test runners: ${runners
+        .map((runner) => `${runner.matchedPattern} ${runner.count} (${runner.evidence})`)
+        .join(', ')}`,
+    );
+  }
   if (report.tests?.timedOutPatterns && report.tests.timedOutPatterns.length > 0) {
     lines.push(
       `Warning: custom test count pattern(s) timed out and were ignored: ${report.tests.timedOutPatterns.join(', ')}`,
