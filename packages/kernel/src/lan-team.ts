@@ -1,4 +1,5 @@
-import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual, X509Certificate } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -14,9 +15,16 @@ import {
   writeSync,
 } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import {
+  createServer as createHttpsServer,
+  Agent as HttpsAgent,
+  type RequestOptions as HttpsRequestOptions,
+  request as httpsRequest,
+} from 'node:https';
 import { isIP } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
+import { type TLSSocket, connect as tlsConnect } from 'node:tls';
 import {
   type AgentDiscoveryReport,
   assertNoSecretsInReport,
@@ -204,6 +212,12 @@ export interface LanTeamServerOptions {
   seedDefaultProjects?: boolean;
   maxBodyBytes?: number;
   now?: LanTimeSource;
+  /**
+   * `true` loads/generates a per-host self-signed certificate in `dataDir`
+   * (`lan-tls.key` / `lan-tls.crt`, mode 0o600) and serves HTTPS.
+   * An object supplies PEM (or file-path) cert/key material directly.
+   */
+  tls?: boolean | { cert: string; key: string };
 }
 
 export interface ClaimInput {
@@ -366,6 +380,499 @@ export function isPrivateLanHost(host: string): boolean {
     return true;
   }
   return false;
+}
+
+export interface LanTlsCertificate {
+  keyPath: string;
+  certPath: string;
+  key: string;
+  cert: string;
+  fingerprint: string;
+  tlsFingerprint: string;
+}
+
+export interface PinnedHttpsResponse {
+  status: number;
+  statusCode: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+  text: string;
+}
+
+/**
+ * Normalize a SHA-256 certificate fingerprint to `sha256:<64 lowercase hex>`
+ * (no colons). Accepts uppercase hex and optional `sha256:` prefix / colons.
+ */
+export function normalizeCertFingerprintSha256(input: string): string {
+  if (typeof input !== 'string') {
+    throw new Error(
+      'Invalid TLS certificate fingerprint: expected "sha256:<64 hex>" with 64 hex characters',
+    );
+  }
+  let value = input.trim().toLowerCase();
+  if (value.startsWith('sha256:')) {
+    value = value.slice('sha256:'.length);
+  }
+  value = value.replace(/[:\s]/g, '');
+  if (!/^[0-9a-f]{64}$/.test(value)) {
+    throw new Error(
+      'Invalid TLS certificate fingerprint: expected "sha256:<64 hex>" with 64 hex characters',
+    );
+  }
+  return `sha256:${value}`;
+}
+
+function fingerprintHex(input: string): string {
+  return normalizeCertFingerprintSha256(input).slice('sha256:'.length);
+}
+
+/**
+ * SHA-256 fingerprint of a certificate, normalized to
+ * `sha256:<64 lowercase hex, no colons>`. Accepts PEM text or DER bytes.
+ */
+export function computeCertFingerprintSha256(pemOrDer: string | Buffer | Uint8Array): string {
+  if (typeof pemOrDer === 'string') {
+    if (pemOrDer.includes('-----BEGIN')) {
+      return normalizeCertFingerprintSha256(
+        new X509Certificate(pemOrDer).fingerprint256.replace(/[:\s]/g, ''),
+      );
+    }
+    const digest = createHash('sha256').update(Buffer.from(pemOrDer, 'binary')).digest('hex');
+    return `sha256:${digest}`;
+  }
+  const buffer = Buffer.isBuffer(pemOrDer) ? pemOrDer : Buffer.from(pemOrDer);
+  const asText = buffer.toString('utf8');
+  if (asText.includes('-----BEGIN')) {
+    return normalizeCertFingerprintSha256(
+      new X509Certificate(asText).fingerprint256.replace(/[:\s]/g, ''),
+    );
+  }
+  return `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
+}
+
+const HOSTNAME_SAN_PATTERN =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+
+function sanitizeSanHosts(sanHosts: readonly string[] | undefined): string[] {
+  const parts: string[] = ['IP:127.0.0.1', 'DNS:localhost'];
+  const seen = new Set(parts);
+  const add = (raw: string): void => {
+    const host = raw.trim();
+    if (host === '') {
+      return;
+    }
+    const ipv4 = parseIpv4(host);
+    let part: string | null = null;
+    if (ipv4 !== null) {
+      part = `IP:${ipv4.join('.')}`;
+    } else if (host.length <= 253 && HOSTNAME_SAN_PATTERN.test(host)) {
+      part = `DNS:${host.toLowerCase()}`;
+    }
+    if (part !== null && !seen.has(part)) {
+      seen.add(part);
+      parts.push(part);
+    }
+  };
+  for (const host of sanHosts ?? []) {
+    add(host);
+  }
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      const isV4 = entry.family === 'IPv4';
+      if (isV4 && !entry.internal && isPrivateLanHost(entry.address)) {
+        add(entry.address);
+      }
+    }
+  }
+  return parts;
+}
+
+function chmodQuietFile(target: string, mode: number): void {
+  try {
+    chmodSync(target, mode);
+  } catch {
+    // Best-effort hardening for filesystems without POSIX modes.
+  }
+}
+
+/**
+ * Load the per-host TLS certificate in `dataDir` (`lan-tls.key` /
+ * `lan-tls.crt`, mode 0o600), generating a self-signed EC P-256 certificate
+ * (365 days, SANs for loopback/localhost plus any detected private LAN
+ * IPv4 addresses) when either file is missing. OpenSSL is invoked with an
+ * argv array (never shell interpolation) and SAN entries are sanitized to
+ * strictly valid IPv4 addresses / hostnames first. Existing files are
+ * tightened to 0o600 even when reused.
+ */
+export function ensureLanTlsCertificate(
+  dataDir: string,
+  sanHosts?: readonly string[],
+): LanTlsCertificate {
+  const resolvedDir = path.resolve(dataDir);
+  mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+  const keyPath = path.join(resolvedDir, 'lan-tls.key');
+  const certPath = path.join(resolvedDir, 'lan-tls.crt');
+  if (!existsSync(keyPath) || !existsSync(certPath)) {
+    const san = sanitizeSanHosts(sanHosts).join(',');
+    try {
+      execFileSync(
+        'openssl',
+        [
+          'req',
+          '-x509',
+          '-newkey',
+          'ec',
+          '-pkeyopt',
+          'ec_paramgen_curve:prime256v1',
+          '-nodes',
+          '-keyout',
+          keyPath,
+          '-out',
+          certPath,
+          '-days',
+          '365',
+          '-subj',
+          '/CN=intentmeans-lan',
+          '-addext',
+          `subjectAltName=${san}`,
+        ],
+        { stdio: 'pipe' },
+      );
+    } catch (error) {
+      const stderr =
+        typeof error === 'object' && error !== null && 'stderr' in error
+          ? String((error as { stderr?: unknown }).stderr ?? '')
+          : '';
+      const detail =
+        stderr.trim() !== ''
+          ? stderr.trim()
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      throw new Error(
+        `Failed to generate self-signed TLS certificate with openssl in ${resolvedDir}: ${detail}`,
+      );
+    }
+  }
+  chmodQuietFile(keyPath, 0o600);
+  chmodQuietFile(certPath, 0o600);
+  const key = readFileSync(keyPath, 'utf8');
+  const cert = readFileSync(certPath, 'utf8');
+  const fingerprint = computeCertFingerprintSha256(cert);
+  return { keyPath, certPath, key, cert, fingerprint, tlsFingerprint: fingerprint };
+}
+
+function fingerprintMismatchError(expected: string, actual: string): Error {
+  const error = new Error(
+    `TLS certificate fingerprint mismatch: expected ${expected}, server presented ${actual}`,
+  ) as Error & { code?: string; tlsFingerprintMismatch?: boolean };
+  error.code = 'TLS_FINGERPRINT_MISMATCH';
+  error.tlsFingerprintMismatch = true;
+  return error;
+}
+
+function isFingerprintMismatchError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const record = error as { code?: unknown; tlsFingerprintMismatch?: unknown; message?: unknown };
+  return (
+    record.code === 'TLS_FINGERPRINT_MISMATCH' ||
+    record.tlsFingerprintMismatch === true ||
+    (typeof record.message === 'string' && /fingerprint mismatch/i.test(record.message))
+  );
+}
+
+/**
+ * An `https.Agent` that verifies the peer certificate's SHA-256 fingerprint
+ * (constant-time comparison) on `secureConnect` BEFORE the socket is handed
+ * to the HTTP client. `callback(null, socket)` is only invoked after the
+ * fingerprint matches, so Node's HTTP client never writes a single byte of
+ * HTTP headers or body (which may carry a bearer token or pairing code)
+ * until the server's certificate is verified.
+ */
+export function createPinnedHttpsAgent(expectedFingerprint: string): HttpsAgent {
+  const expectedHex = fingerprintHex(expectedFingerprint);
+  const expectedBuffer = Buffer.from(expectedHex, 'hex');
+  const expectedNormalized = `sha256:${expectedHex}`;
+
+  class PinnedHttpsAgent extends HttpsAgent {
+    override createConnection(
+      options: HttpsRequestOptions,
+      callback?: (err: Error | null, stream: import('node:stream').Duplex) => void,
+    ): import('node:stream').Duplex {
+      const host = options.host ?? options.hostname ?? '127.0.0.1';
+      const port = options.port ?? 443;
+      const servername =
+        typeof options.servername === 'string' && options.servername !== ''
+          ? options.servername
+          : isIP(host) === 0
+            ? host
+            : undefined;
+      const sock: TLSSocket = tlsConnect({
+        host,
+        port: Number(port),
+        ...(servername !== undefined ? { servername } : {}),
+        rejectUnauthorized: false,
+        minVersion: 'TLSv1.2',
+      });
+      let settled = false;
+      const fail = (error: Error): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        sock.destroy(error);
+        if (callback !== undefined) {
+          callback(error, sock);
+        }
+      };
+      sock.once('secureConnect', (): void => {
+        if (settled) {
+          return;
+        }
+        const peer = sock.getPeerCertificate(true);
+        const raw: Buffer | undefined =
+          peer !== null &&
+          typeof peer === 'object' &&
+          'raw' in peer &&
+          Buffer.isBuffer((peer as { raw?: unknown }).raw)
+            ? ((peer as { raw: Buffer }).raw as Buffer)
+            : undefined;
+        if (raw === undefined || raw.length === 0) {
+          fail(new Error('No peer TLS certificate'));
+          return;
+        }
+        const actual = createHash('sha256').update(raw).digest();
+        if (actual.length !== expectedBuffer.length || !timingSafeEqual(actual, expectedBuffer)) {
+          fail(fingerprintMismatchError(expectedNormalized, `sha256:${actual.toString('hex')}`));
+          return;
+        }
+        settled = true;
+        if (callback !== undefined) {
+          callback(null, sock);
+        }
+      });
+      sock.once('error', (error: Error): void => {
+        if (!settled) {
+          settled = true;
+          if (callback !== undefined) {
+            callback(error, sock);
+          }
+        }
+      });
+      return sock;
+    }
+  }
+
+  return new PinnedHttpsAgent({
+    keepAlive: false,
+    rejectUnauthorized: false,
+    minVersion: 'TLSv1.2' as never,
+  });
+}
+
+export interface PinnedHttpsRequestOptions
+  extends Omit<HttpsRequestOptions, 'body' | 'createConnection'> {
+  body?: string | Buffer | Uint8Array;
+}
+
+/**
+ * HTTPS request pinned to an expected SHA-256 certificate fingerprint.
+ * No HTTP bytes are sent unless the peer certificate matches the pin.
+ */
+export function pinnedHttpsRequest(
+  url: string | URL,
+  options: PinnedHttpsRequestOptions,
+  expectedFingerprint: string,
+): Promise<PinnedHttpsResponse> {
+  const agent = createPinnedHttpsAgent(expectedFingerprint);
+  const parsed = typeof url === 'string' ? new URL(url) : url;
+  if (parsed.protocol !== 'https:') {
+    throw new Error(
+      `Pinned HTTPS requires an https:// URL, got "${parsed.protocol}//${parsed.host}"`,
+    );
+  }
+  const { body, ...requestOptions } = options;
+  // Send a Content-Length for bodies (as global fetch does) instead of
+  // chunked transfer-encoding: Node's HTTP parser rejects chunked bodies
+  // on DELETE requests (used by claim release) with an empty 400.
+  if (body !== undefined) {
+    const byteLength = Buffer.isBuffer(body)
+      ? body.length
+      : body instanceof Uint8Array
+        ? body.byteLength
+        : Buffer.byteLength(body);
+    const existingHeaders = requestOptions.headers;
+    let hasContentLength = false;
+    if (Array.isArray(existingHeaders)) {
+      hasContentLength = existingHeaders.some(
+        (entry, index) => index % 2 === 0 && entry.toLowerCase() === 'content-length',
+      );
+    } else if (existingHeaders !== undefined && typeof existingHeaders === 'object') {
+      hasContentLength = Object.keys(existingHeaders).some(
+        (key) => key.toLowerCase() === 'content-length',
+      );
+    }
+    if (!hasContentLength) {
+      if (Array.isArray(existingHeaders)) {
+        requestOptions.headers = [...existingHeaders, 'content-length', String(byteLength)];
+      } else {
+        requestOptions.headers = {
+          ...(existingHeaders as Record<string, string> | undefined),
+          'content-length': String(byteLength),
+        };
+      }
+    }
+  }
+  return new Promise<PinnedHttpsResponse>((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        ...requestOptions,
+        protocol: 'https:',
+        hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
+        port: parsed.port === '' ? 443 : Number(parsed.port),
+        path: `${parsed.pathname}${parsed.search}`,
+        agent,
+        rejectUnauthorized: false,
+        minVersion: 'TLSv1.2',
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({
+            status: res.statusCode ?? 0,
+            statusCode: res.statusCode ?? 0,
+            headers: { ...res.headers },
+            body: text,
+            text,
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (body !== undefined) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+function requestInitBodyToBuffer(body: unknown): Buffer | undefined {
+  if (body === undefined || body === null) {
+    return undefined;
+  }
+  if (typeof body === 'string') {
+    return Buffer.from(body, 'utf8');
+  }
+  if (Buffer.isBuffer(body)) {
+    return body;
+  }
+  if (body instanceof Uint8Array) {
+    return Buffer.from(body);
+  }
+  if (body instanceof ArrayBuffer) {
+    return Buffer.from(new Uint8Array(body));
+  }
+  if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+    return Buffer.from(body.toString(), 'utf8');
+  }
+  throw new Error('pinnedFetch only supports string/Buffer/Uint8Array request bodies');
+}
+
+function requestInitHeadersToRecord(
+  headers: RequestInit['headers'],
+): Record<string, string> | undefined {
+  if (headers === undefined || headers === null) {
+    return undefined;
+  }
+  const record: Record<string, string> = {};
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      record[key] = value;
+    });
+    return record;
+  }
+  if (Array.isArray(headers)) {
+    for (const [key, value] of headers) {
+      record[key] = value;
+    }
+    return record;
+  }
+  if (typeof headers === 'object') {
+    for (const [key, value] of Object.entries(headers as Record<string, string>)) {
+      record[key] = value;
+    }
+    return record;
+  }
+  return undefined;
+}
+
+export function pinnedFetch(input: string | URL, expectedFingerprint: string): Promise<Response>;
+export function pinnedFetch(
+  input: string | URL,
+  init: RequestInit | undefined,
+  expectedFingerprint: string,
+): Promise<Response>;
+export async function pinnedFetch(
+  input: string | URL,
+  initOrFingerprint?: RequestInit | string,
+  maybeFingerprint?: string,
+): Promise<Response> {
+  let init: RequestInit | undefined;
+  let expectedFingerprint: string;
+  if (typeof initOrFingerprint === 'string') {
+    init = undefined;
+    expectedFingerprint = initOrFingerprint;
+  } else {
+    init = initOrFingerprint;
+    if (maybeFingerprint === undefined) {
+      throw new Error('pinnedFetch requires an expected TLS certificate fingerprint');
+    }
+    expectedFingerprint = maybeFingerprint;
+  }
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const bodyBuffer = requestInitBodyToBuffer(init?.body);
+  const headers = requestInitHeadersToRecord(init?.headers);
+  const result = await pinnedHttpsRequest(
+    input,
+    {
+      method,
+      ...(headers !== undefined ? { headers } : {}),
+      ...(bodyBuffer !== undefined ? { body: bodyBuffer } : {}),
+    },
+    expectedFingerprint,
+  );
+  const responseHeaders = new Headers();
+  for (const [key, value] of Object.entries(result.headers)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        responseHeaders.append(key, entry);
+      }
+    } else {
+      responseHeaders.set(key, value);
+    }
+  }
+  const hasBody =
+    result.body !== '' && result.status !== 204 && result.status !== 205 && result.status !== 304;
+  return new Response(hasBody ? result.body : null, {
+    status: result.statusCode,
+    headers: responseHeaders,
+  });
+}
+
+/** A `fetch`-compatible function pinned to `expectedFingerprint`. */
+export function createPinnedFetch(expectedFingerprint: string): FetchFn {
+  // Validate eagerly so a malformed pin fails at construction time.
+  normalizeCertFingerprintSha256(expectedFingerprint);
+  return (input, init) => pinnedFetch(input, init, expectedFingerprint);
 }
 
 class HttpError extends Error {
@@ -739,6 +1246,10 @@ export class LanTeamServer {
   readonly dataDir: string;
   readonly host: string;
   readonly ownerTokenPath: string;
+  readonly protocol: 'https' | 'http';
+  readonly tlsFingerprint: string | null;
+  readonly tlsCertPath: string | null;
+  readonly tlsKeyPath: string | null;
   private readonly requestedPort: number;
   private boundHost: string;
   private boundPort: number;
@@ -785,6 +1296,47 @@ export class LanTeamServer {
       this.chmodQuiet(this.ownerTokenPath, 0o600);
     }
 
+    // Resolve TLS material before creating the HTTP(S) server. With
+    // `tls: true` the per-host certificate in dataDir is loaded/generated
+    // (and any existing lan-tls.key/lan-tls.crt tightened to 0o600).
+    let tlsMaterial: { cert: string; key: string } | null = null;
+    let resolvedCertPath: string | null = null;
+    let resolvedKeyPath: string | null = null;
+    if (options.tls === true) {
+      const generated = ensureLanTlsCertificate(this.dataDir);
+      tlsMaterial = { cert: generated.cert, key: generated.key };
+      resolvedCertPath = generated.certPath;
+      resolvedKeyPath = generated.keyPath;
+    } else if (
+      options.tls !== undefined &&
+      options.tls !== false &&
+      typeof options.tls === 'object'
+    ) {
+      const resolvePem = (value: string): { pem: string; filePath: string | null } => {
+        if (value.includes('-----BEGIN')) {
+          return { pem: value, filePath: null };
+        }
+        const filePath = path.resolve(value);
+        return { pem: readFileSync(filePath, 'utf8'), filePath };
+      };
+      const certResolved = resolvePem(options.tls.cert);
+      const keyResolved = resolvePem(options.tls.key);
+      if (certResolved.filePath !== null) {
+        this.chmodQuiet(certResolved.filePath, 0o600);
+        resolvedCertPath = certResolved.filePath;
+      }
+      if (keyResolved.filePath !== null) {
+        this.chmodQuiet(keyResolved.filePath, 0o600);
+        resolvedKeyPath = keyResolved.filePath;
+      }
+      tlsMaterial = { cert: certResolved.pem, key: keyResolved.pem };
+    }
+    this.protocol = tlsMaterial !== null ? 'https' : 'http';
+    this.tlsFingerprint =
+      tlsMaterial !== null ? computeCertFingerprintSha256(tlsMaterial.cert) : null;
+    this.tlsCertPath = resolvedCertPath;
+    this.tlsKeyPath = resolvedKeyPath;
+
     const loaded = this.loadState();
     this.state = loaded.state;
 
@@ -798,7 +1350,7 @@ export class LanTeamServer {
       this.persistState();
     }
 
-    this.server = createServer((req, res) => {
+    const requestHandler = (req: IncomingMessage, res: ServerResponse): void => {
       void this.handle(req, res).catch(() => {
         if (!res.headersSent) {
           sendJson(res, 500, {
@@ -809,7 +1361,14 @@ export class LanTeamServer {
           res.end();
         }
       });
-    });
+    };
+    this.server =
+      tlsMaterial !== null
+        ? (createHttpsServer(
+            { cert: tlsMaterial.cert, key: tlsMaterial.key, minVersion: 'TLSv1.2' },
+            requestHandler,
+          ) as unknown as Server)
+        : createServer(requestHandler);
   }
 
   get port(): number {
@@ -824,7 +1383,7 @@ export class LanTeamServer {
     const hostForUrl =
       this.boundHost === '0.0.0.0' || this.boundHost === '::' ? '127.0.0.1' : this.boundHost;
     const rendered = hostForUrl.includes(':') ? `[${hostForUrl}]` : hostForUrl;
-    return `http://${rendered}:${this.port}`;
+    return `${this.protocol}://${rendered}:${this.port}`;
   }
 
   address(): { host: string; port: number; url: string } {
@@ -2467,6 +3026,8 @@ export interface LanTeamClientOptions {
   token?: string;
   nodeId?: string;
   role?: LanRole;
+  tlsFingerprint?: string | null;
+  tlsPin?: string | null;
   maxRetries?: number;
   baseDelayMs?: number;
   fetchFn?: FetchFn;
@@ -2489,6 +3050,8 @@ export interface LanJoinOptions {
   arch?: string;
   report?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
   agents?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
+  tlsFingerprint?: string | null;
+  tlsPin?: string | null;
   maxRetries?: number;
   baseDelayMs?: number;
   fetchFn?: FetchFn;
@@ -2537,9 +3100,11 @@ export class LanTeamClient {
   credentials: LanJoinCredentials | undefined;
   projects: LanProject[] | undefined;
   client: LanTeamClient | undefined;
+  readonly tlsFingerprint: string | null;
   private readonly maxRetries: number;
   private readonly baseDelayMs: number;
   private readonly fetchFn: FetchFn;
+  private readonly hasCustomFetchFn: boolean;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly randomFn: () => number;
   private readonly cursors = new Map<string, number>();
@@ -2586,7 +3151,18 @@ export class LanTeamClient {
       opts.baseDelayMs >= 0
         ? opts.baseDelayMs
         : 100;
-    this.fetchFn = opts.fetchFn ?? opts.fetch ?? ((input, init) => fetch(input, init));
+    const rawTlsPin = opts.tlsFingerprint ?? opts.tlsPin ?? null;
+    this.tlsFingerprint =
+      rawTlsPin === null || rawTlsPin === undefined || rawTlsPin === ''
+        ? null
+        : normalizeCertFingerprintSha256(rawTlsPin);
+    const customFetch = opts.fetchFn ?? opts.fetch;
+    this.hasCustomFetchFn = customFetch !== undefined;
+    this.fetchFn =
+      customFetch ??
+      (this.tlsFingerprint !== null
+        ? createPinnedFetch(this.tlsFingerprint)
+        : (input, init) => fetch(input, init));
     this.sleepFn = opts.sleepFn ?? opts.sleep ?? sleepDefault;
     this.randomFn = opts.random ?? Math.random;
   }
@@ -2600,8 +3176,10 @@ export class LanTeamClient {
     if (code.trim() === '') {
       throw new Error('LanTeamClient.join requires a pairing code');
     }
+    const tlsFingerprint = options.tlsFingerprint ?? options.tlsPin ?? null;
     const probeClient = new LanTeamClient({
       serverUrl,
+      tlsFingerprint,
       maxRetries: options.maxRetries,
       baseDelayMs: options.baseDelayMs,
       fetchFn: options.fetchFn ?? options.fetch,
@@ -2656,6 +3234,7 @@ export class LanTeamClient {
       token,
       nodeId,
       role,
+      tlsFingerprint,
       maxRetries: options.maxRetries,
       baseDelayMs: options.baseDelayMs,
       fetchFn: options.fetchFn ?? options.fetch,
@@ -2679,7 +3258,11 @@ export class LanTeamClient {
   }
 
   async join(options: LanJoinOptions): Promise<LanTeamClient & LanTeamClientJoinResult> {
-    return LanTeamClient.join({ ...options, serverUrl: options.serverUrl ?? this.serverUrl });
+    return LanTeamClient.join({
+      ...options,
+      serverUrl: options.serverUrl ?? this.serverUrl,
+      tlsFingerprint: options.tlsFingerprint ?? options.tlsPin ?? this.tlsFingerprint,
+    });
   }
 
   request<T = unknown>(path: string, init?: LanRequestInit): Promise<T>;
@@ -2745,6 +3328,41 @@ export class LanTeamClient {
       headers.set('authorization', `Bearer ${this.token}`);
     }
     const init: RequestInit = { ...(call.init ?? {}), headers };
+    const targetUrl = this.urlFor(call.path);
+    // Fail closed before sending any credential: an https:// server with a
+    // self-signed certificate must be reached only via a pinned fingerprint
+    // (the default global fetch would reject the cert anyway, but with a
+    // far less actionable error — and a custom fetch must not silently
+    // downgrade this either).
+    let targetProtocol: string | null = null;
+    try {
+      targetProtocol = new URL(targetUrl).protocol;
+    } catch {
+      targetProtocol = null;
+    }
+    if (targetProtocol === 'https:' && this.tlsFingerprint === null && !this.hasCustomFetchFn) {
+      throw new LanTeamError(
+        'Refusing to contact https:// LAN team server without a pinned TLS certificate fingerprint. ' +
+          'Pass tlsFingerprint / --tls-pin sha256:<fingerprint> (printed by `serve --lan` / `pair create`).',
+        0,
+        {
+          error: 'TLS_PIN_REQUIRED',
+          message:
+            'https:// LAN team server requires a pinned TLS certificate fingerprint (tlsFingerprint / --tls-pin)',
+        },
+      );
+    }
+    if (targetProtocol === 'http:' && this.tlsFingerprint !== null && !this.hasCustomFetchFn) {
+      throw new LanTeamError(
+        'Refusing to send credentials over cleartext http:// when a TLS certificate fingerprint pin is configured. ' +
+          'Use the https:// server URL with --tls-pin, a loopback http:// URL through an SSH tunnel without a pin, or remove tlsFingerprint.',
+        0,
+        {
+          error: 'TLS_PIN_REQUIRES_HTTPS',
+          message: 'tlsFingerprint requires an https:// server URL',
+        },
+      );
+    }
     let lastNetworkError: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
       let response: Response;
@@ -2752,6 +3370,19 @@ export class LanTeamClient {
         response = await this.fetchFn(this.urlFor(call.path), init);
       } catch (error) {
         lastNetworkError = error;
+        if (isFingerprintMismatchError(error)) {
+          // A pin mismatch is never retryable and no HTTP was sent: fail
+          // immediately with the mismatch preserved in the message.
+          const detail = error instanceof Error ? error.message : String(error);
+          const wrapped = new LanTeamError(
+            `Network request to LAN team server failed: ${detail}`,
+            0,
+            { error: 'TLS_FINGERPRINT_MISMATCH', message: detail },
+          ) as LanTeamError & { cause?: unknown; code?: string };
+          wrapped.cause = error;
+          wrapped.code = 'TLS_FINGERPRINT_MISMATCH';
+          throw wrapped;
+        }
         if (attempt < this.maxRetries) {
           await this.sleepFn(this.delayForAttempt(attempt));
           continue;

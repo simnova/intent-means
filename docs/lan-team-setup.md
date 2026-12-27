@@ -8,12 +8,15 @@ code for its own per-node credential that only ever lives on that Mac.
 Typical setup below: **M1 Mac = host (coordinator)**, **M4 MacBook Pro =
 worker node**. Swap the roles if you prefer; the commands are identical.
 
-**Recommended (primary) path: loopback + SSH tunnel.** The coordinator
-binds only `127.0.0.1` on the host and the worker reaches it through an SSH
-tunnel, so pairing codes and bearer tokens never cross the LAN in cleartext
-and the coordinator is never reachable from the LAN interface. Direct LAN
-binding over plaintext HTTP is documented further below only as an insecure
-fallback for isolated private LANs.
+**Recommended (primary) path: Encrypted Direct LAN (Auto-TLS + Certificate
+Pinning).** `serve --lan` automatically generates a per-host self-signed
+TLS certificate and serves HTTPS; `pair create` prints a single
+copy-pasteable `lan-join` command carrying the server's `sha256:…`
+certificate fingerprint, and the worker pins that fingerprint before any
+pairing code or bearer token is sent. No manual SSH tunnel and no
+cleartext HTTP on the LAN are needed. The loopback + SSH tunnel setup is
+documented further below as an optional alternative, and plaintext direct
+LAN binding remains an insecure fallback only.
 
 ## How it works
 
@@ -21,11 +24,18 @@ fallback for isolated private LANs.
   (projects, nodes, claims, tasks, events) in a data directory. On first
   boot it creates `owner-token.txt` (mode `0600`) there — that file **is**
   the owner credential, never printed to the terminal.
+- With TLS enabled (the default for `serve --lan`), the coordinator also
+  creates `lan-tls.key` and `lan-tls.crt` (both mode `0600`) in the same
+  data directory: a self-signed EC P-256 certificate valid for 365 days,
+  with loopback/localhost and any detected private LAN IPv4 addresses in
+  its SAN. Its SHA-256 fingerprint (`sha256:<64 hex>`) is printed at
+  startup; it is public information, not a secret.
 - A worker joins with a pairing code that lives for a few minutes and can
   be redeemed **exactly once** (`scripts/lan-join.mjs`). Joining detects the
   locally installed coding agents and exchanges the code for a per-machine
   `agent-worker` credential saved to `~/.intentmeans/lan-node.json`
-  (directory `0700`, file `0600`). The credential value is never printed.
+  (directory `0700`, file `0600`), together with the server URL and the
+  pinned `tlsFingerprint`. The credential value is never printed.
 - Workers then use `scripts/lan-client.mjs` to heartbeat, claim files,
   publish updates, poll events, and propose intents. Claim conflicts return
   `409`; stale claim/intent versions conflict on optimistic concurrency.
@@ -33,23 +43,127 @@ fallback for isolated private LANs.
   credential/config file exists and is non-empty, and top-level JSON key
   names. **Credential values are never read into reports or transmitted.**
 
+Certificate pinning mechanics: the pinned HTTPS client completes the TLS
+handshake, hashes the peer certificate (DER) with SHA-256, and compares it
+in constant time against the expected fingerprint **before** the socket is
+handed to the HTTP client. `callback(null, socket)` is only invoked after
+the comparison passes, so not a single byte of HTTP headers or body —
+which is where the pairing code or the `Authorization: Bearer …` token
+would travel — is written until the server's certificate is verified. A
+wrong fingerprint fails with `TLS certificate fingerprint mismatch` and
+the server never receives the request (the pairing code stays
+unredeemed). TLS 1.2 or newer is required on both sides.
+
 ## Prerequisites (both Macs)
 
 - This repository checked out (same branch/build on both machines is ideal).
-- Node.js ≥ 26. Build the kernel once per checkout:
+- Node.js ≥ 26 and OpenSSL on PATH (used once to generate the host's
+  self-signed certificate). Build the kernel once per checkout:
 
   ```bash
   pnpm install
   pnpm --filter @intentmeans/kernel build
   ```
 
-- Both Macs on the same private LAN/VLAN (needed so the worker can SSH to
-  the host in the recommended setup). The host can reach the worker only
-  via that tunnel; the coordinator itself needs no LAN-facing bind. Treat
-  the LAN as the trust boundary: the coordinator refuses non-loopback binds
-  that are not private (RFC 1918 / link-local / ULA) addresses.
+- Both Macs on the same private LAN/VLAN. Treat the LAN as the trust
+  boundary: the coordinator refuses non-loopback binds that are not
+  private (RFC 1918 / link-local / ULA) addresses, and refuses plaintext
+  LAN binds unless you explicitly opt in (see the fallback below).
 
-## Recommended setup: loopback + SSH tunnel (primary)
+## Recommended setup: Encrypted Direct LAN (Auto-TLS + Certificate Pinning)
+
+Three steps. The host needs no SSH tunnel and the worker needs no manual
+certificate handling — the fingerprint travels inside the copy-pasteable
+join command.
+
+### 1. Host (M1 Mac): start the coordinator on the LAN (TLS on by default)
+
+```bash
+node scripts/lan-server.mjs serve --lan --port 4310 \
+  --data-dir ~/.intentmeans/lan-data \
+  --projects openclinxr,opencloudxr,intent-means
+```
+
+`--lan` binds `0.0.0.0`, enables TLS automatically (no extra flag needed),
+seeds the listed projects idempotently, and prints the listening URLs plus
+the certificate fingerprint, e.g.:
+
+```text
+IntentMeans LAN team server listening on https://127.0.0.1:4310
+LAN address(es):
+  https://192.168.1.42:4310
+TLS certificate fingerprint: sha256:<64 hex characters>
+```
+
+State (including `lan-tls.key` / `lan-tls.crt`) survives restarts in
+`--data-dir`; the same certificate — and therefore the same fingerprint —
+is reused on the next boot. Press Ctrl-C (SIGINT/SIGTERM) to stop.
+
+### 2. Host: create a pairing code (prints the one-line join command)
+
+```bash
+node scripts/lan-server.mjs pair create --data-dir ~/.intentmeans/lan-data
+```
+
+Valid 5 minutes by default. Because `lan-tls.crt` exists in the data
+directory, this talks to the coordinator over pinned
+`https://127.0.0.1:4310` and prints a single copy-pasteable join command
+for the other Mac, advertising the host's LAN address:
+
+```bash
+node scripts/lan-join.mjs --server https://<m1-lan-ip>:4310 --code <CODE> --tls-pin sha256:<fingerprint>
+```
+
+Add `--json` for machine-readable output (`code`, `expiresAt`,
+`tlsFingerprint`, `joinCommand`). Override the advertised address with
+`--advertise-url <url>` or the pin with `--tls-pin <sha256:…>` if needed.
+
+### 3. Worker (M4 MacBook Pro): paste and run that one command
+
+```bash
+node scripts/lan-join.mjs --server https://<m1-lan-ip>:4310 --code <CODE> --tls-pin sha256:<fingerprint> --name m4-macbook-pro
+```
+
+(Exactly the command printed by `pair create` — copy the whole line.) This
+detects local agents, verifies the server certificate against the pin,
+exchanges the code, and writes `~/.intentmeans/lan-node.json` with mode
+`0600` inside a `0700` directory, including `serverUrl` and
+`tlsFingerprint`. The node credential is never printed — check the file
+exists with `ls -l ~/.intentmeans/lan-node.json` instead. Use
+`--config <path>` to place/test against a different file, and `--json`
+for a summary without the credential value.
+
+Worker commands (`lan-client.mjs …`) then automatically reuse the saved
+`tlsFingerprint` for every pinned HTTPS request (`heartbeat`, `nodes`,
+`projects`, `claim`, `release`, `publish`, `poll`, `propose-intent`); an
+explicit `--tls-pin <sha256:…>` overrides it. If the fingerprint does not
+match (wrong host, regenerated certificate), requests fail closed with a
+fingerprint mismatch before anything secret is sent — re-run `pair
+create` on the host and join again (or update `tlsFingerprint` in
+`lan-node.json`) to pick up a rotated certificate.
+
+### Inspect the team from the host at any time
+
+```bash
+node scripts/lan-server.mjs nodes  --data-dir ~/.intentmeans/lan-data
+node scripts/lan-server.mjs status --data-dir ~/.intentmeans/lan-data
+```
+
+When the server URL is `https://…`, these owner commands automatically
+pin the fingerprint of `<data-dir>/lan-tls.crt` (override with
+`--tls-pin` when administering a different host's coordinator).
+
+Also useful on loopback for tests: `serve --tls --host 127.0.0.1 --port
+4310` enables the same auto-TLS pinned setup without binding the LAN
+interface.
+
+## Alternative: loopback + SSH tunnel
+
+The coordinator can also bind only `127.0.0.1` on the host with the worker
+reaching it through an SSH tunnel, so pairing codes and bearer tokens
+travel inside SSH and the coordinator is never reachable from the LAN
+interface. Plain loopback `serve` (without `--tls`) stays HTTP for this
+setup.
 
 ### 1. Host (M1 Mac): start the coordinator on loopback only
 
@@ -109,7 +223,8 @@ Worker commands (`lan-client.mjs …`) then also target
 while the coordinator itself is never reachable from the LAN interface.
 For the same reason, the owner-token admin commands (`pair create`,
 `nodes`, `status`) refuse to send the owner token to a non-loopback
-`http://` URL — use loopback `http://`, `https://`, or this SSH tunnel.
+`http://` URL — use loopback `http://`, pinned `https://`, or this SSH
+tunnel.
 
 ### Inspect the team from the host at any time
 
@@ -120,22 +235,23 @@ node scripts/lan-server.mjs status --data-dir ~/.intentmeans/lan-data
 
 ## Fallback: direct LAN over plaintext HTTP (insecure)
 
-> **Warning:** there is no TLS yet. With direct LAN binding, pairing codes
-> and bearer tokens (owner and per-node) travel in **cleartext HTTP** on
-> the LAN and can be observed or replayed by anything on that network
+> **Warning:** only if you explicitly disable TLS. With `--no-tls`, pairing
+> codes and bearer tokens (owner and per-node) travel in **cleartext HTTP**
+> on the LAN and can be observed or replayed by anything on that network
 > segment. Use this only on an isolated private LAN/VLAN you fully trust,
-> and only when an SSH tunnel is not possible. The loopback + SSH tunnel
-> setup above is the default and recommended path.
+> and only when neither the encrypted direct LAN nor an SSH tunnel is
+> possible.
 
-`serve --lan` (or a non-loopback `--host`) **fails closed** unless you pass
-the explicit opt-in flag `--allow-insecure-lan-http`. With the flag, the
-server prints a cleartext warning to stderr on startup, and `lan-join`
-prints a similar warning when joining a non-loopback `http://` URL.
+`serve --lan --no-tls` (or a non-loopback `--host` with `--no-tls`)
+**fails closed** unless you pass the explicit opt-in flag
+`--allow-insecure-lan-http`. With the flag, the server prints a cleartext
+warning to stderr on startup, and `lan-join` prints a similar warning when
+joining a non-loopback `http://` URL.
 
-1. On the host, start the coordinator on the LAN:
+1. On the host, start the coordinator on the LAN without TLS:
 
    ```bash
-   node scripts/lan-server.mjs serve --lan --allow-insecure-lan-http --port 4310 \
+   node scripts/lan-server.mjs serve --lan --no-tls --allow-insecure-lan-http --port 4310 \
      --data-dir ~/.intentmeans/lan-data \
      --projects openclinxr,opencloudxr,intent-means
    ```
@@ -150,7 +266,7 @@ prints a similar warning when joining a non-loopback `http://` URL.
    ```
 
    To bind one specific address instead, use `--host <private-ip>` (with
-   `--lan --allow-insecure-lan-http`).
+   `--lan --no-tls --allow-insecure-lan-http`).
 
 2. On the host, create a pairing code advertising the LAN URL:
 
@@ -172,7 +288,8 @@ prints a similar warning when joining a non-loopback `http://` URL.
    ```
 
    `lan-join` warns on stderr that the pairing code and issued token will
-   travel in cleartext. Prefer the SSH tunnel above whenever possible.
+   travel in cleartext. Prefer the encrypted direct LAN above whenever
+   possible.
 
 ## Using your local subscriptions
 
@@ -226,54 +343,68 @@ available: `pnpm lan:serve`, `pnpm lan:join`, `pnpm lan:client -- <args>`.
 
 ## Security posture
 
-- **Loopback + SSH tunnel by default.** The recommended setup binds only
-  `127.0.0.1` on the host and carries pairing codes and tokens inside SSH.
-  Direct LAN binding requires the explicit `--allow-insecure-lan-http`
-  opt-in and remains cleartext HTTP until TLS is added — treat it as an
-  insecure fallback for isolated private LANs only.
+- **Encrypted direct LAN by default.** `serve --lan` enables auto-generated
+  TLS (per-host self-signed EC P-256 certificate, `lan-tls.key` /
+  `lan-tls.crt` mode `0600`, TLS 1.2+) and clients pin the SHA-256
+  certificate fingerprint delivered through the pairing flow. The pin is
+  verified before any HTTP byte is sent, so pairing codes and bearer
+  tokens never cross the LAN in cleartext and a MITM with a different
+  certificate is rejected before it sees a secret. The fingerprint itself
+  is public; the private key never leaves the host.
+- **Loopback + SSH tunnel as an alternative.** Binding only `127.0.0.1`
+  and carrying traffic inside SSH remains supported (plain loopback
+  `serve` without `--tls`).
+- **Plaintext LAN only by explicit opt-in.** `serve --lan --no-tls`
+  additionally requires `--allow-insecure-lan-http` and remains cleartext
+  HTTP — treat it as an insecure fallback for isolated private LANs only.
 - **No credential sharing.** Each machine uses only its own agent
   subscriptions. The only secrets in play are the host's owner token
-  (`<data-dir>/owner-token.txt`, `0600`, never printed) and each node's
-  per-machine bearer credential (`~/.intentmeans/lan-node.json`, `0600`,
-  never printed). The coordinator persists only token hashes.
+  (`<data-dir>/owner-token.txt`, `0600`, never printed), the host's TLS
+  private key (`<data-dir>/lan-tls.key`, `0600`, never printed or sent),
+  and each node's per-machine bearer credential
+  (`~/.intentmeans/lan-node.json`, `0600`, never printed). The coordinator
+  persists only token hashes.
 - **Human-gated Intent.** `agent-worker` nodes get `403` on Intent
   mutations. Workers may only _propose_ intents
   (`pending_human_approval`); a human owner approves/applies them.
 - **Short-lived, single-use pairing.** Codes are random, expire in minutes
   (clamped 30s–15min), can be redeemed once, and exchange attempts are
   rate-limited per client IP.
-- **No public internet exposure.** Bind loopback by default (SSH tunnel);
-  even the `--lan` fallback refuses public/non-private hosts. There is
-  no router/port-forwarding step and no CORS wildcard. Keep the coordinator
-  on the private LAN; do not expose it via VPN split-tunnel mistakes,
-  port forwarding, or a public IP.
+- **No public internet exposure.** Bind loopback by default (SSH tunnel)
+  or private LAN addresses with TLS (`--lan`); even the plaintext fallback
+  refuses public/non-private hosts. There is no router/port-forwarding
+  step and no CORS wildcard. Keep the coordinator on the private LAN; do
+  not expose it via VPN split-tunnel mistakes, port forwarding, or a
+  public IP.
 - **Least privilege per node.** A worker credential can claim/publish/poll
   but cannot pair new nodes, create projects, revoke nodes, or set Intent.
   Revocation is an owner action (see API `DELETE /api/lan/nodes/<id>`).
 
 ## macOS firewall note
 
-In the recommended tunnel setup the coordinator is not reachable from the
-LAN interface, so the host does not need an inbound Node exception — but
-SSH to the host must be reachable (enable **Remote Login** on the M1 if the
-tunnel cannot connect). Only for the direct-LAN fallback: if the MacBook
-Pro cannot reach the host, check the host's macOS firewall (**System
-Settings → Network → Firewall**). Allow incoming connections for the
-terminal/Node process serving the coordinator (you may be prompted on first
-LAN bind; otherwise add it under Firewall Options). Do not disable the
-firewall — allow only the coordinator process, and keep it LAN-only.
-Also confirm both Macs are on the same subnet/VLAN and, for the fallback,
-that the host IP in `--advertise-url` is its current LAN IPv4
-(`ipconfig getifaddr en0`).
+In the recommended encrypted direct LAN setup the coordinator is reachable
+from the LAN interface over HTTPS, so the host may need an inbound Node
+exception: if the MacBook Pro cannot reach the host, check the host's
+macOS firewall (**System Settings → Network → Firewall**) and allow
+incoming connections for the terminal/Node process serving the coordinator
+(you may be prompted on first LAN bind; otherwise add it under Firewall
+Options). Do not disable the firewall — allow only the coordinator
+process, and keep it LAN-only. In the tunnel alternative the coordinator
+is not reachable from the LAN interface, so the host does not need an
+inbound Node exception — but SSH to the host must be reachable (enable
+**Remote Login** on the M1 if the tunnel cannot connect). Also confirm
+both Macs are on the same subnet/VLAN and that the host IP in the join
+command is its current LAN IPv4 (`ipconfig getifaddr en0`).
 
 ## Persistence, restart, and resync
 
 Restarting the coordinator with the same `--data-dir` restores projects,
-nodes, claims, tasks, intents, and per-project event sequences. Join
-configs on workers keep working across restarts (same token hashes are
-stored durably). After reconnecting, poll with your last seen cursor —
-`poll --project <p> --since <seq>` — to receive exactly the missed events;
-sequences are monotonic per project and survive restarts.
+nodes, claims, tasks, intents, and per-project event sequences, and reuses
+the same TLS certificate/fingerprint. Join configs on workers keep working
+across restarts (same token hashes are stored durably). After reconnecting,
+poll with your last seen cursor — `poll --project <p> --since <seq>` — to
+receive exactly the missed events; sequences are monotonic per project and
+survive restarts.
 
 ## Troubleshooting
 
@@ -286,9 +417,16 @@ sequences are monotonic per project and survive restarts.
   disjoint file set or the current version.
 - `410` — pairing code expired or already used. Create a fresh code.
 - `429` — too many pairing exchanges from one IP in a minute; wait and retry.
+- `TLS certificate fingerprint mismatch` — the server's certificate does
+  not match the pinned `--tls-pin` / saved `tlsFingerprint` (most often
+  after the host regenerated `lan-tls.crt`, or you joined the wrong host).
+  No HTTP request was sent. Re-run `pair create` on the host to get the
+  current fingerprint and join again, or update `tlsFingerprint` in
+  `lan-node.json`.
 - Server refuses to start with an `--allow-insecure-lan-http` message —
-  you passed `--lan` or a non-loopback `--host` over plaintext HTTP. Either
-  use the recommended loopback + SSH tunnel setup, or add
+  you passed `--lan` or a non-loopback `--host` together with `--no-tls`
+  over plaintext HTTP. Either drop `--no-tls` for the encrypted direct LAN
+  (recommended), use the loopback + SSH tunnel setup, or add
   `--allow-insecure-lan-http` on an isolated private LAN only.
 - Connection refused on the worker — coordinator not running, wrong port,
   worker on a different VLAN, or the macOS firewall blocked Node (above).

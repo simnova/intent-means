@@ -1,19 +1,26 @@
-import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createHash, X509Certificate } from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
+import { Agent as HttpsAgent } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type AgentDiscoveryReport, assertNoSecretsInReport } from './agent-discovery.js';
 import {
+  computeCertFingerprintSha256,
   createLanServer,
   createLanTeamServer,
+  createPinnedHttpsAgent,
+  ensureLanTlsCertificate,
   isLoopbackHost,
   isPrivateLanHost,
   LanTeamClient,
   LanTeamError,
   type LanTeamServer,
   type LanTeamServerOptions,
+  normalizeCertFingerprintSha256,
+  pinnedFetch,
+  pinnedHttpsRequest,
   startLanServer,
   startLanTeamServer,
 } from './lan-team.js';
@@ -71,6 +78,39 @@ async function api(
     headers,
     body,
   });
+  const text = await response.text();
+  let parsed: Record<string, unknown> = {};
+  try {
+    const value: unknown = JSON.parse(text);
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      parsed = value as Record<string, unknown>;
+    }
+  } catch {
+    parsed = { raw: text };
+  }
+  return { status: response.status, body: parsed, headers: response.headers };
+}
+
+async function pinnedApi(
+  url: string,
+  pathname: string,
+  fingerprint: string,
+  init: { method?: string; token?: string; body?: unknown } = {},
+): Promise<ApiResult> {
+  const headers = new Headers();
+  if (init.token !== undefined) {
+    headers.set('authorization', `Bearer ${init.token}`);
+  }
+  let body: string | undefined;
+  if (init.body !== undefined) {
+    headers.set('content-type', 'application/json');
+    body = JSON.stringify(init.body);
+  }
+  const response = await pinnedFetch(
+    `${url}${pathname}`,
+    { method: init.method ?? 'GET', headers, body },
+    fingerprint,
+  );
   const text = await response.text();
   let parsed: Record<string, unknown> = {};
   try {
@@ -1687,5 +1727,213 @@ describe('security regressions', () => {
       body: { agents: [], platform: 'darwin', arch: 'arm64' },
     });
     expect(goodBeat.status).toBe(200);
+  });
+});
+
+describe('auto-generated TLS and certificate pinning', () => {
+  it('generates key/cert with 0o600, tightens existing 0644 files on startup, and reuses the fingerprint', async () => {
+    const dataDir = makeDataDir();
+    const first = await startTestServer({ dataDir, tls: true });
+    const keyPath = path.join(dataDir, 'lan-tls.key');
+    const certPath = path.join(dataDir, 'lan-tls.crt');
+    expect(existsSync(keyPath)).toBe(true);
+    expect(existsSync(certPath)).toBe(true);
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+    expect(statSync(certPath).mode & 0o777).toBe(0o600);
+    expect(first.server.protocol).toBe('https');
+    expect(first.url.startsWith('https://127.0.0.1:')).toBe(true);
+    const fingerprint = first.server.tlsFingerprint;
+    expect(fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+    const certPem = readFileSync(certPath, 'utf8');
+    expect(computeCertFingerprintSha256(certPem)).toBe(fingerprint);
+    // DER input hashes to the same fingerprint as PEM input.
+    expect(computeCertFingerprintSha256(new X509Certificate(certPem).raw)).toBe(fingerprint);
+
+    // The exported helper tightens loosened files and reuses the cert.
+    chmodSync(keyPath, 0o644);
+    chmodSync(certPath, 0o644);
+    const ensured = ensureLanTlsCertificate(dataDir);
+    expect(ensured.fingerprint).toBe(fingerprint);
+    expect(ensured.tlsFingerprint).toBe(fingerprint);
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+    expect(statSync(certPath).mode & 0o777).toBe(0o600);
+
+    // A fresh server boot on the same dataDir also tightens 0644 files and
+    // reuses the same certificate/fingerprint (no regeneration).
+    await first.server.close();
+    chmodSync(keyPath, 0o644);
+    chmodSync(certPath, 0o644);
+    const second = await startTestServer({ dataDir, tls: true });
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+    expect(statSync(certPath).mode & 0o777).toBe(0o600);
+    expect(second.server.tlsFingerprint).toBe(fingerprint);
+  });
+
+  it('ensureLanTlsCertificate creates a fresh 0o600 EC cert and sanitizes SAN hosts', () => {
+    const dataDir = makeDataDir();
+    const generated = ensureLanTlsCertificate(dataDir, [
+      '192.168.1.42',
+      'bad;rm -rf /',
+      'evil/$(touch pwned).example.com',
+      'valid-host.example.com',
+    ]);
+    expect(generated.fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(generated.cert).toContain('BEGIN CERTIFICATE');
+    expect(generated.key).toContain('BEGIN PRIVATE KEY');
+    expect(statSync(generated.keyPath).mode & 0o777).toBe(0o600);
+    expect(statSync(generated.certPath).mode & 0o777).toBe(0o600);
+    // SAN text must not contain the hostile fragments (they are dropped,
+    // and OpenSSL is invoked via argv so nothing was ever shell-interpreted).
+    const sanText = new X509Certificate(generated.cert).subjectAltName;
+    expect(sanText).toContain('127.0.0.1');
+    expect(sanText).not.toContain('rm -rf');
+    expect(sanText).not.toContain('pwned');
+  });
+
+  it('normalizes fingerprints (sha256: prefix, colons, uppercase) and rejects malformed pins', () => {
+    const hex = 'ab'.repeat(32);
+    expect(normalizeCertFingerprintSha256(`sha256:${hex}`)).toBe(`sha256:${hex}`);
+    expect(normalizeCertFingerprintSha256(hex.toUpperCase())).toBe(`sha256:${hex}`);
+    expect(normalizeCertFingerprintSha256(`SHA256:${hex.match(/.{2}/g)?.join(':')}`)).toBe(
+      `sha256:${hex}`,
+    );
+    expect(() => normalizeCertFingerprintSha256('sha256:not-hex')).toThrow(
+      /Invalid TLS certificate fingerprint/,
+    );
+    expect(() => createPinnedHttpsAgent('sha256:1234')).toThrow(
+      /Invalid TLS certificate fingerprint/,
+    );
+    expect(
+      () => new LanTeamClient({ serverUrl: 'https://127.0.0.1:4310', tlsFingerprint: 'nope' }),
+    ).toThrow(/Invalid TLS certificate fingerprint/);
+  });
+
+  it('pinned HTTPS succeeds for pair exchange, authenticated calls, and owner Intent writes', async () => {
+    const { server, url, ownerToken } = await startTestServer({
+      tls: true,
+      seedProjects: ['openclinxr'],
+    });
+    const fingerprint = server.tlsFingerprint;
+    expect(fingerprint).not.toBeNull();
+    const pin = fingerprint as string;
+    expect(createPinnedHttpsAgent(pin)).toBeInstanceOf(HttpsAgent);
+
+    const owner = new LanTeamClient({
+      serverUrl: url,
+      token: ownerToken,
+      nodeId: 'owner',
+      role: 'owner',
+      tlsFingerprint: pin,
+    });
+    expect((await owner.listProjects()).map((project) => project.id)).toEqual(['openclinxr']);
+
+    const pairing = await pinnedApi(url, '/api/lan/pair', pin, {
+      method: 'POST',
+      token: ownerToken,
+      body: {},
+    });
+    expect(pairing.status).toBe(201);
+
+    const joined = await LanTeamClient.join({
+      serverUrl: url,
+      code: pairing.body.code as string,
+      nodeName: 'pinned-mac',
+      tlsFingerprint: pin,
+    });
+    expect(joined.tlsFingerprint).toBe(pin);
+    const workerToken = joined.credentials.token;
+
+    const claim = await joined.client.claim('openclinxr', {
+      agentId: 'claude',
+      branch: 'feat/pinned',
+      files: ['src/pinned.ts'],
+    });
+    expect(claim.version).toBe(1);
+    // DELETE-with-body (claim release) over pinned HTTPS must work too
+    // (pinnedFetch sends Content-Length, not chunked encoding).
+    const released = await joined.client.releaseClaim('openclinxr', claim.id, claim.version);
+    expect(released.status).toBe('released');
+
+    // Owner Intent write over pinned HTTPS succeeds; worker write is 403.
+    const intent = await pinnedApi(url, '/api/lan/projects/openclinxr/intents', pin, {
+      method: 'POST',
+      token: ownerToken,
+      body: { title: 'Pinned intent', content: 'written over pinned HTTPS' },
+    });
+    expect(intent.status).toBe(201);
+    expect((intent.body.intent as Record<string, unknown>).title).toBe('Pinned intent');
+
+    const workerIntent = await pinnedApi(url, '/api/lan/projects/openclinxr/intents', pin, {
+      method: 'POST',
+      token: workerToken,
+      body: { title: 'Worker may not set intent' },
+    });
+    expect(workerIntent.status).toBe(403);
+
+    // Direct pinned helpers work, including with uppercase/colon pins.
+    const health = await pinnedHttpsRequest(`${url}/health`, { method: 'GET' }, pin);
+    expect(health.status).toBe(200);
+    expect(health.body).toContain('"ok":true');
+    const colonPin = `SHA256:${pin.slice('sha256:'.length).toUpperCase().match(/.{2}/g)?.join(':')}`;
+    const healthResponse = await pinnedFetch(`${url}/health`, {}, colonPin);
+    expect(healthResponse.status).toBe(200);
+  });
+
+  it('a WRONG fingerprint fails before any HTTP is sent, leaving the pairing code redeemable', async () => {
+    const { server, url, ownerToken } = await startTestServer({
+      tls: true,
+      seedProjects: ['openclinxr'],
+    });
+    const pin = server.tlsFingerprint as string;
+    const owner = new LanTeamClient({
+      serverUrl: url,
+      token: ownerToken,
+      nodeId: 'owner',
+      role: 'owner',
+      tlsFingerprint: pin,
+    });
+    const pairing = await owner.request<{ code: string }>('/api/lan/pair', {
+      method: 'POST',
+      body: {},
+    });
+    const wrongPin = `sha256:${'00'.repeat(32)}`;
+
+    // Joining with the wrong pin must fail with a mismatch and must never
+    // reach the server: the single-use code below stays redeemable.
+    await expect(
+      LanTeamClient.join({
+        serverUrl: url,
+        code: pairing.code,
+        nodeName: 'wrong-pin-mac',
+        tlsFingerprint: wrongPin,
+      }),
+    ).rejects.toThrow(/fingerprint mismatch/i);
+
+    // Authenticated calls with the wrong pin likewise send nothing.
+    await expect(
+      pinnedFetch(
+        `${url}/api/lan/projects`,
+        { headers: { authorization: `Bearer ${ownerToken}` } },
+        wrongPin,
+      ),
+    ).rejects.toThrow(/fingerprint mismatch/i);
+    await expect(
+      new LanTeamClient({
+        serverUrl: url,
+        token: ownerToken,
+        tlsFingerprint: wrongPin,
+      }).listProjects(),
+    ).rejects.toThrow(/fingerprint mismatch/i);
+
+    // Proof no HTTP reached the server: the very same code still exchanges
+    // exactly once with the correct pin.
+    const joined = await LanTeamClient.join({
+      serverUrl: url,
+      code: pairing.code,
+      nodeName: 'wrong-pin-mac',
+      tlsFingerprint: pin,
+    });
+    expect(joined.nodeId).toMatch(/^node_/);
+    expect(joined.credentials.token).toMatch(/^im_lan_/);
   });
 });

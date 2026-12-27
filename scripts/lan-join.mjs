@@ -13,13 +13,18 @@ import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 
 const USAGE = `Usage:
-  node scripts/lan-join.mjs --server <url> --code <CODE> [--name <nodeName>]
-      [--config <path>] [--json]
+  node scripts/lan-join.mjs --server <url> --code <CODE> [--tls-pin sha256:<fp>]
+      [--name <nodeName>] [--config <path>] [--json]
 
 Options:
-  --server <url>     LAN coordinator URL, e.g. http://127.0.0.1:4310 via an SSH
-                     tunnel (required). Non-loopback http:// URLs warn that
-                     pairing codes/tokens travel in cleartext.
+  --server <url>     LAN coordinator URL, e.g. https://<lan-ip>:4310 for the
+                     encrypted direct LAN (recommended) or
+                     http://127.0.0.1:4310 via an SSH tunnel (required).
+                     Non-loopback http:// URLs warn that pairing
+                     codes/tokens travel in cleartext.
+  --tls-pin <fp>     Expected TLS certificate SHA-256 fingerprint
+                     (sha256:<64 hex>) for an https:// server. The pairing
+                     code is only sent after the fingerprint verifies.
   --code <CODE>      Short-lived pairing code from the coordinator (required).
   --name <nodeName>  Node name advertised to the coordinator (default: hostname).
   --config <path>    Config file to write (default ~/.intentmeans/lan-node.json).
@@ -41,6 +46,10 @@ const VALUE_ALIASES = new Map([
   ['nodeName', 'name'],
   ['config', 'config'],
   ['config-path', 'config'],
+  ['tls-pin', 'tls-pin'],
+  ['tlsPin', 'tls-pin'],
+  ['tls-fingerprint', 'tls-pin'],
+  ['tlsFingerprint', 'tls-pin'],
 ]);
 const BOOLEAN_FLAGS = new Set(['json', 'help']);
 
@@ -223,8 +232,9 @@ function warnIfNonLoopbackHttp(serverUrl) {
   }
   console.error(
     `Warning: joining non-loopback HTTP server ${sanitizeTerminal(serverUrl)} — ` +
-      'the pairing code and the issued node token will travel in cleartext over HTTP on the LAN until TLS is added. ' +
-      'Prefer a loopback URL through an SSH tunnel: ' +
+      'the pairing code and the issued node token will travel in cleartext over HTTP on the LAN. ' +
+      'Prefer the encrypted direct LAN (https://<lan-ip>:4310 with --tls-pin sha256:<fingerprint> from `pair create`), ' +
+      'or a loopback URL through an SSH tunnel: ' +
       'ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4310:127.0.0.1:4310 <m1-host>, ' +
       'then join http://127.0.0.1:4310 (see docs/lan-team-setup.md).',
   );
@@ -257,11 +267,30 @@ async function main() {
     kernel.assertNoSecretsInReport(report);
   }
 
+  let tlsFingerprint = null;
+  if (typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== '') {
+    let protocol = null;
+    try {
+      protocol = new URL(serverUrl).protocol;
+    } catch {
+      protocol = null;
+    }
+    if (protocol !== 'https:') {
+      throw new UsageError(
+        `--tls-pin requires an https:// server URL (got "${serverUrl}"). ` +
+          'Use the https://<lan-ip>:<port> URL and --tls-pin sha256:<fingerprint> printed by `pair create`, ' +
+          'or drop --tls-pin when joining loopback http:// through an SSH tunnel.',
+      );
+    }
+    tlsFingerprint = kernel.normalizeCertFingerprintSha256(values['tls-pin'].trim());
+  }
+
   const joined = await kernel.LanTeamClient.join({
     serverUrl,
     code,
     nodeName,
     report,
+    tlsFingerprint,
   });
   const nodeId = typeof joined.nodeId === 'string' ? joined.nodeId : joined.credentials?.nodeId;
   // The joined credential is persisted to disk only; it is never printed.
@@ -282,6 +311,7 @@ async function main() {
     token: credential,
     role,
     joinedAt,
+    ...(tlsFingerprint !== null ? { tlsFingerprint } : {}),
   };
 
   const configDir = path.dirname(configPath);
@@ -313,6 +343,7 @@ async function main() {
     role,
     joinedAt,
     config: configPath,
+    ...(tlsFingerprint !== null ? { tlsFingerprint } : {}),
   };
   if (booleans.has('json')) {
     console.log(JSON.stringify(publicResult, null, 2));
@@ -321,6 +352,9 @@ async function main() {
   console.log(`Joined LAN team server ${sanitizeTerminal(serverUrl)}`);
   console.log(`Node: ${sanitizeTerminal(nodeName)} (${sanitizeTerminal(nodeId)})`);
   console.log(`Role: ${sanitizeTerminal(role)}`);
+  if (tlsFingerprint !== null) {
+    console.log(`TLS fingerprint: ${sanitizeTerminal(tlsFingerprint)}`);
+  }
   console.log(`Config saved to: ${sanitizeTerminal(configPath)}`);
 }
 

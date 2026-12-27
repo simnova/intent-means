@@ -34,6 +34,9 @@
     },
     "packages/db": {},
     "packages/*": {},
+    "packages/kernel": {
+      "ignoreBinaries": ["openssl"]
+    },
     "packages/architecture-rules": {
       "entry": []
     },

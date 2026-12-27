@@ -2,33 +2,37 @@
 /**
  * IntentMeans LAN team coordinator CLI.
  *
- * `serve` starts the durable LAN coordinator (loopback by default; LAN
- * binding via --lan / a private --host additionally requires the explicit
+ * `serve` starts the durable LAN coordinator (loopback HTTP by default for
+ * the SSH-tunnel setup; --lan / a private --host enables auto-generated TLS
+ * by default, and only an explicit --no-tls LAN bind requires the
  * --allow-insecure-lan-http opt-in for plaintext HTTP). `pair create`,
- * `nodes`, and `status` are
- * owner-side helpers that read the owner token from <data-dir>/owner-token.txt
- * created on first boot. The owner token is never printed.
+ * `nodes`, and `status` are owner-side helpers that read the owner token
+ * from <data-dir>/owner-token.txt created on first boot (never printed)
+ * and pin <data-dir>/lan-tls.crt automatically over HTTPS.
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
 
 const USAGE = `Usage:
-  node scripts/lan-server.mjs serve [--host 127.0.0.1] [--lan] [--port 4310]
-      [--allow-insecure-lan-http] [--data-dir <dir>]
+  node scripts/lan-server.mjs serve [--host 127.0.0.1] [--lan] [--tls] [--no-tls]
+      [--allow-insecure-lan-http] [--port 4310] [--data-dir <dir>]
       [--projects openclinxr,opencloudxr,intent-means]
   node scripts/lan-server.mjs pair create [--server http://127.0.0.1:4310]
-      [--advertise-url http://<lan-ip>:4310] [--data-dir <dir>] [--ttl 300] [--json]
-  node scripts/lan-server.mjs nodes [--server <url>] [--data-dir <dir>] [--json]
-  node scripts/lan-server.mjs status [--server <url>] [--data-dir <dir>] [--json]
+      [--advertise-url https://<lan-ip>:4310] [--tls-pin sha256:<fingerprint>]
+      [--data-dir <dir>] [--ttl 300] [--json]
+  node scripts/lan-server.mjs nodes [--server <url>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
+  node scripts/lan-server.mjs status [--server <url>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
 
 Commands:
   serve        Start the LAN coordinator (default bind 127.0.0.1; --lan binds
-               0.0.0.0 and prints detected LAN IPv4 address(es)). Binding
-               non-loopback over plaintext HTTP requires the explicit
-               --allow-insecure-lan-http opt-in (see loopback + SSH tunnel
-               in docs/lan-team-setup.md).
+               0.0.0.0 and prints detected LAN IPv4 address(es)). --lan (and
+               any non-loopback --host) enables auto-generated TLS by
+               default and prints the sha256 certificate fingerprint to pin.
+               --tls also enables TLS on loopback; --no-tls with --lan
+               requires the explicit --allow-insecure-lan-http opt-in for
+               cleartext HTTP (see docs/lan-team-setup.md).
   pair create  Mint a short-lived, single-use pairing code for a new node.
   nodes        List registered team nodes and their advertised coding agents.
   status       Show health, projects, nodes, and active claims.
@@ -36,17 +40,28 @@ Commands:
 Options:
   --host <host>            Bind host (default 127.0.0.1, or 0.0.0.0 with --lan).
   --lan                    Allow LAN binding and print LAN listening URLs.
-                           Requires --allow-insecure-lan-http (cleartext HTTP).
+                           Enables TLS by default (--tls-pin pairing).
+  --tls                    Enable auto-generated TLS (default with --lan;
+                           also works on loopback 127.0.0.1 for tests).
+  --no-tls                 Disable TLS (plaintext HTTP). With --lan or a
+                           non-loopback --host this additionally requires
+                           --allow-insecure-lan-http.
   --allow-insecure-lan-http
-                           Explicitly accept plaintext HTTP on the LAN:
-                           bearer tokens and pairing codes travel in
-                           cleartext until TLS is added. Prefer loopback
+                           Explicitly accept plaintext HTTP on the LAN when
+                           TLS is disabled with --no-tls: bearer tokens and
+                           pairing codes travel in cleartext. Prefer the
+                           encrypted direct LAN (default TLS) or loopback
                            binding plus an SSH tunnel.
   --port <port>            Listen port (default 4310; 0 picks a free port).
   --data-dir <dir>         Durable state directory (default ~/.intentmeans/lan-data).
   --projects <a,b,c>       Projects to seed idempotently on boot.
-  --server <url>           Coordinator URL (default http://127.0.0.1:4310).
+  --server <url>           Coordinator URL (default https://127.0.0.1:4310 when
+                           <data-dir>/lan-tls.crt exists, else
+                           http://127.0.0.1:4310).
   --advertise-url <url>    URL printed in the join command for pair create.
+  --tls-pin <sha256:...>   Expected TLS certificate SHA-256 fingerprint.
+                           Defaults to the <data-dir>/lan-tls.crt fingerprint
+                           when talking to an https:// server.
   --ttl <seconds>          Pairing-code lifetime in seconds (default 300).
   --json                   Print machine-readable JSON.
   -h, --help               Show this help.
@@ -74,13 +89,17 @@ const VALUE_ALIASES = new Map([
   ['ttl-seconds', 'ttl'],
   ['ttlSeconds', 'ttl'],
   ['expires-in', 'ttl'],
+  ['tls-pin', 'tls-pin'],
+  ['tlsPin', 'tls-pin'],
+  ['tls-fingerprint', 'tls-pin'],
+  ['tlsFingerprint', 'tls-pin'],
 ]);
-const BOOLEAN_FLAGS = new Set(['lan', 'allow-insecure-lan-http', 'json', 'help']);
+const BOOLEAN_FLAGS = new Set(['lan', 'tls', 'no-tls', 'allow-insecure-lan-http', 'json', 'help']);
 const COMMAND_VALUES = {
   serve: new Set(['host', 'port', 'data-dir', 'projects']),
-  pair: new Set(['server', 'advertise-url', 'data-dir', 'ttl', 'port']),
-  nodes: new Set(['server', 'data-dir', 'port']),
-  status: new Set(['server', 'data-dir', 'port']),
+  pair: new Set(['server', 'advertise-url', 'data-dir', 'ttl', 'port', 'tls-pin']),
+  nodes: new Set(['server', 'data-dir', 'port', 'tls-pin']),
+  status: new Set(['server', 'data-dir', 'port', 'tls-pin']),
 };
 
 class UsageError extends Error {}
@@ -203,14 +222,54 @@ function normalizeServerUrl(raw) {
   return raw.trim().replace(/\/+$/g, '');
 }
 
-function resolveServer(values) {
-  if (typeof values.server === 'string' && values.server.trim() !== '') {
-    return normalizeServerUrl(values.server);
+function localTlsFingerprint(kernel, dataDir) {
+  const certPath = path.join(dataDir, 'lan-tls.crt');
+  if (!existsSync(certPath)) {
+    return null;
   }
-  if (values.port !== undefined) {
-    return `http://127.0.0.1:${parsePortValue(values.port)}`;
+  return kernel.computeCertFingerprintSha256(readFileSync(certPath, 'utf8'));
+}
+
+// Owner-side server resolution: when --server is not passed and a local
+// TLS certificate exists in --data-dir, talk to https://127.0.0.1:<port>
+// pinned to that certificate; otherwise fall back to loopback HTTP (the
+// SSH-tunnel setup). An explicit --tls-pin overrides the local cert pin
+// and requires an https:// server URL.
+function resolveOwnerServer(values, kernel, dataDir) {
+  const serverWasExplicit = typeof values.server === 'string' && values.server.trim() !== '';
+  const localFingerprint = localTlsFingerprint(kernel, dataDir);
+  let serverUrl;
+  if (serverWasExplicit) {
+    serverUrl = normalizeServerUrl(values.server);
+  } else if (values.port !== undefined) {
+    const port = parsePortValue(values.port);
+    serverUrl = `${localFingerprint !== null ? 'https' : 'http'}://127.0.0.1:${port}`;
+  } else {
+    serverUrl = `${localFingerprint !== null ? 'https' : 'http'}://127.0.0.1:4310`;
   }
-  return 'http://127.0.0.1:4310';
+  const explicitPin =
+    typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== ''
+      ? values['tls-pin'].trim()
+      : null;
+  let tlsFingerprint = null;
+  let isHttps = false;
+  try {
+    isHttps = new URL(serverUrl).protocol === 'https:';
+  } catch {
+    isHttps = false;
+  }
+  if (explicitPin !== null) {
+    if (!isHttps) {
+      throw new Error(
+        `--tls-pin requires an https:// server URL (got "${serverUrl}"). ` +
+          'Use the https:// URL printed by `serve --lan` / `serve --tls`, or drop --tls-pin for loopback HTTP over an SSH tunnel.',
+      );
+    }
+    tlsFingerprint = kernel.normalizeCertFingerprintSha256(explicitPin);
+  } else if (isHttps) {
+    tlsFingerprint = localFingerprint;
+  }
+  return { serverUrl, tlsFingerprint, serverWasExplicit };
 }
 
 function isSafeOwnerTokenServerUrl(serverUrl) {
@@ -429,22 +488,27 @@ async function runServe(values, booleans) {
   const isLoopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
   const wantsLan = lan || !isLoopback;
   const allowInsecureLanHttp = booleans.has('allow-insecure-lan-http');
-  // Plain HTTP has no TLS yet: binding beyond loopback would send bearer
-  // tokens and pairing codes in cleartext across the LAN. Fail closed
-  // unless the operator explicitly opts in with --allow-insecure-lan-http.
-  if (wantsLan && !allowInsecureLanHttp) {
+  // Encrypted direct LAN by default: --lan (or any non-loopback --host)
+  // enables auto-generated TLS unless --no-tls is passed, and --tls enables
+  // it on loopback too. Plain loopback serve without --tls stays HTTP for
+  // the SSH-tunnel setup. Only an explicit --no-tls LAN bind is cleartext,
+  // and that fails closed without --allow-insecure-lan-http.
+  const noTls = booleans.has('no-tls');
+  const tlsEnabled = noTls ? false : booleans.has('tls') || wantsLan;
+  if (wantsLan && !tlsEnabled && !allowInsecureLanHttp) {
     throw new Error(
-      `Refusing to bind the LAN team server to non-loopback host "${sanitizeTerminal(host)}" over plaintext HTTP without --allow-insecure-lan-http. ` +
-        'Bearer tokens and pairing codes would travel in cleartext on the LAN until TLS is added. ' +
-        'Safer default: bind loopback only (serve --port 4310 without --lan or a non-loopback --host) and join through an SSH tunnel ' +
+      `Refusing to bind the LAN team server to non-loopback host "${sanitizeTerminal(host)}" over plaintext HTTP (--no-tls) without --allow-insecure-lan-http. ` +
+        'Bearer tokens and pairing codes would travel in cleartext on the LAN. ' +
+        'Safer default: serve --lan without --no-tls (auto-generated TLS + sha256 certificate pinning, no tunnel needed), ' +
+        'or bind loopback only (serve --port 4310 without --lan or a non-loopback --host) and join through an SSH tunnel ' +
         '(ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4310:127.0.0.1:4310 <m1-host>, then join http://127.0.0.1:4310). ' +
         'Pass --allow-insecure-lan-http explicitly only on an isolated private LAN where cleartext HTTP is acceptable (see docs/lan-team-setup.md).',
     );
   }
-  if (allowInsecureLanHttp) {
+  if (allowInsecureLanHttp && !tlsEnabled) {
     console.error(
-      'Warning: --allow-insecure-lan-http: bearer tokens and pairing codes travel in cleartext HTTP on the LAN until TLS is added. ' +
-        'Use only on an isolated private LAN; prefer loopback binding plus an SSH tunnel (see docs/lan-team-setup.md).',
+      'Warning: --allow-insecure-lan-http with --no-tls: bearer tokens and pairing codes travel in cleartext HTTP on the LAN. ' +
+        'Use only on an isolated private LAN; prefer encrypted direct LAN (serve --lan, TLS by default) or loopback binding plus an SSH tunnel (see docs/lan-team-setup.md).',
     );
   }
   const kernel = await loadKernel();
@@ -458,6 +522,7 @@ async function runServe(values, booleans) {
     dataDir,
     allowLan,
     seedProjects: projects,
+    tls: tlsEnabled,
   });
   try {
     await server.listen();
@@ -471,15 +536,21 @@ async function runServe(values, booleans) {
   console.log(
     `Projects: ${projects.length > 0 ? projects.map((project) => sanitizeTerminal(project)).join(', ') : '(none)'}`,
   );
+  if (tlsEnabled && typeof server.tlsFingerprint === 'string') {
+    console.log(`TLS certificate fingerprint: ${sanitizeTerminal(server.tlsFingerprint)}`);
+    console.log(`TLS fingerprint: ${sanitizeTerminal(server.tlsFingerprint)}`);
+  }
   const onLan = lan || !isLoopback;
   if (onLan) {
+    const protocol =
+      typeof server.protocol === 'string' ? server.protocol : tlsEnabled ? 'https' : 'http';
     const lanAddresses = lanIPv4Addresses();
     const urls = [];
     if (!isLoopback && host !== '0.0.0.0' && host !== '::') {
-      urls.push(`http://${host}:${boundPort}`);
+      urls.push(`${protocol}://${host}:${boundPort}`);
     }
     for (const ip of lanAddresses) {
-      const url = `http://${ip}:${boundPort}`;
+      const url = `${protocol}://${ip}:${boundPort}`;
       if (!urls.includes(url)) {
         urls.push(url);
       }
@@ -515,7 +586,12 @@ async function runServe(values, booleans) {
 async function runPairCreate(values, booleans) {
   const kernel = await loadKernel();
   const ttl = parsePositiveInt('ttl', values.ttl, 300);
-  const serverUrl = resolveServer(values);
+  const dataDir = resolveDataDir(values);
+  const { serverUrl, tlsFingerprint, serverWasExplicit } = resolveOwnerServer(
+    values,
+    kernel,
+    dataDir,
+  );
   let advertiseUrl;
   if (typeof values['advertise-url'] === 'string' && values['advertise-url'].trim() !== '') {
     advertiseUrl = normalizeServerUrl(values['advertise-url']);
@@ -523,18 +599,25 @@ async function runPairCreate(values, booleans) {
     advertiseUrl = serverUrl;
     try {
       const parsed = new URL(serverUrl);
-      if (parsed.hostname === '0.0.0.0' || parsed.hostname === '::') {
-        const [firstLan] = lanIPv4Addresses();
-        if (firstLan !== undefined) {
-          parsed.hostname = firstLan;
-          advertiseUrl = normalizeServerUrl(parsed.toString());
-        }
+      const [firstLan] = lanIPv4Addresses();
+      if (firstLan !== undefined && (parsed.hostname === '0.0.0.0' || parsed.hostname === '::')) {
+        parsed.hostname = firstLan;
+        advertiseUrl = normalizeServerUrl(parsed.toString());
+      } else if (
+        firstLan !== undefined &&
+        !serverWasExplicit &&
+        tlsFingerprint !== null &&
+        parsed.protocol === 'https:'
+      ) {
+        // Defaulted loopback HTTPS server (serve --lan): advertise the LAN
+        // address so the other Mac can paste the join command directly.
+        parsed.hostname = firstLan;
+        advertiseUrl = normalizeServerUrl(parsed.toString());
       }
     } catch {
       // Keep the operator-supplied server URL as the advertise URL.
     }
   }
-  const dataDir = resolveDataDir(values);
   assertOwnerTokenTransportAllowed(serverUrl);
   const ownerToken = readOwnerToken(dataDir);
   const client = new kernel.LanTeamClient({
@@ -542,6 +625,7 @@ async function runPairCreate(values, booleans) {
     token: ownerToken,
     nodeId: 'owner',
     role: 'owner',
+    tlsFingerprint,
   });
   const result = await client.request('/api/lan/pair', {
     method: 'POST',
@@ -552,7 +636,15 @@ async function runPairCreate(values, booleans) {
     throw new Error('Pair creation response did not include a pairing code');
   }
   const expiresAt = typeof result.expiresAt === 'string' ? result.expiresAt : '';
-  const joinCommand = `node scripts/lan-join.mjs --server ${advertiseUrl} --code ${code}`;
+  let advertiseIsHttps = false;
+  try {
+    advertiseIsHttps = new URL(advertiseUrl).protocol === 'https:';
+  } catch {
+    advertiseIsHttps = false;
+  }
+  const joinCommand =
+    `node scripts/lan-join.mjs --server ${advertiseUrl} --code ${code}` +
+    (tlsFingerprint !== null && advertiseIsHttps ? ` --tls-pin ${tlsFingerprint}` : '');
   if (booleans.has('json')) {
     console.log(
       JSON.stringify(
@@ -566,6 +658,7 @@ async function runPairCreate(values, booleans) {
           ttlSeconds: ttl,
           serverUrl,
           advertiseUrl,
+          tlsFingerprint,
           joinCommand,
           command: joinCommand,
         },
@@ -577,14 +670,17 @@ async function runPairCreate(values, booleans) {
   }
   console.log(`Pairing code: ${sanitizeTerminal(code)}`);
   console.log(`Expires at: ${sanitizeTerminal(expiresAt)}`);
+  if (tlsFingerprint !== null) {
+    console.log(`TLS fingerprint: ${sanitizeTerminal(tlsFingerprint)}`);
+  }
   console.log('Ready-to-copy join command:');
   console.log(sanitizeTerminal(joinCommand));
 }
 
 async function runNodes(values, booleans) {
   const kernel = await loadKernel();
-  const serverUrl = resolveServer(values);
   const dataDir = resolveDataDir(values);
+  const { serverUrl, tlsFingerprint } = resolveOwnerServer(values, kernel, dataDir);
   assertOwnerTokenTransportAllowed(serverUrl);
   const ownerToken = readOwnerToken(dataDir);
   const client = new kernel.LanTeamClient({
@@ -592,6 +688,7 @@ async function runNodes(values, booleans) {
     token: ownerToken,
     nodeId: 'owner',
     role: 'owner',
+    tlsFingerprint,
   });
   const nodes = await client.listNodes();
   if (booleans.has('json')) {
@@ -603,8 +700,8 @@ async function runNodes(values, booleans) {
 
 async function runStatus(values, booleans) {
   const kernel = await loadKernel();
-  const serverUrl = resolveServer(values);
   const dataDir = resolveDataDir(values);
+  const { serverUrl, tlsFingerprint } = resolveOwnerServer(values, kernel, dataDir);
   assertOwnerTokenTransportAllowed(serverUrl);
   const ownerToken = readOwnerToken(dataDir);
   const client = new kernel.LanTeamClient({
@@ -612,8 +709,18 @@ async function runStatus(values, booleans) {
     token: ownerToken,
     nodeId: 'owner',
     role: 'owner',
+    tlsFingerprint,
   });
-  const healthResponse = await fetch(`${serverUrl}/health`);
+  const isHttps = new URL(serverUrl).protocol === 'https:';
+  if (isHttps && tlsFingerprint === null) {
+    throw new Error(
+      'Refusing to contact the https:// LAN team server without a pinned TLS fingerprint. ' +
+        'Pass --tls-pin sha256:<fingerprint> or use the same --data-dir as the server (its lan-tls.crt is pinned automatically).',
+    );
+  }
+  const healthResponse = isHttps
+    ? await kernel.pinnedFetch(`${serverUrl}/health`, {}, tlsFingerprint)
+    : await fetch(`${serverUrl}/health`);
   const healthText = await healthResponse.text();
   let health;
   try {

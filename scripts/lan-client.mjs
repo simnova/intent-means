@@ -38,6 +38,9 @@ Commands:
 Options:
   --config <path>   Node config file (default ~/.intentmeans/lan-node.json).
   --server <url>    Coordinator URL override (default from config file).
+  --tls-pin <fp>    TLS certificate SHA-256 fingerprint override
+                    (sha256:<64 hex>); defaults to tlsFingerprint saved in
+                    the node config by lan-join over pinned HTTPS.
   --json            Print machine-readable JSON.
   -h, --help        Show this help.
 `;
@@ -75,19 +78,51 @@ const VALUE_ALIASES = new Map([
   ['rationale', 'rationale'],
   ['description', 'rationale'],
   ['content', 'rationale'],
+  ['tls-pin', 'tls-pin'],
+  ['tlsPin', 'tls-pin'],
+  ['tls-fingerprint', 'tls-pin'],
+  ['tlsFingerprint', 'tls-pin'],
 ]);
-const GLOBAL_VALUE_FLAGS = new Set(['config', 'server']);
+const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin']);
 const BOOLEAN_FLAGS = new Set(['json', 'help']);
 const COMMAND_VALUES = {
-  agents: new Set(['config', 'server']),
-  heartbeat: new Set(['config', 'server']),
-  nodes: new Set(['config', 'server']),
-  projects: new Set(['config', 'server']),
-  claim: new Set(['config', 'server', 'project', 'branch', 'files', 'worktree', 'agent', 'ttl']),
-  release: new Set(['config', 'server', 'project', 'claim', 'version']),
-  publish: new Set(['config', 'server', 'project', 'kind', 'summary', 'files', 'agent', 'symbols']),
-  poll: new Set(['config', 'server', 'project', 'since']),
-  'propose-intent': new Set(['config', 'server', 'project', 'title', 'rationale', 'agent']),
+  agents: new Set(['config', 'server', 'tls-pin']),
+  heartbeat: new Set(['config', 'server', 'tls-pin']),
+  nodes: new Set(['config', 'server', 'tls-pin']),
+  projects: new Set(['config', 'server', 'tls-pin']),
+  claim: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'project',
+    'branch',
+    'files',
+    'worktree',
+    'agent',
+    'ttl',
+  ]),
+  release: new Set(['config', 'server', 'tls-pin', 'project', 'claim', 'version']),
+  publish: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'project',
+    'kind',
+    'summary',
+    'files',
+    'agent',
+    'symbols',
+  ]),
+  poll: new Set(['config', 'server', 'tls-pin', 'project', 'since']),
+  'propose-intent': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'project',
+    'title',
+    'rationale',
+    'agent',
+  ]),
 };
 
 class UsageError extends Error {}
@@ -256,17 +291,57 @@ function loadConfig(values) {
   if (typeof nodeToken !== 'string' || nodeToken === '') {
     throw new Error(`Node config at ${configPath} does not contain a node credential`);
   }
+  const savedPin =
+    typeof parsed.tlsFingerprint === 'string' && parsed.tlsFingerprint.trim() !== ''
+      ? parsed.tlsFingerprint.trim()
+      : typeof parsed.tlsPin === 'string' && parsed.tlsPin.trim() !== ''
+        ? parsed.tlsPin.trim()
+        : undefined;
   return {
     configPath,
     serverUrl: serverUrlRaw.trim().replace(/\/+$/g, ''),
     token: nodeToken,
     nodeId: typeof parsed.nodeId === 'string' ? parsed.nodeId : undefined,
     role: parsed.role === 'owner' || parsed.role === 'agent-worker' ? parsed.role : undefined,
+    tlsFingerprint: savedPin,
   };
 }
 
 function makeClient(kernel, values) {
   const config = loadConfig(values);
+  const explicitPin =
+    typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== ''
+      ? values['tls-pin'].trim()
+      : null;
+  const rawPin = explicitPin ?? config.tlsFingerprint ?? null;
+  let tlsFingerprint = null;
+  if (rawPin !== null) {
+    let protocol = null;
+    let hostname = '';
+    try {
+      const parsed = new URL(config.serverUrl);
+      protocol = parsed.protocol;
+      hostname = parsed.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+    } catch {
+      protocol = null;
+    }
+    if (protocol !== 'https:') {
+      const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+      if (explicitPin === null && isLoopback) {
+        // A saved pin from an earlier HTTPS join must not block the
+        // loopback HTTP + SSH-tunnel mode; the credential stays on
+        // loopback inside the tunnel and no pin is applicable.
+        tlsFingerprint = null;
+      } else {
+        throw new UsageError(
+          `--tls-pin requires an https:// server URL (config serverUrl is "${config.serverUrl}"). ` +
+            'Use the saved pinned https:// server from lan-join, or drop --tls-pin for loopback http:// over an SSH tunnel.',
+        );
+      }
+    } else {
+      tlsFingerprint = kernel.normalizeCertFingerprintSha256(rawPin);
+    }
+  }
   return {
     config,
     client: new kernel.LanTeamClient({
@@ -274,6 +349,7 @@ function makeClient(kernel, values) {
       token: config.token,
       nodeId: config.nodeId,
       role: config.role,
+      tlsFingerprint,
     }),
   };
 }
