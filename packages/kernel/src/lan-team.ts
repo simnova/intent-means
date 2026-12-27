@@ -24,7 +24,7 @@ import {
 import { isIP } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
-import { type TLSSocket, connect as tlsConnect } from 'node:tls';
+import { type PeerCertificate, type TLSSocket, connect as tlsConnect } from 'node:tls';
 import {
   type AgentDiscoveryReport,
   assertNoSecretsInReport,
@@ -183,6 +183,8 @@ export interface LanJoinCredentials {
   nodeId: string;
   token: string;
   role: LanRole;
+  tlsFingerprint?: string;
+  tlsCertPem?: string;
 }
 
 export interface LanPairExchangeResult extends LanJoinCredentials {
@@ -422,10 +424,6 @@ export function normalizeCertFingerprintSha256(input: string): string {
   return `sha256:${value}`;
 }
 
-function fingerprintHex(input: string): string {
-  return normalizeCertFingerprintSha256(input).slice('sha256:'.length);
-}
-
 /**
  * SHA-256 fingerprint of a certificate, normalized to
  * `sha256:<64 lowercase hex, no colons>`. Accepts PEM text or DER bytes.
@@ -583,18 +581,235 @@ function isFingerprintMismatchError(error: unknown): boolean {
   );
 }
 
+export type PinnedTlsCertificateInput = string | Buffer | Uint8Array;
+
+interface ResolvedPinnedCert {
+  pem: string;
+  der: Buffer;
+  fingerprint: string;
+  digest: Buffer;
+}
+
+function derToPem(der: Buffer): string {
+  const base64 = der.toString('base64');
+  const lines: string[] = [];
+  for (let i = 0; i < base64.length; i += 64) {
+    lines.push(base64.slice(i, i + 64));
+  }
+  return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
+}
+
+function isFingerprintLike(value: string): boolean {
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed.startsWith('sha256:')) {
+    return true;
+  }
+  const compact = trimmed.replace(/[:\s]/g, '');
+  return /^[0-9a-f]{64}$/.test(compact);
+}
+
+function certInputToDer(input: PinnedTlsCertificateInput): Buffer {
+  let der: Buffer;
+  let x509Source: string | Buffer;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (trimmed === '') {
+      throw new Error(
+        'Invalid TLS certificate: expected a PEM certificate or compact base64url DER certificate',
+      );
+    }
+    if (trimmed.includes('-----BEGIN')) {
+      x509Source = trimmed;
+      der = Buffer.alloc(0);
+    } else if (isFingerprintLike(trimmed)) {
+      // Validate the format (so a malformed sha256: pin keeps its precise
+      // error), then fail closed: a fingerprint alone can no longer be used
+      // to pin a self-signed certificate without disabling verification.
+      normalizeCertFingerprintSha256(trimmed);
+      throw new Error(
+        'Pinned HTTPS requires the pinned TLS certificate (PEM or base64url DER), ' +
+          'not only its SHA-256 fingerprint. Pass the certificate itself ' +
+          '(--tls-cert <base64url-der> from `pair create`).',
+      );
+    } else {
+      const compact = trimmed.replace(/\s+/g, '');
+      if (!/^[A-Za-z0-9_-]+={0,2}$/.test(compact)) {
+        throw new Error(
+          'Invalid TLS certificate: expected a PEM certificate or compact base64url DER certificate',
+        );
+      }
+      der = Buffer.from(compact, 'base64url');
+      x509Source = der;
+    }
+  } else {
+    const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input);
+    const asText = buffer.toString('utf8');
+    if (asText.includes('-----BEGIN')) {
+      x509Source = asText;
+      der = Buffer.alloc(0);
+    } else {
+      der = buffer;
+      x509Source = buffer;
+    }
+  }
+  try {
+    return new X509Certificate(x509Source).raw;
+  } catch (error) {
+    throw new Error(
+      `Invalid TLS certificate: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function resolvePinnedCert(
+  input: PinnedTlsCertificateInput,
+  expectedFingerprint?: string | null,
+): ResolvedPinnedCert {
+  const der = certInputToDer(input);
+  const digest = createHash('sha256').update(der).digest();
+  const fingerprint = `sha256:${digest.toString('hex')}`;
+  if (
+    expectedFingerprint !== undefined &&
+    expectedFingerprint !== null &&
+    expectedFingerprint !== ''
+  ) {
+    const normalized = normalizeCertFingerprintSha256(expectedFingerprint);
+    const expectedBuffer = Buffer.from(normalized.slice('sha256:'.length), 'hex');
+    if (expectedBuffer.length !== digest.length || !timingSafeEqual(expectedBuffer, digest)) {
+      throw fingerprintMismatchError(normalized, fingerprint);
+    }
+  }
+  return { pem: derToPem(der), der, fingerprint, digest };
+}
+
+function resolvePinnedCertArgs(
+  first: PinnedTlsCertificateInput,
+  second?: PinnedTlsCertificateInput | string | null,
+): ResolvedPinnedCert {
+  if (second !== undefined && second !== null && second !== '') {
+    const firstIsFingerprint = typeof first === 'string' && isFingerprintLike(first);
+    const secondIsFingerprint = typeof second === 'string' && isFingerprintLike(second);
+    if (firstIsFingerprint && !secondIsFingerprint) {
+      return resolvePinnedCert(second as PinnedTlsCertificateInput, first);
+    }
+    return resolvePinnedCert(first, typeof second === 'string' ? second : undefined);
+  }
+  return resolvePinnedCert(first);
+}
+
 /**
- * An `https.Agent` that verifies the peer certificate's SHA-256 fingerprint
- * (constant-time comparison) on `secureConnect` BEFORE the socket is handed
- * to the HTTP client. `callback(null, socket)` is only invoked after the
- * fingerprint matches, so Node's HTTP client never writes a single byte of
- * HTTP headers or body (which may carry a bearer token or pairing code)
- * until the server's certificate is verified.
+ * Encode a certificate (PEM text or DER bytes) as compact base64url DER
+ * (about 450-550 characters for an EC P-256 certificate), suitable for a
+ * single copy-pasteable `--tls-cert <base64url-der>` join command. Validates
+ * that the material really is an X.509 certificate.
  */
-export function createPinnedHttpsAgent(expectedFingerprint: string): HttpsAgent {
-  const expectedHex = fingerprintHex(expectedFingerprint);
-  const expectedBuffer = Buffer.from(expectedHex, 'hex');
-  const expectedNormalized = `sha256:${expectedHex}`;
+export function encodeCertDerBase64Url(certPem: PinnedTlsCertificateInput): string {
+  return certInputToDer(certPem).toString('base64url');
+}
+
+/**
+ * Decode compact base64url DER (as produced by
+ * {@link encodeCertDerBase64Url}) back to canonical PEM text, validating
+ * that it really is an X.509 certificate. PEM input is validated and
+ * canonicalized the same way.
+ */
+export function decodeCertDerBase64Url(encoded: string): string {
+  if (typeof encoded !== 'string') {
+    throw new Error(
+      'Invalid TLS certificate: expected a PEM certificate or compact base64url DER certificate',
+    );
+  }
+  return derToPem(certInputToDer(encoded));
+}
+
+function createPinnedCheckServerIdentity(resolved: ResolvedPinnedCert) {
+  return (_hostname: string, peerCert: PeerCertificate): undefined => {
+    const raw =
+      peerCert !== null &&
+      typeof peerCert === 'object' &&
+      Buffer.isBuffer(peerCert.raw) &&
+      peerCert.raw.length > 0
+        ? peerCert.raw
+        : undefined;
+    if (raw === undefined) {
+      throw fingerprintMismatchError(resolved.fingerprint, 'unknown (no peer certificate)');
+    }
+    const actual = createHash('sha256').update(raw).digest();
+    if (actual.length !== resolved.digest.length || !timingSafeEqual(actual, resolved.digest)) {
+      throw fingerprintMismatchError(resolved.fingerprint, `sha256:${actual.toString('hex')}`);
+    }
+    return undefined;
+  };
+}
+
+const TLS_CERT_VERIFICATION_CODES = new Set([
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'CERT_UNTRUSTED',
+  'CERT_REJECTED',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ERR_TLS_CERT_ALTNAME_MISMATCH',
+  'HOSTNAME_MISMATCH',
+]);
+
+function isTlsCertificateVerificationError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const record = error as { code?: unknown; message?: unknown };
+  if (typeof record.code === 'string' && TLS_CERT_VERIFICATION_CODES.has(record.code)) {
+    return true;
+  }
+  return (
+    typeof record.message === 'string' &&
+    /self-signed certificate|unable to verify|certificate has expired|certificate is not yet valid|Hostname\/IP doesn't match|ERR_TLS_CERT/i.test(
+      record.message,
+    )
+  );
+}
+
+function mapPinnedTlsError(error: Error, resolved: ResolvedPinnedCert): Error {
+  if (isFingerprintMismatchError(error)) {
+    return error;
+  }
+  if (isTlsCertificateVerificationError(error)) {
+    // The pinned certificate is the only trust anchor (`ca: [certPem]` with
+    // `rejectUnauthorized: true`), so OpenSSL rejecting the peer certificate
+    // means the presented certificate is not the pinned one (or it is
+    // expired/invalid). Surface that as a fingerprint mismatch — preserving
+    // the underlying OpenSSL detail — and never retry it or send HTTP.
+    const mapped = fingerprintMismatchError(
+      resolved.fingerprint,
+      `unknown (certificate rejected by pinned CA: ${error.message})`,
+    ) as Error & { cause?: unknown };
+    mapped.cause = error;
+    return mapped;
+  }
+  return error;
+}
+
+/**
+ * An `https.Agent` pinned to an exact self-signed certificate. The TLS
+ * handshake runs with `rejectUnauthorized: true` and `ca: [certPem]`, so
+ * OpenSSL performs full X.509 chain/signature/validity validation against
+ * the pinned certificate as the sole trust anchor, and a
+ * `checkServerIdentity` callback additionally requires the peer leaf
+ * certificate's SHA-256 DER digest to equal the pinned digest
+ * (constant-time) for any hostname/IP. `callback(null, socket)` is only
+ * invoked after the handshake succeeds, so Node's HTTP client never writes
+ * a single byte of HTTP headers or body (which may carry a bearer token or
+ * pairing code) until the server's certificate is verified.
+ */
+export function createPinnedHttpsAgent(
+  certPemOrDerBase64Url: PinnedTlsCertificateInput,
+  expectedFingerprint?: string,
+): HttpsAgent {
+  const resolved = resolvePinnedCertArgs(certPemOrDerBase64Url, expectedFingerprint);
+  const checkServerIdentity = createPinnedCheckServerIdentity(resolved);
 
   class PinnedHttpsAgent extends HttpsAgent {
     override createConnection(
@@ -613,7 +828,9 @@ export function createPinnedHttpsAgent(expectedFingerprint: string): HttpsAgent 
         host,
         port: Number(port),
         ...(servername !== undefined ? { servername } : {}),
-        rejectUnauthorized: false,
+        ca: [resolved.pem],
+        rejectUnauthorized: true,
+        checkServerIdentity,
         minVersion: 'TLSv1.2',
       });
       let settled = false;
@@ -640,12 +857,12 @@ export function createPinnedHttpsAgent(expectedFingerprint: string): HttpsAgent 
             ? ((peer as { raw: Buffer }).raw as Buffer)
             : undefined;
         if (raw === undefined || raw.length === 0) {
-          fail(new Error('No peer TLS certificate'));
+          fail(fingerprintMismatchError(resolved.fingerprint, 'unknown (no peer certificate)'));
           return;
         }
         const actual = createHash('sha256').update(raw).digest();
-        if (actual.length !== expectedBuffer.length || !timingSafeEqual(actual, expectedBuffer)) {
-          fail(fingerprintMismatchError(expectedNormalized, `sha256:${actual.toString('hex')}`));
+        if (actual.length !== resolved.digest.length || !timingSafeEqual(actual, resolved.digest)) {
+          fail(fingerprintMismatchError(resolved.fingerprint, `sha256:${actual.toString('hex')}`));
           return;
         }
         settled = true;
@@ -656,8 +873,9 @@ export function createPinnedHttpsAgent(expectedFingerprint: string): HttpsAgent 
       sock.once('error', (error: Error): void => {
         if (!settled) {
           settled = true;
+          const mapped = mapPinnedTlsError(error, resolved);
           if (callback !== undefined) {
-            callback(error, sock);
+            callback(mapped, sock);
           }
         }
       });
@@ -670,7 +888,9 @@ export function createPinnedHttpsAgent(expectedFingerprint: string): HttpsAgent 
 
   return new PinnedHttpsAgent({
     keepAlive: false,
-    rejectUnauthorized: false,
+    ca: [resolved.pem],
+    rejectUnauthorized: true,
+    checkServerIdentity,
     minVersion: 'TLSv1.2' as never,
   });
 }
@@ -681,15 +901,20 @@ export interface PinnedHttpsRequestOptions
 }
 
 /**
- * HTTPS request pinned to an expected SHA-256 certificate fingerprint.
- * No HTTP bytes are sent unless the peer certificate matches the pin.
+ * HTTPS request pinned to an exact self-signed certificate (PEM or
+ * base64url DER). If `expectedFingerprint` is also supplied, the pinned
+ * certificate's SHA-256 fingerprint must match it before any socket is
+ * opened. No HTTP bytes are sent unless the TLS handshake verifies under
+ * `rejectUnauthorized: true` with the pinned certificate as `ca`.
  */
 export function pinnedHttpsRequest(
   url: string | URL,
   options: PinnedHttpsRequestOptions,
-  expectedFingerprint: string,
+  certPemOrDerBase64Url: PinnedTlsCertificateInput,
+  expectedFingerprint?: string,
 ): Promise<PinnedHttpsResponse> {
-  const agent = createPinnedHttpsAgent(expectedFingerprint);
+  const resolved = resolvePinnedCertArgs(certPemOrDerBase64Url, expectedFingerprint);
+  const agent = createPinnedHttpsAgent(resolved.pem, resolved.fingerprint);
   const parsed = typeof url === 'string' ? new URL(url) : url;
   if (parsed.protocol !== 'https:') {
     throw new Error(
@@ -752,7 +977,9 @@ export function pinnedHttpsRequest(
         port: parsed.port === '' ? 443 : Number(parsed.port),
         path: `${parsed.pathname}${parsed.search}`,
         agent,
-        rejectUnauthorized: false,
+        ca: [resolved.pem],
+        rejectUnauthorized: true,
+        checkServerIdentity: createPinnedCheckServerIdentity(resolved),
         minVersion: 'TLSv1.2',
       },
       (res) => {
@@ -837,29 +1064,54 @@ function requestInitHeadersToRecord(
   return undefined;
 }
 
-export function pinnedFetch(input: string | URL, expectedFingerprint: string): Promise<Response>;
+export function pinnedFetch(
+  input: string | URL,
+  certPemOrDerBase64Url: PinnedTlsCertificateInput,
+  expectedFingerprint?: string,
+): Promise<Response>;
 export function pinnedFetch(
   input: string | URL,
   init: RequestInit | undefined,
-  expectedFingerprint: string,
+  certPemOrDerBase64Url: PinnedTlsCertificateInput,
+  expectedFingerprint?: string,
 ): Promise<Response>;
 export async function pinnedFetch(
   input: string | URL,
-  initOrFingerprint?: RequestInit | string,
+  initOrCert?: RequestInit | PinnedTlsCertificateInput,
+  maybeCertOrFingerprint?: PinnedTlsCertificateInput | string,
   maybeFingerprint?: string,
 ): Promise<Response> {
   let init: RequestInit | undefined;
-  let expectedFingerprint: string;
-  if (typeof initOrFingerprint === 'string') {
+  let certInput: PinnedTlsCertificateInput;
+  let expectedFingerprint: string | undefined;
+  if (
+    typeof initOrCert === 'string' ||
+    Buffer.isBuffer(initOrCert) ||
+    initOrCert instanceof Uint8Array
+  ) {
     init = undefined;
-    expectedFingerprint = initOrFingerprint;
-  } else {
-    init = initOrFingerprint;
-    if (maybeFingerprint === undefined) {
-      throw new Error('pinnedFetch requires an expected TLS certificate fingerprint');
+    certInput = initOrCert;
+    expectedFingerprint =
+      typeof maybeCertOrFingerprint === 'string' ? maybeCertOrFingerprint : undefined;
+    if (
+      maybeCertOrFingerprint !== undefined &&
+      !(typeof certInput === 'string' && isFingerprintLike(certInput)) &&
+      typeof maybeCertOrFingerprint !== 'string'
+    ) {
+      throw new Error('pinnedFetch requires a pinned TLS certificate (PEM or base64url DER)');
     }
+  } else {
+    init = initOrCert;
+    if (maybeCertOrFingerprint === undefined) {
+      throw new Error(
+        'pinnedFetch requires a pinned TLS certificate (PEM or base64url DER); ' +
+          'a SHA-256 fingerprint alone is not sufficient',
+      );
+    }
+    certInput = maybeCertOrFingerprint;
     expectedFingerprint = maybeFingerprint;
   }
+  const resolved = resolvePinnedCertArgs(certInput, expectedFingerprint);
   const method = (init?.method ?? 'GET').toUpperCase();
   const bodyBuffer = requestInitBodyToBuffer(init?.body);
   const headers = requestInitHeadersToRecord(init?.headers);
@@ -870,7 +1122,8 @@ export async function pinnedFetch(
       ...(headers !== undefined ? { headers } : {}),
       ...(bodyBuffer !== undefined ? { body: bodyBuffer } : {}),
     },
-    expectedFingerprint,
+    resolved.pem,
+    resolved.fingerprint,
   );
   const responseHeaders = new Headers();
   for (const [key, value] of Object.entries(result.headers)) {
@@ -893,11 +1146,18 @@ export async function pinnedFetch(
   });
 }
 
-/** A `fetch`-compatible function pinned to `expectedFingerprint`. */
-export function createPinnedFetch(expectedFingerprint: string): FetchFn {
-  // Validate eagerly so a malformed pin fails at construction time.
-  normalizeCertFingerprintSha256(expectedFingerprint);
-  return (input, init) => pinnedFetch(input, init, expectedFingerprint);
+/**
+ * A `fetch`-compatible function pinned to an exact certificate (PEM or
+ * base64url DER). If `expectedFingerprint` is also supplied, the
+ * certificate's SHA-256 fingerprint must match it eagerly, before any
+ * socket is opened.
+ */
+export function createPinnedFetch(
+  certPemOrDerBase64Url: PinnedTlsCertificateInput,
+  expectedFingerprint?: string,
+): FetchFn {
+  const resolved = resolvePinnedCertArgs(certPemOrDerBase64Url, expectedFingerprint);
+  return (input, init) => pinnedFetch(input, init, resolved.pem, resolved.fingerprint);
 }
 
 class HttpError extends Error {
@@ -1273,6 +1533,7 @@ export class LanTeamServer {
   readonly ownerTokenPath: string;
   readonly protocol: 'https' | 'http';
   readonly tlsFingerprint: string | null;
+  readonly tlsCertPem: string | null;
   readonly tlsCertPath: string | null;
   readonly tlsKeyPath: string | null;
   private readonly requestedPort: number;
@@ -1359,6 +1620,7 @@ export class LanTeamServer {
     this.protocol = tlsMaterial !== null ? 'https' : 'http';
     this.tlsFingerprint =
       tlsMaterial !== null ? computeCertFingerprintSha256(tlsMaterial.cert) : null;
+    this.tlsCertPem = tlsMaterial !== null ? tlsMaterial.cert : null;
     this.tlsCertPath = resolvedCertPath;
     this.tlsKeyPath = resolvedKeyPath;
 
@@ -3053,6 +3315,8 @@ export interface LanTeamClientOptions {
   role?: LanRole;
   tlsFingerprint?: string | null;
   tlsPin?: string | null;
+  tlsCertPem?: string | null;
+  tlsCert?: string | null;
   maxRetries?: number;
   baseDelayMs?: number;
   fetchFn?: FetchFn;
@@ -3077,6 +3341,8 @@ export interface LanJoinOptions {
   agents?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
   tlsFingerprint?: string | null;
   tlsPin?: string | null;
+  tlsCertPem?: string | null;
+  tlsCert?: string | null;
   maxRetries?: number;
   baseDelayMs?: number;
   fetchFn?: FetchFn;
@@ -3126,6 +3392,7 @@ export class LanTeamClient {
   projects: LanProject[] | undefined;
   client: LanTeamClient | undefined;
   readonly tlsFingerprint: string | null;
+  readonly tlsCertPem: string | null;
   private readonly maxRetries: number;
   private readonly baseDelayMs: number;
   private readonly fetchFn: FetchFn;
@@ -3177,16 +3444,30 @@ export class LanTeamClient {
         ? opts.baseDelayMs
         : 100;
     const rawTlsPin = opts.tlsFingerprint ?? opts.tlsPin ?? null;
-    this.tlsFingerprint =
-      rawTlsPin === null || rawTlsPin === undefined || rawTlsPin === ''
-        ? null
-        : normalizeCertFingerprintSha256(rawTlsPin);
+    const rawTlsCert = opts.tlsCertPem ?? opts.tlsCert ?? null;
+    let resolvedTlsCert: ResolvedPinnedCert | null = null;
+    let tlsFingerprint: string | null = null;
+    let tlsCertPem: string | null = null;
+    if (rawTlsCert !== null && rawTlsCert !== undefined && rawTlsCert !== '') {
+      // Throws before any socket is opened when the supplied fingerprint
+      // does not match the supplied certificate.
+      resolvedTlsCert = resolvePinnedCert(
+        rawTlsCert,
+        rawTlsPin === null || rawTlsPin === undefined || rawTlsPin === '' ? null : rawTlsPin,
+      );
+      tlsCertPem = resolvedTlsCert.pem;
+      tlsFingerprint = resolvedTlsCert.fingerprint;
+    } else if (rawTlsPin !== null && rawTlsPin !== undefined && rawTlsPin !== '') {
+      tlsFingerprint = normalizeCertFingerprintSha256(rawTlsPin);
+    }
+    this.tlsFingerprint = tlsFingerprint;
+    this.tlsCertPem = tlsCertPem;
     const customFetch = opts.fetchFn ?? opts.fetch;
     this.hasCustomFetchFn = customFetch !== undefined;
     this.fetchFn =
       customFetch ??
-      (this.tlsFingerprint !== null
-        ? createPinnedFetch(this.tlsFingerprint)
+      (tlsCertPem !== null
+        ? createPinnedFetch(tlsCertPem, tlsFingerprint ?? undefined)
         : (input, init) => fetch(input, init));
     this.sleepFn = opts.sleepFn ?? opts.sleep ?? sleepDefault;
     this.randomFn = opts.random ?? Math.random;
@@ -3202,9 +3483,11 @@ export class LanTeamClient {
       throw new Error('LanTeamClient.join requires a pairing code');
     }
     const tlsFingerprint = options.tlsFingerprint ?? options.tlsPin ?? null;
+    const tlsCertPem = options.tlsCertPem ?? options.tlsCert ?? null;
     const probeClient = new LanTeamClient({
       serverUrl,
       tlsFingerprint,
+      tlsCertPem,
       maxRetries: options.maxRetries,
       baseDelayMs: options.baseDelayMs,
       fetchFn: options.fetchFn ?? options.fetch,
@@ -3260,13 +3543,26 @@ export class LanTeamClient {
       nodeId,
       role,
       tlsFingerprint,
+      tlsCertPem,
       maxRetries: options.maxRetries,
       baseDelayMs: options.baseDelayMs,
       fetchFn: options.fetchFn ?? options.fetch,
       sleep: options.sleep ?? options.sleepFn,
       random: options.random,
     });
-    const credentials: LanJoinCredentials = { nodeId, token, role };
+    const credentials: LanJoinCredentials = {
+      nodeId,
+      token,
+      role,
+      ...(client.tlsCertPem !== null
+        ? {
+            tlsCertPem: client.tlsCertPem,
+            ...(client.tlsFingerprint !== null ? { tlsFingerprint: client.tlsFingerprint } : {}),
+          }
+        : client.tlsFingerprint !== null
+          ? { tlsFingerprint: client.tlsFingerprint }
+          : {}),
+    };
     client.credentials = credentials;
     client.projects = projects;
     const joined = Object.assign(client, credentials, { credentials, projects }) as LanTeamClient &
@@ -3287,6 +3583,7 @@ export class LanTeamClient {
       ...options,
       serverUrl: options.serverUrl ?? this.serverUrl,
       tlsFingerprint: options.tlsFingerprint ?? options.tlsPin ?? this.tlsFingerprint,
+      tlsCertPem: options.tlsCertPem ?? options.tlsCert ?? this.tlsCertPem,
     });
   }
 
@@ -3355,36 +3652,41 @@ export class LanTeamClient {
     const init: RequestInit = { ...(call.init ?? {}), headers };
     const targetUrl = this.urlFor(call.path);
     // Fail closed before sending any credential: an https:// server with a
-    // self-signed certificate must be reached only via a pinned fingerprint
-    // (the default global fetch would reject the cert anyway, but with a
-    // far less actionable error — and a custom fetch must not silently
-    // downgrade this either).
+    // self-signed certificate must be reached only with the exact pinned
+    // certificate (`ca` + `rejectUnauthorized: true` + SHA-256 pin check).
+    // A fingerprint alone is not sufficient, and the default global fetch
+    // must not silently downgrade this either.
     let targetProtocol: string | null = null;
     try {
       targetProtocol = new URL(targetUrl).protocol;
     } catch {
       targetProtocol = null;
     }
-    if (targetProtocol === 'https:' && this.tlsFingerprint === null && !this.hasCustomFetchFn) {
+    if (targetProtocol === 'https:' && this.tlsCertPem === null && !this.hasCustomFetchFn) {
       throw new LanTeamError(
-        'Refusing to contact https:// LAN team server without a pinned TLS certificate fingerprint. ' +
-          'Pass tlsFingerprint / --tls-pin sha256:<fingerprint> (printed by `serve --lan` / `pair create`).',
+        'Refusing to contact https:// LAN team server without a pinned TLS certificate. ' +
+          'Pass tlsCertPem / tlsCert / --tls-cert <base64url-der> (printed by `serve --lan` / `pair create`); ' +
+          'a tlsFingerprint / --tls-pin alone is not sufficient.',
         0,
         {
           error: 'TLS_PIN_REQUIRED',
           message:
-            'https:// LAN team server requires a pinned TLS certificate fingerprint (tlsFingerprint / --tls-pin)',
+            'https:// LAN team server requires a pinned TLS certificate (tlsCertPem / --tls-cert)',
         },
       );
     }
-    if (targetProtocol === 'http:' && this.tlsFingerprint !== null && !this.hasCustomFetchFn) {
+    if (
+      targetProtocol === 'http:' &&
+      (this.tlsCertPem !== null || this.tlsFingerprint !== null) &&
+      !this.hasCustomFetchFn
+    ) {
       throw new LanTeamError(
-        'Refusing to send credentials over cleartext http:// when a TLS certificate fingerprint pin is configured. ' +
-          'Use the https:// server URL with --tls-pin, a loopback http:// URL through an SSH tunnel without a pin, or remove tlsFingerprint.',
+        'Refusing to send credentials over cleartext http:// when a pinned TLS certificate is configured. ' +
+          'Use the https:// server URL with --tls-cert, a loopback http:// URL through an SSH tunnel without a pin, or remove tlsCertPem/tlsFingerprint.',
         0,
         {
           error: 'TLS_PIN_REQUIRES_HTTPS',
-          message: 'tlsFingerprint requires an https:// server URL',
+          message: 'tlsCertPem/tlsFingerprint requires an https:// server URL',
         },
       );
     }

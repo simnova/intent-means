@@ -8,13 +8,13 @@
  * under a 0o700 directory. The credential value is never printed.
  */
 
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 
 const USAGE = `Usage:
-  node scripts/lan-join.mjs --server <url> --code <CODE> [--tls-pin sha256:<fp>]
-      [--name <nodeName>] [--config <path>] [--json]
+  node scripts/lan-join.mjs --server <url> --code <CODE> [--tls-cert <base64url-der-or-pem-path>]
+      [--tls-pin sha256:<fp>] [--name <nodeName>] [--config <path>] [--json]
 
 Options:
   --server <url>     LAN coordinator URL, e.g. https://<lan-ip>:4310 for the
@@ -22,9 +22,13 @@ Options:
                      http://127.0.0.1:4310 via an SSH tunnel (required).
                      Non-loopback http:// URLs warn that pairing
                      codes/tokens travel in cleartext.
-  --tls-pin <fp>     Expected TLS certificate SHA-256 fingerprint
-                     (sha256:<64 hex>) for an https:// server. The pairing
-                     code is only sent after the fingerprint verifies.
+  --tls-cert <value> Pinned TLS certificate for an https:// server: compact
+                     base64url DER from \`pair create\`, inline PEM, or a PEM
+                     file path. The exact certificate is pinned as the sole
+                     trust anchor (rejectUnauthorized: true) and its SHA-256
+                     digest is checked before any HTTP is sent.
+  --tls-pin <fp>     Optional TLS certificate SHA-256 fingerprint cross-check
+                     (sha256:<64 hex>) for the --tls-cert value.
   --code <CODE>      Short-lived pairing code from the coordinator (required).
   --name <nodeName>  Node name advertised to the coordinator (default: hostname).
   --config <path>    Config file to write (default ~/.intentmeans/lan-node.json).
@@ -50,6 +54,9 @@ const VALUE_ALIASES = new Map([
   ['tlsPin', 'tls-pin'],
   ['tls-fingerprint', 'tls-pin'],
   ['tlsFingerprint', 'tls-pin'],
+  ['tls-cert', 'tls-cert'],
+  ['tlsCert', 'tls-cert'],
+  ['tls-cert-pem', 'tls-cert'],
 ]);
 const BOOLEAN_FLAGS = new Set(['json', 'help']);
 
@@ -233,11 +240,25 @@ function warnIfNonLoopbackHttp(serverUrl) {
   console.error(
     `Warning: joining non-loopback HTTP server ${sanitizeTerminal(serverUrl)} — ` +
       'the pairing code and the issued node token will travel in cleartext over HTTP on the LAN. ' +
-      'Prefer the encrypted direct LAN (https://<lan-ip>:4310 with --tls-pin sha256:<fingerprint> from `pair create`), ' +
+      'Prefer the encrypted direct LAN (https://<lan-ip>:4310 with --tls-cert <base64url-der> from `pair create`), ' +
       'or a loopback URL through an SSH tunnel: ' +
       'ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4310:127.0.0.1:4310 <m1-host>, ' +
       'then join http://127.0.0.1:4310 (see docs/lan-team-setup.md).',
   );
+}
+
+// Resolve a --tls-cert value: inline PEM, compact base64url DER, or a path
+// to a file containing either. Returns canonical PEM via the kernel.
+function resolveTlsCertInput(kernel, raw) {
+  const trimmed = raw.trim();
+  if (trimmed.includes('-----BEGIN')) {
+    return kernel.decodeCertDerBase64Url(trimmed);
+  }
+  const candidate = path.resolve(expandHome(trimmed));
+  if (existsSync(candidate)) {
+    return kernel.decodeCertDerBase64Url(readFileSync(candidate, 'utf8').trim());
+  }
+  return kernel.decodeCertDerBase64Url(trimmed);
 }
 
 async function main() {
@@ -268,7 +289,10 @@ async function main() {
   }
 
   let tlsFingerprint = null;
-  if (typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== '') {
+  let tlsCertPem = null;
+  const hasTlsPin = typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== '';
+  const hasTlsCert = typeof values['tls-cert'] === 'string' && values['tls-cert'].trim() !== '';
+  if (hasTlsPin || hasTlsCert) {
     let protocol = null;
     try {
       protocol = new URL(serverUrl).protocol;
@@ -277,12 +301,24 @@ async function main() {
     }
     if (protocol !== 'https:') {
       throw new UsageError(
-        `--tls-pin requires an https:// server URL (got "${serverUrl}"). ` +
-          'Use the https://<lan-ip>:<port> URL and --tls-pin sha256:<fingerprint> printed by `pair create`, ' +
-          'or drop --tls-pin when joining loopback http:// through an SSH tunnel.',
+        `--tls-cert/--tls-pin requires an https:// server URL (got "${serverUrl}"). ` +
+          'Use the https://<lan-ip>:<port> URL and --tls-cert <base64url-der> printed by `pair create`, ' +
+          'or drop --tls-cert/--tls-pin when joining loopback http:// through an SSH tunnel.',
       );
     }
-    tlsFingerprint = kernel.normalizeCertFingerprintSha256(values['tls-pin'].trim());
+    if (hasTlsCert) {
+      tlsCertPem = resolveTlsCertInput(kernel, values['tls-cert']);
+      tlsFingerprint = kernel.computeCertFingerprintSha256(tlsCertPem);
+    }
+    if (hasTlsPin) {
+      const pin = kernel.normalizeCertFingerprintSha256(values['tls-pin'].trim());
+      if (tlsCertPem !== null && pin !== tlsFingerprint) {
+        throw new Error(
+          `TLS certificate fingerprint mismatch: --tls-pin ${pin} does not match --tls-cert fingerprint ${tlsFingerprint}`,
+        );
+      }
+      tlsFingerprint = pin;
+    }
   }
 
   const joined = await kernel.LanTeamClient.join({
@@ -291,6 +327,7 @@ async function main() {
     nodeName,
     report,
     tlsFingerprint,
+    tlsCertPem,
   });
   const nodeId = typeof joined.nodeId === 'string' ? joined.nodeId : joined.credentials?.nodeId;
   // The joined credential is persisted to disk only; it is never printed.
@@ -311,6 +348,7 @@ async function main() {
     token: credential,
     role,
     joinedAt,
+    ...(tlsCertPem !== null ? { tlsCertPem } : {}),
     ...(tlsFingerprint !== null ? { tlsFingerprint } : {}),
   };
 
@@ -343,6 +381,7 @@ async function main() {
     role,
     joinedAt,
     config: configPath,
+    ...(tlsCertPem !== null ? { tlsCertPem } : {}),
     ...(tlsFingerprint !== null ? { tlsFingerprint } : {}),
   };
   if (booleans.has('json')) {

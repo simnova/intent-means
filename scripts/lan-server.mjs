@@ -20,10 +20,10 @@ const USAGE = `Usage:
       [--allow-insecure-lan-http] [--port 4310] [--data-dir <dir>]
       [--projects openclinxr,opencloudxr,intent-means]
   node scripts/lan-server.mjs pair create [--server http://127.0.0.1:4310]
-      [--advertise-url https://<lan-ip>:4310] [--tls-pin sha256:<fingerprint>]
-      [--data-dir <dir>] [--ttl 300] [--json]
-  node scripts/lan-server.mjs nodes [--server <url>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
-  node scripts/lan-server.mjs status [--server <url>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
+      [--advertise-url https://<lan-ip>:4310] [--tls-cert <base64url-der>]
+      [--tls-pin sha256:<fingerprint>] [--data-dir <dir>] [--ttl 300] [--json]
+  node scripts/lan-server.mjs nodes [--server <url>] [--tls-cert <base64url-der>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
+  node scripts/lan-server.mjs status [--server <url>] [--tls-cert <base64url-der>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
 
 Commands:
   serve        Start the LAN coordinator (default bind 127.0.0.1; --lan binds
@@ -59,7 +59,13 @@ Options:
                            <data-dir>/lan-tls.crt exists, else
                            http://127.0.0.1:4310).
   --advertise-url <url>    URL printed in the join command for pair create.
-  --tls-pin <sha256:...>   Expected TLS certificate SHA-256 fingerprint.
+  --tls-cert <base64url>   Pinned TLS certificate as compact base64url DER
+                           (or a PEM file path). Defaults to
+                           <data-dir>/lan-tls.crt when talking to an
+                           https:// server; the exact certificate is pinned
+                           with rejectUnauthorized: true.
+  --tls-pin <sha256:...>   Expected TLS certificate SHA-256 fingerprint
+                           (optional cross-check for --tls-cert).
                            Defaults to the <data-dir>/lan-tls.crt fingerprint
                            when talking to an https:// server.
   --ttl <seconds>          Pairing-code lifetime in seconds (default 300).
@@ -93,13 +99,16 @@ const VALUE_ALIASES = new Map([
   ['tlsPin', 'tls-pin'],
   ['tls-fingerprint', 'tls-pin'],
   ['tlsFingerprint', 'tls-pin'],
+  ['tls-cert', 'tls-cert'],
+  ['tlsCert', 'tls-cert'],
+  ['tls-cert-pem', 'tls-cert'],
 ]);
 const BOOLEAN_FLAGS = new Set(['lan', 'tls', 'no-tls', 'allow-insecure-lan-http', 'json', 'help']);
 const COMMAND_VALUES = {
   serve: new Set(['host', 'port', 'data-dir', 'projects']),
-  pair: new Set(['server', 'advertise-url', 'data-dir', 'ttl', 'port', 'tls-pin']),
-  nodes: new Set(['server', 'data-dir', 'port', 'tls-pin']),
-  status: new Set(['server', 'data-dir', 'port', 'tls-pin']),
+  pair: new Set(['server', 'advertise-url', 'data-dir', 'ttl', 'port', 'tls-pin', 'tls-cert']),
+  nodes: new Set(['server', 'data-dir', 'port', 'tls-pin', 'tls-cert']),
+  status: new Set(['server', 'data-dir', 'port', 'tls-pin', 'tls-cert']),
 };
 
 class UsageError extends Error {}
@@ -222,54 +231,98 @@ function normalizeServerUrl(raw) {
   return raw.trim().replace(/\/+$/g, '');
 }
 
-function localTlsFingerprint(kernel, dataDir) {
+function localTlsCertPem(kernel, dataDir) {
   const certPath = path.join(dataDir, 'lan-tls.crt');
   if (!existsSync(certPath)) {
     return null;
   }
-  return kernel.computeCertFingerprintSha256(readFileSync(certPath, 'utf8'));
+  // Canonicalize through the kernel decoder (validates a real X.509 cert).
+  return kernel.decodeCertDerBase64Url(readFileSync(certPath, 'utf8'));
+}
+
+// Resolve a --tls-cert value: inline PEM, compact base64url DER, or a path
+// to a file containing either. Returns canonical PEM.
+function resolveTlsCertInput(kernel, raw) {
+  const trimmed = raw.trim();
+  if (trimmed.includes('-----BEGIN')) {
+    return kernel.decodeCertDerBase64Url(trimmed);
+  }
+  const candidate = path.resolve(expandHome(trimmed));
+  if (existsSync(candidate)) {
+    const contents = readFileSync(candidate, 'utf8').trim();
+    return kernel.decodeCertDerBase64Url(contents);
+  }
+  return kernel.decodeCertDerBase64Url(trimmed);
 }
 
 // Owner-side server resolution: when --server is not passed and a local
 // TLS certificate exists in --data-dir, talk to https://127.0.0.1:<port>
-// pinned to that certificate; otherwise fall back to loopback HTTP (the
-// SSH-tunnel setup). An explicit --tls-pin overrides the local cert pin
-// and requires an https:// server URL.
+// pinned to that exact certificate (rejectUnauthorized: true + ca pin);
+// otherwise fall back to loopback HTTP (the SSH-tunnel setup). An explicit
+// --tls-cert overrides the local certificate, and an explicit --tls-pin is
+// a fingerprint cross-check; both require an https:// server URL.
 function resolveOwnerServer(values, kernel, dataDir) {
   const serverWasExplicit = typeof values.server === 'string' && values.server.trim() !== '';
-  const localFingerprint = localTlsFingerprint(kernel, dataDir);
+  const localCertPem = localTlsCertPem(kernel, dataDir);
+  const localFingerprint =
+    localCertPem !== null ? kernel.computeCertFingerprintSha256(localCertPem) : null;
+  const explicitPinRaw =
+    typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== ''
+      ? values['tls-pin'].trim()
+      : null;
+  const explicitCertRaw =
+    typeof values['tls-cert'] === 'string' && values['tls-cert'].trim() !== ''
+      ? values['tls-cert'].trim()
+      : null;
+  const hasHttpsPinMaterial =
+    localFingerprint !== null || explicitPinRaw !== null || explicitCertRaw !== null;
   let serverUrl;
   if (serverWasExplicit) {
     serverUrl = normalizeServerUrl(values.server);
   } else if (values.port !== undefined) {
     const port = parsePortValue(values.port);
-    serverUrl = `${localFingerprint !== null ? 'https' : 'http'}://127.0.0.1:${port}`;
+    serverUrl = `${hasHttpsPinMaterial ? 'https' : 'http'}://127.0.0.1:${port}`;
   } else {
-    serverUrl = `${localFingerprint !== null ? 'https' : 'http'}://127.0.0.1:4310`;
+    serverUrl = `${hasHttpsPinMaterial ? 'https' : 'http'}://127.0.0.1:4310`;
   }
-  const explicitPin =
-    typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== ''
-      ? values['tls-pin'].trim()
-      : null;
-  let tlsFingerprint = null;
   let isHttps = false;
   try {
     isHttps = new URL(serverUrl).protocol === 'https:';
   } catch {
     isHttps = false;
   }
-  if (explicitPin !== null) {
-    if (!isHttps) {
+  if ((explicitPinRaw !== null || explicitCertRaw !== null) && !isHttps) {
+    throw new Error(
+      `--tls-cert/--tls-pin requires an https:// server URL (got "${serverUrl}"). ` +
+        'Use the https:// URL printed by `serve --lan` / `serve --tls`, or drop --tls-cert/--tls-pin for loopback HTTP over an SSH tunnel.',
+    );
+  }
+  const explicitPin =
+    explicitPinRaw !== null ? kernel.normalizeCertFingerprintSha256(explicitPinRaw) : null;
+  let tlsCertPem = null;
+  let tlsFingerprint = null;
+  if (explicitCertRaw !== null) {
+    tlsCertPem = resolveTlsCertInput(kernel, explicitCertRaw);
+    tlsFingerprint = kernel.computeCertFingerprintSha256(tlsCertPem);
+    if (explicitPin !== null && explicitPin !== tlsFingerprint) {
       throw new Error(
-        `--tls-pin requires an https:// server URL (got "${serverUrl}"). ` +
-          'Use the https:// URL printed by `serve --lan` / `serve --tls`, or drop --tls-pin for loopback HTTP over an SSH tunnel.',
+        `TLS certificate fingerprint mismatch: --tls-pin ${explicitPin} does not match --tls-cert fingerprint ${tlsFingerprint}`,
       );
     }
-    tlsFingerprint = kernel.normalizeCertFingerprintSha256(explicitPin);
   } else if (isHttps) {
-    tlsFingerprint = localFingerprint;
+    tlsCertPem = localCertPem;
+    tlsFingerprint = explicitPin ?? localFingerprint;
+    if (
+      tlsCertPem !== null &&
+      explicitPin !== null &&
+      kernel.computeCertFingerprintSha256(tlsCertPem) !== explicitPin
+    ) {
+      throw new Error(
+        `TLS certificate fingerprint mismatch: --tls-pin ${explicitPin} does not match the certificate in <data-dir>/lan-tls.crt (${kernel.computeCertFingerprintSha256(tlsCertPem)})`,
+      );
+    }
   }
-  return { serverUrl, tlsFingerprint, serverWasExplicit };
+  return { serverUrl, tlsFingerprint, tlsCertPem, serverWasExplicit };
 }
 
 function isSafeOwnerTokenServerUrl(serverUrl) {
@@ -587,7 +640,7 @@ async function runPairCreate(values, booleans) {
   const kernel = await loadKernel();
   const ttl = parsePositiveInt('ttl', values.ttl, 300);
   const dataDir = resolveDataDir(values);
-  const { serverUrl, tlsFingerprint, serverWasExplicit } = resolveOwnerServer(
+  const { serverUrl, tlsFingerprint, tlsCertPem, serverWasExplicit } = resolveOwnerServer(
     values,
     kernel,
     dataDir,
@@ -626,6 +679,7 @@ async function runPairCreate(values, booleans) {
     nodeId: 'owner',
     role: 'owner',
     tlsFingerprint,
+    tlsCertPem,
   });
   const result = await client.request('/api/lan/pair', {
     method: 'POST',
@@ -642,9 +696,11 @@ async function runPairCreate(values, booleans) {
   } catch {
     advertiseIsHttps = false;
   }
+  const tlsCert =
+    tlsCertPem !== null && advertiseIsHttps ? kernel.encodeCertDerBase64Url(tlsCertPem) : null;
   const joinCommand =
     `node scripts/lan-join.mjs --server ${advertiseUrl} --code ${code}` +
-    (tlsFingerprint !== null && advertiseIsHttps ? ` --tls-pin ${tlsFingerprint}` : '');
+    (tlsCert !== null ? ` --tls-cert ${tlsCert}` : '');
   if (booleans.has('json')) {
     console.log(
       JSON.stringify(
@@ -658,6 +714,8 @@ async function runPairCreate(values, booleans) {
           ttlSeconds: ttl,
           serverUrl,
           advertiseUrl,
+          tlsCert,
+          tlsCertPem: tlsCertPem !== null && advertiseIsHttps ? tlsCertPem : null,
           tlsFingerprint,
           joinCommand,
           command: joinCommand,
@@ -680,7 +738,7 @@ async function runPairCreate(values, booleans) {
 async function runNodes(values, booleans) {
   const kernel = await loadKernel();
   const dataDir = resolveDataDir(values);
-  const { serverUrl, tlsFingerprint } = resolveOwnerServer(values, kernel, dataDir);
+  const { serverUrl, tlsFingerprint, tlsCertPem } = resolveOwnerServer(values, kernel, dataDir);
   assertOwnerTokenTransportAllowed(serverUrl);
   const ownerToken = readOwnerToken(dataDir);
   const client = new kernel.LanTeamClient({
@@ -689,6 +747,7 @@ async function runNodes(values, booleans) {
     nodeId: 'owner',
     role: 'owner',
     tlsFingerprint,
+    tlsCertPem,
   });
   const nodes = await client.listNodes();
   if (booleans.has('json')) {
@@ -701,7 +760,7 @@ async function runNodes(values, booleans) {
 async function runStatus(values, booleans) {
   const kernel = await loadKernel();
   const dataDir = resolveDataDir(values);
-  const { serverUrl, tlsFingerprint } = resolveOwnerServer(values, kernel, dataDir);
+  const { serverUrl, tlsFingerprint, tlsCertPem } = resolveOwnerServer(values, kernel, dataDir);
   assertOwnerTokenTransportAllowed(serverUrl);
   const ownerToken = readOwnerToken(dataDir);
   const client = new kernel.LanTeamClient({
@@ -710,16 +769,17 @@ async function runStatus(values, booleans) {
     nodeId: 'owner',
     role: 'owner',
     tlsFingerprint,
+    tlsCertPem,
   });
   const isHttps = new URL(serverUrl).protocol === 'https:';
-  if (isHttps && tlsFingerprint === null) {
+  if (isHttps && tlsCertPem === null) {
     throw new Error(
-      'Refusing to contact the https:// LAN team server without a pinned TLS fingerprint. ' +
-        'Pass --tls-pin sha256:<fingerprint> or use the same --data-dir as the server (its lan-tls.crt is pinned automatically).',
+      'Refusing to contact the https:// LAN team server without a pinned TLS certificate. ' +
+        'Pass --tls-cert <base64url-der> or use the same --data-dir as the server (its lan-tls.crt is pinned automatically).',
     );
   }
   const healthResponse = isHttps
-    ? await kernel.pinnedFetch(`${serverUrl}/health`, {}, tlsFingerprint)
+    ? await kernel.pinnedFetch(`${serverUrl}/health`, {}, tlsCertPem, tlsFingerprint)
     : await fetch(`${serverUrl}/health`);
   const healthText = await healthResponse.text();
   let health;

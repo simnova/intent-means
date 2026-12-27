@@ -8,7 +8,7 @@
  * LanTeamClient. The `agents` command works offline without a config file.
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -38,7 +38,10 @@ Commands:
 Options:
   --config <path>   Node config file (default ~/.intentmeans/lan-node.json).
   --server <url>    Coordinator URL override (default from config file).
-  --tls-pin <fp>    TLS certificate SHA-256 fingerprint override
+  --tls-cert <value> Pinned TLS certificate override: compact base64url DER
+                    or a PEM file path; defaults to tlsCertPem saved in the
+                    node config by lan-join over pinned HTTPS.
+  --tls-pin <fp>    TLS certificate SHA-256 fingerprint cross-check override
                     (sha256:<64 hex>); defaults to tlsFingerprint saved in
                     the node config by lan-join over pinned HTTPS.
   --json            Print machine-readable JSON.
@@ -82,18 +85,22 @@ const VALUE_ALIASES = new Map([
   ['tlsPin', 'tls-pin'],
   ['tls-fingerprint', 'tls-pin'],
   ['tlsFingerprint', 'tls-pin'],
+  ['tls-cert', 'tls-cert'],
+  ['tlsCert', 'tls-cert'],
+  ['tls-cert-pem', 'tls-cert'],
 ]);
-const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin']);
+const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin', 'tls-cert']);
 const BOOLEAN_FLAGS = new Set(['json', 'help']);
 const COMMAND_VALUES = {
-  agents: new Set(['config', 'server', 'tls-pin']),
-  heartbeat: new Set(['config', 'server', 'tls-pin']),
-  nodes: new Set(['config', 'server', 'tls-pin']),
-  projects: new Set(['config', 'server', 'tls-pin']),
+  agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  heartbeat: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  nodes: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  projects: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   claim: new Set([
     'config',
     'server',
     'tls-pin',
+    'tls-cert',
     'project',
     'branch',
     'files',
@@ -101,11 +108,12 @@ const COMMAND_VALUES = {
     'agent',
     'ttl',
   ]),
-  release: new Set(['config', 'server', 'tls-pin', 'project', 'claim', 'version']),
+  release: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'claim', 'version']),
   publish: new Set([
     'config',
     'server',
     'tls-pin',
+    'tls-cert',
     'project',
     'kind',
     'summary',
@@ -113,11 +121,12 @@ const COMMAND_VALUES = {
     'agent',
     'symbols',
   ]),
-  poll: new Set(['config', 'server', 'tls-pin', 'project', 'since']),
+  poll: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'since']),
   'propose-intent': new Set([
     'config',
     'server',
     'tls-pin',
+    'tls-cert',
     'project',
     'title',
     'rationale',
@@ -297,6 +306,12 @@ function loadConfig(values) {
       : typeof parsed.tlsPin === 'string' && parsed.tlsPin.trim() !== ''
         ? parsed.tlsPin.trim()
         : undefined;
+  const savedCert =
+    typeof parsed.tlsCertPem === 'string' && parsed.tlsCertPem.trim() !== ''
+      ? parsed.tlsCertPem.trim()
+      : typeof parsed.tlsCert === 'string' && parsed.tlsCert.trim() !== ''
+        ? parsed.tlsCert.trim()
+        : undefined;
   return {
     configPath,
     serverUrl: serverUrlRaw.trim().replace(/\/+$/g, ''),
@@ -304,7 +319,22 @@ function loadConfig(values) {
     nodeId: typeof parsed.nodeId === 'string' ? parsed.nodeId : undefined,
     role: parsed.role === 'owner' || parsed.role === 'agent-worker' ? parsed.role : undefined,
     tlsFingerprint: savedPin,
+    tlsCertPem: savedCert,
   };
+}
+
+// Resolve a --tls-cert value or a saved cert: inline PEM, compact
+// base64url DER, or a path to a file containing either. Returns canonical PEM.
+function resolveTlsCertInput(kernel, raw) {
+  const trimmed = raw.trim();
+  if (trimmed.includes('-----BEGIN')) {
+    return kernel.decodeCertDerBase64Url(trimmed);
+  }
+  const candidate = path.resolve(expandHome(trimmed));
+  if (existsSync(candidate)) {
+    return kernel.decodeCertDerBase64Url(readFileSync(candidate, 'utf8').trim());
+  }
+  return kernel.decodeCertDerBase64Url(trimmed);
 }
 
 function makeClient(kernel, values) {
@@ -313,9 +343,17 @@ function makeClient(kernel, values) {
     typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== ''
       ? values['tls-pin'].trim()
       : null;
-  const rawPin = explicitPin ?? config.tlsFingerprint ?? null;
+  const explicitCert =
+    typeof values['tls-cert'] === 'string' && values['tls-cert'].trim() !== ''
+      ? values['tls-cert'].trim()
+      : null;
+  const savedCert = typeof config.tlsCertPem === 'string' ? config.tlsCertPem : null;
+  const savedPin = typeof config.tlsFingerprint === 'string' ? config.tlsFingerprint : null;
+  const hasExplicit = explicitPin !== null || explicitCert !== null;
+  const hasAnyPinMaterial = hasExplicit || savedCert !== null || savedPin !== null;
   let tlsFingerprint = null;
-  if (rawPin !== null) {
+  let tlsCertPem = null;
+  if (hasAnyPinMaterial) {
     let protocol = null;
     let hostname = '';
     try {
@@ -327,19 +365,36 @@ function makeClient(kernel, values) {
     }
     if (protocol !== 'https:') {
       const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
-      if (explicitPin === null && isLoopback) {
-        // A saved pin from an earlier HTTPS join must not block the
+      if (!hasExplicit && isLoopback) {
+        // A saved cert/pin from an earlier HTTPS join must not block the
         // loopback HTTP + SSH-tunnel mode; the credential stays on
         // loopback inside the tunnel and no pin is applicable.
         tlsFingerprint = null;
+        tlsCertPem = null;
       } else {
         throw new UsageError(
-          `--tls-pin requires an https:// server URL (config serverUrl is "${config.serverUrl}"). ` +
-            'Use the saved pinned https:// server from lan-join, or drop --tls-pin for loopback http:// over an SSH tunnel.',
+          `--tls-cert/--tls-pin requires an https:// server URL (config serverUrl is "${config.serverUrl}"). ` +
+            'Use the saved pinned https:// server from lan-join, or drop --tls-cert/--tls-pin for loopback http:// over an SSH tunnel.',
         );
       }
     } else {
-      tlsFingerprint = kernel.normalizeCertFingerprintSha256(rawPin);
+      const certRaw = explicitCert ?? savedCert;
+      if (certRaw !== null) {
+        tlsCertPem = resolveTlsCertInput(kernel, certRaw);
+        tlsFingerprint = kernel.computeCertFingerprintSha256(tlsCertPem);
+        const pinToCheck = explicitPin ?? (savedCert === null ? savedPin : null);
+        if (pinToCheck !== null) {
+          const normalized = kernel.normalizeCertFingerprintSha256(pinToCheck);
+          if (normalized !== tlsFingerprint) {
+            throw new Error(
+              `TLS certificate fingerprint mismatch: expected ${normalized}, certificate fingerprint is ${tlsFingerprint}`,
+            );
+          }
+        }
+      } else {
+        const rawPin = explicitPin ?? savedPin;
+        tlsFingerprint = rawPin !== null ? kernel.normalizeCertFingerprintSha256(rawPin) : null;
+      }
     }
   }
   return {
@@ -350,6 +405,7 @@ function makeClient(kernel, values) {
       nodeId: config.nodeId,
       role: config.role,
       tlsFingerprint,
+      tlsCertPem,
     }),
   };
 }

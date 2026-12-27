@@ -18,6 +18,9 @@ import { fileURLToPath } from 'node:url';
 import {
   assertNoSecretsInReport,
   computeCertFingerprintSha256,
+  decodeCertDerBase64Url,
+  encodeCertDerBase64Url,
+  ensureLanTlsCertificate,
   isPrivateLanHost,
   pinnedFetch,
 } from '../packages/kernel/dist/index.js';
@@ -161,19 +164,21 @@ async function waitForHealth(handle, timeoutMs = 15000) {
   );
 }
 
-async function waitForPinnedHealth(handle, timeoutMs = 15000) {
+async function waitForPinnedHealth(handle, dataDir, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
     if (handle.isExited()) {
       throw new Error(`LAN server exited early.\nOutput:\n${handle.output()}`);
     }
-    const match = /sha256:[0-9a-f]{64}/.exec(handle.stdout());
-    if (match !== null) {
+    const certPath = dataDir !== undefined ? path.join(dataDir, 'lan-tls.crt') : undefined;
+    if (certPath !== undefined && existsSync(certPath)) {
       try {
-        const response = await pinnedFetch(`${handle.url}/health`, {}, match[0]);
+        const certPem = readFileSync(certPath, 'utf8');
+        const fingerprint = computeCertFingerprintSha256(certPem);
+        const response = await pinnedFetch(`${handle.url}/health`, {}, certPem, fingerprint);
         if (response.ok) {
-          return match[0];
+          return fingerprint;
         }
         lastError = new Error(`health status ${response.status}`);
       } catch (error) {
@@ -1079,7 +1084,7 @@ describe('lan CLI scripts', () => {
       url,
     );
     try {
-      const fingerprint = await waitForPinnedHealth(handle);
+      const fingerprint = await waitForPinnedHealth(handle, dataDir);
       assert.match(fingerprint, /^sha256:[0-9a-f]{64}$/);
       assert.ok(handle.stdout().includes(url), 'serve --tls must print the https listening URL');
       assert.ok(
@@ -1111,13 +1116,17 @@ describe('lan CLI scripts', () => {
         '300',
       ]);
       assert.equal(pair.tlsFingerprint, fingerprint);
+      const certPemOnDisk = readFileSync(certPath, 'utf8');
+      const expectedTlsCert = encodeCertDerBase64Url(certPemOnDisk);
+      assert.equal(pair.tlsCert, expectedTlsCert);
+      assert.equal(computeCertFingerprintSha256(decodeCertDerBase64Url(pair.tlsCert)), fingerprint);
       assert.equal(
         pair.joinCommand,
-        `node scripts/lan-join.mjs --server ${url} --code ${pair.code} --tls-pin ${fingerprint}`,
+        `node scripts/lan-join.mjs --server ${url} --code ${pair.code} --tls-cert ${expectedTlsCert}`,
       );
 
       // Without --server, pair create defaults to pinned loopback HTTPS
-      // (local lan-tls.crt exists) and still prints the pin. The advertised
+      // (local lan-tls.crt exists) and still prints the cert. The advertised
       // URL is the LAN address when one is detected, else loopback.
       const pairDefault = runJson(serverScript, [
         'pair',
@@ -1129,18 +1138,43 @@ describe('lan CLI scripts', () => {
       ]);
       assert.equal(pairDefault.serverUrl, url);
       assert.equal(pairDefault.tlsFingerprint, fingerprint);
-      assert.ok(pairDefault.joinCommand.includes(`--tls-pin ${fingerprint}`));
+      assert.equal(pairDefault.tlsCert, expectedTlsCert);
+      assert.ok(pairDefault.joinCommand.includes(`--tls-cert ${expectedTlsCert}`));
       assert.match(pairDefault.advertiseUrl, /^https:\/\//);
 
-      // A WRONG pin fails with a mismatch before any HTTP is sent: no
-      // config is written and the single-use code is not consumed.
-      const wrongPin = `sha256:${'00'.repeat(32)}`;
+      // A WRONG certificate (a different valid self-signed EC P-256 cert)
+      // fails with a mismatch before any HTTP is sent: no config is
+      // written and the single-use code is not consumed.
+      const wrongCert = ensureLanTlsCertificate(path.join(root, 'wrong-cert-data'));
+      assert.notEqual(wrongCert.fingerprint, fingerprint);
       const wrongConfig = path.join(root, 'wrong-pin', 'lan-node.json');
       const wrongJoin = runScript(joinScript, [
         '--server',
         url,
         '--code',
         pair.code,
+        '--tls-cert',
+        encodeCertDerBase64Url(wrongCert.cert),
+        '--name',
+        'wrong-pin-client',
+        '--config',
+        wrongConfig,
+        '--json',
+      ]);
+      assert.notEqual(wrongJoin.code, 0, 'join with a wrong --tls-cert must fail');
+      assert.match(`${wrongJoin.stdout}\n${wrongJoin.stderr}`, /fingerprint mismatch/i);
+      assert.equal(existsSync(wrongConfig), false);
+
+      // The correct certificate with a wrong --tls-pin cross-check also
+      // fails before any HTTP is sent.
+      const wrongPin = `sha256:${'00'.repeat(32)}`;
+      const wrongPinJoin = runScript(joinScript, [
+        '--server',
+        url,
+        '--code',
+        pair.code,
+        '--tls-cert',
+        expectedTlsCert,
         '--tls-pin',
         wrongPin,
         '--name',
@@ -1149,18 +1183,39 @@ describe('lan CLI scripts', () => {
         wrongConfig,
         '--json',
       ]);
-      assert.notEqual(wrongJoin.code, 0, 'join with a wrong --tls-pin must fail');
-      assert.match(`${wrongJoin.stdout}\n${wrongJoin.stderr}`, /fingerprint mismatch/i);
+      assert.notEqual(wrongPinJoin.code, 0, 'join with a wrong --tls-pin cross-check must fail');
+      assert.match(`${wrongPinJoin.stdout}\n${wrongPinJoin.stderr}`, /fingerprint mismatch/i);
       assert.equal(existsSync(wrongConfig), false);
 
-      // The same code still joins with the correct pin (proving the wrong
-      // attempt never reached the server), and the pin is saved to config.
+      // Unpinned https:// fails closed as well.
+      const unpinnedJoin = runScript(joinScript, [
+        '--server',
+        url,
+        '--code',
+        pair.code,
+        '--name',
+        'wrong-pin-client',
+        '--config',
+        wrongConfig,
+        '--json',
+      ]);
+      assert.notEqual(unpinnedJoin.code, 0, 'unpinned https join must fail closed');
+      assert.match(
+        `${unpinnedJoin.stdout}\n${unpinnedJoin.stderr}`,
+        /--tls-cert|pinned TLS certificate|TLS_PIN_REQUIRED/,
+      );
+      assert.equal(existsSync(wrongConfig), false);
+
+      // The same code still joins with the correct cert (proving the wrong
+      // attempts never reached the server), and cert+pin are saved.
       const config = path.join(root, 'tls-client', 'lan-node.json');
       const joinOk = runOk(joinScript, [
         '--server',
         url,
         '--code',
         pair.code,
+        '--tls-cert',
+        expectedTlsCert,
         '--tls-pin',
         fingerprint,
         '--name',
@@ -1172,11 +1227,14 @@ describe('lan CLI scripts', () => {
       const saved = JSON.parse(readFileSync(config, 'utf8'));
       assert.equal(saved.serverUrl, url);
       assert.equal(saved.tlsFingerprint, fingerprint);
+      assert.equal(saved.tlsCertPem, decodeCertDerBase64Url(expectedTlsCert));
+      assert.equal(computeCertFingerprintSha256(saved.tlsCertPem), fingerprint);
       assert.equal(modeOf(config), 0o600);
       assert.equal(modeOf(path.dirname(config)), 0o700);
       assert.match(saved.token, /^im_lan_/);
       assert.equal(`${joinOk.stdout}\n${joinOk.stderr}`.includes(saved.token), false);
       assert.equal(JSON.parse(joinOk.stdout).tlsFingerprint, fingerprint);
+      assert.equal(JSON.parse(joinOk.stdout).tlsCertPem, saved.tlsCertPem);
 
       // Owner-side helpers auto-pin the local data-dir certificate.
       const serverNodes = runJson(serverScript, ['nodes', '--server', url, '--data-dir', dataDir]);
@@ -1188,7 +1246,8 @@ describe('lan CLI scripts', () => {
       assert.ok(status.projects.map((project) => project.id).includes('openclinxr'));
 
       // lan-client works over pinned HTTPS for every command, reading the
-      // pin from the saved config (and via an explicit --tls-pin override).
+      // cert from the saved config (and via explicit --tls-cert / --tls-pin
+      // overrides, including a PEM file path for --tls-cert).
       const nodes = runJson(clientScript, ['nodes', '--config', config]);
       assert.equal(nodes.nodes.length, 1);
       assert.equal(nodes.nodes[0].nodeId, saved.nodeId);
@@ -1200,6 +1259,22 @@ describe('lan CLI scripts', () => {
         fingerprint,
       ]);
       assert.equal(nodesOverride.nodes.length, 1);
+      const nodesCertOverride = runJson(clientScript, [
+        'nodes',
+        '--config',
+        config,
+        '--tls-cert',
+        expectedTlsCert,
+      ]);
+      assert.equal(nodesCertOverride.nodes.length, 1);
+      const nodesCertPathOverride = runJson(clientScript, [
+        'nodes',
+        '--config',
+        config,
+        '--tls-cert',
+        certPath,
+      ]);
+      assert.equal(nodesCertPathOverride.nodes.length, 1);
 
       const heartbeat = runJson(clientScript, ['heartbeat', '--config', config]);
       assert.equal(heartbeat.ok, true);
@@ -1295,6 +1370,8 @@ describe('lan CLI scripts', () => {
     assert.ok(docs.includes('Encrypted Direct LAN (Auto-TLS + Certificate Pinning)'));
     assert.ok(docs.includes('serve --lan --port 4310'));
     assert.ok(docs.includes('node scripts/lan-join.mjs --server https://<m1-lan-ip>:4310'));
+    assert.ok(docs.includes('--tls-cert <base64url-der>'));
+    assert.ok(docs.includes('rejectUnauthorized: true'));
     assert.ok(docs.includes('--tls-pin sha256:'));
     assert.ok(docs.includes('pair create'));
     // Still documented: loopback + SSH tunnel alternative.

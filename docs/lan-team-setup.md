@@ -11,12 +11,13 @@ worker node**. Swap the roles if you prefer; the commands are identical.
 **Recommended (primary) path: Encrypted Direct LAN (Auto-TLS + Certificate
 Pinning).** `serve --lan` automatically generates a per-host self-signed
 TLS certificate and serves HTTPS; `pair create` prints a single
-copy-pasteable `lan-join` command carrying the server's `sha256:…`
-certificate fingerprint, and the worker pins that fingerprint before any
-pairing code or bearer token is sent. No manual SSH tunnel and no
-cleartext HTTP on the LAN are needed. The loopback + SSH tunnel setup is
-documented further below as an optional alternative, and plaintext direct
-LAN binding remains an insecure fallback only.
+copy-pasteable `lan-join` command carrying the server's exact certificate
+as compact `--tls-cert <base64url-der>`, and the worker pins that
+certificate with `rejectUnauthorized: true` before any pairing code or
+bearer token is sent. No manual SSH tunnel and no cleartext HTTP on the LAN
+are needed. The loopback + SSH tunnel setup is documented further below as
+an optional alternative, and plaintext direct LAN binding remains an
+insecure fallback only.
 
 ## How it works
 
@@ -34,8 +35,9 @@ LAN binding remains an insecure fallback only.
   be redeemed **exactly once** (`scripts/lan-join.mjs`). Joining detects the
   locally installed coding agents and exchanges the code for a per-machine
   `agent-worker` credential saved to `~/.intentmeans/lan-node.json`
-  (directory `0700`, file `0600`), together with the server URL and the
-  pinned `tlsFingerprint`. The credential value is never printed.
+  (directory `0700`, file `0600`), together with the server URL, the pinned
+  `tlsCertPem`, and its `tlsFingerprint`. The credential value is never
+  printed.
 - Workers then use `scripts/lan-client.mjs` to heartbeat, claim files,
   publish updates, poll events, and propose intents. Claim conflicts return
   `409`; stale claim/intent versions conflict on optimistic concurrency.
@@ -43,16 +45,24 @@ LAN binding remains an insecure fallback only.
   credential/config file exists and is non-empty, and top-level JSON key
   names. **Credential values are never read into reports or transmitted.**
 
-Certificate pinning mechanics: the pinned HTTPS client completes the TLS
-handshake, hashes the peer certificate (DER) with SHA-256, and compares it
-in constant time against the expected fingerprint **before** the socket is
-handed to the HTTP client. `callback(null, socket)` is only invoked after
-the comparison passes, so not a single byte of HTTP headers or body —
-which is where the pairing code or the `Authorization: Bearer …` token
-would travel — is written until the server's certificate is verified. A
-wrong fingerprint fails with `TLS certificate fingerprint mismatch` and
-the server never receives the request (the pairing code stays
-unredeemed). TLS 1.2 or newer is required on both sides.
+Certificate pinning mechanics: the pinned HTTPS client connects with
+`rejectUnauthorized: true` and `ca: [<pinned cert PEM>]`, so OpenSSL
+performs full X.509 validation (signature and validity dates) for the
+exact self-signed host certificate as the sole trust anchor. A strict
+`checkServerIdentity(hostname, peerCert)` callback then hashes the peer
+leaf certificate (DER) with SHA-256 and compares it in constant time
+(`crypto.timingSafeEqual`) against the pinned certificate's digest — for
+any IP or hostname. This all happens during the TLS handshake, **before**
+the socket is handed to the HTTP client, so not a single byte of HTTP
+headers or body — which is where the pairing code or the
+`Authorization: Bearer …` token would travel — is written until the
+server's certificate is verified. A wrong certificate fails with
+`TLS certificate fingerprint mismatch` and the server never receives the
+request (the pairing code stays unredeemed). TLS 1.2 or newer is required
+on both sides. The certificate travels in the join command as compact
+base64url DER (`--tls-cert <base64url-der>`, ~450–550 characters), and an
+optional `--tls-pin sha256:<fingerprint>` cross-checks its SHA-256 digest
+before any socket is opened.
 
 ## Prerequisites (both Macs)
 
@@ -73,8 +83,8 @@ unredeemed). TLS 1.2 or newer is required on both sides.
 ## Recommended setup: Encrypted Direct LAN (Auto-TLS + Certificate Pinning)
 
 Three steps. The host needs no SSH tunnel and the worker needs no manual
-certificate handling — the fingerprint travels inside the copy-pasteable
-join command.
+certificate handling — the exact pinned certificate travels inside the
+single copy-pasteable join command as `--tls-cert <base64url-der>`.
 
 ### 1. Host (M1 Mac): start the coordinator on the LAN (TLS on by default)
 
@@ -111,36 +121,46 @@ directory, this talks to the coordinator over pinned
 for the other Mac, advertising the host's LAN address:
 
 ```bash
-node scripts/lan-join.mjs --server https://<m1-lan-ip>:4310 --code <CODE> --tls-pin sha256:<fingerprint>
+node scripts/lan-join.mjs --server https://<m1-lan-ip>:4310 --code <CODE> --tls-cert <base64url-der>
 ```
 
-Add `--json` for machine-readable output (`code`, `expiresAt`,
+Add `--json` for machine-readable output (`code`, `expiresAt`, `tlsCert`,
 `tlsFingerprint`, `joinCommand`). Override the advertised address with
-`--advertise-url <url>` or the pin with `--tls-pin <sha256:…>` if needed.
+`--advertise-url <url>` if needed. The `--tls-cert` value is the host's
+`lan-tls.crt` encoded as compact base64url DER; the worker pins that exact
+self-signed certificate with `rejectUnauthorized: true` (plus a SHA-256
+`checkServerIdentity` pin check), optionally cross-checked by
+`--tls-pin sha256:<fingerprint>`.
 
 ### 3. Worker (M4 MacBook Pro): paste and run that one command
 
 ```bash
-node scripts/lan-join.mjs --server https://<m1-lan-ip>:4310 --code <CODE> --tls-pin sha256:<fingerprint> --name m4-macbook-pro
+node scripts/lan-join.mjs --server https://<m1-lan-ip>:4310 --code <CODE> --tls-cert <base64url-der> --name m4-macbook-pro
 ```
 
 (Exactly the command printed by `pair create` — copy the whole line.) This
-detects local agents, verifies the server certificate against the pin,
-exchanges the code, and writes `~/.intentmeans/lan-node.json` with mode
-`0600` inside a `0700` directory, including `serverUrl` and
-`tlsFingerprint`. The node credential is never printed — check the file
-exists with `ls -l ~/.intentmeans/lan-node.json` instead. Use
-`--config <path>` to place/test against a different file, and `--json`
-for a summary without the credential value.
+detects local agents, verifies the server certificate against the pinned
+`--tls-cert` certificate, exchanges the code, and writes
+`~/.intentmeans/lan-node.json` with mode `0600` inside a `0700` directory,
+including `serverUrl`, `tlsCertPem`, and `tlsFingerprint`. The node
+credential is never printed — check the file exists with
+`ls -l ~/.intentmeans/lan-node.json` instead. Use `--config <path>` to
+place/test against a different file, and `--json` for a summary without
+the credential value. `--tls-cert` also accepts a PEM file path, and an
+optional `--tls-pin sha256:<fingerprint>` cross-checks the certificate's
+SHA-256 digest before any socket is opened.
 
 Worker commands (`lan-client.mjs …`) then automatically reuse the saved
-`tlsFingerprint` for every pinned HTTPS request (`heartbeat`, `nodes`,
-`projects`, `claim`, `release`, `publish`, `poll`, `propose-intent`); an
-explicit `--tls-pin <sha256:…>` overrides it. If the fingerprint does not
-match (wrong host, regenerated certificate), requests fail closed with a
-fingerprint mismatch before anything secret is sent — re-run `pair
-create` on the host and join again (or update `tlsFingerprint` in
-`lan-node.json`) to pick up a rotated certificate.
+`tlsCertPem` (whose digest is `tlsFingerprint`) for every pinned HTTPS
+request (`heartbeat`, `nodes`, `projects`, `claim`, `release`, `publish`,
+`poll`, `propose-intent`); an explicit `--tls-cert <base64url-der-or-pem-path>`
+overrides it, with `--tls-pin <sha256:…>` as an optional cross-check. If
+the certificate does not match (wrong host, regenerated certificate),
+requests fail closed with a fingerprint mismatch before anything secret is
+sent — re-run `pair create` on the host and join again (or update
+`tlsCertPem`/`tlsFingerprint` in `lan-node.json`) to pick up a rotated
+certificate. Unpinned `https://` (no saved or explicit certificate) also
+fails closed.
 
 ### Inspect the team from the host at any time
 
@@ -150,8 +170,9 @@ node scripts/lan-server.mjs status --data-dir ~/.intentmeans/lan-data
 ```
 
 When the server URL is `https://…`, these owner commands automatically
-pin the fingerprint of `<data-dir>/lan-tls.crt` (override with
-`--tls-pin` when administering a different host's coordinator).
+read `<data-dir>/lan-tls.crt` and pin that exact certificate (override
+with `--tls-cert <base64url-der-or-pem-path>`, cross-checked by `--tls-pin`,
+when administering a different host's coordinator).
 
 Also useful on loopback for tests: `serve --tls --host 127.0.0.1 --port
 4310` enables the same auto-TLS pinned setup without binding the LAN
@@ -345,12 +366,15 @@ available: `pnpm lan:serve`, `pnpm lan:join`, `pnpm lan:client -- <args>`.
 
 - **Encrypted direct LAN by default.** `serve --lan` enables auto-generated
   TLS (per-host self-signed EC P-256 certificate, `lan-tls.key` /
-  `lan-tls.crt` mode `0600`, TLS 1.2+) and clients pin the SHA-256
-  certificate fingerprint delivered through the pairing flow. The pin is
-  verified before any HTTP byte is sent, so pairing codes and bearer
-  tokens never cross the LAN in cleartext and a MITM with a different
-  certificate is rejected before it sees a secret. The fingerprint itself
-  is public; the private key never leaves the host.
+  `lan-tls.crt` mode `0600`, TLS 1.2+) and clients pin the exact
+  certificate delivered through the pairing flow as
+  `--tls-cert <base64url-der>`, verified with `rejectUnauthorized: true`
+  (`ca: [<certPem>]` plus a SHA-256 `checkServerIdentity` digest check).
+  The pin is verified before any HTTP byte is sent, so pairing codes and
+  bearer tokens never cross the LAN in cleartext and a MITM with a
+  different certificate — even one signed by a public CA — is rejected
+  before it sees a secret. The certificate and its fingerprint are public;
+  the private key never leaves the host.
 - **Loopback + SSH tunnel as an alternative.** Binding only `127.0.0.1`
   and carrying traffic inside SSH remains supported (plain loopback
   `serve` without `--tls`).
@@ -418,11 +442,11 @@ survive restarts.
 - `410` — pairing code expired or already used. Create a fresh code.
 - `429` — too many pairing exchanges from one IP in a minute; wait and retry.
 - `TLS certificate fingerprint mismatch` — the server's certificate does
-  not match the pinned `--tls-pin` / saved `tlsFingerprint` (most often
-  after the host regenerated `lan-tls.crt`, or you joined the wrong host).
-  No HTTP request was sent. Re-run `pair create` on the host to get the
-  current fingerprint and join again, or update `tlsFingerprint` in
-  `lan-node.json`.
+  not match the pinned `--tls-cert` certificate / saved `tlsCertPem`
+  (most often after the host regenerated `lan-tls.crt`, or you joined the
+  wrong host). No HTTP request was sent. Re-run `pair create` on the host
+  to get the current `--tls-cert` value and join again, or update
+  `tlsCertPem` in `lan-node.json`.
 - Server refuses to start with an `--allow-insecure-lan-http` message —
   you passed `--lan` or a non-loopback `--host` together with `--no-tls`
   over plaintext HTTP. Either drop `--no-tls` for the encrypted direct LAN
