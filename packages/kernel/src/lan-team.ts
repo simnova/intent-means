@@ -661,6 +661,9 @@ export function createPinnedHttpsAgent(expectedFingerprint: string): HttpsAgent 
           }
         }
       });
+      if (callback !== undefined) {
+        return undefined as unknown as import('node:stream').Duplex;
+      }
       return sock;
     }
   }
@@ -726,6 +729,21 @@ export function pinnedHttpsRequest(
     }
   }
   return new Promise<PinnedHttpsResponse>((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (value: PinnedHttpsResponse): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(value);
+    };
+    const finishReject = (err: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(err);
+    };
     const req = httpsRequest(
       {
         ...requestOptions,
@@ -742,9 +760,13 @@ export function pinnedHttpsRequest(
         res.on('data', (chunk: Buffer) => {
           chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
         });
+        res.on('error', finishReject);
+        res.on('aborted', () => {
+          finishReject(new Error('Pinned HTTPS response aborted before completion'));
+        });
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
-          resolve({
+          finishResolve({
             status: res.statusCode ?? 0,
             statusCode: res.statusCode ?? 0,
             headers: { ...res.headers },
@@ -754,7 +776,10 @@ export function pinnedHttpsRequest(
         });
       },
     );
-    req.on('error', reject);
+    req.setTimeout(requestOptions.timeout ?? 30_000, () => {
+      req.destroy(new Error('Pinned HTTPS request timed out'));
+    });
+    req.on('error', finishReject);
     if (body !== undefined) {
       req.write(body);
     }
