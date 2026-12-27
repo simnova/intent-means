@@ -5,10 +5,30 @@
  * conflict section, whether both sides can be kept. It never runs git and
  * never resolves a section it cannot prove is an independent insertion:
  * sections with a non-empty base, duplicate declarations, duplicate
- * declaration/statement lines, or unbalanced brackets/strings are left
- * conflicted, markers intact.
+ * declaration/statement lines, duplicate exported names (for example in a
+ * barrel re-export list), or unbalanced brackets/strings are left
+ * conflicted, markers intact. JSON files are dispatched to the JSON
+ * combiner, which is all-or-nothing.
  */
 
+import {
+  type CombinedSectionResult,
+  type CombineInsertionsOptions,
+  type CombineInsertionsResult,
+  type CombineOrder,
+  type CombineReason,
+  hasNonBlankLine,
+  joinContent,
+  linesEqual,
+  type ParseDiff3Result,
+  type ParsedConflictSection,
+  parseDiff3Conflicts,
+} from './merge-insertions-diff3.js';
+import {
+  extractExportedVariableNames,
+  isRegexStart,
+  skipRegex,
+} from './merge-insertions-exports.js';
 import {
   analyzeGoSide,
   goConflictingNames,
@@ -16,65 +36,18 @@ import {
   goHasDuplicateFragmentStatement,
   isGoMergeInsertionsPath,
 } from './merge-insertions-go.js';
+import { combineJsonDiff3Insertions, isJsonMergeInsertionsPath } from './merge-insertions-json.js';
 
-export type CombineOrder = 'auto' | 'ours-first' | 'theirs-first';
-
-export type CombineReason =
-  | 'identical'
-  | 'independent-insertions'
-  | 'base-non-empty'
-  | 'empty-side'
-  | 'duplicate-declaration'
-  | 'unbalanced'
-  | 'unsupported-file-type'
-  | 'missing-base'
-  | 'malformed-conflict';
-
-export interface CombineInsertionsOptions {
-  order?: CombineOrder;
-  filePath?: string;
-}
-
-export interface ParsedConflictSection {
-  index: number;
-  startLine: number;
-  endLine: number;
-  oursLabel: string;
-  baseLabel: string | null;
-  theirsLabel: string;
-  hasBase: boolean;
-  complete: boolean;
-  ours: string[];
-  theirs: string[];
-  base: string[];
-}
-
-export interface ParseDiff3Result {
-  lines: string[];
-  trailingNewline: boolean;
-  sections: ParsedConflictSection[];
-}
-
-export interface CombinedSectionResult {
-  index: number;
-  startLine: number;
-  endLine: number;
-  resolved: boolean;
-  reason: CombineReason;
-  ours: string[];
-  theirs: string[];
-  base: string[];
-  conflictingNames: string[];
-}
-
-export interface CombineInsertionsResult {
-  content: string;
-  changed: boolean;
-  hasConflicts: boolean;
-  sections: CombinedSectionResult[];
-  sectionsResolved: number;
-  sectionsUnresolved: number;
-}
+export {
+  type CombinedSectionResult,
+  type CombineInsertionsOptions,
+  type CombineInsertionsResult,
+  type CombineOrder,
+  type CombineReason,
+  type ParseDiff3Result,
+  type ParsedConflictSection,
+  parseDiff3Conflicts,
+};
 
 const SUPPORTED_EXTENSIONS = new Set([
   '.ts',
@@ -89,6 +62,9 @@ const SUPPORTED_EXTENSIONS = new Set([
 ]);
 
 export function isSupportedMergeInsertionsPath(filePath: string): boolean {
+  if (isJsonMergeInsertionsPath(filePath)) {
+    return true;
+  }
   const normalized = filePath.replace(/\\/g, '/');
   const base = normalized.slice(normalized.lastIndexOf('/') + 1);
   const dot = base.lastIndexOf('.');
@@ -96,122 +72,6 @@ export function isSupportedMergeInsertionsPath(filePath: string): boolean {
     return false;
   }
   return SUPPORTED_EXTENSIONS.has(base.slice(dot).toLowerCase());
-}
-
-interface SplitContent {
-  lines: string[];
-  trailingNewline: boolean;
-}
-
-function splitContent(content: string): SplitContent {
-  if (content === '') {
-    return { lines: [], trailingNewline: false };
-  }
-  const trailingNewline = content.endsWith('\n');
-  const lines = content.split('\n');
-  if (trailingNewline) {
-    lines.pop();
-  }
-  return { lines, trailingNewline };
-}
-
-function joinContent(lines: string[], trailingNewline: boolean): string {
-  const text = lines.join('\n');
-  return trailingNewline && lines.length > 0 ? `${text}\n` : text;
-}
-
-function stripTrailingCarriageReturn(line: string): string {
-  return line.endsWith('\r') ? line.slice(0, -1) : line;
-}
-
-const OURS_MARKER = /^<{7}(?:\s(.*))?$/;
-const BASE_MARKER = /^\|{7}(?:\s(.*))?$/;
-const THEIRS_MARKER = /^>{7}(?:\s(.*))?$/;
-const SEPARATOR_MARKER = /^={7}\s*$/;
-
-function markerLabel(match: RegExpExecArray | null): string {
-  return (match?.[1] ?? '').trim();
-}
-
-export function parseDiff3Conflicts(content: string): ParseDiff3Result {
-  const { lines, trailingNewline } = splitContent(content);
-  const sections: ParsedConflictSection[] = [];
-  let current: ParsedConflictSection | null = null;
-  let state: 'outside' | 'ours' | 'base' | 'theirs' = 'outside';
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const rawLine = lines[index] ?? '';
-    const line = stripTrailingCarriageReturn(rawLine);
-    const lineNumber = index + 1;
-
-    if (state === 'outside') {
-      const oursMatch = OURS_MARKER.exec(line);
-      if (oursMatch) {
-        current = {
-          index: sections.length,
-          startLine: lineNumber,
-          endLine: lineNumber,
-          oursLabel: markerLabel(oursMatch),
-          baseLabel: null,
-          theirsLabel: '',
-          hasBase: false,
-          complete: false,
-          ours: [],
-          theirs: [],
-          base: [],
-        };
-        state = 'ours';
-      }
-      continue;
-    }
-
-    if (current === null) {
-      state = 'outside';
-      continue;
-    }
-
-    if (state === 'ours') {
-      const baseMatch = BASE_MARKER.exec(line);
-      if (baseMatch) {
-        current.hasBase = true;
-        current.baseLabel = markerLabel(baseMatch);
-        state = 'base';
-      } else if (SEPARATOR_MARKER.test(line)) {
-        state = 'theirs';
-      } else {
-        current.ours.push(rawLine);
-      }
-      continue;
-    }
-
-    if (state === 'base') {
-      if (SEPARATOR_MARKER.test(line)) {
-        state = 'theirs';
-      } else {
-        current.base.push(rawLine);
-      }
-      continue;
-    }
-
-    const theirsMatch = THEIRS_MARKER.exec(line);
-    if (theirsMatch) {
-      current.theirsLabel = markerLabel(theirsMatch);
-      current.endLine = lineNumber;
-      current.complete = true;
-      sections.push(current);
-      current = null;
-      state = 'outside';
-    } else {
-      current.theirs.push(rawLine);
-    }
-  }
-
-  if (current !== null) {
-    current.endLine = lines.length;
-    sections.push(current);
-  }
-
-  return { lines, trailingNewline, sections };
 }
 
 const IDENTIFIER = '[A-Za-z_$][A-Za-z0-9_$]*';
@@ -418,9 +278,275 @@ function addMemberNameFromLine(rawLine: string, names: Set<string>): void {
   }
 }
 
+function stripCommentsPreservingStrings(text: string): string {
+  type CommentScanContext =
+    'code' | 'single' | 'double' | 'template' | 'lineComment' | 'blockComment';
+  const contexts: CommentScanContext[] = ['code'];
+  const brackets: string[] = [];
+  let result = '';
+  let index = 0;
+
+  while (index < text.length) {
+    const ch = text[index] ?? '';
+    const next = text[index + 1] ?? '';
+    const context = contexts[contexts.length - 1] ?? 'code';
+
+    if (context === 'lineComment') {
+      if (ch === '\n') {
+        contexts.pop();
+        result += ch;
+      }
+      index += 1;
+      continue;
+    }
+    if (context === 'blockComment') {
+      if (ch === '*' && next === '/') {
+        contexts.pop();
+        index += 2;
+      } else {
+        if (ch === '\n') {
+          result += ch;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    if (context === 'single' || context === 'double') {
+      result += ch;
+      const quote = context === 'single' ? "'" : '"';
+      if (ch === '\\' && index + 1 < text.length) {
+        result += next;
+        index += 2;
+        continue;
+      }
+      if (ch === quote || ch === '\n') {
+        contexts.pop();
+      }
+      index += 1;
+      continue;
+    }
+    if (context === 'template') {
+      result += ch;
+      if (ch === '\\' && index + 1 < text.length) {
+        result += next;
+        index += 2;
+        continue;
+      }
+      if (ch === '`') {
+        contexts.pop();
+      } else if (ch === '$' && next === '{') {
+        result += next;
+        contexts.push('code');
+        brackets.push('${');
+        index += 2;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+
+    if (ch === '/' && next !== '/' && next !== '*' && isRegexStart(result, result.length)) {
+      const end = skipRegex(text, index);
+      result += text.slice(index, end);
+      index = end;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      contexts.push('lineComment');
+      result += ' ';
+      index += 2;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      contexts.push('blockComment');
+      result += ' ';
+      index += 2;
+      continue;
+    }
+
+    result += ch;
+    if (ch === "'") {
+      contexts.push('single');
+    } else if (ch === '"') {
+      contexts.push('double');
+    } else if (ch === '`') {
+      contexts.push('template');
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      brackets.push(ch);
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      const expected = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+      if (brackets[brackets.length - 1] === expected) {
+        brackets.pop();
+      } else if (ch === '}' && brackets[brackets.length - 1] === '${') {
+        brackets.pop();
+        contexts.pop();
+      }
+    }
+    index += 1;
+  }
+
+  return result;
+}
+
+function blankExportLists(text: string): string {
+  return text.replace(/\bexport(?:\s+type)?\s*\{[\s\S]*?\}/g, (match) =>
+    match.replace(/[^\n]/g, ' '),
+  );
+}
+
+interface ExportNameToken {
+  name: string;
+  quoted: boolean;
+  next: number;
+}
+
+function parseExportNameToken(text: string, start: number): ExportNameToken | null {
+  let index = start;
+  while (index < text.length && /\s/.test(text[index] ?? '')) {
+    index += 1;
+  }
+  if (index >= text.length) {
+    return null;
+  }
+  const ch = text[index] ?? '';
+  if (ch === "'" || ch === '"') {
+    let name = '';
+    index += 1;
+    while (index < text.length) {
+      const current = text[index] ?? '';
+      if (current === '\\' && index + 1 < text.length) {
+        name += text[index + 1] ?? '';
+        index += 2;
+        continue;
+      }
+      if (current === ch) {
+        return { name, quoted: true, next: index + 1 };
+      }
+      name += current;
+      index += 1;
+    }
+    return { name, quoted: true, next: index };
+  }
+  const match = IDENTIFIER_AT_START.exec(text.slice(index));
+  const name = match?.[1];
+  if (name === undefined) {
+    return null;
+  }
+  return { name, quoted: false, next: index + name.length };
+}
+
+function addExportListNames(inner: string, names: Set<string>): void {
+  let index = 0;
+  while (index < inner.length) {
+    while (index < inner.length && (inner[index] === ',' || /\s/.test(inner[index] ?? ''))) {
+      index += 1;
+    }
+    if (index >= inner.length) {
+      break;
+    }
+    const first = parseExportNameToken(inner, index);
+    if (first === null) {
+      index += 1;
+      continue;
+    }
+    let source = first;
+    let cursor = first.next;
+    const peek = parseExportNameToken(inner, cursor);
+    if (
+      !source.quoted &&
+      source.name === 'type' &&
+      peek !== null &&
+      (peek.quoted || peek.name !== 'as')
+    ) {
+      source = peek;
+      cursor = peek.next;
+    }
+    let exportedName = source.name;
+    const alias = parseExportNameToken(inner, cursor);
+    if (alias !== null && !alias.quoted && alias.name === 'as') {
+      const aliasTarget = parseExportNameToken(inner, alias.next);
+      if (aliasTarget !== null) {
+        exportedName = aliasTarget.name;
+        cursor = aliasTarget.next;
+      } else {
+        cursor = alias.next;
+      }
+    }
+    if (exportedName !== '') {
+      names.add(exportedName);
+    }
+    index = cursor;
+  }
+}
+
+function extractExportedNames(lines: string[]): {
+  names: Set<string>;
+  ambiguous: boolean;
+  hasExport: boolean;
+} {
+  const names = new Set<string>();
+  const text = stripCommentsPreservingStrings(lines.join('\n'));
+  const listPattern = /\bexport(?:\s+type)?\s*\{([\s\S]*?)\}/g;
+  for (const match of text.matchAll(listPattern)) {
+    addExportListNames(match[1] ?? '', names);
+  }
+  const namespacePattern =
+    /\bexport(?:\s+type)?\s*\*\s*as\s+(?:"([^"\n]+)"|'([^'\n]+)'|([A-Za-z_$][A-Za-z0-9_$]*))/g;
+  for (const match of text.matchAll(namespacePattern)) {
+    const exportedName = match[1] ?? match[2] ?? match[3];
+    if (exportedName !== undefined && exportedName !== '') {
+      names.add(exportedName);
+    }
+  }
+  // A bare `export * from` re-exports an unknown symbol set; the '*'
+  // sentinel collides with another bare wildcard on the other side.
+  if (/\bexport(?:\s+type)?\s*\*\s*from\b/.test(text)) {
+    names.add('*');
+  }
+  // An exported declaration also exports its declared name, so it collides
+  // with a re-export of that name from the other side. (`export default`
+  // exports only `default`, even when the declaration itself is named.)
+  // Identical exported declarations on both sides are still reported by
+  // the declared-name scan first, as duplicate declarations.
+  const lineExport = `(?:^|[\\n;}])[ \\t]*export`;
+  const declarationPatterns = [
+    new RegExp(
+      `${lineExport}(?:\\s+declare|\\s+async)*\\s+function\\s*\\*?\\s*(${IDENTIFIER})`,
+      'g',
+    ),
+    new RegExp(`${lineExport}(?:\\s+declare|\\s+abstract)*\\s+class\\s+(${IDENTIFIER})`, 'g'),
+    new RegExp(`${lineExport}(?:\\s+declare)?\\s+const\\s+enum\\s+(${IDENTIFIER})`, 'g'),
+    new RegExp(
+      `${lineExport}\\s+(?:declare\\s+)?(?:interface|type|enum|namespace)\\s+(${IDENTIFIER})`,
+      'g',
+    ),
+  ];
+  for (const pattern of declarationPatterns) {
+    for (const match of text.matchAll(pattern)) {
+      addName(names, match[1]);
+    }
+  }
+  const variableNames = extractExportedVariableNames(text);
+  for (const name of variableNames.names) {
+    names.add(name);
+  }
+  const ambiguous = variableNames.ambiguous;
+  if (/(?:^|[\n;}])[ \t]*export\s+default\b/.test(text)) {
+    names.add('default');
+  }
+  return { names, ambiguous, hasExport: /\bexport\b/.test(text) };
+}
+
 function extractDeclaredNames(lines: string[]): Set<string> {
   const names = new Set<string>();
-  const text = lines.join('\n');
+  const text = stripCommentsPreservingStrings(lines.join('\n'));
+  // Names inside an export list are export specifiers, not declarations in
+  // this file: a multiline `type Bar,` line must not be read as a local
+  // `type Bar` declaration, and a specifier's local/source name must not
+  // collide merely because both sides mention it. Blank export lists for
+  // the declaration-pattern scans; their exported names are tracked
+  // separately by extractExportedNames.
+  const declarationText = blankExportLists(text);
 
   addImportNames(text, names);
 
@@ -434,7 +560,7 @@ function extractDeclaredNames(lines: string[]): Set<string> {
     ),
   ];
   for (const pattern of declarationPatterns) {
-    for (const match of text.matchAll(pattern)) {
+    for (const match of declarationText.matchAll(pattern)) {
       addName(names, match[1]);
     }
   }
@@ -445,14 +571,6 @@ function extractDeclaredNames(lines: string[]): Set<string> {
   }
 
   return names;
-}
-
-function hasNonBlankLine(lines: string[]): boolean {
-  return lines.some((line) => line.trim() !== '');
-}
-
-function linesEqual(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((line, index) => line === right[index]);
 }
 
 function isMemberDeclarationLine(trimmed: string): boolean {
@@ -742,6 +860,37 @@ function decideSection(
     if (conflictingNames.length > 0) {
       return unresolved('duplicate-declaration', conflictingNames);
     }
+    // Exported names are tracked separately from declared names: an alias
+    // registers only the name it exports, so `foo as alpha` and
+    // `foo as beta` can coexist while `foo as shared` and `bar as shared`
+    // cannot. Checking this before the duplicate-line scan also gives
+    // barrel collisions their specific reason when the colliding export
+    // line happens to be identical on both sides.
+    const oursExported = extractExportedNames(section.ours);
+    const theirsExported = extractExportedNames(section.theirs);
+    const conflictingExportedNames = [...theirsExported.names]
+      .filter((name) => oursExported.names.has(name))
+      .sort();
+    if (conflictingExportedNames.length > 0) {
+      return unresolved('conflicting-names', conflictingExportedNames);
+    }
+    let ambiguousNames: string[] | null = null;
+    if (oursExported.ambiguous && theirsExported.ambiguous) {
+      ambiguousNames = [...new Set([...oursExported.names, ...theirsExported.names])].sort();
+    } else if (oursExported.ambiguous) {
+      const otherNames = new Set([...theirsExported.names, ...theirsNames]);
+      if (theirsExported.hasExport || otherNames.size > 0) {
+        ambiguousNames = [...otherNames].sort();
+      }
+    } else if (theirsExported.ambiguous) {
+      const otherNames = new Set([...oursExported.names, ...oursNames]);
+      if (oursExported.hasExport || otherNames.size > 0) {
+        ambiguousNames = [...otherNames].sort();
+      }
+    }
+    if (ambiguousNames !== null) {
+      return unresolved('conflicting-names', ambiguousNames);
+    }
     if (duplicateLineIntersection(section.ours, section.theirs)) {
       return unresolved('duplicate-declaration');
     }
@@ -774,6 +923,9 @@ export function combineDiff3Insertions(
   content: string,
   options: CombineInsertionsOptions = {},
 ): CombineInsertionsResult {
+  if (options.filePath !== undefined && isJsonMergeInsertionsPath(options.filePath)) {
+    return combineJsonDiff3Insertions(content, options);
+  }
   const order = options.order ?? 'auto';
   const unsupported =
     options.filePath !== undefined && !isSupportedMergeInsertionsPath(options.filePath);
