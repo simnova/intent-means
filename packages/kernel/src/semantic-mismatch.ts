@@ -935,24 +935,33 @@ function skipGoRune(text: string, index: number): number {
 }
 
 interface GoConstEntryScan {
-  stringValue: string | null;
+  stringValues: Array<string | null>;
   hasEquals: boolean;
   end: number;
 }
 
 /**
- * Scans the remainder of one Go const entry (after its name) up to the end
+ * Scans the remainder of one Go const entry (after its names) up to the end
  * of the line / a `;` / the block's closing paren at depth zero, capturing
- * the first string literal that follows an `=`.
+ * the first string literal of each top-level `=`-separated expression. A
+ * newline after a top-level `,` or `=` continues the expression list.
  */
 function scanGoConstEntryRest(text: string, index: number): GoConstEntryScan {
   let i = index;
   let hasEquals = false;
-  let stringValue: string | null = null;
+  let stringValues: Array<string | null> = [];
   let depth = 0;
+  let lastSignificant = '';
   while (i < text.length) {
     const ch = text[i] ?? '';
-    if (depth === 0 && (ch === '\n' || ch === ';')) {
+    if (depth === 0 && ch === ';') {
+      break;
+    }
+    if (depth === 0 && ch === '\n') {
+      if (lastSignificant === ',' || lastSignificant === '=') {
+        i += 1;
+        continue;
+      }
       break;
     }
     if (depth === 0 && ch === ')') {
@@ -969,10 +978,11 @@ function scanGoConstEntryRest(text: string, index: number): GoConstEntryScan {
     if (ch === '"' || ch === '`') {
       const parsed = parseGoString(text, i);
       if (parsed) {
-        if (hasEquals && stringValue === null) {
-          stringValue = parsed.value;
+        if (hasEquals && stringValues[stringValues.length - 1] === null) {
+          stringValues[stringValues.length - 1] = parsed.value;
         }
         i = parsed.end;
+        lastSignificant = '"';
         continue;
       }
     }
@@ -984,12 +994,95 @@ function scanGoConstEntryRest(text: string, index: number): GoConstEntryScan {
       depth += 1;
     } else if (ch === ')' || ch === ']' || ch === '}') {
       depth = Math.max(0, depth - 1);
-    } else if (ch === '=' && text[i + 1] !== '=' && text[i - 1] !== '=') {
+    } else if (
+      ch === '=' &&
+      !hasEquals &&
+      text[i + 1] !== '=' &&
+      !'=<>!:'.includes(text[i - 1] ?? '')
+    ) {
       hasEquals = true;
+      stringValues = [null];
+    } else if (ch === ',' && depth === 0 && hasEquals) {
+      stringValues.push(null);
+    }
+    if (!isWhitespace(ch)) {
+      lastSignificant = ch;
     }
     i += 1;
   }
-  return { stringValue, hasEquals, end: i };
+  return { stringValues, hasEquals, end: i };
+}
+
+interface GoConstNamesRead {
+  names: string[];
+  end: number;
+}
+
+/**
+ * Reads a comma-separated Go const name list starting at `index`. The list
+ * ends at the first non-comma token (a type, `=`, or the end of the line);
+ * a comma may be followed by a newline before the next name.
+ */
+function readGoConstNames(text: string, index: number): GoConstNamesRead {
+  const names: string[] = [];
+  let i = index;
+  for (;;) {
+    const id = readIdentifier(text, i);
+    if (!id) {
+      break;
+    }
+    names.push(id.name);
+    i = id.end;
+    let j = i;
+    for (;;) {
+      const ch = text[j] ?? '';
+      if (ch === ' ' || ch === '\t' || ch === '\r') {
+        j += 1;
+        continue;
+      }
+      if (ch === '/' && text[j + 1] === '*') {
+        j = skipBlockCommentEnd(text, j);
+        continue;
+      }
+      break;
+    }
+    if (text[j] !== ',') {
+      i = j;
+      break;
+    }
+    const after = skipWhitespaceAndComments(text, j + 1);
+    if (!readIdentifier(text, after)) {
+      i = j + 1;
+      break;
+    }
+    i = after;
+  }
+  return { names, end: i };
+}
+
+function goConstStringPairs(
+  names: readonly string[],
+  values: readonly (string | null)[],
+): { name: string; value: string }[] {
+  if (names.length === values.length) {
+    const pairs: { name: string; value: string }[] = [];
+    for (let index = 0; index < names.length; index += 1) {
+      const name = names[index] ?? '';
+      const value = values[index] ?? null;
+      if (value !== null) {
+        pairs.push({ name, value });
+      }
+    }
+    return pairs;
+  }
+  if (names.length === 1) {
+    const value = values.find((candidate) => candidate !== null);
+    const name = names[0] ?? '';
+    return value === undefined || value === null || name === '' ? [] : [{ name, value }];
+  }
+  // A name/expression count mismatch (e.g. one multi-return call) has no
+  // safe positional mapping to string literals.
+  return [];
 }
 
 function commonPrefixOf(names: readonly string[]): string {
@@ -1039,7 +1132,7 @@ function parseGoConstBlock(
   out: ExtractedVocabulary[],
 ): number {
   const pairs: { name: string; value: string }[] = [];
-  let previousStringValue: string | null = null;
+  let previousStringValues: Array<string | null> | null = null;
   let i = index;
   for (;;) {
     i = skipWhitespaceAndComments(text, i);
@@ -1053,22 +1146,21 @@ function parseGoConstBlock(
       i += 1;
       break;
     }
-    const id = readIdentifier(text, i);
-    if (!id) {
+    const namesRead = readGoConstNames(text, i);
+    if (namesRead.names.length === 0) {
       i += 1;
       continue;
     }
-    const scan = scanGoConstEntryRest(text, id.end);
-    let value = scan.stringValue;
-    if (value === null && !scan.hasEquals) {
-      // Go repeats the previous expression (and its type) on bare lines.
-      value = previousStringValue;
-    }
-    if (value !== null) {
-      pairs.push({ name: id.name, value });
-      previousStringValue = value;
-    } else if (scan.hasEquals) {
-      previousStringValue = null;
+    const scan = scanGoConstEntryRest(text, namesRead.end);
+    if (scan.hasEquals) {
+      pairs.push(...goConstStringPairs(namesRead.names, scan.stringValues));
+      previousStringValues = scan.stringValues;
+    } else if (
+      previousStringValues !== null &&
+      previousStringValues.length === namesRead.names.length
+    ) {
+      // Go repeats the previous expression list (and type) on bare lines.
+      pairs.push(...goConstStringPairs(namesRead.names, previousStringValues));
     }
     i = scan.end;
   }
@@ -1116,11 +1208,11 @@ function extractGoConstVocabularies(
         i = parseGoConstBlock(content, after + 1, file, out);
         continue;
       }
-      const nameId = readIdentifier(content, after);
-      if (nameId) {
-        const scan = scanGoConstEntryRest(content, nameId.end);
-        if (scan.stringValue !== null) {
-          pushGoConstVocab(file, [{ name: nameId.name, value: scan.stringValue }], out);
+      const namesRead = readGoConstNames(content, after);
+      if (namesRead.names.length > 0) {
+        const scan = scanGoConstEntryRest(content, namesRead.end);
+        if (scan.hasEquals) {
+          pushGoConstVocab(file, goConstStringPairs(namesRead.names, scan.stringValues), out);
         }
         i = scan.end;
       }
@@ -1549,6 +1641,126 @@ function entryKey(entry: DriftEntry): string {
   return `${entry.lane}\n${entry.file}\n${entry.symbol}`;
 }
 
+/** Splits a symbol such as `FREE_ALLOWED_BONES` or `channelAliases` into lower-case tokens. */
+function symbolTokens(symbol: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  const flush = (): void => {
+    if (current !== '') {
+      tokens.push(current);
+      current = '';
+    }
+  };
+  for (let i = 0; i < symbol.length; i += 1) {
+    const ch = symbol[i] ?? '';
+    const isUpper = ch >= 'A' && ch <= 'Z';
+    const isLower = ch >= 'a' && ch <= 'z';
+    const isDigit = ch >= '0' && ch <= '9';
+    if (!isUpper && !isLower && !isDigit) {
+      flush();
+      continue;
+    }
+    if (isUpper && current !== '') {
+      const prev = symbol[i - 1] ?? '';
+      const next = symbol[i + 1] ?? '';
+      const prevIsLowerOrDigit = (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9');
+      const acronymBoundary = prev >= 'A' && prev <= 'Z' && next >= 'a' && next <= 'z';
+      if (prevIsLowerOrDigit || acronymBoundary) {
+        flush();
+      }
+    }
+    current += ch.toLowerCase();
+  }
+  flush();
+  return tokens;
+}
+
+const ALIAS_TOKENS = new Set([
+  'alias',
+  'aliases',
+  'synonym',
+  'synonyms',
+  'shortcut',
+  'shortcuts',
+  'alternate',
+  'alternates',
+  'alternative',
+  'alternatives',
+  'aka',
+]);
+
+function hasAliasToken(symbol: string): boolean {
+  return symbolTokens(symbol).some((token) => ALIAS_TOKENS.has(token));
+}
+
+/**
+ * Tokens marking a vocabulary as an intentionally narrow view of a larger
+ * catalog (an allowlist, denylist, filter, or default/idle map) rather than
+ * a competing complete vocabulary.
+ */
+const NARROW_SUBSET_TOKENS = new Set([
+  'allowed',
+  'allowlist',
+  'whitelist',
+  'excluded',
+  'exclude',
+  'denied',
+  'denylist',
+  'blocked',
+  'blocklist',
+  'blacklist',
+  'filtered',
+  'filter',
+  'idle',
+  'default',
+  'defaults',
+]);
+
+function isNarrowSubsetSymbol(symbol: string): boolean {
+  return symbolTokens(symbol).some((token) => NARROW_SUBSET_TOKENS.has(token));
+}
+
+function isNarrowSubsetEntry(entry: DriftEntry): boolean {
+  return (
+    isNarrowSubsetSymbol(entry.symbol) ||
+    (entry.aliasSymbol !== undefined && isNarrowSubsetSymbol(entry.aliasSymbol))
+  );
+}
+
+/**
+ * True when most of a candidate map's values already form another
+ * vocabulary in the same file: those values belong to that vocabulary's
+ * domain (e.g. animation names), not to the primary list's domain.
+ */
+function companionValuesBelongToOtherVocabulary(
+  candidate: ExtractedVocabulary,
+  vocab: ExtractedVocabulary,
+  fileVocabs: readonly ExtractedVocabulary[],
+): boolean {
+  const candidateValues = new Set(candidate.values);
+  if (candidateValues.size < 2) {
+    return false;
+  }
+  for (const other of fileVocabs) {
+    if (other.symbol === candidate.symbol || other.symbol === vocab.symbol) {
+      continue;
+    }
+    if (other.kind === 'alias_map') {
+      continue;
+    }
+    let overlap = 0;
+    for (const value of new Set(other.values)) {
+      if (candidateValues.has(value)) {
+        overlap += 1;
+      }
+    }
+    if (overlap >= 2 && overlap / candidateValues.size >= 0.5) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Finds the best companion alias map for `vocab` within one file's vocabularies. */
 function findCompanionAliasMap(
   vocab: ExtractedVocabulary,
@@ -1566,6 +1778,15 @@ function findCompanionAliasMap(
   let bestRatio = 0;
   for (const candidate of fileVocabs) {
     if (candidate.kind !== 'alias_map' || candidate.symbol === vocab.symbol) {
+      continue;
+    }
+    // Inferred folding is only justified for a declared alias table. A
+    // cross-domain map (phase IDs -> animation names) has distinct key and
+    // value domains and must never be folded into the key list.
+    if (!hasAliasToken(candidate.symbol)) {
+      continue;
+    }
+    if (companionValuesBelongToOtherVocabulary(candidate, vocab, fileVocabs)) {
       continue;
     }
     if (candidate.values.length > maxAliasValues) {
@@ -1632,7 +1853,11 @@ function appendEntriesForFile(
       if (companionSymbols.has(vocab.symbol)) {
         continue;
       }
-      const effectiveValues = dedupe([...rawValues, ...(vocab.aliasKeys ?? [])]);
+      // Map keys are a different vocabulary from map values; never merge
+      // them into one set. The extracted values are this map's vocabulary,
+      // so a two-entry defaults map cannot borrow its keys to reach the
+      // minimum entry size.
+      const effectiveValues = rawValues;
       if (effectiveValues.length < 4) {
         continue;
       }
@@ -1804,6 +2029,13 @@ function buildDriftWarning(first: DriftEntry, second: DriftEntry): SemanticMisma
   if (matchedSet.length < 2) {
     return null;
   }
+  // A narrow allowlist/denylist/filter/default/idle subset is intentionally
+  // a partial view of a catalog, not a competing vocabulary. Comparing it
+  // against a full catalog is not drift; only compare when both sides have
+  // that narrow role. Declared contracts are unaffected.
+  if (isNarrowSubsetEntry(left) !== isNarrowSubsetEntry(right)) {
+    return null;
+  }
   const coverageRight = rightSet.size > 0 ? matchedSet.length / rightSet.size : 0;
   const coverageLeft = leftSet.size > 0 ? matchedSet.length / leftSet.size : 0;
   const matched = sortedStrings(matchedSet);
@@ -1860,9 +2092,10 @@ function findVocabulary(
   if ((symbol === '$root' || symbol === 'root') && vocabs.some((vocab) => vocab.symbol === '')) {
     return vocabs.find((vocab) => vocab.symbol === '');
   }
-  // Go const groups are named by their common prefix: accept a requested
-  // const name that extends that prefix (e.g. symbol "Channel" vs "ChannelWifi").
-  return vocabs.find((vocab) => vocab.symbol.length >= 3 && symbol.startsWith(vocab.symbol));
+  // No prefix fallback: explicit contracts must name the extracted symbol
+  // exactly (case-insensitively). A missing symbol such as ChannelMissing
+  // must not silently resolve to an unrelated Chan group.
+  return undefined;
 }
 
 function safeReadFile(
