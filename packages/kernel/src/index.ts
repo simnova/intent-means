@@ -48,6 +48,10 @@ export {
   isGoMergeInsertionsPath,
 } from './merge-insertions-go.js';
 export {
+  combineJsonDiff3Insertions,
+  isJsonMergeInsertionsPath,
+} from './merge-insertions-json.js';
+export {
   buildBatchCommitMessage,
   buildPerBranchCommitMessage,
   type CustomPatternMatcher,
