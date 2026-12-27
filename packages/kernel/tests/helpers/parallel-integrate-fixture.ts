@@ -39,6 +39,7 @@ export interface RunResult {
 interface SpawnHandle {
   child: ChildProcess;
   done: Promise<RunResult>;
+  stderr: () => string;
 }
 
 export interface Fixture {
@@ -110,7 +111,7 @@ function spawnCapture(
       resolve({ code, signal, stdout, stderr });
     });
   });
-  return { child, done };
+  return { child, done, stderr: () => stderr };
 }
 
 function runCapture(

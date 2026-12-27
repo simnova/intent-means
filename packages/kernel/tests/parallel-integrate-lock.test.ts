@@ -69,17 +69,22 @@ describe('integrate-parallel CLI: lock and signals', () => {
     ]);
     let result: RunResult | undefined;
     try {
+      // Wait for BOTH the commit and the integrator's stderr lock-wait
+      // notice: the notice is emitted only once the integrator is provably
+      // inside waitForLock, so the hold window below is measured from
+      // inside the wait rather than from a ref update that can precede
+      // acquireLock() by >1600ms under heavy parallel test load.
       await waitFor(
-        () => headSha(fixture.repo) !== beforeSha,
-        'integrator commit before lock wait',
+        () =>
+          handle.stderr().includes(`Waiting for test lock at ${lockPath}`) &&
+          headSha(fixture.repo) !== beforeSha,
+        'integrator commit and lock-wait notice',
         15000,
       );
-      // Hold the lock for a polled interval after the commit is observed so
-      // the integrator is demonstrably inside its lock wait (a bare fixed
-      // sleep races process scheduling under parallel package test load),
-      // and prove meanwhile that the live lock is never stolen.
-      const commitObservedAt = Date.now();
-      while (Date.now() - commitObservedAt < 2000) {
+      // Hold the lock for a polled interval after the wait is observed and
+      // prove meanwhile that the live lock is never stolen.
+      const waitObservedAt = Date.now();
+      while (Date.now() - waitObservedAt < 800) {
         const owner = JSON.parse(readFileSync(path.join(lockPath, 'owner.json'), 'utf8')) as {
           token?: string;
         };
@@ -95,6 +100,8 @@ describe('integrate-parallel CLI: lock and signals', () => {
       throw new Error('integrator did not produce a result');
     }
     assertRun(result, 0);
+    expect(result.stderr).toContain(`Waiting for test lock at ${lockPath}`);
+    expect(result.stderr.split('Waiting for test lock at ').length - 1).toBe(1);
     const report = parseReport(result.stdout);
     expect(report.timings.lockWaitMs).toBeGreaterThanOrEqual(400);
     expect(report.tests?.count).toBe(3);
