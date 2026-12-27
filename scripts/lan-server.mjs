@@ -1,0 +1,619 @@
+#!/usr/bin/env node
+/**
+ * IntentMeans LAN team coordinator CLI.
+ *
+ * `serve` starts the durable LAN coordinator (loopback by default, LAN only
+ * with --lan / a private --host). `pair create`, `nodes`, and `status` are
+ * owner-side helpers that read the owner token from <data-dir>/owner-token.txt
+ * created on first boot. The owner token is never printed.
+ */
+
+import { readFileSync } from 'node:fs';
+import { homedir, networkInterfaces } from 'node:os';
+import path from 'node:path';
+
+const USAGE = `Usage:
+  node scripts/lan-server.mjs serve [--host 127.0.0.1] [--lan] [--port 4310]
+      [--data-dir <dir>] [--projects openclinxr,opencloudxr,intent-means]
+  node scripts/lan-server.mjs pair create [--server http://127.0.0.1:4310]
+      [--advertise-url http://<lan-ip>:4310] [--data-dir <dir>] [--ttl 300] [--json]
+  node scripts/lan-server.mjs nodes [--server <url>] [--data-dir <dir>] [--json]
+  node scripts/lan-server.mjs status [--server <url>] [--data-dir <dir>] [--json]
+
+Commands:
+  serve        Start the LAN coordinator (default bind 127.0.0.1; --lan binds
+               0.0.0.0 and prints detected LAN IPv4 address(es)).
+  pair create  Mint a short-lived, single-use pairing code for a new node.
+  nodes        List registered team nodes and their advertised coding agents.
+  status       Show health, projects, nodes, and active claims.
+
+Options:
+  --host <host>            Bind host (default 127.0.0.1, or 0.0.0.0 with --lan).
+  --lan                    Allow LAN binding and print LAN listening URLs.
+  --port <port>            Listen port (default 4310; 0 picks a free port).
+  --data-dir <dir>         Durable state directory (default ~/.intentmeans/lan-data).
+  --projects <a,b,c>       Projects to seed idempotently on boot.
+  --server <url>           Coordinator URL (default http://127.0.0.1:4310).
+  --advertise-url <url>    URL printed in the join command for pair create.
+  --ttl <seconds>          Pairing-code lifetime in seconds (default 300).
+  --json                   Print machine-readable JSON.
+  -h, --help               Show this help.
+`;
+
+const DEFAULT_PROJECTS = ['openclinxr', 'opencloudxr', 'intent-means'];
+const VALUE_ALIASES = new Map([
+  ['host', 'host'],
+  ['hostname', 'host'],
+  ['port', 'port'],
+  ['data-dir', 'data-dir'],
+  ['datadir', 'data-dir'],
+  ['dataDir', 'data-dir'],
+  ['projects', 'projects'],
+  ['seed-projects', 'projects'],
+  ['server', 'server'],
+  ['server-url', 'server'],
+  ['serverUrl', 'server'],
+  ['url', 'server'],
+  ['base-url', 'server'],
+  ['advertise-url', 'advertise-url'],
+  ['advertise', 'advertise-url'],
+  ['advertised-url', 'advertise-url'],
+  ['ttl', 'ttl'],
+  ['ttl-seconds', 'ttl'],
+  ['ttlSeconds', 'ttl'],
+  ['expires-in', 'ttl'],
+]);
+const BOOLEAN_FLAGS = new Set(['lan', 'json', 'help']);
+const COMMAND_VALUES = {
+  serve: new Set(['host', 'port', 'data-dir', 'projects']),
+  pair: new Set(['server', 'advertise-url', 'data-dir', 'ttl', 'port']),
+  nodes: new Set(['server', 'data-dir', 'port']),
+  status: new Set(['server', 'data-dir', 'port']),
+};
+
+class UsageError extends Error {}
+
+let kernelPromise;
+function loadKernel() {
+  kernelPromise ??= import(new URL('../packages/kernel/dist/index.js', import.meta.url).href).catch(
+    (error) => {
+      throw new Error(
+        `Failed to load ../packages/kernel/dist/index.js (${error instanceof Error ? error.message : String(error)}). ` +
+          'Build the kernel first: pnpm --filter @intentmeans/kernel build',
+      );
+    },
+  );
+  return kernelPromise;
+}
+
+function expandHome(target) {
+  if (target === '~') {
+    return homedir();
+  }
+  if (target.startsWith('~/') || target.startsWith('~\\')) {
+    return path.join(homedir(), target.slice(2));
+  }
+  return target;
+}
+
+function parseFlags(rest, command) {
+  const allowed = COMMAND_VALUES[command];
+  const values = {};
+  const booleans = new Set();
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] ?? '';
+    if (token === '-h' || token === '--help') {
+      booleans.add('help');
+      continue;
+    }
+    if (!token.startsWith('--') || token === '--') {
+      throw new UsageError(`Unexpected argument: ${token}`);
+    }
+    const eq = token.indexOf('=');
+    const rawName = eq === -1 ? token.slice(2) : token.slice(2, eq);
+    const inline = eq === -1 ? undefined : token.slice(eq + 1);
+    if (BOOLEAN_FLAGS.has(rawName)) {
+      if (inline === undefined || inline === 'true') {
+        booleans.add(rawName);
+      } else if (inline !== 'false') {
+        throw new UsageError(`Option --${rawName} does not take a value: ${inline}`);
+      }
+      continue;
+    }
+    const canonical = VALUE_ALIASES.get(rawName);
+    if (canonical === undefined || !allowed.has(canonical)) {
+      throw new UsageError(`Unknown option for ${command}: --${rawName}`);
+    }
+    let value = inline;
+    if (value === undefined) {
+      i += 1;
+      value = rest[i];
+      if (value === undefined || value.startsWith('--')) {
+        throw new UsageError(`Missing value for --${rawName}`);
+      }
+    }
+    if (value === '') {
+      throw new UsageError(`Missing value for --${rawName}`);
+    }
+    values[canonical] = value;
+  }
+  return { values, booleans };
+}
+
+function parseArgs(argv) {
+  if (argv.length === 0) {
+    return { command: 'serve', values: {}, booleans: new Set() };
+  }
+  const [first, ...tail] = argv;
+  if (first === '--help' || first === '-h' || first === 'help') {
+    return { command: '__help', values: {}, booleans: new Set(['help']) };
+  }
+  if (first.startsWith('-')) {
+    const { values, booleans } = parseFlags(argv, 'serve');
+    return { command: booleans.has('help') ? '__help' : 'serve', values, booleans };
+  }
+  if (first === 'pair-create' || first === 'pair_create') {
+    const { values, booleans } = parseFlags(tail, 'pair');
+    return { command: booleans.has('help') ? '__help' : 'pair', values, booleans };
+  }
+  if (first === 'pair') {
+    const sub = tail[0];
+    let rest;
+    if (sub === 'create') {
+      rest = tail.slice(1);
+    } else if (sub === undefined || sub.startsWith('-')) {
+      rest = tail;
+    } else {
+      throw new UsageError(`Unknown pair subcommand: ${sub} (expected "create")`);
+    }
+    const { values, booleans } = parseFlags(rest, 'pair');
+    return { command: booleans.has('help') ? '__help' : 'pair', values, booleans };
+  }
+  if (first === 'serve' || first === 'nodes' || first === 'status') {
+    const { values, booleans } = parseFlags(tail, first);
+    return { command: booleans.has('help') ? '__help' : first, values, booleans };
+  }
+  throw new UsageError(`Unknown command: ${first}`);
+}
+
+function defaultDataDir() {
+  return path.join(homedir(), '.intentmeans', 'lan-data');
+}
+
+function resolveDataDir(values) {
+  const raw = values['data-dir'];
+  return raw !== undefined && raw.trim() !== ''
+    ? path.resolve(expandHome(raw.trim()))
+    : defaultDataDir();
+}
+
+function normalizeServerUrl(raw) {
+  return raw.trim().replace(/\/+$/g, '');
+}
+
+function resolveServer(values) {
+  if (typeof values.server === 'string' && values.server.trim() !== '') {
+    return normalizeServerUrl(values.server);
+  }
+  if (values.port !== undefined) {
+    return `http://127.0.0.1:${parsePortValue(values.port)}`;
+  }
+  return 'http://127.0.0.1:4310';
+}
+
+function isSafeOwnerTokenServerUrl(serverUrl) {
+  try {
+    const parsed = new URL(serverUrl);
+    if (parsed.protocol === 'https:') {
+      return true;
+    }
+    if (parsed.protocol !== 'http:') {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+// The owner bearer token must never traverse a plaintext non-loopback
+// HTTP URL. Owner-authenticated subcommands call this before reading or
+// sending the token; https:// or loopback http:// is required.
+function assertOwnerTokenTransportAllowed(serverUrl) {
+  if (!isSafeOwnerTokenServerUrl(serverUrl)) {
+    throw new Error(
+      `Refusing to send the owner token to non-loopback HTTP server "${serverUrl}". ` +
+        'Use a loopback URL (http://127.0.0.1:<port>, http://localhost:<port>, or http://[::1]:<port>), ' +
+        'an https:// URL, or an SSH tunnel forwarding to the coordinator loopback port.',
+    );
+  }
+}
+
+function parsePortValue(raw) {
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new UsageError(`Invalid --port: expected an integer 0-65535, got ${raw}`);
+  }
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new UsageError(`Invalid --port: expected an integer 0-65535, got ${raw}`);
+  }
+  return port;
+}
+
+function parsePositiveInt(name, raw, fallback) {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (!/^\d+$/.test(raw.trim()) || Number(raw) <= 0) {
+    throw new UsageError(`Invalid --${name}: expected a positive integer, got ${raw}`);
+  }
+  return Number(raw);
+}
+
+function parseProjects(values) {
+  if (values.projects === undefined) {
+    return [...DEFAULT_PROJECTS];
+  }
+  const list = values.projects
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+  return [...new Set(list)];
+}
+
+function lanIPv4Addresses() {
+  const addresses = [];
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      const isV4 = entry.family === 'IPv4' || entry.family === 4;
+      if (isV4 && !entry.internal && entry.address !== '127.0.0.1') {
+        addresses.push(entry.address);
+      }
+    }
+  }
+  return [...new Set(addresses)];
+}
+
+function readOwnerToken(dataDir) {
+  const tokenPath = path.join(dataDir, 'owner-token.txt');
+  let token;
+  try {
+    token = readFileSync(tokenPath, 'utf8').trim();
+  } catch {
+    throw new Error(
+      `Owner token file not found at ${tokenPath}. Start the server first with the same --data-dir ` +
+        '(the token file is created on first boot and is never printed).',
+    );
+  }
+  if (token === '') {
+    throw new Error(`Owner token file at ${tokenPath} is empty.`);
+  }
+  return token;
+}
+
+function formatError(error) {
+  if (error !== null && typeof error === 'object') {
+    const record = error;
+    const status = typeof record.status === 'number' ? record.status : undefined;
+    const body = record.body !== null && typeof record.body === 'object' ? record.body : undefined;
+    const bodyMessage =
+      body !== undefined && typeof body.message === 'string' ? body.message : undefined;
+    const message = bodyMessage ?? (error instanceof Error ? error.message : String(error));
+    return status !== undefined ? `${message} (status ${status})` : message;
+  }
+  return String(error);
+}
+
+function formatAgents(agents) {
+  if (!Array.isArray(agents) || agents.length === 0) {
+    return '(none advertised)';
+  }
+  return agents
+    .map((agent) => {
+      const parts = [
+        agent.installed ? 'installed' : 'not installed',
+        agent.signedIn ? 'signed-in' : 'not signed-in',
+      ];
+      if (agent.canDelegate) {
+        parts.push('can delegate');
+      }
+      const label = typeof agent.displayName === 'string' ? agent.displayName : agent.id;
+      return `${label} (${agent.id}: ${parts.join(', ')})`;
+    })
+    .join(', ');
+}
+
+function printNodesHuman(nodes) {
+  console.log(`Nodes (${nodes.length}):`);
+  if (nodes.length === 0) {
+    console.log('  (none)');
+    return;
+  }
+  for (const node of nodes) {
+    const where = [node.hostname, node.platform, node.arch].filter(Boolean).join('/');
+    console.log(
+      `  ${node.nodeName ?? node.name ?? 'unknown-node'} (${node.nodeId ?? node.id}) ` +
+        `role=${node.role}${where === '' ? '' : ` host=${where}`}`,
+    );
+    console.log(`    agents: ${formatAgents(node.agents)}`);
+    if (node.lastSeenAt !== undefined) {
+      console.log(`    last seen: ${node.lastSeenAt}`);
+    }
+  }
+}
+
+async function runServe(values, booleans) {
+  const kernel = await loadKernel();
+  const port = values.port !== undefined ? parsePortValue(values.port) : 4310;
+  const lan = booleans.has('lan');
+  const explicitHost =
+    typeof values.host === 'string' && values.host.trim() !== '' ? values.host.trim() : undefined;
+  const host = explicitHost ?? (lan ? '0.0.0.0' : '127.0.0.1');
+  const isLoopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+  const allowLan = lan || !isLoopback;
+  const dataDir = resolveDataDir(values);
+  const projects = parseProjects(values);
+
+  const server = kernel.createLanTeamServer({
+    host,
+    port,
+    dataDir,
+    allowLan,
+    seedProjects: projects,
+  });
+  try {
+    await server.listen();
+  } catch (error) {
+    throw new Error(formatError(error));
+  }
+  const boundPort = server.port;
+  console.log(`IntentMeans LAN team server listening on ${server.url}`);
+  console.log(`Listening URL: ${server.url}`);
+  console.log(`Data dir: ${dataDir}`);
+  console.log(`Projects: ${projects.length > 0 ? projects.join(', ') : '(none)'}`);
+  const onLan = lan || !isLoopback;
+  if (onLan) {
+    const lanAddresses = lanIPv4Addresses();
+    const urls = [];
+    if (!isLoopback && host !== '0.0.0.0' && host !== '::') {
+      urls.push(`http://${host}:${boundPort}`);
+    }
+    for (const ip of lanAddresses) {
+      const url = `http://${ip}:${boundPort}`;
+      if (!urls.includes(url)) {
+        urls.push(url);
+      }
+    }
+    if (urls.length > 0) {
+      console.log('LAN address(es):');
+      for (const url of urls) {
+        console.log(`  ${url}`);
+      }
+      console.log(`LAN listening URL: ${urls[0]}`);
+    } else {
+      console.log('No LAN IPv4 address detected on this host.');
+    }
+  }
+
+  await new Promise((resolve) => {
+    let finished = false;
+    const shutdown = (signal) => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      console.log(`Received ${signal}; shutting down LAN team server.`);
+      resolve();
+    };
+    process.once('SIGINT', () => shutdown('SIGINT'));
+    process.once('SIGTERM', () => shutdown('SIGTERM'));
+    server.server?.once?.('error', () => shutdown('error'));
+  });
+  await server.close().catch(() => undefined);
+}
+
+async function runPairCreate(values, booleans) {
+  const kernel = await loadKernel();
+  const ttl = parsePositiveInt('ttl', values.ttl, 300);
+  const serverUrl = resolveServer(values);
+  let advertiseUrl;
+  if (typeof values['advertise-url'] === 'string' && values['advertise-url'].trim() !== '') {
+    advertiseUrl = normalizeServerUrl(values['advertise-url']);
+  } else {
+    advertiseUrl = serverUrl;
+    try {
+      const parsed = new URL(serverUrl);
+      if (parsed.hostname === '0.0.0.0' || parsed.hostname === '::') {
+        const [firstLan] = lanIPv4Addresses();
+        if (firstLan !== undefined) {
+          parsed.hostname = firstLan;
+          advertiseUrl = normalizeServerUrl(parsed.toString());
+        }
+      }
+    } catch {
+      // Keep the operator-supplied server URL as the advertise URL.
+    }
+  }
+  const dataDir = resolveDataDir(values);
+  assertOwnerTokenTransportAllowed(serverUrl);
+  const ownerToken = readOwnerToken(dataDir);
+  const client = new kernel.LanTeamClient({
+    serverUrl,
+    token: ownerToken,
+    nodeId: 'owner',
+    role: 'owner',
+  });
+  const result = await client.request('/api/lan/pair', {
+    method: 'POST',
+    body: { ttlSeconds: ttl },
+  });
+  const code = typeof result?.code === 'string' ? result.code : '';
+  if (code === '') {
+    throw new Error('Pair creation response did not include a pairing code');
+  }
+  const expiresAt = typeof result.expiresAt === 'string' ? result.expiresAt : '';
+  const joinCommand = `node scripts/lan-join.mjs --server ${advertiseUrl} --code ${code}`;
+  if (booleans.has('json')) {
+    console.log(
+      JSON.stringify(
+        {
+          pairingId: result.pairingId,
+          code,
+          pairingCode: code,
+          expiresAt,
+          ...(typeof result.expiresAtMs === 'number' ? { expiresAtMs: result.expiresAtMs } : {}),
+          role: typeof result.role === 'string' ? result.role : 'agent-worker',
+          ttlSeconds: ttl,
+          serverUrl,
+          advertiseUrl,
+          joinCommand,
+          command: joinCommand,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+  console.log(`Pairing code: ${code}`);
+  console.log(`Expires at: ${expiresAt}`);
+  console.log('Ready-to-copy join command:');
+  console.log(joinCommand);
+}
+
+async function runNodes(values, booleans) {
+  const kernel = await loadKernel();
+  const serverUrl = resolveServer(values);
+  const dataDir = resolveDataDir(values);
+  assertOwnerTokenTransportAllowed(serverUrl);
+  const ownerToken = readOwnerToken(dataDir);
+  const client = new kernel.LanTeamClient({
+    serverUrl,
+    token: ownerToken,
+    nodeId: 'owner',
+    role: 'owner',
+  });
+  const nodes = await client.listNodes();
+  if (booleans.has('json')) {
+    console.log(JSON.stringify({ nodes }, null, 2));
+    return;
+  }
+  printNodesHuman(nodes);
+}
+
+async function runStatus(values, booleans) {
+  const kernel = await loadKernel();
+  const serverUrl = resolveServer(values);
+  const dataDir = resolveDataDir(values);
+  assertOwnerTokenTransportAllowed(serverUrl);
+  const ownerToken = readOwnerToken(dataDir);
+  const client = new kernel.LanTeamClient({
+    serverUrl,
+    token: ownerToken,
+    nodeId: 'owner',
+    role: 'owner',
+  });
+  const healthResponse = await fetch(`${serverUrl}/health`);
+  const healthText = await healthResponse.text();
+  let health;
+  try {
+    health = JSON.parse(healthText);
+  } catch {
+    health = { raw: healthText };
+  }
+  if (!healthResponse.ok) {
+    throw new Error(`Health check failed (status ${healthResponse.status})`);
+  }
+  const projects = await client.listProjects();
+  const nodes = await client.listNodes();
+  const claims = [];
+  for (const project of projects) {
+    const projectClaims = await client.listClaims(project.id);
+    for (const claim of projectClaims) {
+      claims.push({ ...claim, projectId: claim.projectId ?? project.id });
+    }
+  }
+  // Project list and sequence info come from the authenticated
+  // /api/lan/projects endpoint, not from the minimal unauthenticated
+  // /health payload (which carries only { ok: true, status: 'ok' }).
+  const latestSeqByProject = {};
+  for (const project of projects) {
+    latestSeqByProject[project.id] = project.latestSeq ?? project.seq ?? 0;
+  }
+  if (booleans.has('json')) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          status: typeof health.status === 'string' ? health.status : 'ok',
+          health,
+          serverUrl,
+          projects,
+          nodes,
+          claims,
+          activeClaims: claims,
+          latestSeqByProject,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+  console.log(`Status: ok (${serverUrl})`);
+  console.log(`Projects (${projects.length}):`);
+  if (projects.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const project of projects) {
+      console.log(
+        `  ${project.id} (${project.name}) latestSeq=${project.latestSeq ?? project.seq ?? 0}`,
+      );
+    }
+  }
+  printNodesHuman(nodes);
+  console.log(`Active claims (${claims.length}):`);
+  if (claims.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const claim of claims) {
+      console.log(
+        `  ${claim.id} project=${claim.projectId} agent=${claim.agentId} ` +
+          `branch=${claim.branch ?? ''} files=${(claim.files ?? []).join(', ')}`,
+      );
+    }
+  }
+}
+
+async function main() {
+  const parsed = parseArgs(process.argv.slice(2));
+  if (parsed.command === '__help') {
+    console.log(USAGE);
+    return;
+  }
+  if (parsed.command === 'serve') {
+    await runServe(parsed.values, parsed.booleans);
+  } else if (parsed.command === 'pair') {
+    await runPairCreate(parsed.values, parsed.booleans);
+  } else if (parsed.command === 'nodes') {
+    await runNodes(parsed.values, parsed.booleans);
+  } else if (parsed.command === 'status') {
+    await runStatus(parsed.values, parsed.booleans);
+  } else {
+    throw new UsageError(`Unknown command: ${parsed.command}`);
+  }
+}
+
+try {
+  await main();
+} catch (error) {
+  if (error instanceof UsageError) {
+    console.error(`Error: ${error.message}`);
+    console.error(USAGE);
+    process.exitCode = 2;
+  } else {
+    console.error(`Error: ${formatError(error)}`);
+    process.exitCode = 1;
+  }
+}

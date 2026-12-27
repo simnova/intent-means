@@ -1,0 +1,923 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { assertNoSecretsInReport, isPrivateLanHost } from '../packages/kernel/dist/index.js';
+
+const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.dirname(scriptsDir);
+const serverScript = path.join(scriptsDir, 'lan-server.mjs');
+const joinScript = path.join(scriptsDir, 'lan-join.mjs');
+const clientScript = path.join(scriptsDir, 'lan-client.mjs');
+const tempRoots = [];
+
+function makeTempRoot(prefix) {
+  const root = mkdtempSync(path.join(tmpdir(), prefix));
+  tempRoots.push(root);
+  return root;
+}
+
+after(() => {
+  for (const root of tempRoots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function runScript(script, args, options = {}) {
+  const result = spawnSync(process.execPath, [script, ...args], {
+    cwd: options.cwd ?? repoRoot,
+    encoding: 'utf8',
+    timeout: options.timeout ?? 30000,
+    env: { ...process.env, ...(options.env ?? {}) },
+  });
+  return {
+    code: result.status,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+    error: result.error,
+  };
+}
+
+function runOk(script, args, options = {}) {
+  const result = runScript(script, args, options);
+  assert.equal(
+    result.code,
+    0,
+    `expected success for ${path.basename(script)} ${args.join(' ')}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+  );
+  return result;
+}
+
+function runJson(script, args, options = {}) {
+  const result = runOk(script, [...args, '--json'], options);
+  return JSON.parse(result.stdout);
+}
+
+async function getFreePort() {
+  const probe = createServer();
+  await new Promise((resolve, reject) => {
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', resolve);
+  });
+  const address = probe.address();
+  const port = typeof address === 'object' && address !== null ? address.port : 0;
+  await new Promise((resolve) => probe.close(resolve));
+  assert.ok(port > 0, 'expected a free port');
+  return port;
+}
+
+async function api(url, pathname, init = {}) {
+  const headers = new Headers();
+  if (init.token !== undefined) {
+    headers.set('authorization', `Bearer ${init.token}`);
+  }
+  let body;
+  if (init.body !== undefined) {
+    headers.set('content-type', 'application/json');
+    body = JSON.stringify(init.body);
+  }
+  const response = await fetch(`${url}${pathname}`, {
+    method: init.method ?? 'GET',
+    headers,
+    body,
+  });
+  const text = await response.text();
+  let parsed = {};
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = { raw: text };
+  }
+  return { status: response.status, body: parsed };
+}
+
+function spawnServer(args, url) {
+  const child = spawn(process.execPath, [serverScript, ...args], {
+    cwd: repoRoot,
+    env: { ...process.env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk;
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise((resolve) => {
+    child.once('close', (code, signal) => resolve({ code, signal }));
+  });
+  return {
+    child,
+    url,
+    exited,
+    output: () => `${stdout}\n${stderr}`,
+    stdout: () => stdout,
+    isExited: () => child.exitCode !== null || child.signalCode !== null,
+  };
+}
+
+async function waitForHealth(handle, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError;
+  while (Date.now() < deadline) {
+    if (handle.isExited()) {
+      throw new Error(`LAN server exited early.\nOutput:\n${handle.output()}`);
+    }
+    try {
+      const response = await fetch(`${handle.url}/health`);
+      if (response.ok) {
+        return;
+      }
+      lastError = new Error(`health status ${response.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(
+    `LAN server did not become healthy at ${handle.url}: ${lastError instanceof Error ? lastError.message : String(lastError)}\nOutput:\n${handle.output()}`,
+  );
+}
+
+async function startServer({ dataDir, port, extraArgs = [] }) {
+  const url = `http://127.0.0.1:${port}`;
+  let lastError;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const handle = spawnServer(
+      [
+        'serve',
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(port),
+        '--data-dir',
+        dataDir,
+        '--projects',
+        'openclinxr,opencloudxr,intent-means',
+        ...extraArgs,
+      ],
+      url,
+    );
+    try {
+      await waitForHealth(handle);
+      assert.match(handle.stdout(), /Listening URL:/);
+      assert.ok(handle.stdout().includes(url), 'serve output must print the listening URL');
+      return handle;
+    } catch (error) {
+      lastError = error;
+      if (!handle.isExited()) {
+        handle.child.kill('SIGKILL');
+      }
+      await handle.exited.catch(() => undefined);
+      if (!/EADDRINUSE|address already in use/i.test(handle.output())) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  throw lastError ?? new Error('LAN server failed to start');
+}
+
+async function stopServer(handle, signal = 'SIGTERM') {
+  if (handle.isExited()) {
+    return handle.exited;
+  }
+  handle.child.kill(signal);
+  const result = await Promise.race([
+    handle.exited,
+    new Promise((resolve) => {
+      setTimeout(() => {
+        handle.child.kill('SIGKILL');
+        resolve({ code: null, signal: 'SIGKILL' });
+      }, 5000);
+    }),
+  ]);
+  return result;
+}
+
+function modeOf(target) {
+  return statSync(target).mode & 0o777;
+}
+
+describe('lan CLI scripts', () => {
+  test('scripts are executable with a node shebang', () => {
+    for (const script of [serverScript, joinScript, clientScript]) {
+      const content = readFileSync(script, 'utf8');
+      assert.ok(
+        content.startsWith('#!/usr/bin/env node\n'),
+        `${script} must start with env node shebang`,
+      );
+      assert.notEqual(modeOf(script) & 0o111, 0, `${script} must be executable`);
+    }
+  });
+
+  test('--help exits 0 and missing/invalid arguments exit non-zero', () => {
+    for (const script of [serverScript, joinScript, clientScript]) {
+      const help = runScript(script, ['--help']);
+      assert.equal(help.code, 0, `${path.basename(script)} --help failed: ${help.stderr}`);
+      assert.match(help.stdout, /Usage:/);
+    }
+
+    const failures = [
+      [joinScript, []],
+      [joinScript, ['--server', 'http://127.0.0.1:4310']],
+      [joinScript, ['--code', 'abc']],
+      [joinScript, ['--server', 'http://127.0.0.1:4310', '--code', 'abc', '--bogus']],
+      [clientScript, []],
+      [clientScript, ['nope']],
+      [clientScript, ['claim', '--project', 'openclinxr']],
+      [clientScript, ['release', '--project', 'openclinxr', '--claim', 'claim_x']],
+      [clientScript, ['poll']],
+      [serverScript, ['nope']],
+      [serverScript, ['pair', 'bogus']],
+      [serverScript, ['serve', '--port', 'not-a-port']],
+      [serverScript, ['serve', '--bogus-flag']],
+    ];
+    for (const [script, args] of failures) {
+      const result = runScript(script, args);
+      assert.notEqual(
+        result.code,
+        0,
+        `expected failure for ${path.basename(script)} ${args.join(' ')}`,
+      );
+    }
+  });
+
+  test('agents discovery works offline with zero secrets', () => {
+    const report = runJson(clientScript, ['agents']);
+    assertNoSecretsInReport(report);
+    assert.ok(Array.isArray(report.agents));
+    assert.deepEqual(
+      report.agents.map((agent) => agent.id),
+      ['claude', 'codex', 'grok', 'opencode'],
+    );
+    for (const agent of report.agents) {
+      assert.equal(typeof agent.installed, 'boolean');
+      assert.equal(typeof agent.signedIn, 'boolean');
+      assert.equal(typeof agent.canDelegate, 'boolean');
+    }
+    const serialized = JSON.stringify(report).toLowerCase();
+    for (const pattern of [
+      'sk-',
+      'bearer ',
+      'refresh_token',
+      'access_token',
+      'api_key',
+      'password',
+    ]) {
+      assert.equal(serialized.includes(pattern), false, `agent report must not contain ${pattern}`);
+    }
+
+    const human = runScript(clientScript, ['agents']);
+    assert.equal(human.code, 0, human.stderr);
+    assert.match(human.stdout, /claude/);
+    assert.match(human.stdout, /codex/);
+    assert.match(human.stdout, /grok/);
+    assert.match(human.stdout, /opencode/);
+  });
+
+  test('serve --lan prints the listening URL without any owner credential', {
+    timeout: 30000,
+  }, async () => {
+    const dataDir = path.join(makeTempRoot('lan-team-lan-'), 'data');
+    const port = await getFreePort();
+    const handle = await startServer({ dataDir, port, extraArgs: ['--lan'] });
+    try {
+      const out = handle.stdout();
+      assert.match(out, /LAN/);
+      const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+      assert.equal(out.includes(ownerToken), false);
+    } finally {
+      const stopped = await stopServer(handle, 'SIGTERM');
+      assert.equal(
+        stopped.code,
+        0,
+        `serve --lan must shut down cleanly on SIGTERM\n${handle.output()}`,
+      );
+      const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+      assert.equal(handle.output().includes(ownerToken), false);
+    }
+  });
+
+  test('end-to-end pairing, discovery, claims, events, and durable restart', {
+    timeout: 120000,
+  }, async () => {
+    const root = makeTempRoot('lan-team-e2e-');
+    const dataDir = path.join(root, 'server-data');
+    const port = await getFreePort();
+    const url = `http://127.0.0.1:${port}`;
+
+    let server = await startServer({ dataDir, port });
+    let secondServer;
+    try {
+      // Owner token exists on disk with tight permissions but is never printed.
+      const ownerTokenPath = path.join(dataDir, 'owner-token.txt');
+      assert.equal(existsSync(ownerTokenPath), true);
+      assert.equal(modeOf(ownerTokenPath), 0o600);
+      const ownerToken = readFileSync(ownerTokenPath, 'utf8').trim();
+      assert.match(ownerToken, /^im_lan_/);
+      assert.equal(server.output().includes(ownerToken), false);
+
+      // Unauthorized requests are rejected with 401.
+      assert.equal((await api(url, '/api/lan/projects')).status, 401);
+      assert.equal((await api(url, '/api/lan/projects', { token: 'im_lan_bogus' })).status, 401);
+      assert.equal((await api(url, '/api/lan/nodes')).status, 401);
+
+      // Minimal unauthenticated /health: no project IDs, counts, or seqs.
+      const healthResponse = await fetch(`${url}/health`);
+      assert.equal(healthResponse.status, 200);
+      assert.deepEqual(await healthResponse.json(), { ok: true, status: 'ok' });
+
+      // Pairing code for client A via JSON output.
+      const pairA = runJson(serverScript, [
+        'pair',
+        'create',
+        '--server',
+        url,
+        '--advertise-url',
+        url,
+        '--data-dir',
+        dataDir,
+        '--ttl',
+        '300',
+      ]);
+      assert.match(pairA.code, /^[0-9a-f]{24}$/);
+      assert.ok(Date.parse(pairA.expiresAt) > Date.now());
+      assert.equal(
+        pairA.joinCommand,
+        `node scripts/lan-join.mjs --server ${url} --code ${pairA.code}`,
+      );
+
+      const configA = path.join(root, 'client-a', 'lan-node.json');
+      const joinA = runOk(joinScript, [
+        '--server',
+        url,
+        '--code',
+        pairA.code,
+        '--name',
+        'client-a',
+        '--config',
+        configA,
+        '--json',
+      ]);
+      const savedA = JSON.parse(readFileSync(configA, 'utf8'));
+      assert.equal(savedA.serverUrl, url);
+      assert.equal(typeof savedA.nodeId, 'string');
+      assert.equal(savedA.role, 'agent-worker');
+      assert.equal(typeof savedA.joinedAt, 'string');
+      assert.match(savedA.token, /^im_lan_/);
+      assert.equal(modeOf(configA), 0o600);
+      assert.equal(modeOf(path.dirname(configA)), 0o700);
+      const joinAOutput = `${joinA.stdout}\n${joinA.stderr}`;
+      assert.equal(
+        joinAOutput.includes(savedA.token),
+        false,
+        'join must never print the node credential',
+      );
+      const joinAJson = JSON.parse(joinA.stdout);
+      assert.equal(Object.hasOwn(joinAJson, 'token'), false);
+      assert.equal(joinAJson.nodeId, savedA.nodeId);
+
+      // Pairing codes are single-use: reuse is rejected and writes no config.
+      const reuseConfig = path.join(root, 'client-reuse', 'lan-node.json');
+      const reuse = runScript(joinScript, [
+        '--server',
+        url,
+        '--code',
+        pairA.code,
+        '--name',
+        'client-reuse',
+        '--config',
+        reuseConfig,
+        '--json',
+      ]);
+      assert.notEqual(reuse.code, 0);
+      assert.match(`${reuse.stdout}\n${reuse.stderr}`, /410|already been used|PAIRING/i);
+      assert.equal(existsSync(reuseConfig), false);
+      assert.equal(`${reuse.stdout}\n${reuse.stderr}`.includes(savedA.token), false);
+
+      // Pairing code for client B via the human-readable ready-to-copy command.
+      const pairBHuman = runOk(serverScript, [
+        'pair',
+        'create',
+        '--server',
+        url,
+        '--advertise-url',
+        url,
+        '--data-dir',
+        dataDir,
+      ]);
+      const codeBMatch = /Pairing code:\s*([0-9a-f]{24})/.exec(pairBHuman.stdout);
+      assert.ok(codeBMatch !== null, pairBHuman.stdout);
+      const codeB = codeBMatch[1];
+      assert.ok(
+        pairBHuman.stdout.includes(`node scripts/lan-join.mjs --server ${url} --code ${codeB}`),
+        pairBHuman.stdout,
+      );
+      assert.match(pairBHuman.stdout, /Expires at:/);
+
+      const configB = path.join(root, 'client-b', 'lan-node.json');
+      const joinB = runOk(joinScript, [
+        '--server',
+        url,
+        '--code',
+        codeB,
+        '--name',
+        'client-b',
+        '--config',
+        configB,
+      ]);
+      const savedB = JSON.parse(readFileSync(configB, 'utf8'));
+      assert.equal(modeOf(configB), 0o600);
+      assert.equal(modeOf(path.dirname(configB)), 0o700);
+      assert.notEqual(savedB.nodeId, savedA.nodeId);
+      assert.equal(`${joinB.stdout}\n${joinB.stderr}`.includes(savedB.token), false);
+
+      // Agent-worker tokens cannot mutate Intent directly (403), owner can read.
+      const intentAttempt = await api(url, '/api/lan/projects/openclinxr/intents', {
+        method: 'POST',
+        token: savedA.token,
+        body: { title: 'Worker may not set intent' },
+      });
+      assert.equal(intentAttempt.status, 403);
+      assert.equal(intentAttempt.body.error, 'FORBIDDEN_ROLE');
+
+      // Local discovery is advertised cleanly with zero secrets.
+      const nodesFromA = runJson(clientScript, ['nodes', '--config', configA]);
+      assertNoSecretsInReport(nodesFromA);
+      const nodeIds = nodesFromA.nodes.map((node) => node.nodeId);
+      assert.ok(nodeIds.includes(savedA.nodeId));
+      assert.ok(nodeIds.includes(savedB.nodeId));
+      for (const node of nodesFromA.nodes) {
+        assert.ok(Array.isArray(node.agents));
+        assert.deepEqual(
+          node.agents.map((agent) => agent.id),
+          ['claude', 'codex', 'grok', 'opencode'],
+        );
+      }
+      assert.equal(JSON.stringify(nodesFromA).includes(savedA.token), false);
+      assert.equal(JSON.stringify(nodesFromA).includes(savedB.token), false);
+
+      // Multi-project durable state is seeded and visible to both nodes.
+      const projectsFromA = runJson(clientScript, ['projects', '--config', configA]);
+      const projectIds = projectsFromA.projects.map((project) => project.id);
+      assert.ok(projectIds.includes('openclinxr'));
+      assert.ok(projectIds.includes('opencloudxr'));
+      assert.ok(projectIds.includes('intent-means'));
+      const projectsFromB = runJson(clientScript, ['projects', '--config', configB]);
+      assert.deepEqual(
+        projectsFromB.projects.map((project) => project.id).sort(),
+        [...projectIds].sort(),
+      );
+
+      // Heartbeat re-advertises detected agents.
+      const heartbeat = runJson(clientScript, ['heartbeat', '--config', configA]);
+      assert.equal(heartbeat.ok, true);
+      assert.equal(typeof heartbeat.serverTime, 'string');
+
+      // Claims: A claims overlapping files, B conflicts (409), B claims disjoint files.
+      const claimA = runJson(clientScript, [
+        'claim',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--branch',
+        'feat/a',
+        '--files',
+        'src/shared.ts,src/a.ts',
+        '--agent',
+        'claude',
+        '--worktree',
+        '/tmp/work-a',
+      ]);
+      const claimARecord = claimA.claim ?? claimA;
+      assert.equal(claimARecord.version, 1);
+      assert.deepEqual(claimARecord.files, ['src/shared.ts', 'src/a.ts']);
+      assert.equal(claimARecord.branch, 'feat/a');
+
+      const conflict = runScript(clientScript, [
+        'claim',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--branch',
+        'feat/b',
+        '--files',
+        'src/shared.ts',
+        '--agent',
+        'codex',
+        '--json',
+      ]);
+      assert.notEqual(conflict.code, 0);
+      assert.match(`${conflict.stdout}\n${conflict.stderr}`, /409|CLAIM_CONFLICT/);
+
+      const claimB = runJson(clientScript, [
+        'claim',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--branch',
+        'feat/b',
+        '--files',
+        'docs/readme.md',
+        '--agent',
+        'codex',
+      ]);
+      const claimBRecord = claimB.claim ?? claimB;
+      assert.equal(claimBRecord.version, 1);
+
+      // Stale version release conflicts (409); correct version releases.
+      const staleRelease = runScript(clientScript, [
+        'release',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--claim',
+        claimARecord.id,
+        '--version',
+        '999',
+        '--json',
+      ]);
+      assert.notEqual(staleRelease.code, 0);
+      assert.match(`${staleRelease.stdout}\n${staleRelease.stderr}`, /409|VERSION_CONFLICT/);
+
+      const released = runJson(clientScript, [
+        'release',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--claim',
+        claimARecord.id,
+        '--version',
+        '1',
+      ]);
+      assert.equal((released.claim ?? released).status, 'released');
+
+      // After release, B may claim the previously held file on the other project too.
+      const claimBOpenCloud = runJson(clientScript, [
+        'claim',
+        '--config',
+        configB,
+        '--project',
+        'opencloudxr',
+        '--branch',
+        'feat/cloud',
+        '--files',
+        'src/shared.ts',
+        '--agent',
+        'grok',
+      ]);
+      assert.equal((claimBOpenCloud.claim ?? claimBOpenCloud).projectId, 'opencloudxr');
+
+      // Intent proposals from workers stay pending human approval.
+      const proposal = runJson(clientScript, [
+        'propose-intent',
+        '--config',
+        configA,
+        '--project',
+        'opencloudxr',
+        '--title',
+        'Add offline queue',
+        '--rationale',
+        'Workers may lose LAN connectivity',
+      ]);
+      const proposalRecord = proposal.proposal ?? proposal;
+      assert.equal(proposalRecord.status, 'pending_human_approval');
+      assert.equal(proposalRecord.title, 'Add offline queue');
+
+      // A worker cannot forge the human gate with a client-supplied id,
+      // status, or approvedBy field.
+      const forgedProposal = await api(url, '/api/lan/projects/opencloudxr/intent-proposals', {
+        method: 'POST',
+        token: savedA.token,
+        body: {
+          id: 'proposal_forgedid0000',
+          approvedBy: 'owner',
+          status: 'approved',
+          title: 'Forged approval',
+          rationale: 'smuggled',
+          agentId: 'claude',
+        },
+      });
+      assert.equal(forgedProposal.status, 201);
+      const forgedRecord = forgedProposal.body.proposal;
+      assert.notEqual(forgedRecord.id, 'proposal_forgedid0000');
+      assert.match(forgedRecord.id, /^proposal_[0-9a-f]{24}$/);
+      assert.equal(forgedRecord.status, 'pending_human_approval');
+      assert.equal(Object.hasOwn(forgedRecord, 'approvedBy'), false);
+
+      // Workers cannot spoof server/owner event kinds via updates.
+      const spoofedUpdate = await api(url, '/api/lan/projects/openclinxr/updates', {
+        method: 'POST',
+        token: savedA.token,
+        body: { kind: 'intent_updated', summary: 'spoofed' },
+      });
+      assert.equal(spoofedUpdate.status, 400);
+
+      // Deeply nested JSON is rejected and does not poison later writes
+      // (the post-restart publish below proves subsequent writes work).
+      let deepPayload = { leaf: true };
+      for (let depth = 0; depth < 40; depth += 1) {
+        deepPayload = { next: deepPayload };
+      }
+      const deepUpdate = await api(url, '/api/lan/projects/openclinxr/updates', {
+        method: 'POST',
+        token: savedA.token,
+        body: { kind: 'note', summary: 'too deep', payload: deepPayload },
+      });
+      assert.equal(deepUpdate.status, 400);
+      assert.equal(deepUpdate.body.error, 'BAD_REQUEST');
+      assert.equal(deepUpdate.body.message, 'JSON nesting depth exceeds limit');
+
+      // Publish + poll on client A sees client B's update.
+      const published = runJson(clientScript, [
+        'publish',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--kind',
+        'note',
+        '--summary',
+        'before restart event',
+      ]);
+      const publishedRecord = published.event ?? published.update ?? published;
+      assert.equal(typeof publishedRecord.seq, 'number');
+
+      const polled = runJson(clientScript, [
+        'poll',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--since',
+        '0',
+      ]);
+      assert.ok(polled.events.map((event) => event.summary).includes('before restart event'));
+      const seqBeforeMissed = polled.latestSeq;
+      assert.ok(seqBeforeMissed >= publishedRecord.seq);
+
+      // Human poll output shows server-stamped type, author role, and
+      // nodeId explicitly alongside kind/summary.
+      const pollHuman = runOk(clientScript, [
+        'poll',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--since',
+        '0',
+      ]);
+      assert.match(pollHuman.stdout, /type=update/);
+      assert.match(pollHuman.stdout, /role=agent-worker/);
+      assert.ok(pollHuman.stdout.includes(`nodeId=${savedB.nodeId}`), pollHuman.stdout);
+
+      // An event A has not polled yet, published right before the restart.
+      const missed = runJson(clientScript, [
+        'publish',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--kind',
+        'note',
+        '--summary',
+        'missed before restart',
+      ]);
+      assert.ok((missed.event ?? missed.update ?? missed).seq > seqBeforeMissed);
+
+      // Owner-side server helpers: nodes + status (health, projects, nodes, claims).
+      const serverNodes = runJson(serverScript, ['nodes', '--server', url, '--data-dir', dataDir]);
+      assert.equal(serverNodes.nodes.length, 2);
+      assert.ok(serverNodes.nodes.some((node) => node.nodeName === 'client-a'));
+      assert.ok(serverNodes.nodes.some((node) => node.nodeName === 'client-b'));
+
+      const status = runJson(serverScript, ['status', '--server', url, '--data-dir', dataDir]);
+      assert.equal(status.ok, true);
+      assert.equal(status.health.ok, true);
+      assert.ok(status.projects.map((project) => project.id).includes('openclinxr'));
+      assert.ok(status.projects.map((project) => project.id).includes('opencloudxr'));
+      // Sequence info in status comes from authenticated /api/lan/projects.
+      const statusOpenclinxr = status.projects.find((project) => project.id === 'openclinxr');
+      assert.equal(
+        status.latestSeqByProject.openclinxr,
+        statusOpenclinxr.latestSeq ?? statusOpenclinxr.seq,
+      );
+      assert.equal(status.nodes.length, 2);
+      const activeClaims = status.claims ?? status.activeClaims;
+      assert.ok(activeClaims.some((claim) => claim.id === claimBRecord.id));
+      assert.ok(activeClaims.some((claim) => claim.projectId === 'opencloudxr'));
+      assert.equal(
+        activeClaims.some((claim) => claim.id === claimARecord.id),
+        false,
+      );
+
+      const humanStatus = runScript(serverScript, [
+        'status',
+        '--server',
+        url,
+        '--data-dir',
+        dataDir,
+      ]);
+      assert.equal(humanStatus.code, 0, humanStatus.stderr);
+      assert.match(humanStatus.stdout, /Active claims/);
+      assert.match(humanStatus.stdout, /opencloudxr/);
+
+      // Restart persistence: SIGTERM shuts down cleanly; same data dir + port resumes.
+      const stopped = await stopServer(server, 'SIGTERM');
+      assert.equal(
+        stopped.code,
+        0,
+        `SIGTERM must shut the server down cleanly\n${server.output()}`,
+      );
+      assert.equal(server.output().includes(ownerToken), false);
+      assert.equal(server.output().includes(savedA.token), false);
+      assert.equal(server.output().includes(savedB.token), false);
+      server = undefined;
+
+      secondServer = await startServer({ dataDir, port });
+      assert.equal(readFileSync(ownerTokenPath, 'utf8').trim(), ownerToken);
+
+      const projectsAfter = runJson(clientScript, ['projects', '--config', configA]);
+      assert.ok(projectsAfter.projects.map((project) => project.id).includes('openclinxr'));
+      assert.ok(projectsAfter.projects.map((project) => project.id).includes('opencloudxr'));
+
+      const nodesAfter = runJson(clientScript, ['nodes', '--config', configB]);
+      assert.equal(nodesAfter.nodes.length, 2);
+
+      const claimsAfter = await api(url, '/api/lan/projects/openclinxr/claims', {
+        token: savedB.token,
+      });
+      assert.equal(claimsAfter.status, 200);
+      assert.ok(claimsAfter.body.claims.some((claim) => claim.id === claimBRecord.id));
+
+      // Client reconnect/resync: A polls from its pre-restart cursor and
+      // receives the event it missed, then a post-restart event from B.
+      const afterRestart = runJson(clientScript, [
+        'publish',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--kind',
+        'note',
+        '--summary',
+        'after restart event',
+      ]);
+      assert.ok((afterRestart.event ?? afterRestart.update ?? afterRestart).seq > seqBeforeMissed);
+
+      const resync = runJson(clientScript, [
+        'poll',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--since',
+        String(seqBeforeMissed),
+      ]);
+      const summaries = resync.events.map((event) => event.summary);
+      assert.ok(summaries.includes('missed before restart'), summaries.join(', '));
+      assert.ok(summaries.includes('after restart event'), summaries.join(', '));
+
+      const heartbeatAfter = runJson(clientScript, ['heartbeat', '--config', configA]);
+      assert.equal(heartbeatAfter.ok, true);
+
+      // lan-join must not chmod a pre-existing config directory (only a
+      // directory it created itself gets mode 0o700).
+      const pairC = runJson(serverScript, [
+        'pair',
+        'create',
+        '--server',
+        url,
+        '--advertise-url',
+        url,
+        '--data-dir',
+        dataDir,
+      ]);
+      const preExistingDir = path.join(root, 'pre-existing-config');
+      mkdirSync(preExistingDir, { recursive: true });
+      chmodSync(preExistingDir, 0o755);
+      assert.equal(modeOf(preExistingDir), 0o755);
+      const configC = path.join(preExistingDir, 'lan-node.json');
+      runOk(joinScript, [
+        '--server',
+        url,
+        '--code',
+        pairC.code,
+        '--name',
+        'client-c',
+        '--config',
+        configC,
+        '--json',
+      ]);
+      assert.equal(modeOf(preExistingDir), 0o755);
+      assert.equal(modeOf(configC), 0o600);
+
+      const stoppedSecond = await stopServer(secondServer, 'SIGINT');
+      assert.equal(
+        stoppedSecond.code,
+        0,
+        `SIGINT must shut the server down cleanly\n${secondServer.output()}`,
+      );
+      assert.equal(secondServer.output().includes(ownerToken), false);
+      secondServer = undefined;
+    } finally {
+      if (server !== undefined && server !== null) {
+        await stopServer(server, 'SIGKILL').catch(() => undefined);
+      }
+      if (secondServer !== undefined && secondServer !== null) {
+        await stopServer(secondServer, 'SIGKILL').catch(() => undefined);
+      }
+    }
+  });
+
+  test('assertNoSecretsInReport allows desk-mac/task-runner, rejects real sk- tokens, fails closed on circular', () => {
+    assert.doesNotThrow(() =>
+      assertNoSecretsInReport({ hostname: 'desk-mac', nodeName: 'task-runner', agents: [] }),
+    );
+    const realToken = `sk-${'Ab1_'.repeat(6)}`;
+    assert.throws(() => assertNoSecretsInReport({ value: realToken }), /forbidden secret pattern/);
+    assert.throws(
+      () => assertNoSecretsInReport({ nodeName: realToken }),
+      /forbidden secret pattern/,
+    );
+    assert.throws(
+      () => assertNoSecretsInReport({ hostname: realToken }),
+      /forbidden secret pattern/,
+    );
+    const circular = { hostname: 'desk-mac' };
+    circular.self = circular;
+    assert.throws(() => assertNoSecretsInReport(circular), /forbidden secret pattern/);
+  });
+
+  test('owner-authenticated admin commands refuse the owner token over non-loopback HTTP', () => {
+    const root = makeTempRoot('lan-team-owner-guard-');
+    const dataDir = path.join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const fakeOwnerToken = 'im_lan_fake_owner_token_for_guard_test';
+    writeFileSync(path.join(dataDir, 'owner-token.txt'), `${fakeOwnerToken}\n`, { mode: 0o600 });
+
+    const refused = [
+      ['pair', 'create', '--server', 'http://192.168.1.42:4310', '--data-dir', dataDir],
+      ['nodes', '--server', 'http://example.com:4310', '--data-dir', dataDir],
+      ['status', '--server', 'http://10.0.0.5:4310', '--data-dir', dataDir],
+    ];
+    for (const args of refused) {
+      const result = runScript(serverScript, args);
+      assert.notEqual(result.code, 0, `expected refusal for ${args.join(' ')}`);
+      const output = `${result.stdout}\n${result.stderr}`;
+      assert.match(output, /Refusing to send the owner token/);
+      assert.equal(output.includes(fakeOwnerToken), false);
+    }
+
+    // Loopback http:// and https:// pass the transport guard (these fail
+    // later with a network error against the dead port, not the refusal).
+    for (const serverUrl of ['http://127.0.0.1:9', 'https://127.0.0.1:9']) {
+      const result = runScript(serverScript, [
+        'nodes',
+        '--server',
+        serverUrl,
+        '--data-dir',
+        dataDir,
+      ]);
+      assert.notEqual(result.code, 0);
+      assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /Refusing to send the owner token/);
+    }
+  });
+
+  test('isPrivateLanHost rejects fc-public.example.com', () => {
+    assert.equal(isPrivateLanHost('fc-public.example.com'), false);
+    assert.equal(isPrivateLanHost('fd-public.example.com'), false);
+    assert.equal(isPrivateLanHost('192.168.1.42'), true);
+    assert.equal(isPrivateLanHost('fd00::1'), true);
+  });
+
+  test('docs document direct LAN pairing and the SSH tunnel alternative', () => {
+    const docs = readFileSync(path.join(repoRoot, 'docs', 'lan-team-setup.md'), 'utf8');
+    assert.ok(docs.includes('ssh -N -L 4310:127.0.0.1:4310 <m1-host>'), docs.slice(0, 400));
+    assert.ok(docs.includes('--server http://127.0.0.1:4310'));
+    assert.ok(docs.includes('http://192.168.1.42:4310') || docs.includes('192.168.1.42'));
+  });
+});

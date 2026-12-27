@@ -11,6 +11,9 @@
         "scripts/copy-admin.mjs",
         "scripts/admin-public.mjs",
         "scripts/*.test.mjs",
+        "scripts/lan-server.mjs",
+        "scripts/lan-join.mjs",
+        "scripts/lan-client.mjs",
         "scripts/sync-parallel.mjs"
       ],
       "ignoreDependencies": [
