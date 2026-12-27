@@ -18,11 +18,12 @@ const USAGE = `Usage:
 Commands:
   agents [--json]
       Detect locally installed & signed-in coding agents (offline).
-  heartbeat [--with-capacity] [--lock-root <dir>] [--json]
+  heartbeat [--with-capacity] [--lock-root <dir>] [--cap <c1,c2>] [--json]
       Re-detect local agents and heartbeat to the coordinator. With
       --with-capacity, also attach a lightweight machine capacity snapshot
       (slot pools, CPU/memory/disk, quiesce state) read from --lock-root;
-      the snapshot carries no slot tokens, labels, or credentials.
+      the snapshot carries no slot tokens, labels, or credentials. With
+      --cap, also advertise extra node capabilities for task suitability.
   nodes [--json]
       List all joined nodes and their advertised agents.
   projects [--json]
@@ -37,6 +38,18 @@ Commands:
       Poll project events after a sequence cursor (default 0).
   propose-intent --project <p> --title <t> --rationale <r> [--json]
       Propose an intent change for human owner approval.
+  tasks --project <p> [--status <s>] [--ranked] [--suitable] [--intent <id>] [--cap <c1,c2>] [--json]
+      List shared queue tasks for a project.
+  task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d>] [--json]
+      Create a ranked shared task tied to an intent.
+  task-claim-next --project <p> [--agent <a>] [--cap <c1,c2>] [--intent <id>] [--json]
+      Atomically claim the highest-ranked suitable open task.
+  task-claim --project <p> --task <id> [--agent <a>] [--cap <c1,c2>] [--json]
+      Atomically claim a specific open task.
+  task-complete --project <p> --task <id> [--summary <s>] [--failed] [--json]
+      Complete (or fail) a claimed task.
+  task-release --project <p> --task <id> [--reason <r>] [--json]
+      Release a claimed task back to the open queue.
 
 Options:
   --config <path>   Node config file (default ~/.intentmeans/lan-node.json).
@@ -53,6 +66,8 @@ Options:
   --lock-root <dir> heartbeat --with-capacity only: machine-coordination
                     lock root to read the snapshot from (default: the
                     resolved IntentMeans/OpenClinXR lock root).
+  --cap <c1,c2>     heartbeat/tasks/task-claim-next/task-claim: comma-separated
+                    node capabilities to advertise or filter by.
   --json            Print machine-readable JSON.
   -h, --help        Show this help.
 `;
@@ -99,12 +114,40 @@ const VALUE_ALIASES = new Map([
   ['tls-cert', 'tls-cert'],
   ['tlsCert', 'tls-cert'],
   ['tls-cert-pem', 'tls-cert'],
+  ['status', 'status'],
+  ['intent', 'intent'],
+  ['intent-id', 'intent'],
+  ['intentId', 'intent'],
+  ['cap', 'cap'],
+  ['caps', 'cap'],
+  ['capabilities', 'cap'],
+  ['capability', 'cap'],
+  ['priority', 'priority'],
+  ['require-cap', 'require-cap'],
+  ['require-caps', 'require-cap'],
+  ['required-capabilities', 'require-cap'],
+  ['requiredCapability', 'require-cap'],
+  ['require-agent', 'require-agent'],
+  ['required-agent', 'require-agent'],
+  ['prefer-agent', 'prefer-agent'],
+  ['preferred-agent', 'prefer-agent'],
+  ['task', 'task'],
+  ['task-id', 'task'],
+  ['taskId', 'task'],
+  ['reason', 'reason'],
+  ['min-priority', 'minPriority'],
+  ['minPriority', 'minPriority'],
 ]);
 const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root']);
-const BOOLEAN_FLAGS = new Set(['json', 'help', 'with-capacity']);
+const BOOLEAN_FLAGS = new Set(['json', 'help', 'with-capacity', 'ranked', 'suitable', 'failed']);
+const COMMAND_BOOLEAN_VALUES = {
+  heartbeat: new Set(['with-capacity']),
+  tasks: new Set(['ranked', 'suitable']),
+  'task-complete': new Set(['failed']),
+};
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
-  heartbeat: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root']),
+  heartbeat: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root', 'cap']),
   nodes: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   projects: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   claim: new Set([
@@ -143,6 +186,64 @@ const COMMAND_VALUES = {
     'rationale',
     'agent',
   ]),
+  tasks: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'status',
+    'intent',
+    'cap',
+    'agent',
+    'minPriority',
+  ]),
+  'task-create': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'title',
+    'intent',
+    'priority',
+    'require-cap',
+    'require-agent',
+    'prefer-agent',
+    'files',
+    'rationale',
+  ]),
+  'task-claim-next': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'agent',
+    'cap',
+    'intent',
+    'minPriority',
+  ]),
+  'task-claim': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'agent',
+    'cap',
+  ]),
+  'task-complete': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'summary',
+  ]),
+  'task-release': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task', 'reason']),
 };
 
 class UsageError extends Error {}
@@ -201,6 +302,14 @@ function parseCommandFlags(rest, command) {
     const rawName = eq === -1 ? token.slice(2) : token.slice(2, eq);
     const inline = eq === -1 ? undefined : token.slice(eq + 1);
     if (BOOLEAN_FLAGS.has(rawName)) {
+      const allowedBooleans = COMMAND_BOOLEAN_VALUES[command];
+      if (
+        rawName !== 'json' &&
+        rawName !== 'help' &&
+        (allowedBooleans === undefined || !allowedBooleans.has(rawName))
+      ) {
+        throw new UsageError(`Unknown option for ${command}: --${rawName}`);
+      }
       if (inline === undefined || inline === 'true') {
         booleans.add(rawName);
       } else if (inline !== 'false') {
@@ -438,6 +547,13 @@ function parseNonNegativeInteger(name, raw) {
   return Number(raw);
 }
 
+function parseInteger(name, raw) {
+  if (!/^-?\d+$/.test(raw.trim())) {
+    throw new UsageError(`Invalid --${name}: expected an integer, got ${raw}`);
+  }
+  return Number(raw);
+}
+
 function parsePositiveInteger(name, raw) {
   if (!/^\d+$/.test(raw.trim()) || Number(raw) <= 0) {
     throw new UsageError(`Invalid --${name}: expected a positive integer, got ${raw}`);
@@ -613,6 +729,38 @@ function printNodesHuman(nodes) {
   }
 }
 
+function printTasksHuman(tasks, project) {
+  console.log(`Tasks on ${sanitizeTerminal(project)} (${tasks.length}):`);
+  if (tasks.length === 0) {
+    console.log('  (none)');
+    return;
+  }
+  for (const task of tasks) {
+    const caps = Array.isArray(task.requiredCapabilities)
+      ? task.requiredCapabilities.map((entry) => sanitizeTerminal(entry)).join(',')
+      : '';
+    console.log(
+      `  ${sanitizeTerminal(task.id)} [${sanitizeTerminal(task.status)}] ` +
+        `priority=${sanitizeTerminal(task.priority ?? 0)} ` +
+        `intent=${sanitizeTerminal(task.intentId ?? '-')}` +
+        `${task.requiredAgent ? ` requireAgent=${sanitizeTerminal(task.requiredAgent)}` : ''}` +
+        `${task.preferredAgent ? ` preferAgent=${sanitizeTerminal(task.preferredAgent)}` : ''}` +
+        `${caps !== '' ? ` requires=${caps}` : ''}` +
+        `${task.assignedNodeId ? ` assigned=${sanitizeTerminal(task.assignedNodeId)}` : ''}` +
+        ` ${sanitizeTerminal(task.title ?? '')}`,
+    );
+  }
+}
+
+function printTaskHuman(task, label) {
+  console.log(
+    `${sanitizeTerminal(label)} ${sanitizeTerminal(task.id)} [${sanitizeTerminal(task.status)}] ${sanitizeTerminal(task.title ?? '')}`,
+  );
+  if (task.resultSummary) {
+    console.log(`  summary: ${sanitizeTerminal(task.resultSummary)}`);
+  }
+}
+
 async function main() {
   const { command, values, booleans } = parseArgs(process.argv.slice(2));
   if (command === '__help') {
@@ -643,10 +791,15 @@ async function main() {
             : {}),
         })
       : undefined;
-    const result = await client.heartbeat(
-      report.agents,
-      capacity !== undefined ? { capacity } : undefined,
-    );
+    const capabilities = values.cap !== undefined ? parseCommaList('cap', values.cap) : undefined;
+    const heartbeatOptions = {
+      ...(capacity !== undefined ? { capacity } : {}),
+      ...(capabilities !== undefined ? { capabilities } : {}),
+    };
+    const result =
+      capacity !== undefined || capabilities !== undefined
+        ? await client.heartbeat(report.agents, heartbeatOptions)
+        : await client.heartbeat(report.agents);
     if (asJson) {
       console.log(JSON.stringify(result, null, 2));
     } else {
@@ -814,6 +967,140 @@ async function main() {
       console.log(
         `Proposal ${sanitizeTerminal(proposal.id)} on ${sanitizeTerminal(project)} is ${sanitizeTerminal(proposal.status)}: ${sanitizeTerminal(proposal.title ?? title)}`,
       );
+    }
+    return;
+  }
+
+  if (command === 'tasks') {
+    const project = requireValue(values, 'project');
+    const options = {
+      ...(values.status !== undefined ? { status: values.status } : {}),
+      ...(values.intent !== undefined ? { intentId: values.intent } : {}),
+      ...(values.minPriority !== undefined
+        ? { minPriority: parseInteger('min-priority', values.minPriority) }
+        : {}),
+      ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
+      ...(values.agent !== undefined ? { agentId: values.agent } : {}),
+    };
+    let tasks;
+    if (booleans.has('suitable')) {
+      tasks = await client.listRankedTasks(project, { ...options, suitable: true, ranked: true });
+    } else if (booleans.has('ranked')) {
+      tasks = await client.listRankedTasks(project, options);
+    } else {
+      tasks = await client.listTasks(project, options);
+    }
+    if (asJson) {
+      console.log(JSON.stringify({ tasks, projectId: project }, null, 2));
+    } else {
+      printTasksHuman(tasks, project);
+    }
+    return;
+  }
+
+  if (command === 'task-create') {
+    const project = requireValue(values, 'project');
+    const title = requireValue(values, 'title');
+    const task = await client.createTask(project, {
+      title,
+      ...(values.intent !== undefined ? { intentId: values.intent } : {}),
+      ...(values.priority !== undefined
+        ? { priority: parseInteger('priority', values.priority) }
+        : {}),
+      ...(values['require-cap'] !== undefined
+        ? { requiredCapabilities: parseCommaList('require-cap', values['require-cap']) }
+        : {}),
+      ...(values['require-agent'] !== undefined ? { requiredAgent: values['require-agent'] } : {}),
+      ...(values['prefer-agent'] !== undefined ? { preferredAgent: values['prefer-agent'] } : {}),
+      ...(values.files !== undefined ? { filesHint: parseCommaList('files', values.files) } : {}),
+      ...(values.rationale !== undefined ? { description: values.rationale } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...task, task }, null, 2));
+    } else {
+      printTaskHuman(task, 'Created task');
+    }
+    return;
+  }
+
+  if (command === 'task-claim-next') {
+    const project = requireValue(values, 'project');
+    let agentId = values.agent;
+    if (agentId === undefined || agentId === '') {
+      try {
+        agentId = pickDefaultAgentId(detectReport(kernel));
+      } catch {
+        agentId = undefined;
+      }
+    }
+    const result = await client.claimNextTask(project, {
+      ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
+      ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
+      ...(values.intent !== undefined ? { intentId: values.intent } : {}),
+      ...(values.minPriority !== undefined
+        ? { minPriority: parseInteger('min-priority', values.minPriority) }
+        : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (result.claimed && result.task) {
+      printTaskHuman(result.task, 'Claimed task');
+    } else {
+      console.log(`No suitable task available on ${sanitizeTerminal(project)}`);
+    }
+    return;
+  }
+
+  if (command === 'task-claim') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    let agentId = values.agent;
+    if (agentId === undefined || agentId === '') {
+      try {
+        agentId = pickDefaultAgentId(detectReport(kernel));
+      } catch {
+        agentId = undefined;
+      }
+    }
+    const task = await client.claimTask(project, taskId, {
+      ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
+      ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...task, task }, null, 2));
+    } else {
+      printTaskHuman(task, 'Claimed task');
+    }
+    return;
+  }
+
+  if (command === 'task-complete') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    const task = await client.completeTask(project, taskId, {
+      ...(values.summary !== undefined
+        ? { summary: values.summary, resultSummary: values.summary }
+        : {}),
+      ...(booleans.has('failed') ? { status: 'failed' } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...task, task }, null, 2));
+    } else {
+      printTaskHuman(task, booleans.has('failed') ? 'Failed task' : 'Completed task');
+    }
+    return;
+  }
+
+  if (command === 'task-release') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    const task = await client.releaseTask(project, taskId, {
+      ...(values.reason !== undefined ? { reason: values.reason } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...task, task }, null, 2));
+    } else {
+      printTaskHuman(task, 'Released task');
     }
     return;
   }

@@ -1366,6 +1366,239 @@ describe('lan CLI scripts', () => {
     }
   });
 
+  test('CLI shared task queue: task-create -> tasks --ranked -> task-claim-next -> task-complete', {
+    timeout: 120000,
+  }, async () => {
+    const root = makeTempRoot('lan-team-task-queue-');
+    const dataDir = path.join(root, 'server-data');
+    const port = await getFreePort();
+    const url = `http://127.0.0.1:${port}`;
+    let handle;
+    try {
+      handle = await startServer({ dataDir, port });
+      const pair = runJson(serverScript, [
+        'pair',
+        'create',
+        '--server',
+        url,
+        '--advertise-url',
+        url,
+        '--data-dir',
+        dataDir,
+        '--ttl',
+        '300',
+      ]);
+      const config = path.join(root, 'queue-worker', 'lan-node.json');
+      runOk(joinScript, [
+        '--server',
+        url,
+        '--code',
+        pair.code,
+        '--name',
+        'queue-worker',
+        '--config',
+        config,
+        '--json',
+      ]);
+      const saved = JSON.parse(readFileSync(config, 'utf8'));
+      assert.equal(saved.role, 'agent-worker');
+
+      // Heartbeat can advertise extra node capabilities for suitability.
+      const heartbeat = runJson(clientScript, [
+        'heartbeat',
+        '--config',
+        config,
+        '--cap',
+        'gpu,rust',
+      ]);
+      assert.equal(heartbeat.ok, true);
+      assert.deepEqual(heartbeat.node.capabilities, ['gpu', 'rust']);
+
+      const low = runJson(clientScript, [
+        'task-create',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--title',
+        'Low priority cleanup',
+        '--intent',
+        'intent-queue-1',
+        '--priority',
+        '1',
+        '--files',
+        'src/cleanup.ts',
+      ]);
+      const lowTask = low.task ?? low;
+      assert.equal(lowTask.status, 'open');
+      assert.equal(lowTask.priority, 1);
+      assert.equal(lowTask.intentId, 'intent-queue-1');
+
+      const high = runJson(clientScript, [
+        'task-create',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--title',
+        'High priority GPU render',
+        '--intent',
+        'intent-queue-1',
+        '--priority',
+        '10',
+        '--require-cap',
+        'gpu',
+        '--prefer-agent',
+        'claude',
+        '--files',
+        'src/engine.ts,src/scene.ts',
+        '--description',
+        'Render on the GPU node',
+      ]);
+      const highTask = high.task ?? high;
+      assert.equal(highTask.title, 'High priority GPU render');
+      assert.deepEqual(highTask.requiredCapabilities, ['gpu']);
+      assert.equal(highTask.preferredAgent, 'claude');
+      assert.deepEqual(highTask.filesHint, ['src/engine.ts', 'src/scene.ts']);
+      assert.equal(highTask.description, 'Render on the GPU node');
+
+      const ranked = runJson(clientScript, [
+        'tasks',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--ranked',
+      ]);
+      assert.equal(ranked.tasks[0].id, highTask.id);
+      assert.equal(ranked.tasks[1].id, lowTask.id);
+
+      const suitable = runJson(clientScript, [
+        'tasks',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--ranked',
+        '--suitable',
+        '--intent',
+        'intent-queue-1',
+      ]);
+      assert.equal(suitable.tasks[0].id, highTask.id);
+      assert.ok(suitable.tasks.some((task) => task.id === lowTask.id));
+
+      // Human-readable ranked listing mentions both tasks.
+      const rankedHuman = runOk(clientScript, [
+        'tasks',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--ranked',
+      ]);
+      assert.match(rankedHuman.stdout, /High priority GPU render/);
+      assert.match(rankedHuman.stdout, /Low priority cleanup/);
+
+      const claimed = runJson(clientScript, [
+        'task-claim-next',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--agent',
+        'claude',
+        '--intent',
+        'intent-queue-1',
+      ]);
+      assert.equal(claimed.claimed, true);
+      const claimedTask = claimed.task ?? claimed;
+      assert.equal(claimedTask.id, highTask.id);
+      assert.equal(claimedTask.status, 'claimed');
+      assert.equal(claimedTask.assignedNodeId, saved.nodeId);
+      assert.equal(claimedTask.assignedAgent, 'claude');
+      assert.equal(typeof claimedTask.claimedAt, 'string');
+
+      const completed = runJson(clientScript, [
+        'task-complete',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--task',
+        highTask.id,
+        '--summary',
+        'Rendered via CLI queue',
+      ]);
+      const completedTask = completed.task ?? completed;
+      assert.equal(completedTask.status, 'completed');
+      assert.equal(completedTask.resultSummary, 'Rendered via CLI queue');
+      assert.equal(typeof completedTask.completedAt, 'string');
+
+      const completedList = runJson(clientScript, [
+        'tasks',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--status',
+        'completed',
+      ]);
+      assert.deepEqual(
+        completedList.tasks.map((task) => task.id),
+        [highTask.id],
+      );
+
+      // Release-and-reclaim through the CLI on the remaining task.
+      const claimedLow = runJson(clientScript, [
+        'task-claim',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--task',
+        lowTask.id,
+        '--agent',
+        'claude',
+      ]);
+      assert.equal((claimedLow.task ?? claimedLow).status, 'claimed');
+      const released = runJson(clientScript, [
+        'task-release',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--task',
+        lowTask.id,
+        '--reason',
+        'waiting on assets',
+      ]);
+      const releasedTask = released.task ?? released;
+      assert.equal(releasedTask.status, 'open');
+      assert.equal(releasedTask.assignedNodeId, null);
+      assert.equal(releasedTask.claimedAt, null);
+
+      const reclaimed = runJson(clientScript, [
+        'task-claim-next',
+        '--config',
+        config,
+        '--project',
+        'openclinxr',
+        '--agent',
+        'claude',
+      ]);
+      assert.equal(reclaimed.claimed, true);
+      assert.equal((reclaimed.task ?? reclaimed).id, lowTask.id);
+
+      const stopped = await stopServer(handle, 'SIGTERM');
+      assert.equal(stopped.code, 0, `SIGTERM must shut down cleanly\n${handle.output()}`);
+      handle = undefined;
+    } finally {
+      if (handle !== undefined && handle !== null) {
+        await stopServer(handle, 'SIGKILL').catch(() => undefined);
+      }
+    }
+  });
+
   test('docs make encrypted direct LAN the primary path and keep loopback + SSH tunnel an alternative', () => {
     const docs = readFileSync(path.join(repoRoot, 'docs', 'lan-team-setup.md'), 'utf8');
     // Primary: Encrypted Direct LAN (Auto-TLS + Certificate Pinning).

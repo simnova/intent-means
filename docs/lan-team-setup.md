@@ -382,6 +382,46 @@ Add `--config <path>` to any command to use a non-default node config, and
 `--json` for machine-readable output. Convenience npm scripts are also
 available: `pnpm lan:serve`, `pnpm lan:join`, `pnpm lan:client -- <args>`.
 
+## Shared Task Queue
+
+Projects carry a lightweight ranked task queue: a human or lead agent creates
+tasks tied to an Intent, and joining agents atomically claim the highest-ranked
+suitable open task for their local agents/capabilities — no polling chatter.
+Tasks are claimed inside a strict server-side mutation, so two workers racing
+`task-claim-next` can never claim the same task.
+
+```bash
+# Advertise extra node capabilities (persisted on the node at heartbeat).
+node scripts/lan-client.mjs heartbeat --cap gpu,rust
+
+# Create ranked tasks (priority -1000..1000; higher wins).
+node scripts/lan-client.mjs task-create --project openclinxr \
+  --title 'GPU render pass' --intent <intent-id> --priority 10 \
+  --require-cap gpu --prefer-agent claude --files src/engine.ts
+
+# Inspect the queue ranked and/or filtered to what this node can run.
+node scripts/lan-client.mjs tasks --project openclinxr --ranked --suitable
+node scripts/lan-client.mjs tasks --project openclinxr --status open --intent <intent-id>
+
+# Atomically claim the best suitable task (or one specific task).
+node scripts/lan-client.mjs task-claim-next --project openclinxr --agent claude --cap gpu
+node scripts/lan-client.mjs task-claim --project openclinxr --task <task-id> --agent claude
+
+# Finish, fail, or release a claimed task back to the open queue.
+node scripts/lan-client.mjs task-complete --project openclinxr --task <task-id> --summary 'Done'
+node scripts/lan-client.mjs task-complete --project openclinxr --task <task-id> --failed --summary 'Blocked'
+node scripts/lan-client.mjs task-release --project openclinxr --task <task-id> --reason 'Waiting on assets'
+```
+
+Ranking is priority descending, then preferred-agent match for the claiming
+node, then oldest first. A task may require an agent (`--require-agent`) and/or
+capabilities (`--require-cap`, e.g. `gpu,rust`); claiming nodes must satisfy
+them (already-claimed tasks return `409 TASK_ALREADY_CLAIMED`, unsuitable ones
+`400 CAPABILITY_MISMATCH`). Only the owner or the assigned node may complete or
+release a task. Add `--json` to any command for machine-readable output;
+`task-claim-next` prints `{ claimed: false, task: null }` when nothing suitable
+is open.
+
 ## Security posture
 
 - **Encrypted direct LAN by default.** `serve --lan` enables auto-generated

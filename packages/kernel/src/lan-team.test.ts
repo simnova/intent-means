@@ -751,7 +751,8 @@ describe('tasks, updates, events, and heartbeat', () => {
     const worker = await joinWorker(url, ownerToken);
     const created = await api(url, '/api/lan/projects/opencloudxr/tasks', {
       method: 'POST',
-      token: worker.token,
+      // Only the owner may pre-assign a task; workers use claim endpoints.
+      token: ownerToken,
       body: { title: 'Render pass', preferredAgent: 'claude', assignedNodeId: worker.nodeId },
     });
     expect(created.status).toBe(201);

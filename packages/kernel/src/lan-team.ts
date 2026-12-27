@@ -32,7 +32,36 @@ import {
   type DiscoveredAgent,
 } from './agent-discovery.js';
 import { hashToken, safeEqual } from './hash.js';
+import {
+  compareTasksByRank,
+  deriveNodeAgents,
+  deriveNodeCapabilities,
+  isTaskOpen,
+  isTaskSuitableForNode,
+  normalizeCapabilities,
+  rankTasks,
+  type TaskMatchContext,
+} from './lan-task-queue.js';
 import type { MachineCapacitySnapshot } from './machine-coordinator.js';
+
+export type {
+  LanTaskStatus,
+  RankableTask,
+  RankTasksOptions,
+  TaskMatchContext,
+  TaskQueueTask,
+  TaskStatus,
+} from './lan-task-queue.js';
+export {
+  compareTasksByRank,
+  deriveNodeAgents,
+  deriveNodeCapabilities,
+  isTaskOpen,
+  isTaskSuitableForNode,
+  LAN_TASK_STATUSES,
+  normalizeCapabilities,
+  rankTasks,
+} from './lan-task-queue.js';
 
 export type LanRole = 'owner' | 'agent-worker';
 
@@ -117,6 +146,13 @@ export interface LanTaskRecord {
   assignedAgent: string | null;
   assignedNodeId: string | null;
   resultSummary: string | null;
+  intentId: string | null;
+  priority: number;
+  requiredCapabilities: string[];
+  requiredAgent: CodingAgentId | null;
+  filesHint: string[];
+  claimedAt: string | null;
+  completedAt: string | null;
   version: number;
   createdBy: string;
   createdAt: string;
@@ -150,6 +186,7 @@ export interface TeamNode {
   platform: string;
   arch: string;
   agents: DiscoveredAgent[];
+  capabilities?: string[];
   role: LanRole;
   createdAt: string;
   lastSeenAt: string;
@@ -163,11 +200,15 @@ export interface LanHeartbeatInput {
   agents?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
   report?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
   capacity?: MachineCapacitySnapshot;
+  capabilities?: string[] | string;
+  cap?: string[] | string;
   [key: string]: unknown;
 }
 
 export interface LanHeartbeatOptions {
   capacity?: MachineCapacitySnapshot;
+  capabilities?: string[] | string;
+  cap?: string[] | string;
 }
 
 export interface LanHeartbeatResult {
@@ -256,7 +297,12 @@ export interface TaskInput {
   summary?: string;
   description?: string;
   status?: string;
+  intentId?: string | null;
+  priority?: number;
+  requiredCapabilities?: string[] | string;
+  requiredAgent?: CodingAgentId | string | null;
   preferredAgent?: CodingAgentId | string;
+  filesHint?: string[] | string;
   assignedAgent?: string;
   assignedNodeId?: string;
   resultSummary?: string;
@@ -268,14 +314,68 @@ export interface UpdateTaskInput {
   status?: string;
   title?: string;
   description?: string;
+  intentId?: string | null;
+  priority?: number;
+  requiredCapabilities?: string[] | string;
+  requiredAgent?: CodingAgentId | string | null;
+  preferredAgent?: CodingAgentId | string | null;
+  filesHint?: string[] | string;
   assignedNodeId?: string | null;
   assignedAgent?: string | null;
   agentId?: string;
   resultSummary?: string | null;
-  preferredAgent?: CodingAgentId | string | null;
   expectedVersion: number;
   [key: string]: unknown;
 }
+
+export interface ClaimNextTaskInput {
+  agentId?: string;
+  agent?: string;
+  agents?: string[] | string;
+  capabilities?: string[] | string;
+  intentId?: string | null;
+  minPriority?: number;
+}
+
+export interface ClaimTaskInput extends ClaimNextTaskInput {
+  expectedVersion?: number;
+}
+
+export interface ClaimNextTaskResult {
+  claimed: boolean;
+  task: LanTaskRecord | null;
+  projectId: string;
+  [key: string]: unknown;
+}
+
+export interface CompleteTaskInput {
+  summary?: string;
+  resultSummary?: string;
+  status?: 'completed' | 'failed';
+  expectedVersion?: number;
+  [key: string]: unknown;
+}
+
+export interface ReleaseTaskInput {
+  reason?: string;
+  expectedVersion?: number;
+  [key: string]: unknown;
+}
+
+export interface ListRankedTasksOptions {
+  status?: string | readonly string[];
+  intentId?: string | null;
+  ranked?: boolean;
+  suitable?: boolean;
+  capabilities?: string[] | string;
+  agents?: string[] | string;
+  agentId?: string;
+  agent?: string;
+  minPriority?: number;
+  [key: string]: unknown;
+}
+
+export type ListTasksOptions = ListRankedTasksOptions;
 
 export interface PublishUpdateInput {
   kind?: string;
@@ -291,6 +391,21 @@ export interface PublishUpdateInput {
   [key: string]: unknown;
 }
 
+const MAX_TASK_TITLE_LENGTH = 256;
+const MAX_TASK_DESCRIPTION_LENGTH = 4000;
+const MAX_TASK_INTENT_ID_LENGTH = 128;
+const MAX_TASK_SUMMARY_LENGTH = 2000;
+const MAX_TASK_AGENT_LENGTH = 64;
+const MAX_TASK_STATUS_LENGTH = 128;
+const MAX_FILES_HINT_ENTRIES = 64;
+const MAX_FILES_HINT_ENTRY_LENGTH = 512;
+const MAX_PRIORITY = 1000;
+const MAX_QUERY_CAPABILITIES_LENGTH = 1024;
+const MAX_QUERY_STATUS_LENGTH = 128;
+const MAX_CAPABILITY_INPUT_ENTRIES = 128;
+const MAX_CAPABILITY_INPUT_STRING_LENGTH = 2048;
+const MAX_CAPABILITY_TOKENS = 32;
+const CAPABILITY_TOKEN_PATTERN = /^[a-z0-9._:-]+$/;
 const DEFAULT_BODY_LIMIT_BYTES = 256 * 1024;
 const DEFAULT_CLAIM_TTL_MS = 15 * 60 * 1000;
 const MAX_CLAIM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -307,6 +422,21 @@ const CODING_AGENT_IDS: ReadonlySet<string> = new Set([
   'opencode',
   'cursor',
   'antigravity',
+]);
+// Keys of a bare MachineCapacitySnapshot passed directly as the heartbeat
+// options argument (as opposed to a LanHeartbeatOptions wrapper object).
+const MACHINE_CAPACITY_SNAPSHOT_KEYS: ReadonlySet<string> = new Set([
+  'updatedAt',
+  'hostname',
+  'cpuCount',
+  'loadAvg1m',
+  'freeMemMb',
+  'totalMemMb',
+  'diskFreeGb',
+  'quiesced',
+  'activeSlots',
+  'waitingJobs',
+  'pools',
 ]);
 
 export function isLoopbackHost(host: string): boolean {
@@ -1254,6 +1384,21 @@ function numberField(record: Record<string, unknown>, keys: readonly string[]): 
   return undefined;
 }
 
+function parsePositiveSafeInteger(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^[0-9]+$/.test(trimmed)) {
+      return undefined;
+    }
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
 function cloneJson<T>(value: T): T {
   if (value === undefined) {
     return value;
@@ -1604,6 +1749,7 @@ interface InternalNode {
   platform: string;
   arch: string;
   agents: DiscoveredAgent[];
+  capabilities?: string[];
   role: LanRole;
   tokenHash: string;
   createdAt: string;
@@ -1935,6 +2081,14 @@ export class LanTeamServer {
       project.proposals = Array.isArray(project.proposals) ? project.proposals : [];
       project.claims = Array.isArray(project.claims) ? project.claims : [];
       project.tasks = Array.isArray(project.tasks) ? project.tasks : [];
+      for (const task of project.tasks) {
+        this.ensureTaskDefaults(task);
+      }
+      for (const node of Array.isArray(parsed.nodes) ? parsed.nodes : []) {
+        if (isRecord(node) && node.capabilities !== undefined) {
+          (node as unknown as InternalNode).capabilities = normalizeCapabilities(node.capabilities);
+        }
+      }
       project.events = Array.isArray(project.events) ? project.events : [];
       project.seq =
         typeof project.seq === 'number' && Number.isInteger(project.seq)
@@ -2216,12 +2370,430 @@ export class LanTeamServer {
       platform: node.platform,
       arch: node.arch,
       agents: cloneJson(node.agents),
+      ...(node.capabilities !== undefined
+        ? { capabilities: normalizeCapabilities(node.capabilities) }
+        : {}),
       role: node.role,
       createdAt: node.createdAt,
       lastSeenAt: node.lastSeenAt,
       revoked: node.revoked === true,
       ...(node.capacity !== undefined ? { capacity: cloneJson(node.capacity) } : {}),
     };
+  }
+
+  private ensureTaskDefaults(task: LanTaskRecord): LanTaskRecord {
+    const record = task as LanTaskRecord & Record<string, unknown>;
+    record.intentId =
+      typeof record.intentId === 'string' && record.intentId.trim() !== ''
+        ? record.intentId.trim()
+        : null;
+    record.priority =
+      typeof record.priority === 'number' &&
+      Number.isInteger(record.priority) &&
+      record.priority >= -1000 &&
+      record.priority <= 1000
+        ? record.priority
+        : 0;
+    record.requiredCapabilities = normalizeCapabilities(record.requiredCapabilities);
+    record.requiredAgent =
+      typeof record.requiredAgent === 'string' && CODING_AGENT_IDS.has(record.requiredAgent)
+        ? (record.requiredAgent as CodingAgentId)
+        : null;
+    record.filesHint = Array.isArray(record.filesHint)
+      ? normalizeFilesTolerant(record.filesHint)
+          .filter((entry) => entry.length <= MAX_FILES_HINT_ENTRY_LENGTH)
+          .slice(0, MAX_FILES_HINT_ENTRIES)
+      : typeof record.filesHint === 'string'
+        ? normalizeFilesTolerant([record.filesHint])
+            .filter((entry) => entry.length <= MAX_FILES_HINT_ENTRY_LENGTH)
+            .slice(0, MAX_FILES_HINT_ENTRIES)
+        : [];
+    record.claimedAt = typeof record.claimedAt === 'string' ? record.claimedAt : null;
+    record.completedAt = typeof record.completedAt === 'string' ? record.completedAt : null;
+    if (typeof record.status !== 'string' || record.status.trim() === '') {
+      record.status = 'open';
+    }
+    if (record.assignedNodeId === undefined) {
+      record.assignedNodeId = null;
+    }
+    return task;
+  }
+
+  private assertBoundedLength(value: string | undefined, field: string, maxLength: number): void {
+    if (value !== undefined && value.length > maxLength) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: `${field} must be at most ${maxLength} characters`,
+      });
+    }
+  }
+
+  private boundedStringField(
+    body: Record<string, unknown>,
+    keys: readonly string[],
+    field: string,
+    maxLength: number,
+  ): string | undefined {
+    const value = stringField(body, keys);
+    this.assertBoundedLength(value, field, maxLength);
+    return value;
+  }
+
+  private parseTaskIntentId(body: Record<string, unknown>): string | null {
+    if (!('intentId' in body) || body.intentId === null || body.intentId === undefined) {
+      return null;
+    }
+    if (typeof body.intentId !== 'string') {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'intentId must be a string',
+      });
+    }
+    const intentId = body.intentId.trim();
+    if (intentId === '') {
+      return null;
+    }
+    if (intentId.length > 128) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'intentId must be at most 128 characters',
+      });
+    }
+    return intentId;
+  }
+
+  private parseTaskPriority(body: Record<string, unknown>): number {
+    if (!('priority' in body) || body.priority === undefined || body.priority === null) {
+      return 0;
+    }
+    const raw: unknown = body.priority;
+    const value =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+          ? Number(raw.trim())
+          : Number.NaN;
+    if (!Number.isInteger(value) || value < -1000 || value > 1000) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'priority must be an integer between -1000 and 1000',
+      });
+    }
+    return value;
+  }
+
+  private parseTaskRequiredAgent(
+    body: Record<string, unknown>,
+    field: 'requiredAgent' | 'preferredAgent',
+  ): CodingAgentId | null {
+    if (!(field in body) || body[field] === null || body[field] === undefined) {
+      return null;
+    }
+    const raw = body[field];
+    if (typeof raw !== 'string' || !CODING_AGENT_IDS.has(raw.trim())) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: `${field} must be one of claude, codex, grok, opencode, cursor, antigravity`,
+      });
+    }
+    return raw.trim() as CodingAgentId;
+  }
+
+  private parseTaskRequiredCapabilities(body: Record<string, unknown>): string[] {
+    if (!('requiredCapabilities' in body) || body.requiredCapabilities === undefined) {
+      return [];
+    }
+    const raw = body.requiredCapabilities;
+    if (raw === null) {
+      return [];
+    }
+    if (typeof raw !== 'string' && !Array.isArray(raw)) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'requiredCapabilities must be an array of strings',
+      });
+    }
+    // Bound the raw collection before iterating or splitting it.
+    if (Array.isArray(raw) && raw.length > MAX_CAPABILITY_INPUT_ENTRIES) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: `requiredCapabilities must contain at most ${MAX_CAPABILITY_INPUT_ENTRIES} entries`,
+      });
+    }
+    if (Array.isArray(raw) && raw.some((entry) => typeof entry !== 'string')) {
+      // Nested arrays and other non-string entries are malformed here,
+      // unlike the tolerant internal normalizeCapabilities() helper.
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'requiredCapabilities must be an array of strings',
+      });
+    }
+    const tokens: string[] = [];
+    const collectTokens = (value: string): void => {
+      if (value.length > MAX_CAPABILITY_INPUT_STRING_LENGTH) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `requiredCapabilities entries must be at most ${MAX_CAPABILITY_INPUT_STRING_LENGTH} characters`,
+        });
+      }
+      for (const part of value.split(',')) {
+        const token = part.trim();
+        if (token !== '') {
+          tokens.push(token);
+          if (tokens.length > MAX_CAPABILITY_TOKENS) {
+            throw new HttpError(400, {
+              error: 'VALIDATION_ERROR',
+              message: `requiredCapabilities must contain at most ${MAX_CAPABILITY_TOKENS} entries`,
+            });
+          }
+        }
+      }
+    };
+    if (typeof raw === 'string') {
+      if (raw.trim() === '') {
+        return [];
+      }
+      collectTokens(raw);
+    } else {
+      for (const entry of raw as string[]) {
+        collectTokens(entry);
+      }
+    }
+    for (const token of tokens) {
+      const normalized = token.toLowerCase();
+      if (normalized.length > 64 || !CAPABILITY_TOKEN_PATTERN.test(normalized)) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'requiredCapabilities contains an invalid capability token',
+        });
+      }
+    }
+    return normalizeCapabilities(tokens);
+  }
+
+  private parseTaskFilesHint(body: Record<string, unknown>): string[] {
+    if (!('filesHint' in body) || body.filesHint === undefined || body.filesHint === null) {
+      return [];
+    }
+    const raw = body.filesHint;
+    const entries: unknown[] = Array.isArray(raw)
+      ? raw
+      : typeof raw === 'string'
+        ? raw
+            .split(',')
+            .map((entry) => entry.trim())
+            .filter((entry) => entry !== '')
+        : [];
+    if (!Array.isArray(raw) && typeof raw !== 'string') {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'filesHint must be an array of strings',
+      });
+    }
+    if (entries.length > MAX_FILES_HINT_ENTRIES) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'filesHint must contain at most 64 entries',
+      });
+    }
+    // Normalize exactly as reads do (ensureTaskDefaults): repo-relative
+    // normalization via normalizeRepoFile, bounded entry length, deduped.
+    const result: string[] = [];
+    for (const entry of entries) {
+      if (typeof entry !== 'string' || entry.trim() === '') {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'filesHint must be an array of non-empty strings',
+        });
+      }
+      const trimmed = entry.trim();
+      if (trimmed.length > MAX_FILES_HINT_ENTRY_LENGTH) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'filesHint entries must be at most 512 characters',
+        });
+      }
+      const normalized = normalizeRepoFile(trimmed);
+      // Match read-side normalization (ensureTaskDefaults): entries that
+      // are not repo-relative paths are dropped, on create as on read.
+      if (normalized !== null && !result.includes(normalized)) {
+        result.push(normalized);
+      }
+    }
+    return result;
+  }
+
+  private parseCapabilitiesInput(value: unknown): string[] {
+    if (value === undefined || value === null) {
+      return [];
+    }
+    if (typeof value !== 'string' && !Array.isArray(value)) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'capabilities must be a string or an array of strings',
+      });
+    }
+    // Bound the raw collection before iterating or splitting it, and
+    // reject as soon as more than 32 tokens have been seen.
+    if (Array.isArray(value) && value.length > MAX_CAPABILITY_INPUT_ENTRIES) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: `capabilities must contain at most ${MAX_CAPABILITY_INPUT_ENTRIES} entries`,
+      });
+    }
+    let tokenCount = 0;
+    const countTokens = (entry: string): void => {
+      if (entry.length > MAX_CAPABILITY_INPUT_STRING_LENGTH) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `capabilities entries must be at most ${MAX_CAPABILITY_INPUT_STRING_LENGTH} characters`,
+        });
+      }
+      for (const part of entry.split(',')) {
+        if (part.trim() !== '') {
+          tokenCount += 1;
+          if (tokenCount > MAX_CAPABILITY_TOKENS) {
+            throw new HttpError(400, {
+              error: 'VALIDATION_ERROR',
+              message: `capabilities must contain at most ${MAX_CAPABILITY_TOKENS} entries`,
+            });
+          }
+        }
+      }
+    };
+    if (typeof value === 'string') {
+      countTokens(value);
+    } else {
+      for (const entry of value) {
+        if (typeof entry === 'string') {
+          countTokens(entry);
+        }
+      }
+    }
+    return normalizeCapabilities(value);
+  }
+
+  private validAgentIdsFromInput(value: unknown): CodingAgentId[] {
+    const rawList: unknown[] = Array.isArray(value)
+      ? value
+      : typeof value === 'string'
+        ? value.split(',')
+        : value === null || value === undefined
+          ? []
+          : [value];
+    const result: CodingAgentId[] = [];
+    for (const entry of rawList) {
+      if (typeof entry !== 'string') {
+        continue;
+      }
+      const normalized = entry.trim().toLowerCase();
+      if (CODING_AGENT_IDS.has(normalized) && !result.includes(normalized as CodingAgentId)) {
+        result.push(normalized as CodingAgentId);
+      }
+    }
+    return result;
+  }
+
+  private buildTaskMatchContext(
+    principal: Principal,
+    extra: {
+      capabilities?: unknown;
+      agents?: unknown;
+      agentId?: unknown;
+      agent?: unknown;
+    } = {},
+  ): TaskMatchContext {
+    const extraCapabilities = this.parseCapabilitiesInput(extra.capabilities);
+    const extraAgents = [
+      ...this.validAgentIdsFromInput(extra.agents),
+      ...this.validAgentIdsFromInput(extra.agentId),
+      ...this.validAgentIdsFromInput(extra.agent),
+    ].filter((agent, index, list) => list.indexOf(agent) === index);
+    if (principal.role === 'owner') {
+      return {
+        nodeId: principal.nodeId,
+        agents: extraAgents,
+        capabilities: normalizeCapabilities([...extraAgents, ...extraCapabilities]),
+      };
+    }
+    const node = this.state.nodes.find((entry) => entry.nodeId === principal.nodeId);
+    if (node === undefined) {
+      return {
+        nodeId: principal.nodeId,
+        agents: extraAgents,
+        capabilities: normalizeCapabilities([...extraAgents, ...extraCapabilities]),
+      };
+    }
+    const agents = [
+      ...deriveNodeAgents(node),
+      ...extraAgents.filter((agent) => !deriveNodeAgents(node).includes(agent)),
+    ];
+    return {
+      nodeId: principal.nodeId,
+      agents,
+      capabilities: deriveNodeCapabilities(node, [...extraAgents, ...extraCapabilities]),
+    };
+  }
+
+  private checkOptionalVersion(
+    ctx: RequestContext,
+    body: Record<string, unknown>,
+    currentVersion: number,
+    current: unknown,
+  ): void {
+    const expected = this.queryVersion(ctx, body);
+    if (expected !== undefined && expected !== currentVersion) {
+      throw new HttpError(409, {
+        error: 'VERSION_CONFLICT',
+        message: `Stale expectedVersion ${expected}; current version is ${currentVersion}`,
+        currentVersion,
+        current,
+      });
+    }
+  }
+
+  private enforceTaskOwnership(task: LanTaskRecord, principal: Principal): void {
+    if (principal.role !== 'owner' && principal.nodeId !== task.assignedNodeId) {
+      throw new HttpError(403, {
+        error: 'FORBIDDEN',
+        message: 'This task belongs to another node',
+      });
+    }
+  }
+
+  private parseClaimNextBody(body: Record<string, unknown>): {
+    agentId: string | undefined;
+    intentId: string | null | undefined;
+    minPriority: number | undefined;
+  } {
+    const agentId = this.boundedStringField(
+      body,
+      ['agentId', 'agent'],
+      'agentId',
+      MAX_TASK_AGENT_LENGTH,
+    );
+    let intentId: string | null | undefined;
+    if ('intentId' in body && body.intentId !== undefined) {
+      intentId = this.parseTaskIntentId(body);
+    }
+    let minPriority: number | undefined;
+    if ('minPriority' in body && body.minPriority !== undefined && body.minPriority !== null) {
+      const raw: unknown = body.minPriority;
+      const value =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && raw.trim() !== ''
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (!Number.isInteger(value) || value < -MAX_PRIORITY || value > MAX_PRIORITY) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'minPriority must be an integer between -1000 and 1000',
+        });
+      }
+      minPriority = value;
+    }
+    return { agentId, intentId, minPriority };
   }
 
   private latestSeqByProject(): Record<string, number> {
@@ -2313,22 +2885,53 @@ export class LanTeamServer {
   }
 
   private queryVersion(ctx: RequestContext, body: Record<string, unknown>): number | undefined {
-    const fromBody = numberField(body, ['expectedVersion', 'version']);
-    if (fromBody !== undefined) {
-      return fromBody;
-    }
-    const raw = ctx.url.searchParams.get('expectedVersion');
-    if (raw === null) {
-      return undefined;
-    }
-    const parsed = Number(raw);
-    if (!Number.isInteger(parsed)) {
-      throw new HttpError(400, {
+    const invalidVersion = (): HttpError =>
+      new HttpError(400, {
         error: 'VALIDATION_ERROR',
-        message: 'expectedVersion query parameter must be an integer',
+        message: 'expectedVersion must be a positive integer',
       });
+    for (const key of ['expectedVersion', 'version'] as const) {
+      if (!Object.hasOwn(body, key)) {
+        continue;
+      }
+      const raw: unknown = body[key];
+      if (raw === undefined) {
+        continue;
+      }
+      const parsed = parsePositiveSafeInteger(raw);
+      if (parsed === undefined) {
+        throw invalidVersion();
+      }
+      return parsed;
     }
-    return parsed;
+    const rawQuery = ctx.url.searchParams.get('expectedVersion');
+    if (rawQuery !== null) {
+      const parsed = parsePositiveSafeInteger(rawQuery);
+      if (parsed === undefined) {
+        throw invalidVersion();
+      }
+      return parsed;
+    }
+    // Header fallback: x-expected-version, then If-Match (bare or quoted).
+    const headerValues: Array<string | string[] | undefined> = [
+      ctx.req.headers['x-expected-version'],
+      ctx.req.headers['if-match'],
+    ];
+    for (const headerValue of headerValues) {
+      if (headerValue === undefined) {
+        continue;
+      }
+      if (typeof headerValue !== 'string') {
+        throw invalidVersion();
+      }
+      const candidate = headerValue.trim().replace(/^W\//i, '').replace(/^"|"$/g, '');
+      const parsed = parsePositiveSafeInteger(candidate);
+      if (parsed === undefined) {
+        throw invalidVersion();
+      }
+      return parsed;
+    }
+    return undefined;
   }
 
   private expectVersion(
@@ -2467,6 +3070,17 @@ export class LanTeamServer {
       sendJson(ctx.res, 200, { ok: true, status: 'ok' });
       return;
     }
+    // `/api/v1/projects/:projectId/...` is an alias for the project routes
+    // below (the canonical LAN prefix remains `/api/lan/...`).
+    if (
+      segments[0] === 'api' &&
+      segments[1] === 'v1' &&
+      segments[2] === 'projects' &&
+      segments.length >= 4
+    ) {
+      await this.routeProject(ctx, segments[3] ?? '', segments.slice(4));
+      return;
+    }
     if (segments[0] !== 'api' || segments[1] !== 'lan') {
       throw new HttpError(404, { error: 'NOT_FOUND', message: 'Route not found' });
     }
@@ -2603,17 +3217,110 @@ export class LanTeamServer {
       await this.handleDeleteClaim(ctx, projectId, tail[1] ?? '');
       return;
     }
+    if (tail.length === 2 && tail[0] === 'tasks' && tail[1] === 'claim-next' && method === 'POST') {
+      await this.handleClaimNextTask(ctx, projectId);
+      return;
+    }
     if (tail.length === 1 && tail[0] === 'tasks') {
       if (method === 'POST') {
         await this.handleCreateTask(ctx, projectId);
         return;
       }
       if (method === 'GET') {
-        this.requireAuth(ctx);
+        const principal = this.requireAuth(ctx);
         const project = this.requireProject(projectId);
-        sendJson(ctx.res, 200, { tasks: project.tasks, projectId });
+        for (const task of project.tasks) {
+          this.ensureTaskDefaults(task);
+        }
+        const params = ctx.url.searchParams;
+        const isTruthy = (value: string | null): boolean =>
+          value === '1' || (value ?? '').toLowerCase() === 'true';
+        const ranked = isTruthy(params.get('ranked'));
+        const suitable = isTruthy(params.get('suitable'));
+        const statusParam = params.get('status');
+        const intentParam = params.get('intentId');
+        const minPriorityParam = params.get('minPriority');
+        this.assertBoundedLength(statusParam ?? undefined, 'status', MAX_QUERY_STATUS_LENGTH);
+        this.assertBoundedLength(intentParam ?? undefined, 'intentId', MAX_TASK_INTENT_ID_LENGTH);
+        for (const capParam of [params.get('capabilities'), params.get('capability')]) {
+          this.assertBoundedLength(
+            capParam ?? undefined,
+            'capabilities',
+            MAX_QUERY_CAPABILITIES_LENGTH,
+          );
+        }
+        for (const agentParam of [params.get('agents'), params.get('agent')]) {
+          this.assertBoundedLength(
+            agentParam ?? undefined,
+            'agents',
+            MAX_QUERY_CAPABILITIES_LENGTH,
+          );
+        }
+        let minPriority: number | undefined;
+        if (minPriorityParam !== null && minPriorityParam.trim() !== '') {
+          const parsed = Number(minPriorityParam);
+          if (!Number.isInteger(parsed) || parsed < -MAX_PRIORITY || parsed > MAX_PRIORITY) {
+            throw new HttpError(400, {
+              error: 'VALIDATION_ERROR',
+              message: 'minPriority must be an integer between -1000 and 1000',
+            });
+          }
+          minPriority = parsed;
+        }
+        const capabilitiesParam = params.get('capabilities') ?? params.get('capability');
+        const agentsParam = params.get('agents') ?? params.get('agent');
+        let matchCtx: TaskMatchContext | null = null;
+        if (ranked || suitable) {
+          matchCtx = this.buildTaskMatchContext(principal, {
+            capabilities:
+              capabilitiesParam !== null && capabilitiesParam !== ''
+                ? capabilitiesParam.split(',')
+                : [],
+            agents: agentsParam !== null && agentsParam !== '' ? agentsParam.split(',') : [],
+          });
+        }
+        let tasks: LanTaskRecord[] = [...project.tasks];
+        // Filter by status/intent/minPriority first (preserving insertion
+        // order), then suitable/ranked ordering below.
+        if (statusParam !== null && statusParam !== '') {
+          const wanted = statusParam
+            .split(',')
+            .map((entry) => entry.trim())
+            .filter((entry) => entry !== '');
+          tasks = tasks.filter((task) => wanted.includes(task.status));
+        }
+        if (intentParam !== null) {
+          const wantedIntent = intentParam === 'null' ? null : intentParam;
+          tasks = tasks.filter((task) => (task.intentId ?? null) === wantedIntent);
+        }
+        if (minPriority !== undefined) {
+          tasks = tasks.filter((task) => (task.priority ?? 0) >= (minPriority as number));
+        }
+        if (suitable && matchCtx !== null) {
+          tasks = tasks.filter((task) => isTaskSuitableForNode(task, matchCtx as TaskMatchContext));
+        }
+        if (ranked || suitable) {
+          tasks = [...tasks].sort((a, b) => compareTasksByRank(a, b, matchCtx ?? undefined));
+        }
+        sendJson(ctx.res, 200, { tasks, projectId });
         return;
       }
+    }
+    if (
+      tail.length === 3 &&
+      tail[0] === 'tasks' &&
+      method === 'POST' &&
+      (tail[2] === 'claim' || tail[2] === 'complete' || tail[2] === 'release')
+    ) {
+      const taskId = tail[1] ?? '';
+      if (tail[2] === 'claim') {
+        await this.handleClaimTask(ctx, projectId, taskId);
+      } else if (tail[2] === 'complete') {
+        await this.handleCompleteTask(ctx, projectId, taskId);
+      } else {
+        await this.handleReleaseTask(ctx, projectId, taskId);
+      }
+      return;
     }
     if (tail.length === 2 && tail[0] === 'tasks') {
       const taskId = tail[1] ?? '';
@@ -2624,6 +3331,7 @@ export class LanTeamServer {
         if (task === undefined) {
           throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
         }
+        this.ensureTaskDefaults(task);
         sendJson(ctx.res, 200, { ...task, task });
         return;
       }
@@ -2803,6 +3511,11 @@ export class LanTeamServer {
         platform: platform ?? '',
         arch: arch ?? '',
         agents: extractAgentList(agentsInput),
+        ...('capabilities' in body
+          ? { capabilities: this.parseCapabilitiesInput(body.capabilities) }
+          : 'cap' in body
+            ? { capabilities: this.parseCapabilitiesInput(body.cap) }
+            : {}),
         role: 'agent-worker',
         tokenHash: hashToken(token),
         createdAt: now,
@@ -3142,45 +3855,121 @@ export class LanTeamServer {
   }
 
   private async handleCreateTask(ctx: RequestContext, projectId: string): Promise<void> {
+    // Authenticate before reading the body or entering commitMutation so
+    // unauthenticated requests fail fast without snapshotting state.
+    const principal = this.requireAuth(ctx);
     const body = bodyRecord(await this.readBody(ctx));
     const result = this.commitMutation(() => {
-      const principal = this.requireAuth(ctx);
       const project = this.requireProject(projectId);
+      const description = this.boundedStringField(
+        body,
+        ['description'],
+        'description',
+        MAX_TASK_DESCRIPTION_LENGTH,
+      );
       const title =
-        stringField(body, ['title', 'name', 'summary']) ?? stringField(body, ['description']);
+        this.boundedStringField(
+          body,
+          ['title', 'name', 'summary'],
+          'title',
+          MAX_TASK_TITLE_LENGTH,
+        ) ?? description;
+      this.assertBoundedLength(title, 'title', MAX_TASK_TITLE_LENGTH);
       if (title === undefined) {
         throw new HttpError(400, {
           error: 'VALIDATION_ERROR',
           message: 'Task title is required',
         });
       }
-      const preferredRaw = stringField(body, ['preferredAgent']);
-      if (preferredRaw !== undefined && !CODING_AGENT_IDS.has(preferredRaw)) {
-        throw new HttpError(400, {
-          error: 'VALIDATION_ERROR',
-          message:
-            'preferredAgent must be one of claude, codex, grok, opencode, cursor, antigravity',
-        });
+      // A non-owner worker may not pre-assign a task to any node, even
+      // itself; workers must use the claim/claim-next endpoints instead.
+      // Supplying null/absent (an unassigned task) is allowed.
+      let assignedNodeId: string | null = null;
+      if (body.assignedNodeId !== null && body.assignedNodeId !== undefined) {
+        if (typeof body.assignedNodeId !== 'string') {
+          throw new HttpError(400, {
+            error: 'VALIDATION_ERROR',
+            message: 'assignedNodeId must be a string',
+          });
+        }
+        const requestedNodeId = body.assignedNodeId.trim();
+        if (requestedNodeId !== '') {
+          if (principal.role !== 'owner') {
+            throw new HttpError(403, {
+              error: 'FORBIDDEN',
+              message: 'Workers may not assign a task; use claim/claim-next instead',
+            });
+          }
+          this.assertBoundedLength(requestedNodeId, 'assignedNodeId', MAX_TASK_INTENT_ID_LENGTH);
+          assignedNodeId = requestedNodeId;
+        }
       }
+      const preferredAgent = this.parseTaskRequiredAgent(body, 'preferredAgent');
+      const requiredAgent = this.parseTaskRequiredAgent(body, 'requiredAgent');
+      const intentId = this.parseTaskIntentId(body);
+      const priority = this.parseTaskPriority(body);
+      const requiredCapabilities = this.parseTaskRequiredCapabilities(body);
+      const filesHint = this.parseTaskFilesHint(body);
+      const status = this.boundedStringField(body, ['status'], 'status', MAX_TASK_STATUS_LENGTH);
+      const assignedAgent = this.boundedStringField(
+        body,
+        ['assignedAgent', 'agentId', 'agent'],
+        'assignedAgent',
+        MAX_TASK_AGENT_LENGTH,
+      );
+      const resultSummary = this.boundedStringField(
+        body,
+        ['resultSummary'],
+        'resultSummary',
+        MAX_TASK_SUMMARY_LENGTH,
+      );
       const now = this.nowIso();
       const taskId = `task_${randomHex(12)}`;
+      // Lifecycle timestamps are generated server-side from the effective
+      // status; client-supplied claimedAt/completedAt values are ignored.
+      const effectiveStatus = status ?? 'open';
+      const claimedAt =
+        effectiveStatus === 'claimed' ||
+        effectiveStatus === 'in_progress' ||
+        effectiveStatus === 'completed' ||
+        effectiveStatus === 'failed'
+          ? now
+          : null;
+      const completedAt =
+        effectiveStatus === 'completed' || effectiveStatus === 'failed' ? now : null;
+      // Explicit allowlist only: unknown body properties (e.g. accidental
+      // secrets) are never persisted or echoed via the spread of `body`.
       const task: LanTaskRecord = {
-        ...(cloneJson(body) as Record<string, unknown>),
         id: taskId,
         taskId,
         projectId,
         title,
-        description: stringField(body, ['description']) ?? null,
-        status: stringField(body, ['status']) ?? 'pending',
-        preferredAgent: (preferredRaw as CodingAgentId | undefined) ?? null,
-        assignedAgent: stringField(body, ['assignedAgent', 'agentId', 'agent']) ?? null,
-        assignedNodeId: stringField(body, ['assignedNodeId']) ?? null,
-        resultSummary: stringField(body, ['resultSummary']) ?? null,
+        description: description ?? null,
+        status: status ?? 'open',
+        preferredAgent,
+        requiredAgent,
+        intentId,
+        priority,
+        requiredCapabilities,
+        filesHint,
+        claimedAt,
+        completedAt,
+        assignedAgent: assignedAgent ?? null,
+        assignedNodeId,
+        resultSummary: resultSummary ?? null,
         version: 1,
         createdBy: principal.nodeId,
         createdAt: now,
         updatedAt: now,
       };
+      this.ensureTaskDefaults(task);
+      // Re-assert the validated queue fields after defaults/backfill.
+      task.intentId = intentId;
+      task.priority = priority;
+      task.requiredCapabilities = requiredCapabilities;
+      task.requiredAgent = requiredAgent;
+      task.preferredAgent = preferredAgent;
+      task.filesHint = filesHint;
       project.tasks.push(task);
       this.appendProjectEvent(
         project,
@@ -3198,42 +3987,142 @@ export class LanTeamServer {
     projectId: string,
     taskId: string,
   ): Promise<void> {
+    const principal = this.requireAuth(ctx);
     const body = bodyRecord(await this.readBody(ctx));
     const result = this.commitMutation(() => {
-      const principal = this.requireAuth(ctx);
       const project = this.requireProject(projectId);
       const task = project.tasks.find((entry) => entry.id === taskId);
       if (task === undefined) {
         throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
       }
+      this.ensureTaskDefaults(task);
+      // Ownership enforcement for non-owner workers:
+      // - a claimed/assigned task may only be patched by its assignee;
+      // - an open task may only be patched by its creator;
+      // - scheduling fields may only be altered by the creator (and
+      //   never on an actively claimed task);
+      // - assignedNodeId may not be set to any non-null value by a
+      //   non-owner, regardless of the task status (even to oneself) -
+      //   workers must use the claim/claim-next endpoints instead.
+      //   Setting it to null is allowed only on a task already assigned
+      //   to the principal (unassigning oneself).
+      if (principal.role !== 'owner') {
+        const forbidden = (): HttpError =>
+          new HttpError(403, {
+            error: 'FORBIDDEN',
+            message: 'This task belongs to another node',
+          });
+        const isAssignee =
+          task.assignedNodeId !== null &&
+          task.assignedNodeId !== undefined &&
+          task.assignedNodeId === principal.nodeId;
+        const isCreator = task.createdBy === principal.nodeId;
+        const isActivelyClaimed = task.status === 'claimed' || task.status === 'in_progress';
+        const isAssigned = Boolean(task.assignedNodeId) || isActivelyClaimed;
+        if (isAssigned && !isAssignee) {
+          throw forbidden();
+        }
+        if (!isAssigned && !isCreator && !isAssignee) {
+          throw forbidden();
+        }
+        if (typeof body.assignedNodeId === 'string') {
+          const requestedNodeId = body.assignedNodeId.trim();
+          if (requestedNodeId !== '') {
+            throw new HttpError(403, {
+              error: 'FORBIDDEN',
+              message: 'Workers may not assign a task; use claim/claim-next instead',
+            });
+          }
+        } else if (body.assignedNodeId === null) {
+          if (!isAssignee) {
+            throw forbidden();
+          }
+        } else if (
+          body.assignedNodeId !== null &&
+          body.assignedNodeId !== undefined &&
+          'assignedNodeId' in body
+        ) {
+          throw new HttpError(400, {
+            error: 'VALIDATION_ERROR',
+            message: 'assignedNodeId must be a string',
+          });
+        }
+        const schedulingFields = [
+          'priority',
+          'requiredCapabilities',
+          'requiredAgent',
+          'intentId',
+          'preferredAgent',
+          'filesHint',
+        ] as const;
+        if ((!isCreator || isActivelyClaimed) && schedulingFields.some((field) => field in body)) {
+          throw forbidden();
+        }
+      }
       this.expectVersion(ctx, body, task.version, task);
-      const status = stringField(body, ['status']);
+      const status = this.boundedStringField(body, ['status'], 'status', MAX_TASK_STATUS_LENGTH);
       if (status !== undefined) {
+        // Synchronize lifecycle timestamps server-side from the new
+        // status; client-supplied claimedAt/completedAt are ignored.
+        const now = this.nowIso();
+        if (status === 'open' || status === 'pending') {
+          task.claimedAt = null;
+          task.completedAt = null;
+        } else if (status === 'claimed' || status === 'in_progress') {
+          task.claimedAt = task.claimedAt ?? now;
+          task.completedAt = null;
+        } else if (status === 'completed' || status === 'failed') {
+          task.completedAt = now;
+        } else if (status === 'cancelled') {
+          task.completedAt = task.completedAt ?? now;
+        }
         task.status = status;
       }
-      const title = stringField(body, ['title', 'name']);
+      const title = this.boundedStringField(
+        body,
+        ['title', 'name'],
+        'title',
+        MAX_TASK_TITLE_LENGTH,
+      );
       if (title !== undefined) {
         task.title = title;
       }
-      const description = stringField(body, ['description']);
+      const description = this.boundedStringField(
+        body,
+        ['description'],
+        'description',
+        MAX_TASK_DESCRIPTION_LENGTH,
+      );
       if (description !== undefined) {
         task.description = description;
       }
       if ('assignedNodeId' in body) {
+        const requestedNodeId = stringField(body, ['assignedNodeId']);
+        this.assertBoundedLength(requestedNodeId, 'assignedNodeId', MAX_TASK_INTENT_ID_LENGTH);
         task.assignedNodeId =
-          body.assignedNodeId === null
-            ? null
-            : (stringField(body, ['assignedNodeId']) ?? task.assignedNodeId);
+          body.assignedNodeId === null ? null : (requestedNodeId ?? task.assignedNodeId);
       }
-      const assignedAgent = stringField(body, ['assignedAgent', 'agentId', 'agent']);
+      const assignedAgent = this.boundedStringField(
+        body,
+        ['assignedAgent', 'agentId', 'agent'],
+        'assignedAgent',
+        MAX_TASK_AGENT_LENGTH,
+      );
       if (assignedAgent !== undefined) {
         task.assignedAgent = assignedAgent;
       }
       if ('resultSummary' in body) {
-        task.resultSummary =
-          body.resultSummary === null
-            ? null
-            : (stringField(body, ['resultSummary']) ?? task.resultSummary);
+        if (body.resultSummary === null) {
+          task.resultSummary = null;
+        } else {
+          const resultSummary = this.boundedStringField(
+            body,
+            ['resultSummary'],
+            'resultSummary',
+            MAX_TASK_SUMMARY_LENGTH,
+          );
+          task.resultSummary = resultSummary ?? task.resultSummary;
+        }
       }
       if ('preferredAgent' in body) {
         const preferred = body.preferredAgent;
@@ -3249,6 +4138,22 @@ export class LanTeamServer {
           });
         }
       }
+      this.ensureTaskDefaults(task);
+      if ('intentId' in body) {
+        task.intentId = this.parseTaskIntentId(body);
+      }
+      if ('priority' in body) {
+        task.priority = this.parseTaskPriority(body);
+      }
+      if ('requiredCapabilities' in body) {
+        task.requiredCapabilities = this.parseTaskRequiredCapabilities(body);
+      }
+      if ('requiredAgent' in body) {
+        task.requiredAgent = this.parseTaskRequiredAgent(body, 'requiredAgent');
+      }
+      if ('filesHint' in body) {
+        task.filesHint = this.parseTaskFilesHint(body);
+      }
       task.version += 1;
       task.updatedAt = this.nowIso();
       this.appendProjectEvent(
@@ -3258,6 +4163,253 @@ export class LanTeamServer {
         principal,
       );
       return { ...task, task, projectId };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private findTask(project: InternalProject, taskId: string): LanTaskRecord {
+    const task = project.tasks.find((entry) => entry.id === taskId);
+    if (task === undefined) {
+      throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
+    }
+    this.ensureTaskDefaults(task);
+    return task;
+  }
+
+  private assignedAgentForClaim(
+    task: LanTaskRecord,
+    ctx: TaskMatchContext,
+    explicitAgentId: string | undefined,
+  ): string | null {
+    if (explicitAgentId !== undefined && explicitAgentId !== '') {
+      return explicitAgentId;
+    }
+    if (
+      task.preferredAgent !== null &&
+      task.preferredAgent !== undefined &&
+      ctx.agents.includes(task.preferredAgent)
+    ) {
+      return task.preferredAgent;
+    }
+    return ctx.agents[0] ?? null;
+  }
+
+  private async handleClaimNextTask(ctx: RequestContext, projectId: string): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      for (const task of project.tasks) {
+        this.ensureTaskDefaults(task);
+      }
+      // expectedVersion is not part of ClaimNextTaskInput (there is no
+      // specific task version to compare against), so any supplied
+      // version - in the body, the query string, or a version header -
+      // is rejected rather than ignored.
+      if (
+        'expectedVersion' in body ||
+        'version' in body ||
+        ctx.url.searchParams.has('expectedVersion') ||
+        ctx.url.searchParams.has('version') ||
+        ctx.req.headers['x-expected-version'] !== undefined ||
+        ctx.req.headers['if-match'] !== undefined
+      ) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'expectedVersion is not supported on claim-next',
+        });
+      }
+      const { agentId, intentId, minPriority } = this.parseClaimNextBody(body);
+      const matchCtx = this.buildTaskMatchContext(principal, {
+        capabilities: body.capabilities ?? body.capability ?? body.caps,
+        agents: body.agents,
+        agentId: body.agentId,
+        agent: body.agent,
+      });
+      const candidates = rankTasks(project.tasks, {
+        suitableFor: matchCtx,
+        intentId,
+        minPriority,
+      }) as LanTaskRecord[];
+      const task = candidates[0];
+      if (task === undefined) {
+        return { claimed: false, task: null, projectId };
+      }
+      const now = this.nowIso();
+      task.status = 'claimed';
+      task.assignedNodeId = principal.nodeId;
+      task.assignedAgent = this.assignedAgentForClaim(task, matchCtx, agentId);
+      task.claimedAt = now;
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_claimed',
+        {
+          taskId: task.id,
+          assignedNodeId: task.assignedNodeId,
+          assignedAgent: task.assignedAgent,
+          intentId: task.intentId,
+          priority: task.priority,
+          version: task.version,
+        },
+        principal,
+      );
+      const claimedTask = cloneJson(task);
+      return { claimed: true, ...claimedTask, task: claimedTask, projectId };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private async handleClaimTask(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      // Reject a malformed expectedVersion up front (400), before any
+      // suitability/open checks mask it; the conflict check runs below.
+      this.queryVersion(ctx, body);
+      if (!isTaskOpen(task)) {
+        throw new HttpError(409, {
+          error: 'TASK_ALREADY_CLAIMED',
+          message: 'Task is not open for claiming',
+          task,
+        });
+      }
+      const { agentId } = this.parseClaimNextBody(body);
+      const matchCtx = this.buildTaskMatchContext(principal, {
+        capabilities: body.capabilities ?? body.capability ?? body.caps,
+        agents: body.agents,
+        agentId: body.agentId,
+        agent: body.agent,
+      });
+      if (!isTaskSuitableForNode(task, matchCtx)) {
+        throw new HttpError(400, {
+          error: 'CAPABILITY_MISMATCH',
+          message: 'Task requirements are not met by this node/agent',
+          task,
+        });
+      }
+      this.checkOptionalVersion(ctx, body, task.version, task);
+      const now = this.nowIso();
+      task.status = 'claimed';
+      task.assignedNodeId = principal.nodeId;
+      task.assignedAgent = this.assignedAgentForClaim(task, matchCtx, agentId);
+      task.claimedAt = now;
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_claimed',
+        {
+          taskId: task.id,
+          assignedNodeId: task.assignedNodeId,
+          assignedAgent: task.assignedAgent,
+          intentId: task.intentId,
+          priority: task.priority,
+          version: task.version,
+        },
+        principal,
+      );
+      const claimedTask = cloneJson(task);
+      return { ...claimedTask, task: claimedTask, projectId };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private async handleCompleteTask(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      this.enforceTaskOwnership(task, principal);
+      this.checkOptionalVersion(ctx, body, task.version, task);
+      const statusRaw = stringField(body, ['status']);
+      const finalStatus: 'completed' | 'failed' =
+        statusRaw === undefined ? 'completed' : statusRaw === 'failed' ? 'failed' : 'completed';
+      if (statusRaw !== undefined && statusRaw !== 'completed' && statusRaw !== 'failed') {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: "status must be 'completed' or 'failed'",
+        });
+      }
+      const summary =
+        this.boundedStringField(
+          body,
+          ['resultSummary', 'summary'],
+          'resultSummary',
+          MAX_TASK_SUMMARY_LENGTH,
+        ) ??
+        task.resultSummary ??
+        null;
+      const now = this.nowIso();
+      task.status = finalStatus;
+      task.resultSummary = summary;
+      task.completedAt = now;
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        finalStatus === 'failed' ? 'task_failed' : 'task_completed',
+        {
+          taskId: task.id,
+          status: finalStatus,
+          resultSummary: summary,
+          summary: summary ?? undefined,
+          version: task.version,
+        },
+        principal,
+      );
+      const completedTask = cloneJson(task);
+      return { ...completedTask, task: completedTask, projectId };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private async handleReleaseTask(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      this.enforceTaskOwnership(task, principal);
+      this.checkOptionalVersion(ctx, body, task.version, task);
+      const reason = this.boundedStringField(body, ['reason'], 'reason', MAX_TASK_SUMMARY_LENGTH);
+      const now = this.nowIso();
+      task.status = 'open';
+      task.assignedNodeId = null;
+      task.assignedAgent = null;
+      task.claimedAt = null;
+      task.completedAt = null;
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_released',
+        {
+          taskId: task.id,
+          status: task.status,
+          ...(reason !== undefined ? { reason } : {}),
+          version: task.version,
+        },
+        principal,
+      );
+      const releasedTask = cloneJson(task);
+      return { ...releasedTask, task: releasedTask, projectId };
     });
     sendJson(ctx.res, 200, result);
   }
@@ -3382,6 +4534,13 @@ export class LanTeamServer {
         if (capacity !== undefined) {
           node.capacity = capacity;
         }
+        if ('capabilities' in body) {
+          node.capabilities = this.parseCapabilitiesInput(body.capabilities);
+        } else if ('cap' in body) {
+          node.capabilities = this.parseCapabilitiesInput(body.cap);
+        } else if ('caps' in body) {
+          node.capabilities = this.parseCapabilitiesInput(body.caps);
+        }
         node.lastSeenAt = this.nowIso();
         publicNode = this.publicNode(node);
       }
@@ -3469,6 +4628,7 @@ export interface LanJoinOptions {
   arch?: string;
   report?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
   agents?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
+  capabilities?: string[] | string;
   tlsFingerprint?: string | null;
   tlsPin?: string | null;
   tlsCertPem?: string | null;
@@ -3645,6 +4805,9 @@ export class LanTeamClient {
       platform,
       arch,
       agents: report ?? [],
+      ...(options.capabilities !== undefined
+        ? { capabilities: normalizeCapabilities(options.capabilities) }
+        : {}),
     };
     const response = (await probeClient.requestInternal({
       path: '/api/lan/pair/exchange',
@@ -3909,10 +5072,16 @@ export class LanTeamClient {
 
   async heartbeat(
     agentsOrInput: AgentDiscoveryReport | DiscoveredAgent[] | LanHeartbeatInput | unknown,
-    optionsOrCapacity?: LanHeartbeatOptions | MachineCapacitySnapshot,
+    optionsOrCapabilities?:
+      | LanHeartbeatOptions
+      | MachineCapacitySnapshot
+      | string[]
+      | string
+      | undefined,
   ): Promise<LanHeartbeatResult> {
     let agents: unknown = agentsOrInput;
     let capacity: MachineCapacitySnapshot | undefined;
+    let capabilities: string[] | undefined;
     if (isRecord(agentsOrInput) && ('capacity' in agentsOrInput || 'agents' in agentsOrInput)) {
       const input = agentsOrInput as LanHeartbeatInput;
       // A discovery report also carries `agents` (plus hostname/platform/
@@ -3924,14 +5093,49 @@ export class LanTeamClient {
         'hostname' in agentsOrInput || 'platform' in agentsOrInput || 'detectedAt' in agentsOrInput;
       if (input.capacity !== undefined || !looksLikeReport) {
         capacity = input.capacity;
+        const wrapperCapabilities = input.capabilities ?? input.cap;
+        if (wrapperCapabilities !== undefined) {
+          capabilities = normalizeCapabilities(wrapperCapabilities);
+        }
         agents = input.agents ?? input.report;
       }
     }
-    if (optionsOrCapacity !== undefined) {
-      if (isRecord(optionsOrCapacity) && 'capacity' in optionsOrCapacity) {
-        capacity = (optionsOrCapacity as LanHeartbeatOptions).capacity;
-      } else {
-        capacity = optionsOrCapacity as MachineCapacitySnapshot;
+    if (optionsOrCapabilities !== undefined) {
+      if (Array.isArray(optionsOrCapabilities) || typeof optionsOrCapabilities === 'string') {
+        capabilities = normalizeCapabilities(optionsOrCapabilities);
+      } else if (isRecord(optionsOrCapabilities)) {
+        const options = optionsOrCapabilities as LanHeartbeatOptions;
+        let isOptionsObject = false;
+        if ('capacity' in options) {
+          capacity = options.capacity;
+          isOptionsObject = true;
+        }
+        const optionCapabilities = options.capabilities ?? options.cap;
+        if (optionCapabilities !== undefined) {
+          capabilities = normalizeCapabilities(optionCapabilities);
+          isOptionsObject = true;
+        } else if ('capabilities' in options || 'cap' in options) {
+          isOptionsObject = true;
+        }
+        if (
+          !isOptionsObject &&
+          Object.keys(options).some((key) => MACHINE_CAPACITY_SNAPSHOT_KEYS.has(key))
+        ) {
+          capacity = optionsOrCapabilities as unknown as MachineCapacitySnapshot;
+        }
+      }
+    }
+    if (
+      capabilities === undefined &&
+      isRecord(agents) &&
+      ('capabilities' in agents || 'cap' in agents)
+    ) {
+      // A report object (`{ agents, capabilities, ... }`) passed as the first
+      // argument already embeds any capabilities; only add the key when the
+      // caller supplied capabilities separately (or embedded them).
+      const embeddedCapabilities = agents.capabilities ?? agents.cap;
+      if (embeddedCapabilities !== undefined) {
+        capabilities = normalizeCapabilities(embeddedCapabilities);
       }
     }
     const nodeId = this.nodeId ?? 'owner';
@@ -3939,7 +5143,11 @@ export class LanTeamClient {
       `/api/lan/nodes/${encodeURIComponent(nodeId)}/heartbeat`,
       {
         method: 'POST',
-        body: { agents, ...(capacity !== undefined ? { capacity } : {}) },
+        body: {
+          agents,
+          ...(capacity !== undefined ? { capacity } : {}),
+          ...(capabilities !== undefined ? { capabilities } : {}),
+        },
       },
     );
     return result as LanHeartbeatResult;
@@ -4046,9 +5254,122 @@ export class LanTeamClient {
     return this.unwrap<LanTaskRecord>(result, 'task');
   }
 
-  async listTasks(projectId: string): Promise<LanTaskRecord[]> {
-    const result = await this.request<unknown>(this.projectPath(projectId, '/tasks'));
+  async listTasks(projectId: string, options?: ListRankedTasksOptions): Promise<LanTaskRecord[]> {
+    const params = new URLSearchParams();
+    if (options !== undefined) {
+      if (options.status !== undefined) {
+        params.set(
+          'status',
+          Array.isArray(options.status) ? options.status.join(',') : String(options.status),
+        );
+      }
+      if (options.intentId !== undefined) {
+        params.set('intentId', options.intentId === null ? 'null' : String(options.intentId));
+      }
+      if (options.minPriority !== undefined) {
+        params.set('minPriority', String(options.minPriority));
+      }
+      if (options.ranked === true) {
+        params.set('ranked', '1');
+      }
+      if (options.suitable === true) {
+        params.set('suitable', '1');
+      }
+      const caps = normalizeCapabilities(options.capabilities);
+      if (caps.length > 0) {
+        params.set('capabilities', caps.join(','));
+      }
+      const agentsList =
+        options.agents !== undefined
+          ? Array.isArray(options.agents)
+            ? options.agents
+            : String(options.agents).split(',')
+          : options.agentId !== undefined || options.agent !== undefined
+            ? [String(options.agentId ?? options.agent)]
+            : [];
+      const cleanAgents = agentsList
+        .map((entry) => String(entry).trim())
+        .filter((entry) => entry !== '');
+      if (cleanAgents.length > 0) {
+        params.set('agents', cleanAgents.join(','));
+      }
+    }
+    const query = params.toString();
+    const result = await this.request<unknown>(
+      `${this.projectPath(projectId, '/tasks')}${query === '' ? '' : `?${query}`}`,
+    );
     return this.unwrap<LanTaskRecord[]>(result, 'tasks');
+  }
+
+  async listRankedTasks(
+    projectId: string,
+    options?: ListRankedTasksOptions,
+  ): Promise<LanTaskRecord[]> {
+    return this.listTasks(projectId, { ...options, ranked: true });
+  }
+
+  async claimNextTask(
+    projectId: string,
+    input: ClaimNextTaskInput = {},
+  ): Promise<ClaimNextTaskResult> {
+    const body: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+    if (body.capabilities !== undefined) {
+      body.capabilities = normalizeCapabilities(body.capabilities);
+    }
+    const result = await this.request<unknown>(this.projectPath(projectId, '/tasks/claim-next'), {
+      method: 'POST',
+      body,
+    });
+    return result as ClaimNextTaskResult;
+  }
+
+  async claimTask(
+    projectId: string,
+    taskId: string,
+    input: ClaimTaskInput | string = {},
+  ): Promise<LanTaskRecord> {
+    const body: Record<string, unknown> =
+      typeof input === 'string' ? { agentId: input } : { ...(input as Record<string, unknown>) };
+    if (body.capabilities !== undefined) {
+      body.capabilities = normalizeCapabilities(body.capabilities);
+    }
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/claim`),
+      { method: 'POST', body },
+    );
+    return this.unwrap<LanTaskRecord>(result, 'task');
+  }
+
+  async completeTask(
+    projectId: string,
+    taskId: string,
+    input: CompleteTaskInput | string = {},
+  ): Promise<LanTaskRecord> {
+    const body: Record<string, unknown> =
+      typeof input === 'string' ? { summary: input } : { ...(input as Record<string, unknown>) };
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/complete`),
+      { method: 'POST', body },
+    );
+    return this.unwrap<LanTaskRecord>(result, 'task');
+  }
+
+  async releaseTask(
+    projectId: string,
+    taskId: string,
+    input: ReleaseTaskInput | string | number = {},
+  ): Promise<LanTaskRecord> {
+    const body: Record<string, unknown> =
+      typeof input === 'string'
+        ? { reason: input }
+        : typeof input === 'number'
+          ? { expectedVersion: input }
+          : { ...(input as Record<string, unknown>) };
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/release`),
+      { method: 'POST', body },
+    );
+    return this.unwrap<LanTaskRecord>(result, 'task');
   }
 
   async proposeIntent(
