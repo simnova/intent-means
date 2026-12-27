@@ -57,6 +57,29 @@ const COMMANDS = {
   },
 };
 
+const STRIPPED_ENV_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_PREFIX',
+  'GIT_NAMESPACE',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+];
+
+function buildStrippedEnv() {
+  const env = { ...process.env };
+  for (const key of STRIPPED_ENV_KEYS) {
+    delete env[key];
+  }
+  return env;
+}
+
+const childEnv = buildStrippedEnv();
+
 class UsageError extends Error {}
 
 function formatPaths(paths) {
@@ -77,14 +100,14 @@ function parseArgs(argv) {
   const leadingValues = {};
   if (args[0] === '--repo' || args[0].startsWith('--repo=')) {
     if (args[0] === '--repo') {
-      if (args[1] === undefined || args[1] === '') {
+      if (args[1] === undefined || args[1] === '' || args[1].startsWith('--')) {
         throw new UsageError('Missing value for --repo');
       }
       leadingValues.repo = args[1];
       args = args.slice(2);
     } else {
       const value = args[0].slice('--repo='.length);
-      if (value === '') {
+      if (value === '' || value.startsWith('--')) {
         throw new UsageError('Missing value for --repo');
       }
       leadingValues.repo = value;
@@ -143,6 +166,9 @@ function parseArgs(argv) {
       }
     }
     if (value === '') {
+      throw new UsageError(`Missing value for --${name}`);
+    }
+    if (name === 'repo' && value.startsWith('--')) {
       throw new UsageError(`Missing value for --${name}`);
     }
     values[name] = value;
@@ -204,6 +230,7 @@ function resolveSyncDir(values) {
   try {
     output = execFileSync('git', ['-C', repo, 'rev-parse', '--git-common-dir'], {
       encoding: 'utf8',
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch {

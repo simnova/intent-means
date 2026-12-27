@@ -42,23 +42,23 @@ after(() => {
   }
 });
 
-function runScript(args, cwd) {
+function runScript(args, cwd, extraEnv = {}) {
   const result = spawnSync(process.execPath, [scriptPath, ...args], {
     cwd,
     encoding: 'utf8',
-    env: cleanEnv(),
+    env: { ...cleanEnv(), ...extraEnv },
   });
   return { code: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
-function runScriptOk(args, cwd) {
-  const result = runScript(args, cwd);
+function runScriptOk(args, cwd, extraEnv = {}) {
+  const result = runScript(args, cwd, extraEnv);
   assert.equal(result.code, 0, `expected success for ${args.join(' ')}\n${result.stderr}`);
   return result;
 }
 
-function runScriptJson(args, cwd) {
-  const result = runScriptOk([...args, '--json'], cwd);
+function runScriptJson(args, cwd, extraEnv = {}) {
+  const result = runScriptOk([...args, '--json'], cwd, extraEnv);
   return JSON.parse(result.stdout);
 }
 
@@ -856,5 +856,83 @@ describe('sync-parallel CLI', () => {
       Array.from({ length: count }, (_value, index) => index + 1),
     );
     assert.equal(new Set(status.broadcasts.map((broadcast) => broadcast.summary)).size, count);
+  });
+
+  test('--repo --json is a usage error with exit 2', () => {
+    const dir = makeTempRoot('sync-parallel-repo-flag-');
+    const cases = [
+      ['status', '--repo', '--json'],
+      ['--repo', '--json', 'status'],
+      ['status', '--repo=--json'],
+      [
+        'publish',
+        '--lane',
+        'lane-a',
+        '--kind',
+        'note',
+        '--summary',
+        'flag-like repo',
+        '--repo',
+        '--json',
+      ],
+    ];
+    for (const args of cases) {
+      const result = runScript(args, dir);
+      assert.equal(result.code, 2, `expected exit 2 for: ${args.join(' ')}`);
+      assert.match(result.stderr, /Missing value for --repo/);
+    }
+  });
+
+  test('inherited GIT_DIR does not redirect --repo publish/status to another repository', {
+    timeout: 60000,
+  }, () => {
+    const root = makeTempRoot('sync-parallel-repo-git-dir-');
+    const repoA = path.join(root, 'repo-a');
+    const repoB = path.join(root, 'repo-b');
+    for (const repo of [repoA, repoB]) {
+      mkdirSync(repo, { recursive: true });
+      runGit(repo, ['init', '-b', 'main']);
+      runGit(repo, ['config', 'user.email', 'test@example.com']);
+      runGit(repo, ['config', 'user.name', 'Sync Test']);
+      runGit(repo, ['config', 'commit.gpgsign', 'false']);
+      writeFileSync(path.join(repo, 'README.md'), '# fixture\n', 'utf8');
+      runGit(repo, ['add', 'README.md']);
+      runGit(repo, ['commit', '-m', 'initial']);
+    }
+    const ledgerA = path.join(realpathSync(repoA), '.git', 'intentmeans-live-sync');
+    const ledgerB = path.join(realpathSync(repoB), '.git', 'intentmeans-live-sync');
+    const injectedEnv = { GIT_DIR: path.join(realpathSync(repoB), '.git') };
+
+    const published = runScriptJson(
+      [
+        'publish',
+        '--lane',
+        'lane-a',
+        '--kind',
+        'note',
+        '--summary',
+        'broadcast for repo A only',
+        '--repo',
+        repoA,
+      ],
+      repoB,
+      injectedEnv,
+    );
+    assert.equal(published.seq, 1);
+    assert.equal(published.summary, 'broadcast for repo A only');
+
+    const statusA = runScriptJson(['status', '--repo', repoA], repoB, injectedEnv);
+    assert.deepEqual(
+      statusA.broadcasts.map((broadcast) => broadcast.summary),
+      ['broadcast for repo A only'],
+    );
+    assert.match(
+      readFileSync(path.join(ledgerA, 'events.ndjson'), 'utf8'),
+      /broadcast for repo A only/,
+    );
+    assert.equal(existsSync(path.join(ledgerB, 'events.ndjson')), false);
+
+    const statusB = runScriptJson(['status', '--repo', repoB], repoB);
+    assert.deepEqual(statusB.broadcasts, []);
   });
 });
