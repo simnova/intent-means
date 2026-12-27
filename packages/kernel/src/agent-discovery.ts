@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, arch as osArch, hostname as osHostname, platform as osPlatform } from 'node:os';
 import path from 'node:path';
 
-export type CodingAgentId = 'claude' | 'codex' | 'grok' | 'opencode';
+export type CodingAgentId = 'claude' | 'codex' | 'grok' | 'opencode' | 'cursor' | 'antigravity';
 
 export type AgentAuthSource = 'local-subscription' | 'local-cli' | 'none';
 
@@ -32,6 +32,21 @@ export interface AgentProbeDeps {
   isNonEmptyFile: (targetPath: string) => boolean;
   readJsonKeysOnly: (targetPath: string) => string[] | Record<string, unknown> | null | undefined;
   runVersion: (binaryPath: string) => string | null | undefined;
+  /**
+   * Cursor signed-in probe: run the detected `cursor-agent` binary and
+   * return its `status --format json` output (raw stdout string or parsed
+   * JSON). Only the `isAuthenticated` boolean is consulted; no other field
+   * is ever copied into a report.
+   */
+  runCursorStatus?: (binaryPath: string) => unknown;
+  /**
+   * Antigravity signed-in probe: true when the macOS keychain holds an item
+   * for the given service/account. Only existence is consulted — the real
+   * probe never requests or captures the credential value (no `-w`/`-g`).
+   */
+  keychainItemExists?: (service: string, account: string) => boolean;
+  isExecutable?: (targetPath: string) => boolean;
+  realpath?: (targetPath: string) => string | null | undefined;
   homeDir: string | (() => string);
   hostname: string | (() => string);
   platform: string | (() => string);
@@ -201,6 +216,81 @@ function defaultRunVersion(binaryPath: string): string | null {
   }
 }
 
+function defaultIsExecutable(targetPath: string): boolean {
+  try {
+    accessSync(targetPath, constants.X_OK);
+    return true;
+  } catch {
+    return process.platform === 'win32' && existsSync(targetPath);
+  }
+}
+
+function defaultRealpath(targetPath: string): string | null {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function defaultRunCursorStatus(binaryPath: string): string | null {
+  try {
+    return execFileSync(binaryPath, ['status', '--format', 'json'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Existence-only keychain check for Antigravity's login item (service
+ * `gemini`, account `antigravity`). The `security` invocation deliberately
+ * omits `-w`/`-g` and ignores all stdio, so no secret is ever printed or
+ * captured; exit 0 (item present) is the only signal read.
+ */
+function defaultKeychainItemExists(): boolean {
+  try {
+    execFileSync(
+      '/usr/bin/security',
+      ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'],
+      { stdio: 'ignore', timeout: 3000 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Signed-in verdict from `cursor-agent status --format json`: true only
+ * when `isAuthenticated` is exactly `true`. Any other shape (non-JSON,
+ * missing field, string "true", boolean false) is false. No other output
+ * field is read into the report.
+ */
+function parseCursorStatus(raw: unknown): boolean {
+  if (raw === true) {
+    return true;
+  }
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    if (raw.trim() === '') {
+      return false;
+    }
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+  }
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return value.isAuthenticated === true;
+}
+
 function resolveString(value: string | (() => string) | undefined, fallback: string): string {
   try {
     const resolved = typeof value === 'function' ? value() : value;
@@ -251,6 +341,10 @@ interface ResolvedDeps {
   isNonEmptyFile: AgentProbeDeps['isNonEmptyFile'];
   readJsonKeysOnly: AgentProbeDeps['readJsonKeysOnly'];
   runVersion: AgentProbeDeps['runVersion'];
+  runCursorStatus: AgentProbeDeps['runCursorStatus'];
+  keychainItemExists: AgentProbeDeps['keychainItemExists'];
+  isExecutable: (targetPath: string) => boolean;
+  realpath: (targetPath: string) => string | null | undefined;
   homeDir: string;
   hostname: string;
   platform: string;
@@ -263,6 +357,15 @@ interface ResolvedDeps {
   customExists: boolean;
   customIsNonEmptyFile: boolean;
   customReadJsonKeysOnly: boolean;
+  customIsExecutable: boolean;
+  customRealpath: boolean;
+  customRunCursorStatus: boolean;
+  customKeychainItemExists: boolean;
+  // Whether any system probe (as opposed to identity metadata such as
+  // homeDir/hostname) was injected. Used to decide whether the real
+  // `cursor-agent status` / `/usr/bin/security` commands may run: injected
+  // probes mean a hermetic caller that must never shell out unexpectedly.
+  hasCustomProbes: boolean;
 }
 
 function resolveDeps(deps?: Partial<AgentProbeDeps>): ResolvedDeps {
@@ -278,6 +381,10 @@ function resolveDeps(deps?: Partial<AgentProbeDeps>): ResolvedDeps {
     isNonEmptyFile: pick('isNonEmptyFile', defaultIsNonEmptyFile),
     readJsonKeysOnly: pick('readJsonKeysOnly', defaultReadJsonKeysOnly),
     runVersion: pick('runVersion', defaultRunVersion),
+    runCursorStatus: supplied.runCursorStatus,
+    keychainItemExists: supplied.keychainItemExists,
+    isExecutable: supplied.isExecutable !== undefined ? supplied.isExecutable : defaultIsExecutable,
+    realpath: supplied.realpath !== undefined ? supplied.realpath : defaultRealpath,
     homeDir: resolveString(supplied.homeDir, homedir()),
     hostname: resolveString(supplied.hostname, osHostname()),
     platform: resolveString(supplied.platform, osPlatform()),
@@ -286,6 +393,20 @@ function resolveDeps(deps?: Partial<AgentProbeDeps>): ResolvedDeps {
     customExists: supplied.exists !== undefined,
     customIsNonEmptyFile: supplied.isNonEmptyFile !== undefined,
     customReadJsonKeysOnly: supplied.readJsonKeysOnly !== undefined,
+    customIsExecutable: supplied.isExecutable !== undefined,
+    customRealpath: supplied.realpath !== undefined,
+    customRunCursorStatus: supplied.runCursorStatus !== undefined,
+    customKeychainItemExists: supplied.keychainItemExists !== undefined,
+    hasCustomProbes: [
+      supplied.which,
+      supplied.exists,
+      supplied.isNonEmptyFile,
+      supplied.readJsonKeysOnly,
+      supplied.runVersion,
+      supplied.keychainItemExists,
+      supplied.isExecutable,
+      supplied.realpath,
+    ].some((probe) => probe !== undefined),
   };
 }
 
@@ -348,6 +469,111 @@ function safeRunVersion(deps: ResolvedDeps, binaryPath: string): string | null {
     return firstNonEmptyLine(raw);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Fallback binaries must be executable, not merely present. When a caller
+ * injects only the `exists` fake-FS probe (the established fake shape), a
+ * present path is that caller's executable signal; an explicitly injected
+ * `isExecutable` probe stays authoritative, and the real default checks
+ * X_OK.
+ */
+function safeIsExecutableFallback(deps: ResolvedDeps, targetPath: string): boolean {
+  try {
+    if (deps.customIsExecutable) {
+      return deps.isExecutable(targetPath) === true;
+    }
+    if (deps.customExists) {
+      return safeExists(deps, targetPath);
+    }
+    return deps.isExecutable(targetPath) === true;
+  } catch {
+    return false;
+  }
+}
+
+function safeRealpath(deps: ResolvedDeps, targetPath: string): string | null {
+  try {
+    const resolvedPath = deps.realpath(targetPath);
+    return typeof resolvedPath === 'string' && resolvedPath.trim() !== '' ? resolvedPath : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when a resolved real path is the Cursor agent CLI: its basename is
+ * `cursor-agent`, or it lies under a `cursor-agent` directory (e.g.
+ * `~/.local/share/cursor-agent/versions/<ver>/cursor-agent`). A Grok
+ * `agent` resolving to a Grok binary never satisfies this.
+ */
+function isCursorRealPath(realPath: string): boolean {
+  const segments = realPath.split(/[\\/]+/).filter((segment) => segment !== '');
+  if (segments.length === 0) {
+    return false;
+  }
+  const basename = segments[segments.length - 1];
+  if (basename === 'cursor-agent' || basename === 'cursor-agent.exe') {
+    return true;
+  }
+  return segments.slice(0, -1).includes('cursor-agent');
+}
+
+/**
+ * Cursor signed-in check via `cursor-agent status --format json`. The real
+ * command runs only with the default (real) probes or when `runCursorStatus`
+ * is explicitly injected; injected probes without it never shell out.
+ */
+function safeCursorSignedIn(deps: ResolvedDeps, binaryPath: string | null): boolean {
+  if (binaryPath === null) {
+    return false;
+  }
+  if (deps.customRunCursorStatus) {
+    try {
+      return parseCursorStatus(deps.runCursorStatus?.(binaryPath));
+    } catch {
+      return false;
+    }
+  }
+  if (deps.hasCustomProbes) {
+    return false;
+  }
+  try {
+    return parseCursorStatus(defaultRunCursorStatus(binaryPath));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Antigravity signed-in check, without reading any credential value:
+ * either `~/.gemini/google_accounts.json` lists an `active` top-level key
+ * (key names only, via `readJsonKeysOnly`), or — on darwin — the keychain
+ * holds the Antigravity login item (existence only). The real `security`
+ * command runs only with the default (real) probes on darwin, or when
+ * `keychainItemExists` is explicitly injected; injected probes without it
+ * never shell out. Any error means not signed in. No Antigravity prompt or
+ * service-contacting command (`usage`, `models`, …) is ever run here.
+ */
+function safeAntigravitySignedIn(deps: ResolvedDeps, googleAccountsPath: string): boolean {
+  if (safeJsonKeys(deps, googleAccountsPath).includes('active')) {
+    return true;
+  }
+  if (deps.customKeychainItemExists) {
+    try {
+      return deps.keychainItemExists?.('gemini', 'antigravity') === true;
+    } catch {
+      return false;
+    }
+  }
+  if (deps.hasCustomProbes || deps.platform !== 'darwin') {
+    return false;
+  }
+  try {
+    return defaultKeychainItemExists() === true;
+  } catch {
+    return false;
   }
 }
 
@@ -452,6 +678,80 @@ export function detectLocalAgents(deps?: Partial<AgentProbeDeps>): AgentDiscover
       displayName: 'OpenCode',
       binaryPath: opencodeBinary,
       signedIn: opencodeSigned,
+      deps: resolved,
+    }),
+  );
+
+  // cursor: `cursor-agent` on PATH, else ~/.local/bin/cursor-agent when
+  // executable, else an `agent` command only when its real path provably
+  // resolves to cursor-agent. A bare `agent` may be Grok (e.g.
+  // ~/.grok/bin/agent ahead of ~/.local/bin on PATH) and must never count
+  // as Cursor; the Cursor editor app (Cursor.app / its bundled commands)
+  // is never the agent CLI and is never consulted here. Signed in only
+  // when `cursor-agent status` reports isAuthenticated === true (login
+  // lives in the macOS keychain; no credential file is checked).
+  const cursorLocalBin = path.join(home, '.local', 'bin', 'cursor-agent');
+  const cursorAgentLocalBin = path.join(home, '.local', 'bin', 'agent');
+  let cursorBinary = safeWhich(resolved, 'cursor-agent');
+  if (cursorBinary === null && safeIsExecutableFallback(resolved, cursorLocalBin)) {
+    cursorBinary = cursorLocalBin;
+  }
+  if (cursorBinary === null) {
+    const agentCandidates: string[] = [];
+    const agentOnPath = safeWhich(resolved, 'agent');
+    if (agentOnPath !== null) {
+      agentCandidates.push(agentOnPath);
+    }
+    if (safeIsExecutableFallback(resolved, cursorAgentLocalBin)) {
+      agentCandidates.push(cursorAgentLocalBin);
+    }
+    for (const candidate of agentCandidates) {
+      const realPath = safeRealpath(resolved, candidate);
+      if (realPath !== null && isCursorRealPath(realPath)) {
+        cursorBinary = candidate;
+        break;
+      }
+    }
+  }
+  const cursorSigned = safeCursorSignedIn(resolved, cursorBinary);
+  agents.push(
+    buildAgent({
+      id: 'cursor',
+      displayName: 'Cursor',
+      binaryPath: cursorBinary,
+      signedIn: cursorSigned,
+      deps: resolved,
+    }),
+  );
+
+  // antigravity: `agy` on PATH, else ~/.local/bin/agy when executable, else
+  // ~/.gemini/bin/agy when executable (~/.gemini/bin is not necessarily on
+  // PATH). The Antigravity IDE app (/Applications/Antigravity.app and any
+  // bundled binaries) is never consulted: the IDE alone does not make the
+  // CLI installed. Signed in when the macOS keychain holds the Antigravity
+  // login item (existence only) or ~/.gemini/google_accounts.json has an
+  // `active` top-level key (key names only). Discovery runs no Antigravity
+  // prompt and no service-contacting command; the only binary invocation is
+  // the shared `agy --version` probe in buildAgent.
+  const antigravityLocalBin = path.join(home, '.local', 'bin', 'agy');
+  const antigravityGeminiBin = path.join(home, '.gemini', 'bin', 'agy');
+  let antigravityBinary = safeWhich(resolved, 'agy');
+  if (antigravityBinary === null && safeIsExecutableFallback(resolved, antigravityLocalBin)) {
+    antigravityBinary = antigravityLocalBin;
+  }
+  if (antigravityBinary === null && safeIsExecutableFallback(resolved, antigravityGeminiBin)) {
+    antigravityBinary = antigravityGeminiBin;
+  }
+  const antigravitySigned = safeAntigravitySignedIn(
+    resolved,
+    path.join(home, '.gemini', 'google_accounts.json'),
+  );
+  agents.push(
+    buildAgent({
+      id: 'antigravity',
+      displayName: 'Antigravity',
+      binaryPath: antigravityBinary,
+      signedIn: antigravitySigned,
       deps: resolved,
     }),
   );

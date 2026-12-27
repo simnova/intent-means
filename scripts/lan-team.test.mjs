@@ -303,7 +303,7 @@ describe('lan CLI scripts', () => {
     assert.ok(Array.isArray(report.agents));
     assert.deepEqual(
       report.agents.map((agent) => agent.id),
-      ['claude', 'codex', 'grok', 'opencode'],
+      ['claude', 'codex', 'grok', 'opencode', 'cursor', 'antigravity'],
     );
     for (const agent of report.agents) {
       assert.equal(typeof agent.installed, 'boolean');
@@ -328,6 +328,8 @@ describe('lan CLI scripts', () => {
     assert.match(human.stdout, /codex/);
     assert.match(human.stdout, /grok/);
     assert.match(human.stdout, /opencode/);
+    assert.match(human.stdout, /cursor/);
+    assert.match(human.stdout, /antigravity/);
   });
 
   test('serve --lan --no-tls without --allow-insecure-lan-http fails closed', () => {
@@ -528,7 +530,7 @@ describe('lan CLI scripts', () => {
         assert.ok(Array.isArray(node.agents));
         assert.deepEqual(
           node.agents.map((agent) => agent.id),
-          ['claude', 'codex', 'grok', 'opencode'],
+          ['claude', 'codex', 'grok', 'opencode', 'cursor', 'antigravity'],
         );
       }
       assert.equal(JSON.stringify(nodesFromA).includes(savedA.token), false);
