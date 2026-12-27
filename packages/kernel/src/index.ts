@@ -126,3 +126,22 @@ export {
   type ReviewSurface,
   type WorkflowMode,
 } from './types.js';
+
+// Evidence tiers and reachability stay in a detached block so the existing
+// export order above is unchanged.
+
+export {
+  analyzeReachability,
+  EVIDENCE_TIER_RANK,
+  type EvidenceSummary,
+  type EvidenceTier,
+  type EvidenceTierRun,
+  extractStaticDependencies,
+  isTestOrNonRuntimePath,
+  type ReachabilityConfig,
+  type ReachabilityFinding,
+  type ReachabilityResult,
+  summarizeEvidenceTiers,
+  type VerificationTierConfig,
+} from './evidence-reachability.js';
+export * from './live-sync.js';

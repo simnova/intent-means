@@ -12,6 +12,11 @@
  */
 
 import type { CoChangePair, ManifestCoChangeWarning } from './co-change.js';
+import type {
+  EvidenceTier,
+  ReachabilityConfig,
+  VerificationTierConfig,
+} from './evidence-reachability.js';
 import type { SemanticContract, SemanticMismatchMode } from './semantic-mismatch.js';
 import type { EnvironmentTier, WorkflowMode } from './types.js';
 
@@ -20,6 +25,7 @@ export interface RepoManifestTest {
   parser?: string;
   environment_tier?: EnvironmentTier;
   min_test_count?: number;
+  evidence_tier?: EvidenceTier;
 }
 
 /**
@@ -47,10 +53,15 @@ export interface RepoManifest {
   co_change_pairs?: RepoManifestCoChangePair[];
   semantic_contracts?: SemanticContract[];
   integration?: RepoManifestIntegration;
+  verification_tiers?: VerificationTierConfig[];
+  entrypoints?: string[];
+  reachability?: ReachabilityConfig;
 }
 
 const WORKFLOW_MODES: readonly WorkflowMode[] = ['pr_gated', 'trunk_direct'];
 const ENVIRONMENT_TIERS: readonly EnvironmentTier[] = ['offline_ci', 'local_gpu', 'headset_live'];
+const EVIDENCE_TIERS: readonly EvidenceTier[] = ['unit', 'integration', 'e2e'];
+const REACHABILITY_MODES: readonly ReachabilityConfig['mode'][] = ['warn', 'block'];
 
 const TOP_LEVEL_KEYS = new Set([
   'schema_version',
@@ -62,8 +73,26 @@ const TOP_LEVEL_KEYS = new Set([
   'co_change_pairs',
   'semantic_contracts',
   'integration',
+  'verification_tiers',
+  'entrypoints',
+  'reachability',
 ]);
-const TEST_KEYS = new Set(['command', 'parser', 'environment_tier', 'min_test_count']);
+const TEST_KEYS = new Set([
+  'command',
+  'parser',
+  'environment_tier',
+  'min_test_count',
+  'evidence_tier',
+]);
+const VERIFICATION_TIER_KEYS = new Set([
+  'id',
+  'tier',
+  'command',
+  'parser',
+  'min_test_count',
+  'required',
+]);
+const REACHABILITY_KEYS = new Set(['mode', 'ignore_paths']);
 const INTEGRATION_KEYS = new Set(['commit_prefix', 'merge_languages', 'prepare_parallel']);
 const CO_CHANGE_PAIR_KEYS = new Set([
   'id',
@@ -293,6 +322,17 @@ function parsePlainStringList(
   return result;
 }
 
+function parseMinTestCount(value: unknown, field: string, errors: string[]): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    errors.push(`${field} must be an integer >= 1`);
+    return undefined;
+  }
+  return value;
+}
+
 function parseTestSection(value: unknown, errors: string[]): RepoManifestTest | undefined {
   if (value === undefined) {
     return undefined;
@@ -313,14 +353,19 @@ function parseTestSection(value: unknown, errors: string[]): RepoManifestTest | 
       errors,
     );
   }
-  let minTestCount: number | undefined;
-  if (value.min_test_count !== undefined) {
-    const raw: unknown = value.min_test_count;
-    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1) {
-      errors.push('manifest.test.min_test_count must be an integer >= 1');
-    } else {
-      minTestCount = raw;
-    }
+  const minTestCount = parseMinTestCount(
+    value.min_test_count,
+    'manifest.test.min_test_count',
+    errors,
+  );
+  let evidenceTier: EvidenceTier | undefined;
+  if (value.evidence_tier !== undefined) {
+    evidenceTier = parseEnum<EvidenceTier>(
+      value.evidence_tier,
+      'manifest.test.evidence_tier',
+      EVIDENCE_TIERS,
+      errors,
+    );
   }
   const test: RepoManifestTest = { command };
   if (parser !== undefined) {
@@ -331,6 +376,9 @@ function parseTestSection(value: unknown, errors: string[]): RepoManifestTest | 
   }
   if (minTestCount !== undefined) {
     test.min_test_count = minTestCount;
+  }
+  if (evidenceTier !== undefined) {
+    test.evidence_tier = evidenceTier;
   }
   return test;
 }
@@ -516,6 +564,123 @@ function parseSemanticContracts(value: unknown, errors: string[]): SemanticContr
   return contracts;
 }
 
+function parseVerificationTiers(
+  value: unknown,
+  errors: string[],
+): VerificationTierConfig[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    errors.push('manifest.verification_tiers must be an array');
+    return undefined;
+  }
+  const seenIds = new Set<string>();
+  const tiers: VerificationTierConfig[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const field = `manifest.verification_tiers[${index}]`;
+    const raw: unknown = value[index];
+    if (!isPlainObject(raw)) {
+      errors.push(`${field} must be a plain object`);
+      continue;
+    }
+    collectUnknownKeys(raw, VERIFICATION_TIER_KEYS, field, errors);
+    const id = requireString(raw, 'id', `${field}.id`, errors, { token: true });
+    if (id !== '') {
+      if (seenIds.has(id)) {
+        errors.push(`${field}.id duplicates an earlier verification tier id "${id}"`);
+      } else {
+        seenIds.add(id);
+      }
+    }
+    const tier = parseEnum<EvidenceTier>(raw.tier, `${field}.tier`, EVIDENCE_TIERS, errors);
+    const command = requireString(raw, 'command', `${field}.command`, errors);
+    const parser = optionalString(raw, 'parser', `${field}.parser`, errors);
+    const minTestCount = parseMinTestCount(raw.min_test_count, `${field}.min_test_count`, errors);
+    let required: boolean | undefined;
+    if (raw.required !== undefined) {
+      if (typeof raw.required !== 'boolean') {
+        errors.push(`${field}.required must be a boolean`);
+      } else {
+        required = raw.required;
+      }
+    }
+    const tierConfig: VerificationTierConfig = {
+      id,
+      // Reachable only through the error-collecting parse; invalid entries
+      // keep empty placeholders so every problem is reported at once.
+      tier: tier as EvidenceTier,
+      command,
+    };
+    if (parser !== undefined) {
+      tierConfig.parser = parser;
+    }
+    if (minTestCount !== undefined) {
+      tierConfig.min_test_count = minTestCount;
+    }
+    if (required !== undefined) {
+      tierConfig.required = required;
+    }
+    tiers.push(tierConfig);
+  }
+  return tiers;
+}
+
+function parseEntrypoints(value: unknown, errors: string[]): string[] | undefined {
+  const entrypoints = parsePathList(value, 'manifest.entrypoints', errors, {
+    required: false,
+    nonEmpty: true,
+  });
+  if (entrypoints === undefined) {
+    return undefined;
+  }
+  for (let index = 0; index < entrypoints.length; index += 1) {
+    const entry = entrypoints[index] ?? '';
+    if (entry.includes('*') || entry.includes('?')) {
+      errors.push(
+        `manifest.entrypoints[${index}] must be a concrete path without glob characters (* or ?): ${formatReceived(entry)}`,
+      );
+    }
+  }
+  return entrypoints;
+}
+
+function parseReachabilitySection(
+  value: unknown,
+  errors: string[],
+): ReachabilityConfig | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isPlainObject(value)) {
+    errors.push('manifest.reachability must be a plain object');
+    return undefined;
+  }
+  collectUnknownKeys(value, REACHABILITY_KEYS, 'manifest.reachability', errors);
+  const mode = parseEnum<ReachabilityConfig['mode']>(
+    value.mode,
+    'manifest.reachability.mode',
+    REACHABILITY_MODES,
+    errors,
+  );
+  let ignorePaths: string[] | undefined;
+  if (value.ignore_paths !== undefined) {
+    ignorePaths = parsePathList(value.ignore_paths, 'manifest.reachability.ignore_paths', errors, {
+      required: false,
+      nonEmpty: false,
+    });
+  }
+  const reachability: ReachabilityConfig = {
+    // Reachable only through the error-collecting parse; invalid entries
+    // keep empty placeholders so every problem is reported at once.
+    mode: mode as ReachabilityConfig['mode'],
+  };
+  if (ignorePaths !== undefined) {
+    reachability.ignore_paths = ignorePaths;
+  }
+  return reachability;
+}
+
 /**
  * Validates an unknown value as a repo manifest and returns a normalized
  * copy (trimmed strings, `./`-stripped path patterns, de-duplicated path
@@ -560,6 +725,9 @@ export function parseRepoManifest(raw: unknown): RepoManifest {
   const coChangePairs = parseCoChangePairs(raw.co_change_pairs, errors);
   const semanticContracts = parseSemanticContracts(raw.semantic_contracts, errors);
   const integration = parseIntegrationSection(raw.integration, errors);
+  const verificationTiers = parseVerificationTiers(raw.verification_tiers, errors);
+  const entrypoints = parseEntrypoints(raw.entrypoints, errors);
+  const reachability = parseReachabilitySection(raw.reachability, errors);
 
   if (errors.length > 0) {
     throw new Error(`Invalid repo manifest: ${errors.join('; ')}`);
@@ -586,6 +754,15 @@ export function parseRepoManifest(raw: unknown): RepoManifest {
   }
   if (integration !== undefined) {
     manifest.integration = integration;
+  }
+  if (verificationTiers !== undefined) {
+    manifest.verification_tiers = verificationTiers;
+  }
+  if (entrypoints !== undefined) {
+    manifest.entrypoints = entrypoints;
+  }
+  if (reachability !== undefined) {
+    manifest.reachability = reachability;
   }
   return manifest;
 }

@@ -129,6 +129,10 @@ Options:
   --lock-path <path>      Lock directory path for the full test phase.
   --lock-timeout-ms <ms>  How long to wait for the lock (default: 1800000).
   --min-tests <n>         Minimum executed tests required (default: 1).
+  --evidence-tier <tier>  Evidence tier of the full test command: unit, integration, or e2e.
+  --entrypoint <path>     Live entrypoint file or directory for the reachability
+                          check (repeatable; replaces manifest entrypoints).
+  --reachability <mode>   Reachability check mode: warn or block (default: warn).
   --order <order>         auto, ours-first, or theirs-first for combining (default: auto).
   --message-prefix <text> Commit message prefix (default: chore(integrate):).
   --report <path>         Report JSON path.
@@ -238,6 +242,23 @@ async function loadManifestModule() {
   return null;
 }
 
+async function loadEvidenceReachabilityModule() {
+  try {
+    const evidenceModule = await import(
+      new URL('../packages/kernel/src/evidence-reachability.ts', import.meta.url).href
+    );
+    if (
+      typeof evidenceModule.analyzeReachability === 'function' &&
+      typeof evidenceModule.summarizeEvidenceTiers === 'function'
+    ) {
+      return evidenceModule;
+    }
+  } catch {
+    // Evidence/reachability support is unavailable; the checks report that cleanly.
+  }
+  return null;
+}
+
 async function loadSemanticModule() {
   try {
     const semanticModule = await import(
@@ -287,6 +308,10 @@ async function loadKernel() {
   if (semanticModule) {
     kernel = { ...kernel, ...semanticModule };
   }
+  const evidenceModule = await loadEvidenceReachabilityModule();
+  if (evidenceModule) {
+    kernel = { ...kernel, ...evidenceModule };
+  }
   return kernel;
 }
 
@@ -296,6 +321,22 @@ function parseNumberOption(flag, value) {
     throw new UsageError(`Invalid numeric value for ${flag}: ${value}`);
   }
   return number;
+}
+
+function parseEvidenceTierOption(flag, value) {
+  if (value !== 'unit' && value !== 'integration' && value !== 'e2e') {
+    throw new UsageError(
+      `Invalid value for ${flag}: ${value} (expected unit, integration, or e2e)`,
+    );
+  }
+  return value;
+}
+
+function parseReachabilityOption(flag, value) {
+  if (value !== 'warn' && value !== 'block') {
+    throw new UsageError(`Invalid value for ${flag}: ${value} (expected warn or block)`);
+  }
+  return value;
 }
 
 // One table drives CLI parsing and loadConfig's merge (repo/config are CLI-only).
@@ -310,6 +351,9 @@ const VALUE_OPTIONS = new Map([
   ['--lock-path', { key: 'lockPath' }],
   ['--lock-timeout-ms', { key: 'lockTimeoutMs', parse: parseNumberOption }],
   ['--min-tests', { key: 'minTestCount', parse: parseNumberOption }],
+  ['--evidence-tier', { key: 'evidenceTier', parse: parseEvidenceTierOption }],
+  ['--entrypoint', { key: 'entrypoints', append: true }],
+  ['--reachability', { key: 'reachabilityMode', parse: parseReachabilityOption }],
   ['--order', { key: 'order' }],
   ['--message-prefix', { key: 'commitMessagePrefix' }],
   ['--report', { key: 'reportPath' }],
@@ -383,6 +427,12 @@ function parseArgs(rawArgv) {
     // prepareParallel stays undefined until the flag is given so an unset
     // flag cannot override manifest/config values (see mergeConfigOptions).
     prepareParallel: undefined,
+    // Evidence/reachability options stay undefined until given, for the same
+    // manifest-precedence reason; they are also excluded from the merged
+    // integration config (see mergeConfigOptions).
+    evidenceTier: undefined,
+    entrypoints: undefined,
+    reachabilityMode: undefined,
     help: false,
   };
   const positionals = [];
@@ -604,6 +654,8 @@ function stateHint(ctx) {
     'zero-test-guard': 'Commits already made stay on the branch; fix and re-run',
     'semantic-check':
       'Check `git status` for staged merged changes; fix the semantic mismatch and commit manually',
+    'reachability-check':
+      'Commits already made stay on the branch; wire the file in, or add it to reachability.ignore_paths',
     merge: 'Check `git status` for the staged or conflicted merge',
   };
   return withRemaining(
@@ -1670,12 +1722,12 @@ function requireTestOutcome(ctx, result, parsed) {
   }
 }
 
-async function getIntegratedChangedFiles(ctx) {
+async function getIntegratedChangedFiles(ctx, stage = 'co-change-check') {
   const result = await runGit(ctx, ['diff', '--name-only', '-z', ctx.report.baseSha, 'HEAD', '--']);
   checkSignal();
   if (result.code !== 0) {
     throw new IntegrationError(
-      'co-change-check',
+      stage,
       1,
       `Failed to compute integrated changed files${resultDetail(result)}`,
       withRemaining(ctx, 'Check `git status` manually; commits already made stay on the branch'),
@@ -1725,6 +1777,129 @@ async function checkCoChangePairs(ctx, options) {
         ctx,
         'Update the missing counterpart side(s) listed above; commits already made stay on the branch. Re-run without --strict-co-change only if the one-sided change is intentional',
       ),
+    );
+  }
+}
+
+// Additive like the co-change check: in warn mode findings never fail a
+// run, in block mode unreachable files (or an incomplete check) fail before
+// the full test runs. The report field is set only when entrypoints are
+// configured, so earlier reports stay byte-compatible.
+async function checkReachability(ctx) {
+  const entrypoints = ctx.entrypoints;
+  if (!entrypoints || entrypoints.length === 0) {
+    return;
+  }
+  const mode = ctx.reachabilityMode ?? 'warn';
+  const blockError = (message) =>
+    new IntegrationError(
+      'reachability-check',
+      1,
+      message,
+      withRemaining(
+        ctx,
+        'Commits already made stay on the branch; wire the file in, or add it to reachability.ignore_paths',
+      ),
+    );
+  const missingEntrypoints = entrypoints.filter(
+    (entrypoint) => !existsSync(path.join(ctx.root, entrypoint)),
+  );
+  for (const entrypoint of missingEntrypoints) {
+    process.stderr.write(`Warning: reachability: entrypoint ${entrypoint} does not exist\n`);
+  }
+  if (typeof ctx.kernel.analyzeReachability !== 'function') {
+    ctx.report.reachability = {
+      checked: false,
+      entrypoints_checked: [],
+      unreachable_files: [],
+    };
+    if (mode === 'block') {
+      setStage(ctx, 'reachability-check');
+      persistSnapshot(ctx);
+      throw blockError(
+        'Reachability check failed: loaded kernel does not export analyzeReachability',
+      );
+    }
+    process.stderr.write(
+      'Warning: reachability check unavailable (kernel does not export analyzeReachability); skipping.\n',
+    );
+    persistSnapshot(ctx);
+    return;
+  }
+  const changedFiles = await getIntegratedChangedFiles(ctx, 'reachability-check');
+  let result;
+  try {
+    result = ctx.kernel.analyzeReachability({
+      repoRoot: ctx.root,
+      entrypoints: [...entrypoints],
+      changedFiles,
+      ignorePaths: ctx.reachabilityIgnorePaths ? [...ctx.reachabilityIgnorePaths] : undefined,
+    });
+  } catch (error) {
+    ctx.report.reachability = {
+      checked: false,
+      entrypoints_checked: [],
+      unreachable_files: [],
+    };
+    if (mode === 'block') {
+      setStage(ctx, 'reachability-check');
+      persistSnapshot(ctx);
+      throw blockError(`Reachability check failed: ${errorMessage(error)}`);
+    }
+    process.stderr.write(`Warning: reachability check failed: ${errorMessage(error)}; skipping.\n`);
+    persistSnapshot(ctx);
+    return;
+  }
+  const { checked, entrypoints_checked, unreachable_files } = result;
+  ctx.report.reachability = { checked, entrypoints_checked, unreachable_files };
+  if (checked && unreachable_files.length === 0) {
+    return;
+  }
+  setStage(ctx, 'reachability-check');
+  const listed = entrypoints_checked.join(', ');
+  for (const finding of unreachable_files) {
+    process.stderr.write(
+      `Warning: reachability: ${finding.file} is not reachable from any entrypoint (${listed}); it may never run in the live application\n`,
+    );
+  }
+  if (!checked) {
+    process.stderr.write(
+      'Warning: reachability: no configured entrypoint exists; changed files were not checked\n',
+    );
+  }
+  persistSnapshot(ctx);
+  if (mode === 'block') {
+    throw blockError(
+      checked
+        ? `Reachability check failed (reachability mode block): not reachable from any entrypoint (${listed}): ${unreachable_files.map((finding) => finding.file).join(', ')}`
+        : `Reachability check failed (reachability mode block): no configured entrypoint exists: ${missingEntrypoints.join(', ')}`,
+    );
+  }
+}
+
+function recordEvidenceSummary(ctx, runs) {
+  if (!ctx.evidenceTier) {
+    return;
+  }
+  if (typeof ctx.kernel.summarizeEvidenceTiers !== 'function') {
+    process.stderr.write(
+      'Warning: evidence tier summary unavailable (kernel does not export summarizeEvidenceTiers); skipping evidence summary.\n',
+    );
+    return;
+  }
+  let summary;
+  try {
+    summary = ctx.kernel.summarizeEvidenceTiers(runs);
+  } catch (error) {
+    process.stderr.write(
+      `Warning: evidence tier summary failed: ${errorMessage(error)}; skipping evidence summary.\n`,
+    );
+    return;
+  }
+  ctx.report.evidence = summary;
+  if (summary?.unit_only_warning) {
+    process.stderr.write(
+      'Warning: only unit-level evidence ran; unit tests do not prove the change is wired into a live entrypoint. Run integration or e2e checks for stronger evidence.\n',
     );
   }
 }
@@ -1932,6 +2107,10 @@ async function runFullTest(ctx) {
   if (!ctx.config.fullTestCommand) {
     process.stderr.write('No full test command configured; skipping full tests.\n');
     ctx.report.tests = null;
+    recordEvidenceSummary(ctx, []);
+    if (ctx.evidenceTier) {
+      persistSnapshot(ctx);
+    }
     return;
   }
   setStage(ctx, 'lock');
@@ -1988,6 +2167,14 @@ async function runFullTest(ctx) {
       );
     }
   }
+  recordEvidenceSummary(ctx, [
+    {
+      id: 'full-test',
+      tier: ctx.evidenceTier,
+      passed: result.code === 0 && parsed.detected && parsed.count >= ctx.config.minTestCount,
+      ...(parsed.evidence === 'test-count' ? { test_count: parsed.count } : {}),
+    },
+  ]);
   persistSnapshot(ctx);
   checkSignal();
   requireTestOutcome(ctx, result, parsed);
@@ -2114,7 +2301,14 @@ function manifestConfigDefaults(manifest) {
 function mergeConfigOptions(fileConfig, options) {
   const merged = { ...fileConfig };
   for (const { key } of VALUE_OPTIONS.values()) {
-    if (key === 'repo' || key === 'config' || key === 'manifest') {
+    if (
+      key === 'repo' ||
+      key === 'config' ||
+      key === 'manifest' ||
+      key === 'evidenceTier' ||
+      key === 'entrypoints' ||
+      key === 'reachabilityMode'
+    ) {
       continue;
     }
     const value = options[key];
@@ -2129,6 +2323,61 @@ function mergeConfigOptions(fileConfig, options) {
     merged.prepareParallel = options.prepareParallel;
   }
   return merged;
+}
+
+// Resolve evidence/reachability settings with CLI-over-manifest precedence.
+// CLI entrypoints are validated here (stage "config") rather than at parse
+// time so a bad path is reported through the usual config-failure report.
+function resolveEvidenceAndReachability(ctx, options) {
+  let entrypoints;
+  if (options.entrypoints !== undefined && options.entrypoints !== null) {
+    entrypoints = options.entrypoints.map((raw) => {
+      let entrypoint = typeof raw === 'string' ? raw.trim() : '';
+      while (entrypoint.startsWith('./')) {
+        entrypoint = entrypoint.slice(2);
+      }
+      if (entrypoint.length > 1 && entrypoint.endsWith('/')) {
+        entrypoint = entrypoint.slice(0, -1);
+      }
+      const invalid = () =>
+        new IntegrationError(
+          'config',
+          2,
+          `Invalid entrypoint "${String(raw)}": entrypoints must be repo-root relative paths without absolute paths, ".." segments, or glob characters (* or ?)`,
+          withRemaining(ctx, 'Fix the entrypoint path; no changes were made'),
+        );
+      if (
+        entrypoint === '' ||
+        entrypoint.startsWith('/') ||
+        path.isAbsolute(entrypoint) ||
+        entrypoint.includes('\\') ||
+        entrypoint.includes('*') ||
+        entrypoint.includes('?') ||
+        entrypoint
+          .split('/')
+          .some((segment) => segment === '' || segment === '.' || segment === '..')
+      ) {
+        throw invalid();
+      }
+      return entrypoint;
+    });
+  } else if (ctx.manifest?.entrypoints) {
+    entrypoints = [...ctx.manifest.entrypoints];
+  }
+  ctx.entrypoints = entrypoints;
+  ctx.reachabilityMode = options.reachabilityMode ?? ctx.manifest?.reachability?.mode ?? 'warn';
+  ctx.reachabilityIgnorePaths = ctx.manifest?.reachability?.ignore_paths
+    ? [...ctx.manifest.reachability.ignore_paths]
+    : undefined;
+  ctx.evidenceTier = options.evidenceTier ?? ctx.manifest?.test?.evidence_tier ?? undefined;
+  if (ctx.reachabilityMode === 'block' && (!entrypoints || entrypoints.length === 0)) {
+    throw new IntegrationError(
+      'config',
+      2,
+      'Reachability mode "block" requires at least one entrypoint: configure entrypoints in the manifest or pass --entrypoint',
+      withRemaining(ctx, 'Add an entrypoint or use --reachability warn; no changes were made'),
+    );
+  }
 }
 
 function loadConfig(ctx, options) {
@@ -2164,6 +2413,7 @@ function loadConfig(ctx, options) {
       withRemaining(ctx, 'Fix the configuration; no changes were made'),
     );
   }
+  resolveEvidenceAndReachability(ctx, options);
 
   const defaultLockPath = path.join(ctx.gitCommonDir, LOCK_FILE_NAME);
   const defaultReportPath = path.join(ctx.gitDir, REPORT_FILE_NAME);
@@ -2377,6 +2627,7 @@ async function executeIntegration(ctx, options) {
       await runBatch(ctx);
     }
     await checkCoChangePairs(ctx, options);
+    await checkReachability(ctx);
     await runFullTest(ctx);
     checkSignal();
     ctx.report.status = 'success';

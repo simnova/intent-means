@@ -1,0 +1,792 @@
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  claimLane,
+  getSyncStatus,
+  type LaneClaim,
+  pollSync,
+  publishBroadcast,
+  releaseLane,
+} from './live-sync.js';
+
+const T0 = '2026-01-01T00:00:00.000Z';
+const tmpRoots: string[] = [];
+
+function makeSyncDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), 'live-sync-test-'));
+  tmpRoots.push(dir);
+  return dir;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function claimFile(syncDir: string, lane: string): string {
+  return path.join(syncDir, 'claims', `${lane}.json`);
+}
+
+function cursorFile(syncDir: string, lane: string): string {
+  return path.join(syncDir, 'cursors', `${lane}.json`);
+}
+
+function readJson(file: string): unknown {
+  return JSON.parse(readFileSync(file, 'utf8')) as unknown;
+}
+
+function seedClaimFile(syncDir: string, lane: string, value: unknown): void {
+  mkdirSync(path.join(syncDir, 'claims'), { recursive: true });
+  writeFileSync(claimFile(syncDir, lane), `${JSON.stringify(value)}\n`, 'utf8');
+}
+
+function validClaim(overrides: Partial<LaneClaim> = {}): LaneClaim {
+  return {
+    lane: 'lane-a',
+    paths: ['src/a.ts'],
+    claimed_at: T0,
+    expires_at: '2026-01-01T01:00:00.000Z',
+    updated_at: T0,
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  for (const root of tmpRoots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+describe('claimLane path overlap', () => {
+  it('reports exact path overlaps', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, { lane: 'lane-b', paths: ['src/shared.ts'], now: T0 });
+
+    const result = claimLane(dir, {
+      lane: 'lane-a',
+      paths: ['src/shared.ts', 'src/only-a.ts'],
+      now: T0,
+    });
+
+    expect(result.overlaps).toEqual([
+      { other_lane: 'lane-b', my_path: 'src/shared.ts', other_path: 'src/shared.ts' },
+    ]);
+  });
+
+  it('reports slash-boundary prefix overlaps in both directions', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, { lane: 'lane-b', paths: ['src'], now: T0 });
+    claimLane(dir, { lane: 'lane-c', paths: ['src/deep'], now: T0 });
+
+    const mineIsDeep = claimLane(dir, { lane: 'lane-a', paths: ['src/deep/other.ts'], now: T0 });
+    expect(mineIsDeep.overlaps).toEqual(
+      expect.arrayContaining([
+        { other_lane: 'lane-b', my_path: 'src/deep/other.ts', other_path: 'src' },
+        { other_lane: 'lane-c', my_path: 'src/deep/other.ts', other_path: 'src/deep' },
+      ]),
+    );
+    expect(mineIsDeep.overlaps).toHaveLength(2);
+
+    const dir2 = makeSyncDir();
+    claimLane(dir2, { lane: 'lane-b', paths: ['src/deep/file.ts'], now: T0 });
+    const mineIsPrefix = claimLane(dir2, { lane: 'lane-a', paths: ['src/deep'], now: T0 });
+    expect(mineIsPrefix.overlaps).toEqual([
+      { other_lane: 'lane-b', my_path: 'src/deep', other_path: 'src/deep/file.ts' },
+    ]);
+  });
+
+  it('does not report sibling overlaps such as a/b versus a/bc', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, { lane: 'lane-b', paths: ['a/bc', 'a/c', 'ab'], now: T0 });
+
+    const result = claimLane(dir, { lane: 'lane-a', paths: ['a/b'], now: T0 });
+
+    expect(result.overlaps).toEqual([]);
+  });
+
+  it('normalizes repo-relative paths before storing and comparing', () => {
+    const dir = makeSyncDir();
+    const result = claimLane(dir, {
+      lane: 'lane-a',
+      paths: ['./src\\a.ts', 'src//a.ts/', 'src/./b.ts', 'src/b.ts'],
+      now: T0,
+    });
+
+    expect(result.claim.paths).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(readJson(claimFile(dir, 'lane-a'))).toEqual(result.claim);
+
+    claimLane(dir, { lane: 'lane-b', paths: ['src'], now: T0 });
+    const overlaps = claimLane(dir, { lane: 'lane-c', paths: ['src/a.ts'], now: T0 }).overlaps;
+    expect(overlaps).toEqual(
+      expect.arrayContaining([
+        { other_lane: 'lane-a', my_path: 'src/a.ts', other_path: 'src/a.ts' },
+        { other_lane: 'lane-b', my_path: 'src/a.ts', other_path: 'src' },
+      ]),
+    );
+  });
+
+  it('rejects traversal and absolute paths', () => {
+    const dir = makeSyncDir();
+    for (const badPath of ['../evil.ts', 'src/../../evil.ts', '/etc/passwd', 'C:\\evil.ts']) {
+      expect(() => claimLane(dir, { lane: 'lane-a', paths: [badPath], now: T0 })).toThrow(
+        /repo-relative|traversal/,
+      );
+      expect(() =>
+        publishBroadcast(dir, {
+          lane: 'lane-a',
+          kind: 'note',
+          summary: 'x',
+          paths: [badPath],
+          now: T0,
+        }),
+      ).toThrow(/repo-relative|traversal/);
+    }
+  });
+
+  it('rejects an empty path list for a claim', () => {
+    const dir = makeSyncDir();
+    expect(() => claimLane(dir, { lane: 'lane-a', paths: [], now: T0 })).toThrow(/at least one/);
+  });
+});
+
+describe('claimLane TTL and renewal', () => {
+  it('applies the default TTL and omits absent optional fields', () => {
+    const dir = makeSyncDir();
+    const { claim } = claimLane(dir, { lane: 'lane-a', paths: ['src/a.ts'], now: T0 });
+
+    expect(claim.claimed_at).toBe(T0);
+    expect(claim.updated_at).toBe(T0);
+    expect(claim.expires_at).toBe('2026-01-01T00:15:00.000Z');
+    expect('branch' in claim).toBe(false);
+    expect('host' in claim).toBe(false);
+  });
+
+  it('preserves claimed_at on renewal while updating expires_at and updated_at', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, {
+      lane: 'lane-a',
+      paths: ['src/a.ts'],
+      branch: 'feature/a',
+      host: 'host-1',
+      ttlMs: 60000,
+      now: T0,
+    });
+
+    const renewed = claimLane(dir, {
+      lane: 'lane-a',
+      paths: ['src/a2.ts'],
+      ttlMs: 120000,
+      now: '2026-01-01T00:00:30.000Z',
+    }).claim;
+
+    expect(renewed.claimed_at).toBe(T0);
+    expect(renewed.updated_at).toBe('2026-01-01T00:00:30.000Z');
+    expect(renewed.expires_at).toBe('2026-01-01T00:02:30.000Z');
+    expect(renewed.paths).toEqual(['src/a2.ts']);
+    // Branch/host carry over when a renewal does not replace them.
+    expect(renewed.branch).toBe('feature/a');
+    expect(renewed.host).toBe('host-1');
+  });
+
+  it('rejects invalid TTL values', () => {
+    const dir = makeSyncDir();
+    for (const ttlMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      expect(() => claimLane(dir, { lane: 'lane-a', paths: ['a.ts'], ttlMs, now: T0 })).toThrow(
+        /ttlMs/,
+      );
+    }
+  });
+
+  it('ignores expired other lanes when claiming without deleting their claim files', () => {
+    const dir = makeSyncDir();
+    const expired = claimLane(dir, {
+      lane: 'lane-b',
+      paths: ['src/shared.ts'],
+      ttlMs: 1000,
+      now: T0,
+    }).claim;
+    expect(existsSync(claimFile(dir, 'lane-b'))).toBe(true);
+
+    const result = claimLane(dir, {
+      lane: 'lane-a',
+      paths: ['src/shared.ts'],
+      now: '2026-01-01T00:00:05.000Z',
+    });
+
+    expect(result.overlaps).toEqual([]);
+    // The expired claim is left in place: deleting it here could race a
+    // concurrent renewal by lane-b and remove the renewed claim.
+    expect(existsSync(claimFile(dir, 'lane-b'))).toBe(true);
+    expect(readJson(claimFile(dir, 'lane-b'))).toEqual(expired);
+  });
+});
+
+describe('lane validation', () => {
+  it.each([
+    '..',
+    '../evil',
+    'a/b',
+    'a\\b',
+    'a..b',
+    '.hidden',
+    'trailing.',
+    '',
+    'has space',
+    'bad\nlane',
+    'bad\tlane',
+  ])('rejects unsafe lane ID %j', (lane) => {
+    const dir = makeSyncDir();
+    expect(() => claimLane(dir, { lane, paths: ['a.ts'], now: T0 })).toThrow(/unsafe lane ID/);
+    expect(() => publishBroadcast(dir, { lane, kind: 'note', summary: 'x', now: T0 })).toThrow(
+      /unsafe lane ID/,
+    );
+    expect(() => pollSync(dir, { lane, now: T0 })).toThrow(/unsafe lane ID/);
+    expect(() => releaseLane(dir, { lane })).toThrow(/unsafe lane ID/);
+  });
+
+  it('accepts ordinary slug lane IDs', () => {
+    const dir = makeSyncDir();
+    for (const lane of ['lane-a', 'lane_1', 'Agent2', 'a.b-c_d']) {
+      expect(claimLane(dir, { lane, paths: [`src/${lane}.ts`], now: T0 }).claim.lane).toBe(lane);
+    }
+  });
+});
+
+describe('publishBroadcast', () => {
+  it('assigns monotonic sequence numbers and fills defaults', () => {
+    const dir = makeSyncDir();
+    const first = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'contract',
+      summary: 'changed the API',
+      now: T0,
+    });
+    const second = publishBroadcast(dir, {
+      lane: 'lane-b',
+      kind: 'schema',
+      summary: 'added a column',
+      paths: ['./db/schema.ts'],
+      symbols: ['User', ' User ', 'id'],
+      now: '2026-01-01T00:01:00.000Z',
+    });
+
+    expect(first.seq).toBe(1);
+    expect(first.paths).toEqual([]);
+    expect(first.symbols).toEqual([]);
+    expect(first.created_at).toBe(T0);
+    expect(first.id).not.toBe('');
+    expect(second.seq).toBe(2);
+    expect(second.paths).toEqual(['db/schema.ts']);
+    expect(second.symbols).toEqual(['User', 'id']);
+    expect(second.created_at).toBe('2026-01-01T00:01:00.000Z');
+
+    const lines = readFileSync(path.join(dir, 'events.ndjson'), 'utf8').trim().split('\n');
+    expect(lines).toHaveLength(2);
+  });
+
+  it('validates kind and summary', () => {
+    const dir = makeSyncDir();
+    expect(() =>
+      publishBroadcast(dir, {
+        lane: 'lane-a',
+        // @ts-expect-error -- runtime validation test for an invalid kind
+        kind: 'bogus',
+        summary: 'x',
+        now: T0,
+      }),
+    ).toThrow(/Invalid kind/);
+    expect(() =>
+      publishBroadcast(dir, { lane: 'lane-a', kind: 'note', summary: '  ', now: T0 }),
+    ).toThrow(/summary/);
+    expect(() =>
+      publishBroadcast(dir, { lane: 'lane-a', kind: 'note', summary: 'two\nlines', now: T0 }),
+    ).toThrow(/summary/);
+  });
+
+  it('recovers a stale publish lock from a dead owner and continues the sequence', () => {
+    const dead = spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8' });
+    if (typeof dead.pid !== 'number') {
+      throw new Error('could not obtain a dead child pid');
+    }
+    const dir = makeSyncDir();
+    const lockDir = path.join(dir, '.publish.lock');
+    mkdirSync(lockDir, { recursive: true });
+    const staleTime = new Date(Date.now() - 60000);
+    writeFileSync(
+      path.join(lockDir, 'owner.json'),
+      `${JSON.stringify({
+        token: 'stale-token',
+        pid: dead.pid,
+        created_at: staleTime.toISOString(),
+      })}\n`,
+      'utf8',
+    );
+    utimesSync(path.join(lockDir, 'owner.json'), staleTime, staleTime);
+    utimesSync(lockDir, staleTime, staleTime);
+
+    const broadcast = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'note',
+      summary: 'after stale lock',
+    });
+
+    expect(broadcast.seq).toBe(1);
+    expect(existsSync(lockDir)).toBe(false);
+  });
+
+  it('recovers a stale publish lock with no recognizable owner', () => {
+    const dir = makeSyncDir();
+    const lockDir = path.join(dir, '.publish.lock');
+    mkdirSync(lockDir, { recursive: true });
+    const staleTime = new Date(Date.now() - 60000);
+    utimesSync(lockDir, staleTime, staleTime);
+
+    const broadcast = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'note',
+      summary: 'after ownerless stale lock',
+    });
+
+    expect(broadcast.seq).toBe(1);
+    expect(existsSync(lockDir)).toBe(false);
+  });
+
+  it('does not reclaim a lock owned by a live process merely because its timestamp is stale', async () => {
+    const dir = makeSyncDir();
+    const lockDir = path.join(dir, '.publish.lock');
+    mkdirSync(lockDir, { recursive: true });
+    const staleTime = new Date(Date.now() - 60000);
+    const owner = {
+      token: 'live-token',
+      pid: process.pid,
+      created_at: staleTime.toISOString(),
+    };
+    writeFileSync(path.join(lockDir, 'owner.json'), `${JSON.stringify(owner)}\n`, 'utf8');
+    utimesSync(path.join(lockDir, 'owner.json'), staleTime, staleTime);
+    utimesSync(lockDir, staleTime, staleTime);
+
+    // Run the publisher in a child process: it writes a marker immediately
+    // before calling publishBroadcast, so the parent knows the child is
+    // blocked on the live-owned lock without waiting out the lock timeout.
+    const liveSyncPath = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '..',
+      'src',
+      'live-sync.ts',
+    );
+    const markerPath = path.join(dir, 'publisher-started.txt');
+    const resultPath = path.join(dir, 'publisher-result.json');
+    const childScriptPath = path.join(dir, 'publisher-child.mjs');
+    writeFileSync(
+      childScriptPath,
+      [
+        `import { writeFileSync } from 'node:fs';`,
+        `import { publishBroadcast } from ${JSON.stringify(pathToFileURL(liveSyncPath).href)};`,
+        `writeFileSync(${JSON.stringify(markerPath)}, 'started\\n', 'utf8');`,
+        `const broadcast = publishBroadcast(${JSON.stringify(dir)}, {`,
+        `  lane: 'lane-a',`,
+        `  kind: 'note',`,
+        `  summary: 'blocked by live lock',`,
+        `});`,
+        `writeFileSync(${JSON.stringify(resultPath)}, \`\${JSON.stringify(broadcast)}\\n\`, 'utf8');`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const child = spawn(process.execPath, [childScriptPath], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const childDone = new Promise<number | null>((resolve) => {
+      child.on('close', (code) => {
+        resolve(code);
+      });
+    });
+
+    try {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(markerPath)) {
+        if (child.exitCode !== null) {
+          throw new Error(`publisher child exited early (${child.exitCode}): ${stderr}`);
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`publisher child did not start: ${stderr}`);
+        }
+        await sleep(25);
+      }
+      // Give a buggy reclaim every chance to steal the lock, then verify the
+      // live owner's lock is untouched and nothing was published.
+      await sleep(750);
+      expect(child.exitCode).toBeNull();
+      expect(existsSync(path.join(dir, 'events.ndjson'))).toBe(false);
+      expect(readJson(path.join(lockDir, 'owner.json'))).toEqual(owner);
+
+      // Simulate the live owner releasing its lock; the waiting publisher
+      // should now acquire it and publish.
+      rmSync(lockDir, { recursive: true, force: true });
+      const code = await Promise.race([childDone, sleep(5000).then(() => 'timeout' as const)]);
+      expect(code).toBe(0);
+      const published = JSON.parse(readFileSync(resultPath, 'utf8')) as { seq: number };
+      expect(published.seq).toBe(1);
+    } finally {
+      if (child.exitCode === null) {
+        child.kill('SIGKILL');
+        await childDone;
+      }
+    }
+  }, 20000);
+
+  it('appends a newline separator after a malformed unterminated trailing line', () => {
+    const dir = makeSyncDir();
+    const eventsPath = path.join(dir, 'events.ndjson');
+    writeFileSync(eventsPath, '{not json', 'utf8');
+
+    const broadcast = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'note',
+      summary: 'after malformed line',
+      now: T0,
+    });
+
+    expect(broadcast.seq).toBe(1);
+    const lines = readFileSync(eventsPath, 'utf8').split('\n');
+    expect(lines[0]).toBe('{not json');
+    expect(JSON.parse(lines[1] ?? '')).toMatchObject({
+      id: broadcast.id,
+      seq: 1,
+      summary: 'after malformed line',
+    });
+    expect(pollSync(dir, { lane: 'lane-b', now: T0 }).events).toEqual([broadcast]);
+    expect(getSyncStatus(dir, { now: T0 }).broadcasts).toEqual([broadcast]);
+  });
+});
+
+describe('pollSync cursors and events', () => {
+  it('excludes self events by default and advances across all events', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-a', kind: 'note', summary: 'a1', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'b1', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-a', kind: 'note', summary: 'a2', now: T0 });
+
+    const first = pollSync(dir, { lane: 'lane-a', now: T0 });
+    expect(first.events.map((event) => event.summary)).toEqual(['b1']);
+    expect(first.cursor).toBe(3);
+
+    const second = pollSync(dir, { lane: 'lane-a', now: T0 });
+    expect(second.events).toEqual([]);
+    expect(second.cursor).toBe(3);
+  });
+
+  it('includeSelf returns own events too', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-a', kind: 'note', summary: 'a1', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'b1', now: T0 });
+
+    const result = pollSync(dir, { lane: 'lane-a', includeSelf: true, now: T0 });
+    expect(result.events.map((event) => event.summary)).toEqual(['a1', 'b1']);
+    expect(result.cursor).toBe(2);
+  });
+
+  it('honours sinceSeq and does not persist with advanceCursor=false', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'two', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'three', now: T0 });
+
+    const peek = pollSync(dir, {
+      lane: 'lane-a',
+      sinceSeq: 1,
+      advanceCursor: false,
+      now: T0,
+    });
+    expect(peek.events.map((event) => event.summary)).toEqual(['two', 'three']);
+    expect(peek.cursor).toBe(1);
+    expect(existsSync(cursorFile(dir, 'lane-a'))).toBe(false);
+
+    const advanced = pollSync(dir, { lane: 'lane-a', sinceSeq: 1, now: T0 });
+    expect(advanced.cursor).toBe(3);
+    expect(readJson(cursorFile(dir, 'lane-a'))).toEqual({ last_seq: 3 });
+
+    const after = pollSync(dir, { lane: 'lane-a', now: T0 });
+    expect(after.events).toEqual([]);
+    expect(after.cursor).toBe(3);
+  });
+
+  it('never regresses the stored cursor', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'two', now: T0 });
+    pollSync(dir, { lane: 'lane-a', now: T0 });
+
+    const reread = pollSync(dir, { lane: 'lane-a', sinceSeq: 0, now: T0 });
+    expect(reread.events).toHaveLength(2);
+    expect(reread.cursor).toBe(2);
+
+    const after = pollSync(dir, { lane: 'lane-a', now: T0 });
+    expect(after.events).toEqual([]);
+    expect(after.cursor).toBe(2);
+  });
+
+  it('validates sinceSeq', () => {
+    const dir = makeSyncDir();
+    for (const sinceSeq of [-1, 1.5, Number.NaN]) {
+      expect(() => pollSync(dir, { lane: 'lane-a', sinceSeq, now: T0 })).toThrow(/sinceSeq/);
+    }
+  });
+
+  it('tracks cursors independently per lane', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-c', kind: 'note', summary: 'one', now: T0 });
+    pollSync(dir, { lane: 'lane-a', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-c', kind: 'note', summary: 'two', now: T0 });
+
+    expect(pollSync(dir, { lane: 'lane-a', now: T0 }).events.map((e) => e.summary)).toEqual([
+      'two',
+    ]);
+    // lane-b has never polled, so it sees everything (excluding its own).
+    expect(pollSync(dir, { lane: 'lane-b', now: T0 }).events.map((e) => e.summary)).toEqual([
+      'one',
+      'two',
+    ]);
+  });
+
+  it('reports overlaps and active lanes from claims, ignoring expired claims', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, { lane: 'lane-a', paths: ['src/shared.ts'], ttlMs: 60000, now: T0 });
+    claimLane(dir, { lane: 'lane-b', paths: ['src/shared.ts'], ttlMs: 60000, now: T0 });
+    claimLane(dir, { lane: 'lane-c', paths: ['src/shared.ts'], ttlMs: 1000, now: T0 });
+
+    const result = pollSync(dir, { lane: 'lane-a', now: '2026-01-01T00:00:10.000Z' });
+    expect(result.overlaps).toEqual([
+      { other_lane: 'lane-b', my_path: 'src/shared.ts', other_path: 'src/shared.ts' },
+    ]);
+    expect(result.active_lanes.map((claim) => claim.lane)).toEqual(['lane-a', 'lane-b']);
+  });
+});
+
+describe('getSyncStatus', () => {
+  it('returns empty status for a missing sync directory', () => {
+    const dir = path.join(makeSyncDir(), 'does-not-exist-yet');
+    expect(getSyncStatus(dir, { now: T0 })).toEqual({
+      active_claims: [],
+      stale_count: 0,
+      overlaps: [],
+      broadcasts: [],
+    });
+    expect(pollSync(dir, { lane: 'lane-a', now: T0 }).events).toEqual([]);
+  });
+
+  it('counts stale claims and reports all pairwise overlaps between active claims', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, { lane: 'lane-a', paths: ['src', 'src/only-a.ts'], ttlMs: 60000, now: T0 });
+    claimLane(dir, { lane: 'lane-b', paths: ['src/b.ts'], ttlMs: 60000, now: T0 });
+    claimLane(dir, { lane: 'lane-c', paths: ['src/only-a.ts', 'other.ts'], ttlMs: 60000, now: T0 });
+    claimLane(dir, { lane: 'lane-old', paths: ['src/b.ts'], ttlMs: 1000, now: T0 });
+
+    const status = getSyncStatus(dir, { now: '2026-01-01T00:00:10.000Z' });
+
+    expect(status.active_claims.map((claim) => claim.lane)).toEqual(['lane-a', 'lane-b', 'lane-c']);
+    expect(status.stale_count).toBe(1);
+    expect(status.overlaps).toEqual(
+      expect.arrayContaining([
+        { lane: 'lane-a', other_lane: 'lane-b', my_path: 'src', other_path: 'src/b.ts' },
+        {
+          lane: 'lane-a',
+          other_lane: 'lane-c',
+          my_path: 'src/only-a.ts',
+          other_path: 'src/only-a.ts',
+        },
+      ]),
+    );
+    // lane-a's "src" also prefix-overlaps lane-c's "src/only-a.ts"; lane-b and
+    // lane-c do not overlap, and stale lane-old is excluded entirely.
+    expect(status.overlaps).toHaveLength(3);
+    expect(
+      status.overlaps.some(
+        (overlap) => overlap.lane === 'lane-old' || overlap.other_lane === 'lane-old',
+      ),
+    ).toBe(false);
+  });
+
+  it('returns only the last 20 broadcasts, in sequence order', () => {
+    const dir = makeSyncDir();
+    for (let i = 1; i <= 25; i += 1) {
+      publishBroadcast(dir, { lane: 'lane-a', kind: 'note', summary: `n${i}`, now: T0 });
+    }
+
+    const status = getSyncStatus(dir, { now: T0 });
+
+    expect(status.broadcasts).toHaveLength(20);
+    expect(status.broadcasts.map((broadcast) => broadcast.seq)).toEqual(
+      Array.from({ length: 20 }, (_value, index) => index + 6),
+    );
+  });
+});
+
+describe('corrupt files', () => {
+  it('ignores corrupt claim files in status, claiming, and polling', () => {
+    const dir = makeSyncDir();
+    mkdirSync(path.join(dir, 'claims'), { recursive: true });
+    writeFileSync(claimFile(dir, 'garbage'), 'this is not json\n', 'utf8');
+    writeFileSync(claimFile(dir, 'wrong-shape'), '{"lane": 42}\n', 'utf8');
+    seedClaimFile(dir, 'mismatch', validClaim({ lane: 'someone-else', paths: ['src'] }));
+    seedClaimFile(dir, 'traversal', validClaim({ lane: 'traversal', paths: ['../evil.ts'] }));
+    seedClaimFile(dir, 'lane-b', validClaim({ lane: 'lane-b', paths: ['src'] }));
+
+    const status = getSyncStatus(dir, { now: T0 });
+    expect(status.active_claims.map((claim) => claim.lane)).toEqual(['lane-b']);
+    expect(status.stale_count).toBe(0);
+
+    const claiming = claimLane(dir, { lane: 'lane-a', paths: ['src/a.ts'], now: T0 });
+    expect(claiming.overlaps).toEqual([
+      { other_lane: 'lane-b', my_path: 'src/a.ts', other_path: 'src' },
+    ]);
+
+    const poll = pollSync(dir, { lane: 'lane-a', now: T0 });
+    expect(poll.active_lanes.map((claim) => claim.lane)).toEqual(['lane-a', 'lane-b']);
+  });
+
+  it('skips malformed event lines and derives the next sequence from valid events', () => {
+    const dir = makeSyncDir();
+    const valid = (seq: number, summary: string) => ({
+      id: `id-${seq}`,
+      seq,
+      lane: 'lane-b',
+      kind: 'note',
+      summary,
+      paths: [],
+      symbols: [],
+      created_at: T0,
+    });
+    writeFileSync(
+      path.join(dir, 'events.ndjson'),
+      `${[
+        JSON.stringify(valid(41, 'forty-one')),
+        '{not json',
+        '',
+        JSON.stringify(valid(40, 'forty')),
+        JSON.stringify({ ...valid(999, 'bad kind'), kind: 'bogus' }),
+        JSON.stringify({ ...valid(998, 'bad lane'), lane: '../evil' }),
+        JSON.stringify({ ...valid(997, 'bad seq'), seq: '997' }),
+        JSON.stringify(['not', 'an', 'object']),
+      ].join('\n')}\n`,
+      'utf8',
+    );
+
+    const poll = pollSync(dir, { lane: 'lane-a', now: T0 });
+    expect(poll.events.map((event) => event.seq)).toEqual([40, 41]);
+    expect(poll.cursor).toBe(41);
+
+    const next = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'note',
+      summary: 'next',
+      now: T0,
+    });
+    expect(next.seq).toBe(42);
+    expect(getSyncStatus(dir, { now: T0 }).broadcasts.map((b) => b.seq)).toEqual([40, 41, 42]);
+  });
+
+  it('treats a corrupt cursor as zero and overwrites it when advancing', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    mkdirSync(path.join(dir, 'cursors'), { recursive: true });
+    writeFileSync(cursorFile(dir, 'lane-a'), 'garbage{{{\n', 'utf8');
+
+    const poll = pollSync(dir, { lane: 'lane-a', now: T0 });
+    expect(poll.events.map((event) => event.summary)).toEqual(['one']);
+    expect(poll.cursor).toBe(1);
+    expect(readJson(cursorFile(dir, 'lane-a'))).toEqual({ last_seq: 1 });
+  });
+
+  it('treats legacy cursor formats as corrupt', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'two', now: T0 });
+    mkdirSync(path.join(dir, 'cursors'), { recursive: true });
+
+    const legacyCursors = [
+      '1\n',
+      `${JSON.stringify({ cursor: 1 })}\n`,
+      `${JSON.stringify({ seq: 1 })}\n`,
+      `${JSON.stringify({ lane: 'lane-a', cursor: 1, seq: 1, updated_at: T0 })}\n`,
+      `${JSON.stringify({ lane: 'lane-other', last_seq: '2', updated_at: T0 })}\n`,
+    ];
+    for (const legacy of legacyCursors) {
+      writeFileSync(cursorFile(dir, 'lane-a'), legacy, 'utf8');
+      const poll = pollSync(dir, { lane: 'lane-a', advanceCursor: false, now: T0 });
+      expect(poll.events).toHaveLength(2);
+      expect(poll.cursor).toBe(0);
+    }
+  });
+
+  it('accepts a {last_seq} cursor file', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'two', now: T0 });
+    mkdirSync(path.join(dir, 'cursors'), { recursive: true });
+    writeFileSync(cursorFile(dir, 'lane-a'), `${JSON.stringify({ last_seq: 1 })}\n`, 'utf8');
+
+    const poll = pollSync(dir, { lane: 'lane-a', advanceCursor: false, now: T0 });
+    expect(poll.events.map((event) => event.summary)).toEqual(['two']);
+    expect(poll.cursor).toBe(1);
+  });
+});
+
+describe('releaseLane', () => {
+  it('removes only the exact lane claim and cursor', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, { lane: 'lane-a', paths: ['src/a.ts'], now: T0 });
+    claimLane(dir, { lane: 'lane-b', paths: ['src/b.ts'], now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    pollSync(dir, { lane: 'lane-a', now: T0 });
+    pollSync(dir, { lane: 'lane-b', now: T0 });
+    expect(existsSync(claimFile(dir, 'lane-a'))).toBe(true);
+    expect(existsSync(cursorFile(dir, 'lane-a'))).toBe(true);
+
+    expect(releaseLane(dir, { lane: 'lane-a' })).toBe(true);
+
+    expect(existsSync(claimFile(dir, 'lane-a'))).toBe(false);
+    expect(existsSync(cursorFile(dir, 'lane-a'))).toBe(false);
+    expect(existsSync(claimFile(dir, 'lane-b'))).toBe(true);
+    expect(existsSync(cursorFile(dir, 'lane-b'))).toBe(true);
+    expect(getSyncStatus(dir, { now: T0 }).active_claims.map((c) => c.lane)).toEqual(['lane-b']);
+  });
+
+  it('is a no-op for a missing lane and accepts a bare lane string', () => {
+    const dir = makeSyncDir();
+    expect(releaseLane(dir, 'lane-missing')).toBe(false);
+    expect(releaseLane(path.join(dir, 'no-such-dir'), { lane: 'lane-a' })).toBe(false);
+  });
+
+  it('does not follow traversal lane IDs or delete unrecognized files', () => {
+    const dir = makeSyncDir();
+    const victim = path.join(dir, 'victim.json');
+    writeFileSync(victim, '{"keep":true}\n', 'utf8');
+    expect(() => releaseLane(dir, { lane: '../victim' })).toThrow(/unsafe lane ID/);
+    expect(readFileSync(victim, 'utf8')).toContain('"keep":true');
+
+    mkdirSync(path.join(dir, 'claims'), { recursive: true });
+    writeFileSync(claimFile(dir, 'lane-a'), 'not a recognized claim\n', 'utf8');
+    expect(releaseLane(dir, { lane: 'lane-a' })).toBe(false);
+    expect(existsSync(claimFile(dir, 'lane-a'))).toBe(true);
+  });
+});
