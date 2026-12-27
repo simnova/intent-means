@@ -988,6 +988,10 @@ function scanGoConstEntryRest(text: string, index: number): GoConstEntryScan {
     }
     if (ch === "'") {
       i = skipGoRune(text, i);
+      // A rune literal is a complete value, not a continuation: record a
+      // non-continuation token so a following newline terminates this
+      // entry instead of swallowing the next const entry.
+      lastSignificant = "'";
       continue;
     }
     if (ch === '(' || ch === '[' || ch === '{') {

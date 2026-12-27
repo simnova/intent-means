@@ -363,6 +363,26 @@ describe('extractVocabularies: Go', () => {
     });
   });
 
+  it('terminates a const entry after a rune literal before a multi-name entry', () => {
+    const content = [
+      'package channels',
+      '',
+      'const (',
+      "\tChanA = 'a'",
+      '\tChanB, ChanC = "b", "c"',
+      '\tChanD = "d"',
+      ')',
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('channels.go', content);
+    const group = vocabs.find((vocab) => vocab.kind === 'const_group' && vocab.values.length === 3);
+    expect(group).toMatchObject({
+      symbol: 'Chan',
+      kind: 'const_group',
+      values: ['b', 'c', 'd'],
+    });
+  });
+
   it('extracts struct json tags, skipping "-" and stripping options', () => {
     const content = [
       'package config',

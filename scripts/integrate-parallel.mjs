@@ -1332,9 +1332,12 @@ function assertRecognizedLockContents(ctx, lock) {
 }
 
 // True when the lock holds no usable owner record (missing/corrupt/invalid
-// owner.json, or the lock path is a plain file) and that state is older than
-// the grace period. A live holder always installs a valid owner.json within
-// milliseconds of mkdir, so expiry here means the lock was abandoned.
+// owner.json) and that state is older than the grace period. A live holder
+// always installs a valid owner.json within milliseconds of mkdir, so
+// expiry here means the lock was abandoned. A plain-file lock also reads
+// as stale past the grace period, but it is never auto-recovered:
+// tryRecoverStaleLock reaches assertRecognizedLockContents, which refuses
+// non-directories fail-closed and directs manual removal instead.
 function isRecoverableOwnerlessLock(lockPath) {
   let stats;
   try {
@@ -1395,8 +1398,11 @@ function tryTakeRecoverMutex(ctx, lock, recoverPath) {
   }
 }
 
-// `staleOwner === null` recovers an ownerless/corrupt lock or a lock-as-file
-// past the grace period; otherwise only the exact stale owner is removed.
+// `staleOwner === null` recovers an ownerless/corrupt lock directory past
+// the grace period; otherwise only the exact stale owner is removed.
+// Plain-file locks are intentionally refused by
+// assertRecognizedLockContents (fail-closed, manual removal required),
+// never recovered here.
 function tryRecoverStaleLock(ctx, lock, staleOwner) {
   const lockPath = lock.path;
   const recoverPath = `${lockPath}.recover`;
