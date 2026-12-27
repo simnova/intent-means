@@ -58,6 +58,13 @@ export interface Fixture {
 
 const tmpRoots = new Set<string>();
 
+// Every integrate-parallel child started through startIntegrate, until it
+// exits. A test that times out or fails mid-assertion abandons its handle
+// without awaiting it; cleanupTmpRoots uses this set to terminate the
+// survivor (whose own signal handling also reaches the prepare/test
+// grandchildren it spawned) instead of leaking it into later tests.
+const activeIntegrateHandles = new Set<SpawnHandle>();
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -127,10 +134,15 @@ export function startIntegrate(
   args: readonly string[],
   extraEnv: Record<string, string> = {},
 ): SpawnHandle {
-  return spawnCapture(process.execPath, [INTEGRATE_SCRIPT, ...args], {
+  const handle = spawnCapture(process.execPath, [INTEGRATE_SCRIPT, ...args], {
     cwd: repo,
     env: cleanEnv(extraEnv),
   });
+  activeIntegrateHandles.add(handle);
+  handle.done.then(() => {
+    activeIntegrateHandles.delete(handle);
+  });
+  return handle;
 }
 
 export function runIntegrate(
@@ -209,6 +221,36 @@ export async function waitFor(
   throw new Error(`Timed out waiting for ${description}`);
 }
 
+// Poll until the pid file parses as a valid positive integer. Observing the
+// file with existsSync alone can fire before the writer's bytes are
+// readable (or mid-write for a non-atomic writer), yielding an empty or
+// torn read and a NaN pid; well-behaved writers also write-then-rename.
+export async function waitForPidFile(
+  pidFile: string,
+  description: string,
+  timeoutMs = 30000,
+): Promise<number> {
+  let pid = 0;
+  await waitFor(
+    () => {
+      try {
+        const text = readFileSync(pidFile, 'utf8').trim();
+        const parsed = /^\d+$/.test(text) ? Number.parseInt(text, 10) : Number.NaN;
+        if (Number.isInteger(parsed) && parsed > 0) {
+          pid = parsed;
+          return true;
+        }
+      } catch {
+        // The pid file has not been created yet.
+      }
+      return false;
+    },
+    description,
+    timeoutMs,
+  );
+  return pid;
+}
+
 export function writeTextFile(filePath: string, content: string): void {
   mkdirSync(path.dirname(filePath), { recursive: true });
   writeFileSync(filePath, content, 'utf8');
@@ -254,7 +296,51 @@ export function readReportFile(reportPath: string): IntegrationReport {
   return JSON.parse(readFileSync(reportPath, 'utf8')) as IntegrationReport;
 }
 
+function signalIntegrateChild(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (typeof child.pid === 'number') {
+    try {
+      // The child's process group first when it leads one. Its prepare/test
+      // grandchildren run in their own groups, though, and are reached by
+      // the integrator's own signal handling rather than from here.
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Not a group leader (the usual case here) or the group is gone.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // The child may already have exited.
+  }
+}
+
+function isIntegrateChildRunning(handle: SpawnHandle): boolean {
+  return handle.child.exitCode === null && handle.child.signalCode === null;
+}
+
+async function terminateIntegrateHandle(handle: SpawnHandle): Promise<void> {
+  if (!isIntegrateChildRunning(handle)) {
+    return;
+  }
+  // SIGTERM first: the integrator forwards it to its active prepare/test
+  // process groups, restores repository state, and exits 143. SIGKILL is
+  // only the fallback for an integrator that ignores the interrupt.
+  signalIntegrateChild(handle.child, 'SIGTERM');
+  const exited = await Promise.race([handle.done.then(() => true), sleep(5000).then(() => false)]);
+  if (exited || !isIntegrateChildRunning(handle)) {
+    return;
+  }
+  signalIntegrateChild(handle.child, 'SIGKILL');
+  await Promise.race([handle.done, sleep(5000)]);
+}
+
 export async function cleanupTmpRoots(): Promise<void> {
+  // Terminate any integrate child a timed-out or failed test left running
+  // before deleting its tmp root out from under it.
+  const handles = [...activeIntegrateHandles];
+  activeIntegrateHandles.clear();
+  await Promise.all(handles.map((handle) => terminateIntegrateHandle(handle)));
   const roots = [...tmpRoots];
   tmpRoots.clear();
   await Promise.all(roots.map((root) => rm(root, { recursive: true, force: true })));

@@ -26,6 +26,7 @@ import {
   startIntegrate,
   testPassCommand,
   waitFor,
+  waitForPidFile,
   writeNodeScript,
   writeTextFile,
 } from './helpers/parallel-integrate-fixture.js';
@@ -426,6 +427,21 @@ describe('integrate-parallel CLI: lock and signals', () => {
     expect(existsSync(sharedLock)).toBe(false);
   }, 30000);
 
+  async function expectProcessGone(childPid: number, description: string): Promise<void> {
+    await waitFor(
+      () => {
+        try {
+          process.kill(childPid, 0);
+          return false;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === 'ESRCH';
+        }
+      },
+      description,
+      10000,
+    );
+  }
+
   it('SIGTERM during the test command exits 143, releases the lock and kills the child', async () => {
     const fixture = await createFixture();
     const { names } = createOneBranch(fixture);
@@ -435,8 +451,11 @@ describe('integrate-parallel CLI: lock and signals', () => {
       fixture.outside,
       'test-long.mjs',
       [
-        "import { writeFileSync } from 'node:fs';",
-        "writeFileSync(process.env.LONG_CHILD_PID_FILE ?? '', String(process.pid));",
+        "import { renameSync, writeFileSync } from 'node:fs';",
+        "const pidPath = process.env.LONG_CHILD_PID_FILE ?? '';",
+        "const pidTmpPath = pidPath + '.tmp-' + process.pid;",
+        'writeFileSync(pidTmpPath, String(process.pid));',
+        'renameSync(pidTmpPath, pidPath);',
         "console.log('Tests  1 passed (1)');",
         'setInterval(() => {}, 1000);',
         '',
@@ -461,26 +480,32 @@ describe('integrate-parallel CLI: lock and signals', () => {
       ],
       { LONG_CHILD_PID_FILE: pidFile },
     );
-    await waitFor(() => existsSync(pidFile), 'long test child pid file', 15000);
-    const childPid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
-    expect(Number.isInteger(childPid)).toBe(true);
-    handle.child.kill('SIGTERM');
-    const result = await handle.done;
-    expect(result.code).toBe(143);
-    expect(existsSync(lockPath)).toBe(false);
-    await waitFor(
-      () => {
+    let childPid: number | undefined;
+    try {
+      childPid = await waitForPidFile(pidFile, 'long test child pid file', 30000);
+      handle.child.kill('SIGTERM');
+      const result = await handle.done;
+      expect(result.code).toBe(143);
+      expect(existsSync(lockPath)).toBe(false);
+      await expectProcessGone(childPid, 'test child process to disappear');
+    } finally {
+      // A failed or timed-out assertion must not strand the long-lived
+      // child or the integrator. afterEach cleanup repeats this through
+      // the fixture's tracked handles if either is still running.
+      if (childPid !== undefined) {
         try {
-          process.kill(childPid, 0);
-          return false;
-        } catch (error) {
-          return (error as NodeJS.ErrnoException).code === 'ESRCH';
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          // The test child may already have exited.
         }
-      },
-      'test child process to disappear',
-      10000,
-    );
-  }, 30000);
+      }
+      try {
+        handle.child.kill('SIGTERM');
+      } catch {
+        // The integrator may already have exited.
+      }
+    }
+  }, 60000);
 
   it('SIGTERM during batch prepare restores symbolic HEAD and keeps work staged', async () => {
     const fixture = await createFixture();
@@ -490,8 +515,11 @@ describe('integrate-parallel CLI: lock and signals', () => {
       fixture.outside,
       'prepare-long.mjs',
       [
-        "import { writeFileSync } from 'node:fs';",
-        "writeFileSync(process.env.LONG_PREPARE_PID_FILE ?? '', String(process.pid));",
+        "import { renameSync, writeFileSync } from 'node:fs';",
+        "const pidPath = process.env.LONG_PREPARE_PID_FILE ?? '';",
+        "const pidTmpPath = pidPath + '.tmp-' + process.pid;",
+        'writeFileSync(pidTmpPath, String(process.pid));',
+        'renameSync(pidTmpPath, pidPath);',
         'setInterval(() => {}, 1000);',
         '',
       ].join('\n'),
@@ -511,15 +539,35 @@ describe('integrate-parallel CLI: lock and signals', () => {
       ],
       { LONG_PREPARE_PID_FILE: pidFile },
     );
-    await waitFor(() => existsSync(pidFile), 'long prepare pid file', 15000);
-    handle.child.kill('SIGTERM');
-    const result = await handle.done;
-    expect(result.code).toBe(143);
-    expect(gitText(fixture.repo, ['symbolic-ref', '-q', 'HEAD'])).toBe('refs/heads/main');
-    expect(headSha(fixture.repo)).toBe(beforeSha);
-    expect(stagedNames(fixture.repo)).toContain(`src/${names[0]}.feature`);
-    expect(readRepoFile(fixture.repo, `src/${names[0]}.feature`)).toContain('Feature:');
-  }, 30000);
+    let childPid: number | undefined;
+    try {
+      childPid = await waitForPidFile(pidFile, 'long prepare pid file', 30000);
+      handle.child.kill('SIGTERM');
+      const result = await handle.done;
+      expect(result.code).toBe(143);
+      await expectProcessGone(childPid, 'prepare child process to disappear');
+      expect(gitText(fixture.repo, ['symbolic-ref', '-q', 'HEAD'])).toBe('refs/heads/main');
+      expect(headSha(fixture.repo)).toBe(beforeSha);
+      expect(stagedNames(fixture.repo)).toContain(`src/${names[0]}.feature`);
+      expect(readRepoFile(fixture.repo, `src/${names[0]}.feature`)).toContain('Feature:');
+    } finally {
+      // A failed or timed-out assertion must not strand the long-lived
+      // child or the integrator. afterEach cleanup repeats this through
+      // the fixture's tracked handles if either is still running.
+      if (childPid !== undefined) {
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          // The prepare child may already have exited.
+        }
+      }
+      try {
+        handle.child.kill('SIGTERM');
+      } catch {
+        // The integrator may already have exited.
+      }
+    }
+  }, 60000);
 });
 
 describe('integrate-parallel CLI: worktree lock and HEAD revalidation', () => {

@@ -21,6 +21,7 @@ import {
   statusPorcelain,
   testPassCommand,
   waitFor,
+  waitForPidFile,
   writeNodeScript,
   writeTextFile,
 } from './helpers/parallel-integrate-fixture.js';
@@ -411,8 +412,11 @@ describe('integrate-parallel CLI: atomic report writes and stage snapshots', () 
       fixture.outside,
       'prepare-long-killed.mjs',
       [
-        "import { writeFileSync } from 'node:fs';",
-        "writeFileSync(process.env.LONG_PREPARE_PID_FILE ?? '', String(process.pid));",
+        "import { renameSync, writeFileSync } from 'node:fs';",
+        "const pidPath = process.env.LONG_PREPARE_PID_FILE ?? '';",
+        "const pidTmpPath = pidPath + '.tmp-' + process.pid;",
+        'writeFileSync(pidTmpPath, String(process.pid));',
+        'renameSync(pidTmpPath, pidPath);',
         'setInterval(() => {}, 1000);',
         '',
       ].join('\n'),
@@ -436,9 +440,7 @@ describe('integrate-parallel CLI: atomic report writes and stage snapshots', () 
     );
     let childPid: number | undefined;
     try {
-      await waitFor(() => existsSync(pidFile), 'long prepare pid file', 15000);
-      childPid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
-      expect(Number.isInteger(childPid)).toBe(true);
+      childPid = await waitForPidFile(pidFile, 'long prepare pid file', 30000);
       handle.child.kill('SIGKILL');
       const result = await handle.done;
       expect(result.signal).toBe('SIGKILL');
