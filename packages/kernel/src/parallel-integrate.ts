@@ -7,6 +7,7 @@
  */
 
 import type { ManifestCoChangeWarning } from './co-change.js';
+import type { EvidenceSummary, ReachabilityResult } from './evidence-reachability.js';
 import type { SemanticMismatchWarning } from './semantic-mismatch.js';
 
 export type IntegrationMode = 'batch' | 'per-branch';
@@ -108,6 +109,7 @@ export type IntegrationStage =
   | 'zero-test-guard'
   | 'co-change-check'
   | 'semantic-check'
+  | 'reachability-check'
   | 'done';
 
 export interface IntegrationReport {
@@ -140,6 +142,16 @@ export interface IntegrationReport {
    * was found.
    */
   semantic_warnings?: SemanticMismatchWarning[];
+  /**
+   * Additive: present only when an evidence tier was configured (CLI or
+   * manifest `test.evidence_tier`).
+   */
+  evidence?: EvidenceSummary;
+  /**
+   * Additive: present only when entrypoints were configured and the
+   * reachability check ran.
+   */
+  reachability?: Pick<ReachabilityResult, 'checked' | 'entrypoints_checked' | 'unreachable_files'>;
   error: string | null;
   recoveryHint: string | null;
   startedAt: string;

@@ -132,6 +132,33 @@ describe('parseRepoManifest: valid manifests', () => {
     expect(manifest.co_change_pairs?.[0]?.id).toBe('rust-ts-parity');
   });
 
+  it('parses evidence tier, entrypoints and reachability', () => {
+    const manifest = parseRepoManifest(
+      minimalManifest({
+        test: { command: 'pnpm test', evidence_tier: 'integration' },
+        entrypoints: ['./src/main.ts', 'src/main.ts', 'src/cli.ts'],
+        reachability: { mode: 'block', ignore_paths: ['src/*.generated.ts', 'src/legacy.ts'] },
+      }),
+    );
+    expect(manifest.test).toEqual({ command: 'pnpm test', evidence_tier: 'integration' });
+    expect(manifest.entrypoints).toEqual(['src/main.ts', 'src/cli.ts']);
+    expect(manifest.reachability).toEqual({
+      mode: 'block',
+      ignore_paths: ['src/*.generated.ts', 'src/legacy.ts'],
+    });
+  });
+
+  it('parses reachability with an empty ignore_paths list and omits absent new fields', () => {
+    const manifest = parseRepoManifest(
+      minimalManifest({ reachability: { mode: 'warn', ignore_paths: [] } }),
+    );
+    expect(manifest.reachability).toEqual({ mode: 'warn', ignore_paths: [] });
+    expect(Object.hasOwn(manifest, 'entrypoints')).toBe(false);
+    const bare = parseRepoManifest(minimalManifest());
+    expect(Object.hasOwn(bare, 'reachability')).toBe(false);
+    expect(bare.test).toBeUndefined();
+  });
+
   it('trims strings, strips ./ from paths and de-duplicates path lists', () => {
     const manifest = parseRepoManifest(
       minimalManifest({
@@ -393,6 +420,76 @@ describe('parseRepoManifest: invalid manifests', () => {
       'unknown integration key',
       minimalManifest({ integration: { retries: 1 } }),
       /manifest\.integration has unknown key "retries"/,
+    ],
+    [
+      'invalid test evidence_tier',
+      minimalManifest({ test: { command: 'make test', evidence_tier: 'smoke' } }),
+      /test\.evidence_tier must be one of: unit, integration, e2e/,
+    ],
+    [
+      'entrypoints not an array',
+      minimalManifest({ entrypoints: 'src/main.ts' }),
+      /entrypoints must be an array/,
+    ],
+    [
+      'entrypoints empty',
+      minimalManifest({ entrypoints: [] }),
+      /entrypoints must be a non-empty array/,
+    ],
+    [
+      'entrypoints glob star',
+      minimalManifest({ entrypoints: ['src/*.ts'] }),
+      /entrypoints\[0\] must be a concrete path/,
+    ],
+    [
+      'entrypoints glob question mark',
+      minimalManifest({ entrypoints: ['src/main?.ts'] }),
+      /entrypoints\[0\] must be a concrete path/,
+    ],
+    [
+      'entrypoints absolute path',
+      minimalManifest({ entrypoints: ['/etc/passwd'] }),
+      /not a valid repo-relative path pattern/,
+    ],
+    [
+      'entrypoints parent traversal',
+      minimalManifest({ entrypoints: ['../outside.ts'] }),
+      /not a valid repo-relative path pattern/,
+    ],
+    [
+      'reachability not an object',
+      minimalManifest({ reachability: 'block' }),
+      /manifest\.reachability must be a plain object/,
+    ],
+    [
+      'reachability missing mode',
+      minimalManifest({ reachability: { ignore_paths: [] } }),
+      /reachability\.mode is required/,
+    ],
+    [
+      'reachability invalid mode',
+      minimalManifest({ reachability: { mode: 'fail' } }),
+      /reachability\.mode must be one of: warn, block/,
+    ],
+    [
+      'reachability unknown key',
+      minimalManifest({ reachability: { mode: 'warn', strict: true } }),
+      /manifest\.reachability has unknown key "strict"/,
+    ],
+    [
+      'reachability ignore_paths not an array',
+      minimalManifest({ reachability: { mode: 'warn', ignore_paths: 'src/x.ts' } }),
+      /ignore_paths must be an array/,
+    ],
+    [
+      'reachability ignore_paths blank entry',
+      minimalManifest({ reachability: { mode: 'warn', ignore_paths: [' '] } }),
+      /ignore_paths\[0\] must be a non-blank string/,
+    ],
+    [
+      'reachability ignore_paths absolute path',
+      minimalManifest({ reachability: { mode: 'warn', ignore_paths: ['/etc/x.ts'] } }),
+      /not a valid repo-relative path pattern/,
     ],
   ];
 
