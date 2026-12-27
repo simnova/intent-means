@@ -1,4 +1,5 @@
 import type { ActiveWorkEntry } from './capsule-coordination.js';
+import type { EvidenceByEnvironment } from './types.js';
 
 /**
  * Legacy fields an additive field may displace under budget pressure.
@@ -25,6 +26,7 @@ type AdditiveCapsuleBody = AdditiveLegacyFields & {
   related_constraints?: Array<Record<string, unknown>>;
   related_constraint_ids?: string[];
   related_constraints_tokens?: number;
+  evidence_by_environment?: EvidenceByEnvironment;
   session_ref?: Record<string, unknown>;
   deferred?: string[];
   truncated_legacy?: boolean;
@@ -49,6 +51,7 @@ export type AdditiveArgs = {
   relatedTop: Array<Record<string, unknown>>;
   noConstraintMatched: boolean;
   sessionTaskMode: boolean;
+  evidenceByEnvironment?: EvidenceByEnvironment;
   includeSession: boolean;
   sessionEtag: string;
   approxTokensOf: (value: unknown) => number;
@@ -267,6 +270,22 @@ export function applyAdditiveFields(args: AdditiveArgs): void {
       },
       true,
     );
+  }
+
+  // 3b. evidence_by_environment (descriptive per-tier result counts).
+  if (args.evidenceByEnvironment && Object.keys(args.evidenceByEnvironment).length > 0) {
+    const placed = add(
+      () => {
+        body.evidence_by_environment = args.evidenceByEnvironment;
+      },
+      () => {
+        delete body.evidence_by_environment;
+      },
+      true,
+    );
+    if (!placed && !body.budget_trimmed.includes('evidence_by_environment')) {
+      body.budget_trimmed.push('evidence_by_environment');
+    }
   }
 
   // 4-5. Related rules, plain mode only, only when nothing matched.

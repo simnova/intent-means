@@ -95,9 +95,14 @@ export type ConsoleState = {
       automated_runs: Array<{
         summary: string | null;
         review_surface?: string | null;
+        environment_tier?: string | null;
         persona: { display_name: string } | null;
       }>;
-      human_verdict: { summary: string | null; review_surface?: string | null } | null;
+      human_verdict: {
+        summary: string | null;
+        review_surface?: string | null;
+        environment_tier?: string | null;
+      } | null;
     }>;
   }>;
   settled_decisions?: Array<{
@@ -110,6 +115,7 @@ export type ConsoleState = {
     id: string;
     summary: string | null;
     review_surface?: string | null;
+    environment_tier?: string | null;
     head_sha: string | null;
     actor_id: string;
   }>;

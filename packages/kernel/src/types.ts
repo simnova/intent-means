@@ -9,6 +9,19 @@ export type ScopeStatus = 'ok' | 'spill' | 'fault';
 export type ProofStatus = 'verified' | 'pending';
 type EvidenceTier = 'agent_harness' | 'real_surface_verdict';
 export type ReviewSurface = 'web_reviewed' | 'headset_worn' | 'automated';
+export type EnvironmentTier = 'offline_ci' | 'local_gpu' | 'headset_live';
+export const ENVIRONMENT_TIERS = [
+  'offline_ci',
+  'local_gpu',
+  'headset_live',
+] as const satisfies readonly EnvironmentTier[];
+export type EvidenceEnvironmentCounts = {
+  pass: number;
+  fail: number;
+  partial: number;
+  info: number;
+};
+export type EvidenceByEnvironment = Partial<Record<EnvironmentTier, EvidenceEnvironmentCounts>>;
 export type DecisionStatus =
   'open' | 'awaiting_real_surface' | 'certified' | 'revisit_flagged' | 'retired';
 type SelectWinnerResult = 'pass' | 'fail' | 'tweak';
@@ -97,6 +110,7 @@ export type DecisionVerdict = {
   actor_id: string;
   at: string;
   review_surface?: ReviewSurface;
+  environment_tier?: EnvironmentTier;
 };
 
 export type DecisionTrigger = {

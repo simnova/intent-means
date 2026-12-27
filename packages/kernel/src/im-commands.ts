@@ -1,5 +1,5 @@
 import { IntentMeansError } from './errors.js';
-import type { ReviewSurface } from './types.js';
+import { ENVIRONMENT_TIERS, type EnvironmentTier, type ReviewSurface } from './types.js';
 
 type ImVerdictCommand = {
   type: 'verdict';
@@ -9,6 +9,7 @@ type ImVerdictCommand = {
   winnerId?: string;
   kind?: string;
   reviewSurface?: ReviewSurface;
+  environmentTier?: EnvironmentTier;
   note: string;
 };
 
@@ -41,6 +42,7 @@ const SHA_TOKEN = /^sha:([0-9a-f]{7,40}|[0-9a-f]{64})$/i;
 const WINNER_TOKEN = /^winner:(.+)$/;
 const KIND_TOKEN = /^kind:(.+)$/;
 const SURFACE_TOKEN = /^surface:(web_reviewed|headset_worn|automated)$/;
+const ENV_TOKEN = new RegExp(`^env:(${ENVIRONMENT_TIERS.join('|')})$`);
 const PRINCIPAL_TOKEN = /^principal:(.+)$/;
 const PATHS_TOKEN = /^paths:(.*)$/;
 const OUTCOME_TOKEN = /^outcome:(.+)$/;
@@ -117,6 +119,11 @@ export function parseImCommand(raw: string, maxExceptionTtlHours = 168): ImComma
       const surface = token.match(SURFACE_TOKEN);
       if (surface?.[1]) {
         command.reviewSurface = surface[1] as ReviewSurface;
+        continue;
+      }
+      const env = token.match(ENV_TOKEN);
+      if (env?.[1]) {
+        command.environmentTier = env[1] as EnvironmentTier;
         continue;
       }
       throw new IntentMeansError('VALIDATION_ERROR', `unknown verdict token ${token}`);

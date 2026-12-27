@@ -39,6 +39,7 @@
     "./routes/spa-fallback": "./src/app/[...ui]/route.ts",
     "./routes/dev-bootstrap": "./src/app/api/dev/bootstrap/route.ts",
     "./routes/dev-reset": "./src/app/api/dev/reset/route.ts",
+    "./routes/dev-seed-opencloudxr": "./src/app/api/dev/seed-opencloudxr/route.ts",
     "./routes/dev-stale-head": "./src/app/api/dev/stale-head/route.ts",
     "./routes/ui-session": "./src/app/api/ui/session/route.ts",
     "./routes/ui-console": "./src/app/api/ui/console/route.ts",

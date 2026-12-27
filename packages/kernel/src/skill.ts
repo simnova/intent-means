@@ -25,6 +25,7 @@ Call \`POST /api/mcp\` with \`Authorization: Bearer <worker-token>\`.
 - Use canonical Ubiquitous Language terms. Do not conflate a term with its forbidden aliases.
 - Stay inside the Bounded Context whose watch_paths cover the files you are changing.
 - Do not treat agent harness results as real-surface proof. Never call automated CI or agent evidence a sealed verdict.
+- Evidence \`environment_tier\` (\`offline_ci\` | \`local_gpu\` | \`headset_live\`) is descriptive only: when omitted it is stored as null and never inferred, and it never satisfies, relaxes or blocks any gate, constraint, role check or \`requires_review_surface\` requirement.
 - Capsule \`forbidden\` and \`unlocked\` lists are advisory. Read them with \`total_forbidden\` / \`total_unlocked\`: an empty list with a positive total was trimmed for the token budget, while a zero total means the list is genuinely empty.
 - Capsule \`constraint_coverage.matched_paths: 0\` means no constraint watch path is linked to the requested paths; it does not mean the change is unconstrained.
 - When a capsule is trimmed, matched-context glossary terms that do not fit as full entries appear in \`glossary_aliases\` (canonical term to its forbidden aliases). Terms in \`ubiquitous_language\` always carry their complete definition; check both fields before using a term.

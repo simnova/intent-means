@@ -34,6 +34,8 @@
 | `Decision` (5 states) | `open` → `awaiting_real_surface` → `certified` \| `revisit_flagged` → `open` (reopen) \| `retired`. `mark_provisional` sets `provisional_contender_id` (adds `UNVERIFIED_REAL_SURFACE` capsule badge only; never waives proof on `default_branch`). |
 | `BranchScope` | Open while `closed_at IS NULL`; closed on non-fork `pull_request.closed` (iff no other open in-repo PR uses the branch), `delete` branch webhook, or `release_branch_scope` (when no open PR exists). Reopened on `pull_request.reopened` if no other open scope holds that branch. |
 
+Evidence `environment_tier` (`offline_ci` | `local_gpu` | `headset_live`) is descriptive only: omitted is stored and returned as `NULL`, never inferred, and it certifies nothing — it never satisfies, relaxes or blocks any gate, constraint, role check, or `requires_review_surface` requirement, and never changes `tier` or `review_surface`.
+
 ---
 
 ## 2. Architecture, GitHub App Contract & M0→M1 Cutover

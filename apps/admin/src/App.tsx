@@ -565,6 +565,7 @@ function ConfirmPage({
                         | null
                         | undefined)
                 }
+                environmentTier={receipt ? undefined : state?.receipts[0]?.environment_tier}
               />
             </>
           ) : (
@@ -638,6 +639,7 @@ function OwnerPage({
                           | null
                           | undefined
                       }
+                      environmentTier={contender.human_verdict?.environment_tier}
                     />
                   </>
                 ) : (

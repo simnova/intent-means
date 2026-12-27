@@ -13,7 +13,7 @@ type JsonRpc = {
 
 const TOOL_DESCRIPTIONS: Record<string, string> = {
   get_intent_context:
-    'Return the Intent Capsule for the authenticated project, including Bounded Contexts, Ubiquitous Language, additive totals, constraint coverage, glossary_aliases for terms trimmed to alias-only, labelled related constraints/contexts, active_work from peer branch claims, and (with include_session) the full session block with provisional operating means.',
+    'Return the Intent Capsule for the authenticated project, including Bounded Contexts, Ubiquitous Language, additive totals, constraint coverage, glossary_aliases for terms trimmed to alias-only, labelled related constraints/contexts, active_work from peer branch claims, descriptive evidence_by_environment result counts when tiered evidence exists, and (with include_session) the full session block with provisional operating means.',
   get_repo_status:
     'Return workflow_mode, default-branch protection (including degraded, true only when an unprotected branch is unexpected for a pr_gated repo), and advisory CI health for registered repositories.',
   register_repo:
@@ -21,14 +21,17 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   claim_branch_scope:
     'Claim or update a durable branch scope. Optional advisory_paths (coordination-only, may fall outside the outcome watch paths), expires_at, base_sha and host are stored and returned to peers as shared_paths overlaps.',
   release_branch_scope: 'Release a branch scope when no open in-repo PR remains.',
-  record_evidence: 'Append evidence. Workers always stamp agent_harness.',
+  record_evidence:
+    'Append evidence. Workers always stamp agent_harness. Optional environment_tier (offline_ci, local_gpu or headset_live) is descriptive only: omitted is stored null, never inferred, and it never satisfies any gate.',
   decision: 'Open or advance a Decision lifecycle action.',
   get_decision: 'Fetch a Decision, including version.',
   record_note:
     'Record a blocker/adaptation note, or (owner only) a provisional operating-means entry with kind means, means_key, message up to 280 chars and source_ref.',
-  select_winner: 'Certify, tweak, or fail a Decision awaiting real-surface review.',
+  select_winner:
+    'Certify, tweak, or fail a Decision awaiting real-surface review. Optional environment_tier (offline_ci, local_gpu or headset_live) is descriptive only and never satisfies a review-surface requirement.',
   get_tasting_flight: 'Return the batched real-surface review queue.',
-  list_evidence: 'List recorded evidence, newest first, with optional filters.',
+  list_evidence:
+    'List recorded evidence, newest first, with optional filters including environment_tier; each row returns its environment_tier (null when omitted at record time).',
   list_notes:
     'List blocker, adaptation and operating-means notes, newest first, with optional filters.',
   add_watch_paths: 'Append watch paths to an outcome or constraint (owner only).',

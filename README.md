@@ -14,6 +14,8 @@ M1.1 adds a hard default-branch protection prerequisite before `enforced` mode, 
 
 Each registered repo also has a `workflow_mode`: `pr_gated` (the default) expects pull requests and flags unprotected default branches as `degraded`, while `trunk_direct` expects direct pushes to the default branch, is only allowed with `notify_only` enforcement, and logs each default-branch push as a `trunk_push_evaluated` event against active HardConstraints (fail-closed when the changed paths cannot be fully determined) instead of a `direct_push_fault`. Repo health and Intent Capsules report `workflow_mode` alongside the true default-branch protection status.
 
+Evidence may carry an optional `environment_tier` (`offline_ci`, `local_gpu`, or `headset_live`) recording where a run happened. It is descriptive only — omitted is stored and returned as `null`, never inferred — and it certifies nothing: it never satisfies, relaxes or blocks any gate, constraint, role check, or `requires_review_surface` requirement, and it never changes `tier` or `review_surface`. Intent Capsules summarize tiered evidence in `evidence_by_environment` result counts when such evidence exists.
+
 Bounded Contexts and Ubiquitous Language are first-class Intent-layer primitives. Owners upsert them over HTTP/MCP; `get_intent_context` returns path-prioritized `bounded_contexts` and `ubiquitous_language`. Local PGLite dogfood seeds OpenClinXR from the versioned `openclinxr-model-v4` charter (19 Outcomes, 27 Hard Constraints, 10 Bounded Contexts, 36 glossary terms, 5 agent personas, 5 open Decisions) and the IntentMeans self-model (`simnova/intent-means`) with UX Hard Constraints, six Bounded Contexts, and the canonical glossary.
 
 ## Workspace layout
@@ -100,6 +102,7 @@ pnpm --filter @intentmeans/admin dev
 - Webhook: `POST http://localhost:3000/api/github/webhook`
 - Cron: `GET http://localhost:3000/api/cron/reconcile`
 - Local dogfood bootstrap: `GET http://localhost:3000/api/dev/bootstrap` (off by default — PGLite / non-production alone no longer enables it; set `INTENTMEANS_DEV_UI=1` explicitly, or configure `INTENTMEANS_OPERATOR_SECRET` and send the matching `X-Operator-Secret` header; `INTENTMEANS_DEV_UI=0` forces it off. When enabled, seeds OpenClinXR v4 and the IntentMeans self-model)
+- Local OpenCloudXR seed: `POST http://localhost:3000/api/dev/seed-opencloudxr` (same gate as bootstrap, mints no tokens) installs the standalone `prj_opencloudxr` project. If another project already holds `simnova/open-cloudxr`, it reports `held_by_other_project` and leaves that registration alone; the owner moves it with `unregister_repo`, then `register_repo` with `workflow_mode: "trunk_direct"`.
 - Local dev servers bind to loopback: the API `dev`/`start` scripts, the root `start` script, and the Vite admin dev/preview servers all use `127.0.0.1`
 
 The Admin UI is a pure client-side Vite SPA. `/` serves the static bundle and client routes fall back to `index.html`. `/api/*`, `/v1/*`, and `/mcp` stay on the Next.js host. Serving `/` does not run the health/database check; that work stays on `GET /api/health`.

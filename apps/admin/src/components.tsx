@@ -36,32 +36,50 @@ export function StruckVerdictStamp({
 
 export type ReviewSurface = 'web_reviewed' | 'headset_worn' | 'automated' | null | undefined;
 
-export function ReviewSurfaceBadge({ reviewSurface }: { reviewSurface: ReviewSurface }) {
+export function ReviewSurfaceBadge({
+  reviewSurface,
+  environmentTier,
+}: {
+  reviewSurface: ReviewSurface;
+  environmentTier?: string | null;
+}) {
+  let badge: ReactNode;
   if (reviewSurface === 'web_reviewed') {
-    return (
+    badge = (
       <span className="review-surface-badge web-reviewed" data-testid="review-surface-web-reviewed">
         WEB-REVIEWED VERDICT · BROWSER ONLY — NOT HEADSET-WORN
       </span>
     );
-  }
-  if (reviewSurface === 'headset_worn') {
-    return (
+  } else if (reviewSurface === 'headset_worn') {
+    badge = (
       <span className="review-surface-badge headset-worn" data-testid="review-surface-headset-worn">
         HEADSET-WORN VERDICT · QUEST 3
       </span>
     );
-  }
-  if (reviewSurface === 'automated') {
-    return (
+  } else if (reviewSurface === 'automated') {
+    badge = (
       <span className="review-surface-badge automated" data-testid="review-surface-automated">
         AUTOMATED · UNSEALED
       </span>
     );
+  } else {
+    badge = (
+      <span className="review-surface-badge unspecified" data-testid="review-surface-unspecified">
+        HUMAN VERDICT · SURFACE UNSPECIFIED
+      </span>
+    );
   }
+  // Descriptive only, shown plainly next to the badge when the evidence
+  // row carries a tier; never inferred from the review surface.
   return (
-    <span className="review-surface-badge unspecified" data-testid="review-surface-unspecified">
-      HUMAN VERDICT · SURFACE UNSPECIFIED
-    </span>
+    <>
+      {badge}
+      {environmentTier ? (
+        <span className="environment-tier-label" data-testid="environment-tier">
+          {environmentTier}
+        </span>
+      ) : null}
+    </>
   );
 }
 
