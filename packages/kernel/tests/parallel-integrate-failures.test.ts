@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { chmodSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -51,6 +51,66 @@ describe('integrate-parallel CLI: failures keep work', () => {
     expect(headSha(fixture.repo)).toBe(beforeSha);
     expect(stagedNames(fixture.repo)).toContain(`src/${names[0]}.feature`);
     expect(readRepoFile(fixture.repo, `src/${names[0]}.feature`)).toContain('Feature:');
+  }, 30000);
+
+  it('failed batch HEAD restore is reported, retried by the outer net, and keeps staged work', async () => {
+    const fixture = await createFixture();
+    const { names, beforeSha } = createOneBranch(fixture);
+    const realGit =
+      (process.env.PATH ?? '')
+        .split(path.delimiter)
+        .map((entry) => path.join(entry, 'git'))
+        .find((candidate) => existsSync(candidate)) ?? 'git';
+    const shimDir = path.join(fixture.outside, 'git-shim');
+    const shimBody = [
+      '#!/usr/bin/env node',
+      "import { spawnSync } from 'node:child_process';",
+      "import { existsSync, writeFileSync } from 'node:fs';",
+      'const args = process.argv.slice(2);',
+      "const isRestore = args.includes('symbolic-ref') && args.includes('HEAD') &&",
+      "  args.includes('refs/heads/main') && !args.includes('-q');",
+      "const flag = process.env.GIT_SHIM_FLAG ?? '';",
+      "if (isRestore && flag !== '' && !existsSync(flag)) {",
+      "  writeFileSync(flag, 'failed-once\\n');",
+      "  process.stderr.write('shim: simulated symbolic-ref restore failure\\n');",
+      '  process.exit(1);',
+      '}',
+      "const result = spawnSync(process.env.REAL_GIT ?? 'git', args, { stdio: 'inherit' });",
+      'process.exit(result.status ?? 1);',
+      '',
+    ].join('\n');
+    const shimPath = writeNodeScript(shimDir, 'git', shimBody);
+    chmodSync(shimPath, 0o755);
+    const flagFile = path.join(fixture.outside, 'git-shim-failed.flag');
+    const result = await runIntegrate(
+      fixture.repo,
+      [
+        '--repo',
+        fixture.repo,
+        '--refs',
+        names.join(','),
+        '--mode',
+        'batch',
+        '--prepare',
+        regenerateCommand(fixture),
+        '--json',
+      ],
+      {
+        PATH: `${shimDir}${path.delimiter}${process.env.PATH ?? ''}`,
+        REAL_GIT: realGit,
+        GIT_SHIM_FLAG: flagFile,
+      },
+    );
+    assertRun(result, 1);
+    expect(existsSync(flagFile)).toBe(true);
+    const report = parseReport(result.stdout);
+    expect(report.status).toBe('failed');
+    expect(report.error ?? '').toContain('Failed to restore HEAD');
+    // The outer retry restored HEAD (second shim call delegates), the branch
+    // never moved, and the staged batch work survived.
+    expect(gitText(fixture.repo, ['symbolic-ref', '-q', 'HEAD'])).toBe('refs/heads/main');
+    expect(headSha(fixture.repo)).toBe(beforeSha);
+    expect(stagedNames(fixture.repo)).toContain(`src/${names[0]}.feature`);
   }, 30000);
 
   for (const mode of ['batch', 'per-branch'] as const) {

@@ -11,7 +11,16 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -29,6 +38,10 @@ Options:
   --repo <path>      Repository to operate on (default: current directory).
   --out <dir>        Replay only: write resolved contents under dir.
   -h, --help         Show this help.
+
+Resolve refuses to overwrite a conflicted file whose working copy no longer
+matches its index stages (manual edits are never silently destroyed), and
+writes never follow symlinked paths outside the repo or --out directory.
 
 Exit codes: 0 = no sections remain, 1 = some sections remain, 2 = usage error.`;
 
@@ -142,14 +155,45 @@ function parseArgs(rawArgv) {
   return options;
 }
 
+// Standalone runs inherit the caller's environment; a stray GIT_DIR /
+// GIT_INDEX_FILE / GIT_CONFIG_* must never redirect stage reads or `git add`
+// to a foreign repository/index while writes land in `--repo`.
+const STRIPPED_ENV_KEYS = new Set([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_PREFIX',
+  'GIT_NAMESPACE',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_PAGER',
+  'GIT_EDITOR',
+  'GIT_SEQUENCE_EDITOR',
+]);
+
+function buildStrippedEnv() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (STRIPPED_ENV_KEYS.has(key) || key.startsWith('GIT_CONFIG_')) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
+const childEnv = buildStrippedEnv();
+
 function gitBuffer(repo, args) {
-  return spawnSync('git', ['-C', repo, ...args], { maxBuffer: MAX_BUFFER });
+  return spawnSync('git', ['-C', repo, ...args], { maxBuffer: MAX_BUFFER, env: childEnv });
 }
 
 function gitText(repo, args) {
   const result = spawnSync('git', ['-C', repo, ...args], {
     encoding: 'utf8',
     maxBuffer: MAX_BUFFER,
+    env: childEnv,
   });
   return result;
 }
@@ -178,6 +222,91 @@ function bufferToLines(buffer) {
 
 function isBinary(buffer) {
   return Boolean(buffer) && buffer.includes(0);
+}
+
+// Structure of a conflicted text ignoring marker labels and any base (`|||||||`
+// diff3) section: the outside-conflict lines plus each section's ours/theirs
+// lines. Comparing the working file against the freshly merged stages with
+// this detects manual edits both outside and inside conflict sections,
+// regardless of the conflict style git used for the working copy.
+function conflictStructure(text) {
+  const outside = [];
+  const sections = [];
+  let state = 'outside';
+  let current = null;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('<<<<<<<') && state === 'outside') {
+      current = { ours: [], theirs: [] };
+      sections.push(current);
+      state = 'ours';
+      continue;
+    }
+    if (state === 'ours' && line.startsWith('|||||||')) {
+      state = 'base';
+      continue;
+    }
+    if ((state === 'ours' || state === 'base') && line.startsWith('=======')) {
+      state = 'theirs';
+      continue;
+    }
+    if (state === 'theirs' && line.startsWith('>>>>>>>')) {
+      state = 'outside';
+      current = null;
+      continue;
+    }
+    if (state === 'outside') {
+      outside.push(line);
+    } else if (state === 'ours' && current) {
+      current.ours.push(line);
+    } else if (state === 'theirs' && current) {
+      current.theirs.push(line);
+    }
+  }
+  return { outside, sections };
+}
+
+function sameConflictStructure(left, right) {
+  return JSON.stringify(conflictStructure(left)) === JSON.stringify(conflictStructure(right));
+}
+
+function existingAncestorPath(targetPath) {
+  let current = targetPath;
+  while (!existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  return current;
+}
+
+// Resolve a write destination contained in `rootDir`: symlinked directory
+// components must not let writes escape the repo (resolve) or `--out`
+// (replay), and a symlinked destination file is refused outright.
+function resolveContainedWritePath(rootDir, destination) {
+  mkdirSync(rootDir, { recursive: true });
+  const realRoot = realpathSync(rootDir);
+  const parent = path.dirname(destination);
+  const realAncestor = realpathSync(existingAncestorPath(parent));
+  if (realAncestor !== realRoot && !realAncestor.startsWith(`${realRoot}${path.sep}`)) {
+    throw new UsageError(`Refusing to write outside the output directory: ${destination}`);
+  }
+  mkdirSync(parent, { recursive: true });
+  const realParent = realpathSync(parent);
+  if (realParent !== realRoot && !realParent.startsWith(`${realRoot}${path.sep}`)) {
+    throw new UsageError(`Refusing to write outside the output directory: ${destination}`);
+  }
+  let destStat = null;
+  try {
+    destStat = lstatSync(destination);
+  } catch {
+    destStat = null;
+  }
+  if (destStat?.isSymbolicLink()) {
+    throw new UsageError(`Refusing to write through a symlinked file: ${destination}`);
+  }
+  return path.join(realParent, path.basename(destination));
 }
 
 function sectionSummaries(sections, reasonOverride) {
@@ -327,6 +456,7 @@ function runResolve(repo, options, kernel) {
       const merged = spawnSync('git', ['merge-file', '-p', '--diff3', 'ours', 'base', 'theirs'], {
         cwd: tempDir,
         maxBuffer: MAX_BUFFER,
+        env: childEnv,
       });
       if (merged.error) {
         throw merged.error;
@@ -341,6 +471,15 @@ function runResolve(repo, options, kernel) {
         mergedText = merged.stdout.toString('utf8');
       }
 
+      if (workingText !== null && !sameConflictStructure(workingText, mergedText)) {
+        // The working file no longer matches what the index stages merge to:
+        // someone edited it by hand. Refuse to overwrite those edits.
+        detail.skipped = true;
+        detail.reason = 'working-tree-modified';
+        summarizeFile(detail, workingTreeSections(repo, filePath, kernel, 'working-tree-modified'));
+        return;
+      }
+
       const combined = kernel.combineDiff3Insertions(mergedText, {
         order: options.order,
         filePath,
@@ -352,7 +491,18 @@ function runResolve(repo, options, kernel) {
       detail.written = false;
       detail.staged = false;
       if (!options.dryRun && shouldWrite) {
-        writeFileSync(fullPath, combined.content, 'utf8');
+        let targetPath;
+        try {
+          targetPath = resolveContainedWritePath(repo, fullPath);
+        } catch (error) {
+          if (!(error instanceof UsageError)) {
+            throw error;
+          }
+          detail.skipped = true;
+          detail.reason = 'path-escape';
+          return;
+        }
+        writeFileSync(targetPath, combined.content, 'utf8');
         detail.written = true;
       }
       if (!options.dryRun && !combined.hasConflicts) {
@@ -421,8 +571,21 @@ function parseExpectedTreeStages(stdout) {
 
 function runReplay(repo, options, kernel) {
   const [ours, theirs] = options.replay;
-  requireGitText(repo, ['rev-parse', '--verify', '-q', `${ours}^{commit}`], 'ours commit');
-  requireGitText(repo, ['rev-parse', '--verify', '-q', `${theirs}^{commit}`], 'theirs commit');
+  for (const commit of [ours, theirs]) {
+    if (commit.startsWith('-')) {
+      throw new UsageError(`Invalid commit argument: ${commit}`);
+    }
+  }
+  requireGitText(
+    repo,
+    ['rev-parse', '--verify', '-q', '--end-of-options', `${ours}^{commit}`],
+    'ours commit',
+  );
+  requireGitText(
+    repo,
+    ['rev-parse', '--verify', '-q', '--end-of-options', `${theirs}^{commit}`],
+    'theirs commit',
+  );
 
   const baseArgs = ['-c', 'merge.conflictstyle=diff3', 'merge-tree', '--write-tree'];
   let result = gitBuffer(repo, [...baseArgs, '--name-only', ours, theirs]);
@@ -448,6 +611,13 @@ function runReplay(repo, options, kernel) {
   }
   if (parsed === null) {
     throw new UsageError('Could not parse git merge-tree output');
+  }
+  if (options.out !== null && !options.dryRun) {
+    // Validate every destination before writing any file, so a symlinked
+    // component inside `--out` refuses the whole replay instead of escaping.
+    for (const filePath of parsed.paths) {
+      resolveContainedWritePath(options.out, path.join(options.out, filePath));
+    }
   }
 
   const files = parsed.paths.map((filePath) => {
@@ -476,8 +646,8 @@ function runReplay(repo, options, kernel) {
 
     if (options.out !== null && !options.dryRun) {
       const destination = path.join(options.out, filePath);
-      mkdirSync(path.dirname(destination), { recursive: true });
-      writeFileSync(destination, combined.content, 'utf8');
+      const targetPath = resolveContainedWritePath(options.out, destination);
+      writeFileSync(targetPath, combined.content, 'utf8');
     }
     return detail;
   });

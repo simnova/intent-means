@@ -17,7 +17,16 @@
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { hostname } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -26,6 +35,11 @@ import { fileURLToPath } from 'node:url';
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
 const DEFAULT_LOCK_TIMEOUT_MS = 1800000;
 const DEFAULT_MIN_TEST_COUNT = 1;
+// An ownerless/corrupt lock (crash between mkdir and owner.json) or an
+// orphaned `.recover` mutex becomes recoverable once it is older than this
+// grace period; a live holder writes owner.json within milliseconds of
+// mkdir, so the grace only ever expires for abandoned locks.
+const LOCK_RECOVERY_GRACE_MS = 5000;
 const LOCK_FILE_NAME = 'intentmeans-integrate.lock';
 const REPORT_FILE_NAME = 'intentmeans-integrate-report.json';
 const BATCH_STAGING_MESSAGE = 'integrate-parallel staging';
@@ -665,7 +679,8 @@ async function runShell(ctx, command, timing) {
     interruptible: true,
   });
   addTiming(ctx, timing, started);
-  checkSignal();
+  // No checkSignal here: callers record the outcome (notably the full-test
+  // result) before honouring an interrupt, so evidence survives SIGINT/SIGTERM.
   return result;
 }
 
@@ -675,6 +690,7 @@ async function runPrepare(ctx) {
   for (const command of commands) {
     checkSignal();
     const result = await runShell(ctx, command, 'prepareMs');
+    checkSignal();
     if (result.code !== 0) {
       throw new IntegrationError(
         'prepare',
@@ -745,14 +761,14 @@ async function restoreBatchHead(ctx, batch) {
   const manualCommand = batch.branch
     ? `git symbolic-ref HEAD ${batch.branch}`
     : `git update-ref --no-deref HEAD ${batch.baseSha}`;
-  try {
-    await gitChecked(ctx, args, 'Failed to restore HEAD after batch staging', {
-      check: false,
-      hint: withRemaining(ctx, `Restore HEAD manually with \`${manualCommand}\``),
-    });
-  } finally {
-    batch.active = false;
-  }
+  await gitChecked(ctx, args, 'Failed to restore HEAD after batch staging', {
+    check: false,
+    hint: withRemaining(ctx, `Restore HEAD manually with \`${manualCommand}\``),
+  });
+  // Only a successful restore clears `active`: on failure the outer safety
+  // net (restoreBatchQuietly) must be able to retry instead of believing
+  // HEAD was already put back.
+  batch.active = false;
 }
 
 // Refs that merged but were not committed yet keep their status (without a
@@ -798,6 +814,23 @@ async function finishBatchStaging(ctx, batch, pendingError) {
   } catch (error) {
     restoreError = error;
   }
+  if (pendingError && restoreError) {
+    // Never swallow a restore failure behind a staging error: HEAD may be
+    // left detached at a temp commit, and the operator (plus the outer
+    // retry in executeIntegration) needs to know and how to fix it.
+    const manualCommand = batch.branch
+      ? `git symbolic-ref HEAD ${batch.branch}`
+      : `git update-ref --no-deref HEAD ${batch.baseSha}`;
+    process.stderr.write(
+      `Warning: failed to restore HEAD after batch staging: ${errorMessage(restoreError)}\n`,
+    );
+    if (pendingError instanceof Error) {
+      pendingError.message = `${pendingError.message}\nAlso failed to restore HEAD: ${errorMessage(restoreError)}; restore manually with \`${manualCommand}\``;
+    }
+    if (pendingError instanceof IntegrationError) {
+      pendingError.recoveryHint = `${pendingError.recoveryHint} Also restore HEAD manually with \`${manualCommand}\`.`;
+    }
+  }
   if (pendingError) {
     throw pendingError;
   }
@@ -812,6 +845,19 @@ async function runBatch(ctx) {
   const branchResult = await runGit(ctx, ['symbolic-ref', '-q', 'HEAD']);
   checkSignal();
   const branch = branchResult.code === 0 ? firstLine(branchResult.stdout) || null : null;
+  if (!branch) {
+    // Preflight already refused a detached HEAD; never guess "detached" here
+    // and strand the user by restoring via update-ref to the base sha.
+    throw new IntegrationError(
+      'preflight',
+      2,
+      'HEAD is not on a branch; refusing to stage batch merges',
+      withRemaining(
+        ctx,
+        'Check out a branch first (for example `git switch <branch>`); no changes were made',
+      ),
+    );
+  }
   const batch = { branch, baseSha: ctx.report.baseSha, active: true };
   ctx.batchState = batch;
   const integrated = [];
@@ -919,11 +965,82 @@ function isSameStaleOwner(current, staleOwner) {
   );
 }
 
-function tryRecoverStaleLock(ctx, staleOwner) {
-  const lockPath = ctx.config.lockPath;
-  const recoverPath = `${lockPath}.recover`;
+function statMtimeMs(targetPath) {
+  try {
+    return statSync(targetPath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+function hasValidOwnerShape(owner) {
+  return (
+    Boolean(owner) &&
+    typeof owner.token === 'string' &&
+    owner.token !== '' &&
+    Number.isInteger(owner.pid) &&
+    owner.pid > 0 &&
+    typeof owner.hostname === 'string' &&
+    owner.hostname !== ''
+  );
+}
+
+// Age base for an ownerless lock: the newest of the lock dir and a corrupt
+// owner.json mtime, so a lock still being written is never stolen early.
+function ownerlessLockBaseMs(lockPath) {
+  const dirMtime = statMtimeMs(lockPath);
+  if (dirMtime === null) {
+    return null;
+  }
+  const ownerMtime = statMtimeMs(path.join(lockPath, 'owner.json'));
+  return ownerMtime === null ? dirMtime : Math.max(dirMtime, ownerMtime);
+}
+
+// True when the lock holds no usable owner record (missing/corrupt/invalid
+// owner.json, or the lock path is a plain file) and that state is older than
+// the grace period. A live holder always installs a valid owner.json within
+// milliseconds of mkdir, so expiry here means the lock was abandoned.
+function isRecoverableOwnerlessLock(lockPath) {
+  let stats;
+  try {
+    stats = statSync(lockPath);
+  } catch {
+    return false;
+  }
+  if (!stats.isDirectory()) {
+    return Date.now() - stats.mtimeMs > LOCK_RECOVERY_GRACE_MS;
+  }
+  if (hasValidOwnerShape(readLockOwner(lockPath))) {
+    return false;
+  }
+  const base = ownerlessLockBaseMs(lockPath);
+  return base !== null && Date.now() - base > LOCK_RECOVERY_GRACE_MS;
+}
+
+// Take the `.recover` mutex, stealing it when an orphaned mutex (SIGKILL
+// inside the critical section) is older than the grace period. Stealing is
+// safe here because removal of the lock itself is re-verified under the mutex.
+function tryTakeRecoverMutex(ctx, recoverPath) {
   try {
     mkdirSync(recoverPath);
+    return true;
+  } catch (error) {
+    if (error?.code !== 'EEXIST') {
+      throw lockError(
+        ctx,
+        `Failed to take lock recovery directory ${recoverPath}: ${errorMessage(error)}`,
+        `Check the lock path ${ctx.config.lockPath} and its parent directory, then re-run`,
+      );
+    }
+  }
+  const orphanMtime = statMtimeMs(recoverPath);
+  if (orphanMtime === null || Date.now() - orphanMtime <= LOCK_RECOVERY_GRACE_MS) {
+    return false;
+  }
+  removeQuietly(recoverPath);
+  try {
+    mkdirSync(recoverPath);
+    return true;
   } catch (error) {
     if (error && error.code === 'EEXIST') {
       return false;
@@ -931,11 +1048,25 @@ function tryRecoverStaleLock(ctx, staleOwner) {
     throw lockError(
       ctx,
       `Failed to take lock recovery directory ${recoverPath}: ${errorMessage(error)}`,
-      `Check the lock path ${lockPath} and its parent directory, then re-run`,
+      `Check the lock path ${ctx.config.lockPath} and its parent directory, then re-run`,
     );
   }
+}
+
+// `staleOwner === null` recovers an ownerless/corrupt lock or a lock-as-file
+// past the grace period; otherwise only the exact stale owner is removed.
+function tryRecoverStaleLock(ctx, staleOwner) {
+  const lockPath = ctx.config.lockPath;
+  const recoverPath = `${lockPath}.recover`;
+  if (!tryTakeRecoverMutex(ctx, recoverPath)) {
+    return false;
+  }
   try {
-    if (!isSameStaleOwner(readLockOwner(lockPath), staleOwner)) {
+    if (staleOwner) {
+      if (!isSameStaleOwner(readLockOwner(lockPath), staleOwner)) {
+        return false;
+      }
+    } else if (!isRecoverableOwnerlessLock(lockPath)) {
       return false;
     }
     rmSync(lockPath, { recursive: true, force: true });
@@ -950,8 +1081,12 @@ function writeLockOwner(ctx) {
   ctx.lockToken = randomUUID();
   ctx.lockHeld = true;
   try {
+    // Tmp + rename inside the lock dir: contenders never observe a torn
+    // owner.json, and a crash mid-write leaves at most an ownerless lock
+    // (recoverable after the grace period) instead of a corrupt record.
+    const tmpOwnerPath = path.join(lockPath, `owner.json.tmp-${process.pid}`);
     writeFileSync(
-      path.join(lockPath, 'owner.json'),
+      tmpOwnerPath,
       `${JSON.stringify(
         {
           pid: process.pid,
@@ -965,6 +1100,7 @@ function writeLockOwner(ctx) {
       )}\n`,
       'utf8',
     );
+    renameSync(tmpOwnerPath, path.join(lockPath, 'owner.json'));
   } catch (error) {
     removeQuietly(lockPath);
     ctx.lockHeld = false;
@@ -996,14 +1132,16 @@ function tryTakeLock(ctx) {
 }
 
 function maybeRecoverStale(ctx, state) {
-  const owner = readLockOwner(ctx.config.lockPath);
-  if (!isOwnerStale(owner)) {
-    return false;
-  }
   if (ctx.config.lockTimeoutMs === 0 && state.recoveryDone) {
     return false;
   }
-  const removed = tryRecoverStaleLock(ctx, owner);
+  const owner = readLockOwner(ctx.config.lockPath);
+  let removed = false;
+  if (isOwnerStale(owner)) {
+    removed = tryRecoverStaleLock(ctx, owner);
+  } else if (isRecoverableOwnerlessLock(ctx.config.lockPath)) {
+    removed = tryRecoverStaleLock(ctx, null);
+  }
   if (removed) {
     state.recoveryDone = true;
   }
@@ -1048,7 +1186,7 @@ async function acquireLock(ctx) {
     throw lockError(
       ctx,
       `Timed out acquiring lock at ${ctx.config.lockPath} after ${ctx.config.lockTimeoutMs}ms`,
-      `Lock at ${ctx.config.lockPath} is still held (or its owner record is missing, corrupt, or from another host); wait for it to be released or investigate ${ctx.config.lockPath}, then re-run`,
+      `Lock at ${ctx.config.lockPath} is still held (or its owner record is missing, corrupt, or from another host, or the recovery mutex ${ctx.config.lockPath}.recover is held); wait for it to be released or investigate ${ctx.config.lockPath} and ${ctx.config.lockPath}.recover, then re-run`,
       4,
     );
   } finally {
@@ -1086,8 +1224,9 @@ function requireTestOutcome(ctx, result, parsed) {
   }
   if (!parsed.detected || parsed.count < ctx.config.minTestCount) {
     setStage(ctx, 'zero-test-guard');
+    const unit = parsed.evidence === 'file-count' ? 'file(s)' : 'test(s)';
     const reason = parsed.detected
-      ? `Only ${parsed.count} test(s) executed, below the minimum ${ctx.config.minTestCount}`
+      ? `Only ${parsed.count} ${unit} counted (evidence: ${parsed.evidence ?? 'test-count'}), below the minimum ${ctx.config.minTestCount}`
       : 'Could not detect any executed tests in the full test output';
     throw new IntegrationError(
       'zero-test-guard',
@@ -1109,22 +1248,36 @@ async function runFullTest(ctx) {
   }
   setStage(ctx, 'lock');
   await acquireLock(ctx);
+  let result = null;
+  let shellError = null;
   try {
     setStage(ctx, 'full-test');
-    const result = await runShell(ctx, ctx.config.fullTestCommand, 'fullTestMs');
-    const parsed = ctx.kernel.parseExecutedTestCount(result.output, ctx.config.testCountPatterns);
-    ctx.report.tests = {
-      detected: parsed.detected,
-      count: parsed.count,
-      matchedPattern: parsed.matchedPattern,
-      command: ctx.config.fullTestCommand,
-      exitCode: result.code,
-      minTestCount: ctx.config.minTestCount,
-    };
-    requireTestOutcome(ctx, result, parsed);
+    try {
+      result = await runShell(ctx, ctx.config.fullTestCommand, 'fullTestMs');
+    } catch (error) {
+      shellError = error;
+    }
   } finally {
+    // The lock serializes test *execution* only. Output is fully captured by
+    // now, so parsing (custom patterns included) happens after release and
+    // can never wedge other integrators waiting on the lock.
     releaseLock(ctx);
   }
+  if (shellError) {
+    throw shellError;
+  }
+  const parsed = ctx.kernel.parseExecutedTestCount(result.output, ctx.config.testCountPatterns);
+  ctx.report.tests = {
+    detected: parsed.detected,
+    count: parsed.count,
+    matchedPattern: parsed.matchedPattern,
+    evidence: parsed.evidence,
+    command: ctx.config.fullTestCommand,
+    exitCode: result.code,
+    minTestCount: ctx.config.minTestCount,
+  };
+  checkSignal();
+  requireTestOutcome(ctx, result, parsed);
 }
 
 function configFileError(
@@ -1198,7 +1351,7 @@ function loadConfig(ctx, options) {
   const merged = mergeConfigOptions(fileConfig, options);
 
   ctx.rawRefs = Array.isArray(merged.refs)
-    ? merged.refs.filter((value) => typeof value === 'string')
+    ? merged.refs.filter((value) => typeof value === 'string').map((value) => value.trim())
     : [];
   // The kernel requires mode, but the CLI default is batch.
   if (merged.mode === undefined) {
@@ -1218,7 +1371,7 @@ function loadConfig(ctx, options) {
   const defaultLockPath = path.join(ctx.gitCommonDir, LOCK_FILE_NAME);
   const defaultReportPath = path.join(ctx.gitDir, REPORT_FILE_NAME);
   ctx.config = {
-    refs: [...merged.refs],
+    refs: merged.refs.map((value) => value.trim()),
     mode: merged.mode ?? 'batch',
     prepareCommands: Array.isArray(merged.prepareCommands) ? [...merged.prepareCommands] : [],
     fullTestCommand: merged.fullTestCommand,
@@ -1261,6 +1414,17 @@ async function checkWorkTreeAndHead(ctx) {
   const baseSha = firstLine(head.text);
   ctx.report.baseSha = baseSha;
   ctx.report.headSha = baseSha;
+  const branchResult = await gitCapture(ctx, ['symbolic-ref', '-q', 'HEAD']);
+  checkSignal();
+  if (branchResult.code !== 0 || branchResult.text === '') {
+    throw preflightError(
+      ctx,
+      'HEAD is detached; refusing to integrate onto a detached HEAD because the resulting commit would not be reachable from any branch',
+      'Check out a branch first (for example `git switch <branch>`); no changes were made',
+    );
+  }
+  ctx.branch = branchResult.text;
+  ctx.report.branch = branchResult.text;
   return baseSha;
 }
 
@@ -1430,6 +1594,7 @@ function createContext(options, kernel, startedAt) {
       stage: 'config',
       mode: 'batch',
       repo: options.repo,
+      branch: null,
       baseSha: null,
       headSha: null,
       refs: [],

@@ -42,10 +42,19 @@ export interface PhaseTimings {
   totalMs: number;
 }
 
+/**
+ * What `count` actually counts. `file-count` evidence (the `spine-files`
+ * tier and `vitest-files`) counts test *files* reported by a runner wrapper,
+ * not individual tests; it is labelled as such so reports and the zero-test
+ * guard never present it as a literal test count.
+ */
+export type TestCountEvidence = 'test-count' | 'file-count' | 'none';
+
 export interface TestCountResult {
   detected: boolean;
   count: number;
   matchedPattern: string | null;
+  evidence?: TestCountEvidence;
 }
 
 export type IntegrationStage =
@@ -66,6 +75,7 @@ export interface IntegrationReport {
   stage: IntegrationStage;
   mode: IntegrationMode;
   repo: string;
+  branch?: string | null;
   baseSha: string | null;
   headSha: string | null;
   refs: RefResolution[];
@@ -331,6 +341,113 @@ function hasCaptureGroup(source: string): boolean {
   return false;
 }
 
+const MAX_TEST_COUNT_PATTERN_LENGTH = 200;
+
+interface RegexGroupFrame {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+}
+
+// Heuristic catastrophic-backtracking scan for config-supplied patterns: a
+// group quantified with `*`, `+`, or a `{m,n}` whose upper bound exceeds 1,
+// whose body itself contains a quantifier or an alternation, can backtrack
+// exponentially (e.g. `(a+)+end`). Escape- and character-class-aware; it is a
+// fail-closed first line of defence, not a proof of safety for every pattern.
+function hasDangerousQuantifier(source: string): boolean {
+  const root: RegexGroupFrame = { hasQuantifier: false, hasAlternation: false };
+  const stack: RegexGroupFrame[] = [root];
+  let lastGroup: RegexGroupFrame | null = null;
+  let prevAtom: 'none' | 'atom' | 'groupEnd' | 'quantifier' | 'alternation' | 'open' = 'none';
+  const current = (): RegexGroupFrame => stack[stack.length - 1] ?? root;
+  const quantifierAt = (start: number): { strong: boolean; end: number } | null => {
+    const ch = source[start] ?? '';
+    if (ch === '*' || ch === '+') {
+      return { strong: true, end: start + 1 };
+    }
+    if (ch === '?') {
+      return { strong: false, end: start + 1 };
+    }
+    if (ch === '{') {
+      const match = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(start));
+      if (!match) {
+        return null;
+      }
+      const upper =
+        match[2] === undefined ? Number(match[1]) : match[2] === '' ? Infinity : Number(match[2]);
+      return { strong: upper > 1, end: start + match[0].length };
+    }
+    return null;
+  };
+  for (let index = 0; index < source.length; index += 1) {
+    const ch = source[index] ?? '';
+    if (ch === '\\') {
+      index += 1;
+      prevAtom = 'atom';
+      continue;
+    }
+    if (ch === '[') {
+      index += 1;
+      while (index < source.length && source[index] !== ']') {
+        if (source[index] === '\\') {
+          index += 1;
+        }
+        index += 1;
+      }
+      prevAtom = 'atom';
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      if (source[index + 1] === '?') {
+        index += 2;
+        if (source[index] === '<' && source[index + 1] !== '=' && source[index + 1] !== '!') {
+          while (index < source.length && source[index] !== '>') {
+            index += 1;
+          }
+        } else if (source[index] === '<') {
+          index += 1;
+        }
+      }
+      prevAtom = 'open';
+      continue;
+    }
+    if (ch === ')') {
+      const frame = stack.length > 1 ? (stack.pop() ?? root) : root;
+      lastGroup = frame;
+      const parent = current();
+      parent.hasQuantifier = parent.hasQuantifier || frame.hasQuantifier;
+      parent.hasAlternation = parent.hasAlternation || frame.hasAlternation;
+      prevAtom = 'groupEnd';
+      continue;
+    }
+    if (ch === '|') {
+      current().hasAlternation = true;
+      prevAtom = 'alternation';
+      continue;
+    }
+    const quantifier = quantifierAt(index);
+    if (quantifier && (prevAtom === 'atom' || prevAtom === 'groupEnd')) {
+      if (
+        quantifier.strong &&
+        prevAtom === 'groupEnd' &&
+        lastGroup &&
+        (lastGroup.hasQuantifier || lastGroup.hasAlternation)
+      ) {
+        return true;
+      }
+      current().hasQuantifier = true;
+      index = quantifier.end - 1;
+      if (source[index + 1] === '?') {
+        index += 1;
+      }
+      prevAtom = 'quantifier';
+      continue;
+    }
+    prevAtom = 'atom';
+  }
+  return false;
+}
+
 function validateTestCountPatterns(value: unknown, errors: string[]): void {
   if (value === undefined) {
     return;
@@ -365,6 +482,16 @@ function validateTestCountPatterns(value: unknown, errors: string[]): void {
     }
     if (!hasCaptureGroup(raw)) {
       errors.push(`${field} must contain a capture group for the executed count`);
+    }
+    if (raw.length > MAX_TEST_COUNT_PATTERN_LENGTH) {
+      errors.push(
+        `${field} must be at most ${MAX_TEST_COUNT_PATTERN_LENGTH} characters (backtracking risk)`,
+      );
+    }
+    if (hasDangerousQuantifier(raw)) {
+      errors.push(
+        `${field} must not contain a quantified group whose body contains a quantifier or alternation (backtracking risk)`,
+      );
     }
   }
 }
@@ -416,16 +543,26 @@ function normalizeOutput(output: string): string {
   return output.replace(ANSI_PATTERN, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
+// Bounded, properly grouped count token. The previous `[\d,]*` shape is
+// quadratic on long digit/comma chains; this form either consumes a valid
+// grouped number or a plain digit run and rejects trailing commas.
+const COUNT_TOKEN_SOURCE = String.raw`\d{1,3}(?:,\d{3})+|\d+`;
+const MAX_COUNT_DIGITS = 15;
+
 function parseCountToken(token: string | undefined): number {
   if (token === undefined) {
     return 0;
   }
-  const parsed = Number.parseInt(token.replace(/,/g, ''), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  const digits = token.replace(/,/g, '');
+  if (!/^\d+$/.test(digits) || digits.length > MAX_COUNT_DIGITS) {
+    return 0;
+  }
+  const parsed = Number(digits);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
 function sumPassedAndFailed(text: string): number {
-  const pattern = /(\d[\d,]*)\s+(passed|failed)\b/gi;
+  const pattern = new RegExp(`(${COUNT_TOKEN_SOURCE})\\s+(passed|failed)\\b`, 'gi');
   let total = 0;
   for (const match of text.matchAll(pattern)) {
     total += parseCountToken(match[1]);
@@ -434,7 +571,7 @@ function sumPassedAndFailed(text: string): number {
 }
 
 function countGenericPassed(text: string): number | null {
-  const pattern = /(\d[\d,]*)\s+passed\b/gi;
+  const pattern = new RegExp(`(${COUNT_TOKEN_SOURCE})\\s+passed\\b`, 'gi');
   let total = 0;
   let found = false;
   for (const match of text.matchAll(pattern)) {
@@ -461,15 +598,26 @@ function parseWithCustomPatterns(
 ): TestCountResult | null {
   for (const pattern of patterns) {
     const source = pattern instanceof RegExp ? pattern.source : pattern;
+    // Defence in depth for direct API callers that bypass config validation:
+    // never execute a pattern flagged as backtracking-prone.
+    if (source.length > MAX_TEST_COUNT_PATTERN_LENGTH || hasDangerousQuantifier(source)) {
+      continue;
+    }
     const regex = new RegExp(source, customPatternFlags(pattern));
     let count = 0;
     let found = false;
     for (const match of text.matchAll(regex)) {
       found = true;
-      count += parseCountToken(match[1]);
+      // A named `count` group wins; otherwise the first capture group that
+      // participated (alternation branches leave earlier groups undefined,
+      // so reading only group 1 would report a detected zero).
+      const named = match.groups?.count;
+      const token =
+        named !== undefined ? named : match.slice(1).find((group) => group !== undefined);
+      count += parseCountToken(token);
     }
     if (found) {
-      return { detected: true, count, matchedPattern: source };
+      return { detected: true, count, matchedPattern: source, evidence: 'test-count' };
     }
   }
   return null;
@@ -492,6 +640,7 @@ function stripTurboPrefix(line: string): string {
 interface LineTierMatch {
   label: string;
   count: number;
+  evidence: TestCountEvidence;
 }
 
 function isTestSummaryRest(rest: string): boolean {
@@ -499,7 +648,10 @@ function isTestSummaryRest(rest: string): boolean {
   if (/^no tests\b/i.test(trimmed)) {
     return true;
   }
-  return /^\d[\d,]*\s+(?:failed|passed|skipped|todo|total)\b/i.test(trimmed);
+  return new RegExp(
+    `^(?:${COUNT_TOKEN_SOURCE})\\s+(?:failed|passed|skipped|todo|total)\\b`,
+    'i',
+  ).test(trimmed);
 }
 
 function classifyTestsLine(line: string): LineTierMatch | null {
@@ -513,15 +665,18 @@ function classifyTestsLine(line: string): LineTierMatch | null {
   }
   const separator = match[1] ?? '';
   const label = separator.includes(':') ? 'jest-tests' : 'vitest-tests';
-  return { label, count: sumPassedAndFailed(rest) };
+  return { label, count: sumPassedAndFailed(rest), evidence: 'test-count' };
 }
 
-const NODE_TEST_LINE_PATTERN = /^(?:#\s*|\u2139\uFE0F?\s*)?(pass|fail)\s+(\d[\d,]*)$/iu;
+const NODE_TEST_LINE_PATTERN = new RegExp(
+  `^(?:#\\s*|\\u2139\\uFE0F?\\s*)?(pass|fail)\\s+(${COUNT_TOKEN_SOURCE})$`,
+  'iu',
+);
 
 const PYTEST_COUNT_WORDS = 'failed|passed|skipped|warnings?|errors?|xfailed|xpassed|deselected';
 
 function parsePytestBody(body: string): number | null {
-  const pattern = new RegExp(`(\\d[\\d,]*)\\s+(${PYTEST_COUNT_WORDS})\\b`, 'gi');
+  const pattern = new RegExp(`(${COUNT_TOKEN_SOURCE})\\s+(${PYTEST_COUNT_WORDS})\\b`, 'gi');
   let count = 0;
   let found = false;
   for (const match of body.matchAll(pattern)) {
@@ -535,7 +690,7 @@ function parsePytestBody(body: string): number | null {
     return null;
   }
   const leftover = body.replace(
-    new RegExp(`(\\d[\\d,]*)\\s+(?:${PYTEST_COUNT_WORDS})\\b`, 'gi'),
+    new RegExp(`(?:${COUNT_TOKEN_SOURCE})\\s+(?:${PYTEST_COUNT_WORDS})\\b`, 'gi'),
     '',
   );
   if (/[^\s,]/.test(leftover)) {
@@ -566,7 +721,7 @@ function classifyTestLevelLine(rawLine: string): LineTierMatch | null {
   }
   const nodeMatch = NODE_TEST_LINE_PATTERN.exec(line);
   if (nodeMatch) {
-    return { label: 'node-test', count: parseCountToken(nodeMatch[2]) };
+    return { label: 'node-test', count: parseCountToken(nodeMatch[2]), evidence: 'test-count' };
   }
   const testsLine = classifyTestsLine(line);
   if (testsLine) {
@@ -574,7 +729,7 @@ function classifyTestLevelLine(rawLine: string): LineTierMatch | null {
   }
   const pytestCount = parsePytestSummaryCount(line);
   if (pytestCount !== null) {
-    return { label: 'pytest', count: pytestCount };
+    return { label: 'pytest', count: pytestCount, evidence: 'test-count' };
   }
   return null;
 }
@@ -588,14 +743,38 @@ function classifyFileLevelLine(rawLine: string): LineTierMatch | null {
   if (testFilesMatch) {
     const rest = testFilesMatch[2] ?? '';
     if (isTestSummaryRest(rest)) {
-      return { label: 'vitest-files', count: sumPassedAndFailed(rest) };
+      return { label: 'vitest-files', count: sumPassedAndFailed(rest), evidence: 'file-count' };
     }
   }
-  const spineMatch = /(\d[\d,]*)\s+of\s+\d[\d,]*\s+files\b/i.exec(line);
-  if (spineMatch) {
-    return { label: 'spine-files', count: parseCountToken(spineMatch[1]) };
-  }
   return null;
+}
+
+// Actual `pnpm spine` output (OpenClinXR): the runner prints only
+// `<check> PASS <secs>` on stdout and discards child summaries, but its
+// checks log per-check test *file* counts before passing, e.g.
+// `unit: mode=full includedFiles=725 selectedTestFiles=725`,
+// `admin-ui: @scope/pkg files=48 ranTestFiles=48 exit=0`, and
+// `python: 35 files, 0 known red tests reported`. Summing those disjoint
+// counters (725 + 48 + 15 + 3 + 35 = 826 on the C1 log) is file-count
+// evidence, labelled `spine-files`/`file-count` — never a test count.
+// Non-numeric values (`selectedTestFiles=unknown` in affected mode when the
+// runner's own regexes miss) contribute nothing.
+function countSpineFiles(text: string): number | null {
+  const sources = [
+    String.raw`\bselectedTestFiles=(${COUNT_TOKEN_SOURCE})\b`,
+    String.raw`\branTestFiles=(${COUNT_TOKEN_SOURCE})\b`,
+    String.raw`\bpython:\s*(${COUNT_TOKEN_SOURCE})\s+files\b`,
+    String.raw`(${COUNT_TOKEN_SOURCE})\s+of\s+(?:${COUNT_TOKEN_SOURCE})\s+files\b`,
+  ];
+  let total = 0;
+  let found = false;
+  for (const source of sources) {
+    for (const match of text.matchAll(new RegExp(source, 'gi'))) {
+      found = true;
+      total += parseCountToken(match[1]);
+    }
+  }
+  return found ? total : null;
 }
 
 function scanLinesForTier(
@@ -603,6 +782,7 @@ function scanLinesForTier(
   classify: (line: string) => LineTierMatch | null,
 ): TestCountResult {
   let label: string | null = null;
+  let evidence: TestCountEvidence = 'none';
   let count = 0;
   for (const line of lines) {
     const match = classify(line);
@@ -611,13 +791,14 @@ function scanLinesForTier(
     }
     if (label === null) {
       label = match.label;
+      evidence = match.evidence;
     }
     count += match.count;
   }
   if (label === null) {
-    return { detected: false, count: 0, matchedPattern: null };
+    return { detected: false, count: 0, matchedPattern: null, evidence: 'none' };
   }
-  return { detected: true, count, matchedPattern: label };
+  return { detected: true, count, matchedPattern: label, evidence };
 }
 
 const ZERO_TEST_MARKERS: readonly string[] = [
@@ -652,25 +833,50 @@ export function parseExecutedTestCount(
   }
 
   const fileLevel = scanLinesForTier(lines, classifyFileLevelLine);
-  if (fileLevel.detected) {
-    return fileLevel;
+  const spineCount = countSpineFiles(text);
+  if (fileLevel.detected || spineCount !== null) {
+    // Disjoint file-count evidence (vitest `Test Files` lines and spine
+    // per-check file counters) sums; the spine label wins when present so
+    // reports keep the `file-count` evidence explicit.
+    return {
+      detected: true,
+      count: (fileLevel.detected ? fileLevel.count : 0) + (spineCount ?? 0),
+      matchedPattern: spineCount !== null ? 'spine-files' : fileLevel.matchedPattern,
+      evidence: 'file-count',
+    };
   }
 
   if (hasZeroTestMarker(lines)) {
-    return { detected: true, count: 0, matchedPattern: 'no-tests' };
+    return { detected: true, count: 0, matchedPattern: 'no-tests', evidence: 'test-count' };
   }
 
   const genericCount = countGenericPassed(text);
   if (genericCount !== null) {
-    return { detected: true, count: genericCount, matchedPattern: 'generic-passed' };
+    return {
+      detected: true,
+      count: genericCount,
+      matchedPattern: 'generic-passed',
+      evidence: 'test-count',
+    };
   }
 
-  return { detected: false, count: 0, matchedPattern: null };
+  return { detected: false, count: 0, matchedPattern: null, evidence: 'none' };
 }
 
 function buildSubject(prefix: string | undefined, action: string): string {
   const resolved = (prefix ?? DEFAULT_COMMIT_MESSAGE_PREFIX).trim();
+  if (resolved.includes('\n') || resolved.includes('\r')) {
+    throw new Error('commit message prefix must be a single line without newlines');
+  }
   return resolved === '' ? action : `${resolved} ${action}`;
+}
+
+// Defence in depth for direct kernel callers: a ref/sha containing whitespace
+// or newlines could forge `Integrated-Ref:` trailers in the subject/body.
+function assertTrailerSafe(value: string, field: string): void {
+  if (value.trim() === '' || hasWhitespaceOrControl(value)) {
+    throw new Error(`${field} must be a non-blank string without whitespace or control characters`);
+  }
 }
 
 export function buildBatchCommitMessage(
@@ -680,6 +886,10 @@ export function buildBatchCommitMessage(
   if (refs.length === 0) {
     throw new Error('buildBatchCommitMessage requires at least one ref (refs array is empty)');
   }
+  for (const entry of refs) {
+    assertTrailerSafe(entry.ref, 'ref');
+    assertTrailerSafe(entry.sha, 'sha');
+  }
   const noun = refs.length === 1 ? 'branch' : 'branches';
   const subject = buildSubject(prefix, `combine ${refs.length} parallel ${noun}`);
   const trailers = refs.map((entry) => `Integrated-Ref: ${entry.ref} ${entry.sha}`);
@@ -687,6 +897,8 @@ export function buildBatchCommitMessage(
 }
 
 export function buildPerBranchCommitMessage(ref: string, sha: string, prefix?: string): string {
+  assertTrailerSafe(ref, 'ref');
+  assertTrailerSafe(sha, 'sha');
   const subject = buildSubject(prefix, `merge ${ref}`);
   return `${subject}\n\nIntegrated-Ref: ${ref} ${sha}`;
 }
@@ -718,7 +930,9 @@ function formatTestsLine(tests: IntegrationReport['tests']): string {
   }
   const detection = tests.detected ? 'detected' : 'not detected';
   const pattern = tests.matchedPattern ?? 'none';
-  return `Tests: ${tests.count} executed (${detection}); exit code: ${tests.exitCode}; minTestCount: ${tests.minTestCount}; pattern: ${pattern}; command: ${tests.command}`;
+  const evidence = tests.evidence ?? 'test-count';
+  const unit = evidence === 'file-count' ? 'file(s) counted (file-count evidence)' : 'executed';
+  return `Tests: ${tests.count} ${unit} (${detection}); evidence: ${evidence}; exit code: ${tests.exitCode}; minTestCount: ${tests.minTestCount}; pattern: ${pattern}; command: ${tests.command}`;
 }
 
 export function summarizeIntegrationReport(report: IntegrationReport): string {

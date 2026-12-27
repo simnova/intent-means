@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -29,6 +29,7 @@ import {
   unmergedNames,
   writeNodeScript,
   writeRepoFile,
+  writeTextFile,
 } from './helpers/parallel-integrate-fixture.js';
 
 describe('integrate-parallel CLI: preflight and options', () => {
@@ -57,6 +58,71 @@ describe('integrate-parallel CLI: preflight and options', () => {
     expect(report.error ?? '').toContain('not clean');
     expect(headSha(fixture.repo)).toBe(beforeSha);
     expect(readRepoFile(fixture.repo, 'src/registry.ts')).toContain('// dirty');
+  }, 30000);
+
+  for (const mode of ['batch', 'per-branch'] as const) {
+    it(`preflight refuses a detached HEAD in ${mode} mode with exit 2`, async () => {
+      const fixture = await createFixture();
+      const { names, beforeSha } = createOneBranch(fixture);
+      gitText(fixture.repo, ['checkout', '--detach', 'HEAD']);
+      const result = await runIntegrate(fixture.repo, [
+        '--repo',
+        fixture.repo,
+        '--refs',
+        names.join(','),
+        '--mode',
+        mode,
+        '--prepare',
+        regenerateCommand(fixture),
+        '--test-cmd',
+        testPassCommand(fixture),
+        '--json',
+      ]);
+      assertRun(result, 2);
+      const report = parseReport(result.stdout);
+      expect(report.stage).toBe('preflight');
+      expect(report.error ?? '').toContain('detached');
+      expect(report.branch ?? null).toBeNull();
+      expect(headSha(fixture.repo)).toBe(beforeSha);
+      // Still detached at the same sha: no orphaned integration commit.
+      expect(gitResult(fixture.repo, ['symbolic-ref', '-q', 'HEAD']).code).not.toBe(0);
+      expect(statusPorcelain(fixture.repo)).toBe('');
+    }, 30000);
+  }
+
+  it('spine file-count evidence satisfies the zero-test guard and is labelled', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const spineTest = writeNodeScript(
+      fixture.outside,
+      'test-spine.mjs',
+      [
+        "console.log('unit: mode=full includedFiles=3 selectedTestFiles=3');",
+        "console.log('admin-ui: @scope/pkg files=2 ranTestFiles=2 exit=0');",
+        "console.log('unit PASS 1.0s');",
+        '',
+      ].join('\n'),
+    );
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      names.join(','),
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--test-cmd',
+      nodeCommand(spineTest),
+      '--min-tests',
+      '5',
+      '--json',
+    ]);
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.tests?.count).toBe(5);
+    expect(report.tests?.matchedPattern).toBe('spine-files');
+    expect(report.tests?.evidence).toBe('file-count');
   }, 30000);
 
   it('preflight refuses an unknown ref with exit 2 and changes nothing', async () => {
@@ -247,5 +313,50 @@ describe('combine-insertions CLI directly', () => {
     expect(content).toContain('alpha: string;');
     expect(content).not.toContain('<<<<<<<');
     expect(unmergedNames(linked)).toBe('');
+  }, 30000);
+
+  it('refuses to destroy manual working-tree edits to a conflicted file', async () => {
+    const fixture = await createFixture();
+    setupSquashConflict(fixture, fixture.repo);
+    const conflicted = readRepoFile(fixture.repo, 'src/registry.ts');
+    writeRepoFile(fixture.repo, 'src/registry.ts', `${conflicted}\n// MANUAL_EDIT_MARKER\n`);
+    const result = await runScript(
+      COMBINE_SCRIPT,
+      ['--repo', fixture.repo, '--json'],
+      fixture.repo,
+    );
+    assertRun(result, 1);
+    const summary = JSON.parse(result.stdout) as {
+      files: { reason?: string; skipped?: boolean }[];
+    };
+    expect(summary.files[0]?.reason).toBe('working-tree-modified');
+    expect(summary.files[0]?.skipped).toBe(true);
+    const content = readRepoFile(fixture.repo, 'src/registry.ts');
+    expect(content).toContain('// MANUAL_EDIT_MARKER');
+    expect(content).toContain('<<<<<<<');
+    expect(unmergedNames(fixture.repo)).toContain('src/registry.ts');
+  }, 30000);
+
+  it('replay --out refuses to follow a symlinked directory outside --out', async () => {
+    const fixture = await createFixture();
+    const branchTip = createBranch(fixture, 'insert-side', {
+      'src/registry.ts': insertionRegistry('alpha: string;'),
+    });
+    const mainTip = advanceMain(fixture, {
+      'src/registry.ts': insertionRegistry('mainline: string;'),
+    });
+    const outDir = path.join(fixture.outside, 'replay-out');
+    const victimDir = path.join(fixture.outside, 'victim');
+    mkdirSync(outDir, { recursive: true });
+    writeTextFile(path.join(victimDir, 'src', 'registry.ts'), 'VICTIM SENTINEL\n');
+    symlinkSync(victimDir, path.join(outDir, 'src'), 'dir');
+    const result = await runScript(
+      COMBINE_SCRIPT,
+      ['--repo', fixture.repo, '--replay', mainTip, branchTip, '--out', outDir, '--json'],
+      fixture.repo,
+    );
+    assertRun(result, 2);
+    expect(result.stderr).toContain('outside');
+    expect(readRepoFile(fixture.outside, 'victim/src/registry.ts')).toBe('VICTIM SENTINEL\n');
   }, 30000);
 });

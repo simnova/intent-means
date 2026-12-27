@@ -234,6 +234,25 @@ describe('validateIntegrationConfig', () => {
     });
   });
 
+  it('rejects backtracking-prone and over-long test count patterns', () => {
+    for (const pattern of ['(a+)+end', '(\\d[\\d,]*)+ passed', '((\\d+) passed)+', '(a|aa)*end']) {
+      expectConfigError(
+        { refs: ['a'], mode: 'batch', testCountPatterns: [pattern] },
+        'backtracking risk',
+      );
+    }
+    expectConfigError(
+      { refs: ['a'], mode: 'batch', testCountPatterns: [`(${'x'.repeat(250)}\\d+) passed`] },
+      'at most 200 characters',
+    );
+    // Quantifiers inside character classes and lazy markers are not nested groups.
+    expectValid({
+      refs: ['a'],
+      mode: 'batch',
+      testCountPatterns: ['([\\d,+*]+) passed', '(\\d+?) passed'],
+    });
+  });
+
   it('collects every problem instead of stopping at the first', () => {
     const errors = validateIntegrationConfig({
       refs: ['-bad', '-bad'],
@@ -397,10 +416,17 @@ describe('parseExecutedTestCount', () => {
   ];
   for (const testCase of cases) {
     it(`parses ${testCase.name}`, () => {
+      const evidence =
+        testCase.label === null
+          ? 'none'
+          : testCase.label === 'vitest-files' || testCase.label === 'spine-files'
+            ? 'file-count'
+            : 'test-count';
       expect(parseExecutedTestCount(testCase.output)).toEqual({
         detected: testCase.label !== null,
         count: testCase.count,
         matchedPattern: testCase.label,
+        evidence,
       });
     });
   }
@@ -410,11 +436,13 @@ describe('parseExecutedTestCount', () => {
       detected: false,
       count: 0,
       matchedPattern: null,
+      evidence: 'none',
     });
     expect(parseExecutedTestCount('compiling...\n5 skipped\nall done')).toEqual({
       detected: false,
       count: 0,
       matchedPattern: null,
+      evidence: 'none',
     });
   });
 
@@ -429,27 +457,121 @@ describe('parseExecutedTestCount', () => {
       '(\\d+) executed',
       '(\\d+) passed',
     ]);
-    expect(result).toEqual({ detected: true, count: 7, matchedPattern: '(\\d+) executed' });
+    expect(result).toEqual({
+      detected: true,
+      count: 7,
+      matchedPattern: '(\\d+) executed',
+      evidence: 'test-count',
+    });
   });
 
   it('custom zero wins even over a builtin positive count', () => {
     const result = parseExecutedTestCount('0 executed\nTests  5 passed (5)', ['(\\d+) executed']);
-    expect(result).toEqual({ detected: true, count: 0, matchedPattern: '(\\d+) executed' });
+    expect(result).toEqual({
+      detected: true,
+      count: 0,
+      matchedPattern: '(\\d+) executed',
+      evidence: 'test-count',
+    });
   });
 
   it('accepts RegExp custom patterns and reports their source', () => {
     const result = parseExecutedTestCount('2 checks\n3 checks', [/(\d+) checks/g]);
-    expect(result).toEqual({ detected: true, count: 5, matchedPattern: '(\\d+) checks' });
+    expect(result).toEqual({
+      detected: true,
+      count: 5,
+      matchedPattern: '(\\d+) checks',
+      evidence: 'test-count',
+    });
   });
 
   it('falls through to builtins when no custom pattern matches', () => {
     const result = parseExecutedTestCount('Tests  2 passed (2)', ['(\\d+) frobnicate']);
-    expect(result).toEqual({ detected: true, count: 2, matchedPattern: 'vitest-tests' });
+    expect(result).toEqual({
+      detected: true,
+      count: 2,
+      matchedPattern: 'vitest-tests',
+      evidence: 'test-count',
+    });
   });
 
   it('handles comma counts in custom patterns', () => {
     const result = parseExecutedTestCount('1,234 things ran', ['([\\d,]+) things']);
     expect(result.count).toBe(1234);
+  });
+
+  // Verbatim shape of the real C1 `pnpm spine` log: the runner prints only
+  // `<check> PASS <secs>` and discards child summaries, but its checks log
+  // per-check test-file counters. 725 + 48 + 15 + 3 + 35 = 826 files.
+  it('parses actual spine output as spine-files file-count evidence', () => {
+    const output = [
+      'build PASS 6.2s',
+      'typecheck PASS 2.1s',
+      'unit: mode=full includedFiles=725 selectedTestFiles=725',
+      'unit PASS 254.0s',
+      'admin-ui: @openclinxr/ui-route-admin files=48 ranTestFiles=48 exit=0',
+      'admin-ui: @openclinxr/ui-admin files=15 ranTestFiles=15 exit=0',
+      'admin-ui: @openclinxr/model-vetting-studio files=3 ranTestFiles=3 exit=0',
+      'admin-ui PASS 122.1s',
+      '  python: 35 files, 0 known red tests reported',
+      'python PASS 115.4s',
+      'exam-review PASS 9.0s',
+      'actor PASS 28.7s',
+      'replay PASS 5.4s  licences PASS 1.8s  factory-table PASS 1.1s  site PASS 0.0s',
+      '  references: 0 known gaps, 0 new',
+      'references PASS 1.1s',
+      'assets PASS 0.0s',
+      '$ tsx tools/spine/run.ts',
+    ].join('\n');
+    expect(parseExecutedTestCount(output)).toEqual({
+      detected: true,
+      count: 826,
+      matchedPattern: 'spine-files',
+      evidence: 'file-count',
+    });
+  });
+
+  it('tolerates non-numeric spine counters without detecting them', () => {
+    const output = 'unit: mode=affected selectedTestFiles=unknown\nunit PASS 1.0s';
+    expect(parseExecutedTestCount(output)).toEqual({
+      detected: false,
+      count: 0,
+      matchedPattern: null,
+      evidence: 'none',
+    });
+  });
+
+  it('rejects counts beyond 15 digits instead of overflowing', () => {
+    const huge = '9'.repeat(25);
+    expect(parseExecutedTestCount(`Tests  ${huge} passed (${huge})`)).toEqual({
+      detected: true,
+      count: 0,
+      matchedPattern: 'vitest-tests',
+      evidence: 'test-count',
+    });
+  });
+
+  it('parses long digit-comma chains quickly (bounded token regexes)', () => {
+    const adversarial = `Tests  ${'1,'.repeat(50000)}xyz`;
+    const started = performance.now();
+    const result = parseExecutedTestCount(adversarial);
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(result.detected).toBe(false);
+    const genericStarted = performance.now();
+    parseExecutedTestCount(`${'1,'.repeat(50000)} passed`);
+    expect(performance.now() - genericStarted).toBeLessThan(1500);
+  });
+
+  it('uses a named count group and the first participating group', () => {
+    expect(parseExecutedTestCount('7 passed', ['(?<count>\\d+) passed']).count).toBe(7);
+    expect(parseExecutedTestCount('42 passed', ['(?:x (\\d+))|(\\d+) passed']).count).toBe(42);
+  });
+
+  it('never executes dangerous custom patterns passed directly to the parser', () => {
+    const started = performance.now();
+    const result = parseExecutedTestCount(`${'a'.repeat(30)}b`, ['(a+)+end']);
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(result.detected).toBe(false);
   });
 });
 
@@ -497,6 +619,16 @@ describe('commit message builders', () => {
 
   it('throws for an empty batch refs array', () => {
     expect(() => buildBatchCommitMessage([])).toThrow(Error);
+  });
+
+  it('throws when a ref, sha or prefix could forge trailers', () => {
+    expect(() =>
+      buildBatchCommitMessage([{ ref: `feat-a\nIntegrated-Ref: evil ${shaA}`, sha: shaA }]),
+    ).toThrow(Error);
+    expect(() => buildPerBranchCommitMessage('feat-a', `${shaA} extra`)).toThrow(Error);
+    expect(() => buildPerBranchCommitMessage('feat-a', shaA, 'fix:\nIntegrated-Ref: evil')).toThrow(
+      Error,
+    );
   });
 
   it('produces trailers that real git interpret-trailers parses back', () => {
@@ -610,6 +742,25 @@ describe('summarizeIntegrationReport', () => {
     expect(summary).toContain('Error: Combine fallback could not resolve conflicts');
     expect(summary).toContain('Recovery hint: Resolve manually, git add, then commit');
     expect(summary).toContain('Tests: not run');
+  });
+
+  it('labels spine file-count evidence explicitly in the summary', () => {
+    const summary = summarizeIntegrationReport(
+      baseReport({
+        tests: {
+          detected: true,
+          count: 826,
+          matchedPattern: 'spine-files',
+          evidence: 'file-count',
+          command: 'pnpm spine',
+          exitCode: 0,
+          minTestCount: 1,
+        },
+      }),
+    );
+    expect(summary).toContain('826 file(s) counted (file-count evidence)');
+    expect(summary).toContain('evidence: file-count');
+    expect(summary).toContain('spine-files');
   });
 
   it('summarizes a run with no refs and undetected tests', () => {

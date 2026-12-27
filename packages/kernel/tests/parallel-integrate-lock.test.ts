@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { hostname } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -73,7 +73,18 @@ describe('integrate-parallel CLI: lock and signals', () => {
         'integrator commit before lock wait',
         15000,
       );
-      await sleep(700);
+      // Hold the lock for a polled interval after the commit is observed so
+      // the integrator is demonstrably inside its lock wait (a bare fixed
+      // sleep races process scheduling under parallel package test load),
+      // and prove meanwhile that the live lock is never stolen.
+      const commitObservedAt = Date.now();
+      while (Date.now() - commitObservedAt < 2000) {
+        const owner = JSON.parse(readFileSync(path.join(lockPath, 'owner.json'), 'utf8')) as {
+          token?: string;
+        };
+        expect(owner.token).toBe('live-holder-token');
+        await sleep(100);
+      }
       rmSync(lockPath, { recursive: true, force: true });
       result = await handle.done;
     } finally {
@@ -180,6 +191,124 @@ describe('integrate-parallel CLI: lock and signals', () => {
     const report = parseReport(result.stdout);
     expect(report.status).toBe('success');
     expect(existsSync(lockPath)).toBe(false);
+  }, 30000);
+
+  function backdate(targetPath: string): void {
+    const past = new Date(Date.now() - 60000);
+    utimesSync(targetPath, past, past);
+  }
+
+  it('ownerless lock dir past the grace period is recovered', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const lockPath = path.join(fixture.outside, 'ownerless.lock');
+    mkdirSync(lockPath, { recursive: true });
+    backdate(lockPath);
+    const result = await runIntegrate(
+      fixture.repo,
+      [
+        '--repo',
+        fixture.repo,
+        '--refs',
+        names.join(','),
+        '--mode',
+        'batch',
+        '--prepare',
+        regenerateCommand(fixture),
+        '--test-cmd',
+        lockedTestCommand(fixture),
+        '--lock-path',
+        lockPath,
+        '--lock-timeout-ms',
+        '5000',
+        '--json',
+      ],
+      { TEST_LOCK_PATH: lockPath },
+    );
+    assertRun(result, 0);
+    expect(parseReport(result.stdout).status).toBe('success');
+    expect(existsSync(lockPath)).toBe(false);
+  }, 30000);
+
+  it('corrupt owner.json past the grace period is recovered', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const lockPath = path.join(fixture.outside, 'corrupt.lock');
+    mkdirSync(lockPath, { recursive: true });
+    writeTextFile(path.join(lockPath, 'owner.json'), 'not json{\n');
+    backdate(path.join(lockPath, 'owner.json'));
+    backdate(lockPath);
+    const result = await runIntegrate(
+      fixture.repo,
+      [
+        '--repo',
+        fixture.repo,
+        '--refs',
+        names.join(','),
+        '--mode',
+        'batch',
+        '--prepare',
+        regenerateCommand(fixture),
+        '--test-cmd',
+        lockedTestCommand(fixture),
+        '--lock-path',
+        lockPath,
+        '--lock-timeout-ms',
+        '5000',
+        '--json',
+      ],
+      { TEST_LOCK_PATH: lockPath },
+    );
+    assertRun(result, 0);
+    expect(existsSync(lockPath)).toBe(false);
+  }, 30000);
+
+  it('orphaned .recover mutex past the grace period no longer blocks stale recovery', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const dead = spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8', env: cleanEnv() });
+    if (typeof dead.pid !== 'number') {
+      throw new Error('could not obtain a dead child pid');
+    }
+    const lockPath = path.join(fixture.outside, 'orphan-recover.lock');
+    mkdirSync(lockPath, { recursive: true });
+    writeTextFile(
+      path.join(lockPath, 'owner.json'),
+      `${JSON.stringify({
+        pid: dead.pid,
+        hostname: hostname(),
+        startedAt: new Date().toISOString(),
+        repo: fixture.repo,
+        token: 'orphan-token',
+      })}\n`,
+    );
+    const recoverPath = `${lockPath}.recover`;
+    mkdirSync(recoverPath, { recursive: true });
+    backdate(recoverPath);
+    const result = await runIntegrate(
+      fixture.repo,
+      [
+        '--repo',
+        fixture.repo,
+        '--refs',
+        names.join(','),
+        '--mode',
+        'batch',
+        '--prepare',
+        regenerateCommand(fixture),
+        '--test-cmd',
+        lockedTestCommand(fixture),
+        '--lock-path',
+        lockPath,
+        '--lock-timeout-ms',
+        '5000',
+        '--json',
+      ],
+      { TEST_LOCK_PATH: lockPath },
+    );
+    assertRun(result, 0);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(existsSync(recoverPath)).toBe(false);
   }, 30000);
 
   it('two integrators in different repos sharing one lock never overlap in tests', async () => {

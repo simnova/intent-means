@@ -46,6 +46,7 @@ export {
   type RefResolution,
   type RefStatus,
   summarizeIntegrationReport,
+  type TestCountEvidence,
   type TestCountResult,
   validateIntegrationConfig,
 } from './parallel-integrate.js';
