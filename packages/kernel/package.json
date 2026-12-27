@@ -15,14 +15,15 @@
     "build": "node ../../scripts/agent-run.mjs rolldown -- rolldown -c rolldown.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "canonicalize": "^5.1.0"
   },
   "devDependencies": {
+    "@intentmeans/config-rolldown": "workspace:*",
+    "@intentmeans/config-typescript": "workspace:*",
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2",
-    "vitest": "^5.1.2",
-    "@intentmeans/config-typescript": "workspace:*",
-    "@intentmeans/config-rolldown": "workspace:*"
+    "vitest": "^5.1.2"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

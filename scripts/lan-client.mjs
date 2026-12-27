@@ -50,6 +50,21 @@ Commands:
       Complete (or fail) a claimed task.
   task-release --project <p> --task <id> [--reason <r>] [--json]
       Release a claimed task back to the open queue.
+  model --project <p> [--json]
+      Full-model project summary (intent, outcomes, constraints, repos).
+  outcome --project <p> --outcome <id> [--json]
+      One model outcome with its decisions (means), evidence, and tasks.
+  means --project <p> [--json]
+      Model decisions plus provisional operating means for a project.
+  evidence --project <p> [--target-type <t>] [--target-id <id>] [--json]
+      Model evidence rows for a project.
+  task-context --project <p> --task <id> [--json]
+      Task with resolved parent intent, outcomes, means, evidence, and PRs.
+  task-link --project <p> --task <id> [--outcomes <a,b>] [--decisions <a,b>]
+      [--means <a,b>] [--evidence <a,b>] [--prs <url,...>] [--code <p1,p2>]
+      [--intent <label>] [--json]
+      Persist task relationships to the full model (never changes intent
+      content or approval status). Workers may add links.
 
 Options:
   --config <path>   Node config file (default ~/.intentmeans/lan-node.json).
@@ -135,6 +150,21 @@ const VALUE_ALIASES = new Map([
   ['task-id', 'task'],
   ['taskId', 'task'],
   ['reason', 'reason'],
+  ['outcome', 'outcome'],
+  ['outcome-id', 'outcome'],
+  ['outcomes', 'outcomes'],
+  ['decisions', 'decisions'],
+  ['decision', 'decisions'],
+  ['means', 'means'],
+  ['evidence', 'evidence'],
+  ['evidence-ids', 'evidence'],
+  ['prs', 'prs'],
+  ['pull-requests', 'prs'],
+  ['pr-links', 'prs'],
+  ['code', 'code'],
+  ['code-paths', 'code'],
+  ['target-type', 'target-type'],
+  ['target-id', 'target-id'],
   ['min-priority', 'minPriority'],
   ['minPriority', 'minPriority'],
 ]);
@@ -244,6 +274,34 @@ const COMMAND_VALUES = {
     'summary',
   ]),
   'task-release': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task', 'reason']),
+  model: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project']),
+  outcome: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'outcome']),
+  means: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project']),
+  evidence: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'target-type',
+    'target-id',
+  ]),
+  'task-context': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task']),
+  'task-link': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'outcomes',
+    'decisions',
+    'means',
+    'evidence',
+    'prs',
+    'code',
+    'intent',
+  ]),
 };
 
 class UsageError extends Error {}
@@ -761,6 +819,99 @@ function printTaskHuman(task, label) {
   }
 }
 
+function printModelHuman(model) {
+  const intent = model.intent ?? null;
+  console.log(
+    `Model ${sanitizeTerminal(model.projectId ?? '')} -> ${sanitizeTerminal(model.modelProjectId ?? '(unmapped)')} approval=${sanitizeTerminal(model.approvalStatus ?? 'none')}`,
+  );
+  if (intent !== null) {
+    console.log(
+      `  intent v${sanitizeTerminal(intent.version)} actor=${sanitizeTerminal(intent.actorId ?? '')} (${sanitizeTerminal(intent.approvalStatus ?? '')})`,
+    );
+    console.log(`  purpose: ${sanitizeTerminal(intent.purpose ?? '')}`);
+    console.log(`  end state: ${sanitizeTerminal(intent.endState ?? intent.end_state ?? '')}`);
+  }
+  const outcomes = Array.isArray(model.outcomes) ? model.outcomes : [];
+  console.log(`  outcomes (${outcomes.length}):`);
+  for (const outcome of outcomes) {
+    console.log(
+      `    ${sanitizeTerminal(outcome.id)} [${sanitizeTerminal(outcome.status ?? '')}] ${sanitizeTerminal(outcome.observable ?? '')}`,
+    );
+  }
+}
+
+function printOutcomeHuman(result) {
+  const outcome = result.outcome ?? {};
+  console.log(
+    `Outcome ${sanitizeTerminal(outcome.id)} [${sanitizeTerminal(outcome.status ?? '')}] surface=${sanitizeTerminal(outcome.surface ?? '')}`,
+  );
+  console.log(`  observable: ${sanitizeTerminal(outcome.observable ?? '')}`);
+  const paths = Array.isArray(outcome.codePaths) ? outcome.codePaths : [];
+  if (paths.length > 0) {
+    console.log(`  code: ${paths.map((p) => sanitizeTerminal(p)).join(', ')}`);
+  }
+  const decisions = Array.isArray(result.decisions) ? result.decisions : [];
+  console.log(`  decisions (${decisions.length}):`);
+  for (const decision of decisions) {
+    console.log(
+      `    ${sanitizeTerminal(decision.id)} [${sanitizeTerminal(decision.status ?? '')}] ${sanitizeTerminal(decision.question ?? '')}`,
+    );
+  }
+  const evidence = Array.isArray(result.evidence) ? result.evidence : [];
+  console.log(`  evidence (${evidence.length})`);
+}
+
+function printMeansHuman(result) {
+  const decisions = Array.isArray(result.decisions) ? result.decisions : [];
+  const operating = Array.isArray(result.operatingMeans) ? result.operatingMeans : [];
+  console.log(
+    `Decisions / means (${decisions.length} decisions, ${operating.length} operating means):`,
+  );
+  for (const decision of decisions) {
+    console.log(
+      `  ${sanitizeTerminal(decision.id)} [${sanitizeTerminal(decision.status ?? '')}] outcome=${sanitizeTerminal(decision.outcomeId ?? '')} ${sanitizeTerminal(decision.question ?? '')}`,
+    );
+  }
+  for (const entry of operating) {
+    console.log(
+      `  means ${sanitizeTerminal(entry.means_key)} (provisional): ${sanitizeTerminal(entry.message ?? '')}`,
+    );
+  }
+}
+
+function printTaskContextHuman(context) {
+  const task = context.task ?? {};
+  console.log(
+    `Task ${sanitizeTerminal(task.id ?? context.taskId)} [${sanitizeTerminal(task.status ?? '')}] intent=${sanitizeTerminal(context.intentLabel ?? task.intentId ?? '-')}`,
+  );
+  const intent = context.parentIntent ?? context.intent ?? null;
+  if (intent !== null) {
+    console.log(
+      `  parent intent v${sanitizeTerminal(intent.version)} approval=${sanitizeTerminal(context.approvalStatus ?? intent.approvalStatus ?? '')}`,
+    );
+    console.log(`  purpose: ${sanitizeTerminal(intent.purpose ?? '')}`);
+  } else {
+    console.log('  parent intent: (none)');
+  }
+  const outcomes = Array.isArray(context.outcomes) ? context.outcomes : [];
+  console.log(`  outcomes (${outcomes.length}):`);
+  for (const outcome of outcomes) {
+    console.log(
+      `    ${sanitizeTerminal(outcome.id)} ${sanitizeTerminal(outcome.observable ?? '')}`,
+    );
+  }
+  const decisions = Array.isArray(context.decisions) ? context.decisions : [];
+  const operating = Array.isArray(context.operatingMeans) ? context.operatingMeans : [];
+  console.log(`  means: ${decisions.length} decision(s), ${operating.length} operating mean(s)`);
+  const evidence = Array.isArray(context.evidence) ? context.evidence : [];
+  console.log(`  evidence (${evidence.length})`);
+  const prs = Array.isArray(context.pullRequests) ? context.pullRequests : [];
+  console.log(`  pull requests (${prs.length}):`);
+  for (const url of prs) {
+    console.log(`    ${sanitizeTerminal(url)}`);
+  }
+}
+
 async function main() {
   const { command, values, booleans } = parseArgs(process.argv.slice(2));
   if (command === '__help') {
@@ -1101,6 +1252,117 @@ async function main() {
       console.log(JSON.stringify({ ...task, task }, null, 2));
     } else {
       printTaskHuman(task, 'Released task');
+    }
+    return;
+  }
+
+  if (command === 'model') {
+    const project = requireValue(values, 'project');
+    const result = await client.getModel(project);
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      printModelHuman(result);
+    }
+    return;
+  }
+
+  if (command === 'outcome') {
+    const project = requireValue(values, 'project');
+    const outcomeId = requireValue(values, 'outcome');
+    const result = await client.getModelOutcome(project, outcomeId);
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      printOutcomeHuman(result);
+    }
+    return;
+  }
+
+  if (command === 'means') {
+    const project = requireValue(values, 'project');
+    const result = await client.getModelMeans(project);
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      printMeansHuman(result);
+    }
+    return;
+  }
+
+  if (command === 'evidence') {
+    const project = requireValue(values, 'project');
+    const result = await client.getModelEvidence(project, {
+      ...(values['target-type'] !== undefined ? { targetType: values['target-type'] } : {}),
+      ...(values['target-id'] !== undefined ? { targetId: values['target-id'] } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      const rows = Array.isArray(result.evidence) ? result.evidence : [];
+      console.log(`Evidence on ${sanitizeTerminal(project)} (${rows.length}):`);
+      for (const row of rows) {
+        console.log(
+          `  ${sanitizeTerminal(row.id)} [${sanitizeTerminal(row.result ?? '')}] ${sanitizeTerminal(row.targetType ?? '')}:${sanitizeTerminal(row.targetId ?? '')} ${sanitizeTerminal(row.uri ?? '')}`,
+        );
+      }
+    }
+    return;
+  }
+
+  if (command === 'task-context') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    const result = await client.getTaskContext(project, taskId);
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      printTaskContextHuman(result);
+    }
+    return;
+  }
+
+  if (command === 'task-link') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    const hasAnyLinkFlag = [
+      values.outcomes,
+      values.decisions,
+      values.means,
+      values.evidence,
+      values.prs,
+      values.code,
+      values.intent,
+    ].some((value) => value !== undefined);
+    if (!hasAnyLinkFlag) {
+      throw new UsageError(
+        'task-link requires at least one of --outcomes, --decisions, --means, --evidence, --prs, --code, --intent',
+      );
+    }
+    const links = await client.putTaskLinks(project, taskId, {
+      ...(values.outcomes !== undefined
+        ? { outcomeIds: parseCommaList('outcomes', values.outcomes) }
+        : {}),
+      ...(values.decisions !== undefined
+        ? { decisionIds: parseCommaList('decisions', values.decisions) }
+        : {}),
+      ...(values.means !== undefined ? { meansKeys: parseCommaList('means', values.means) } : {}),
+      ...(values.evidence !== undefined
+        ? { evidenceIds: parseCommaList('evidence', values.evidence) }
+        : {}),
+      ...(values.prs !== undefined ? { pullRequests: parseCommaList('prs', values.prs) } : {}),
+      ...(values.code !== undefined ? { codePaths: parseCommaList('code', values.code) } : {}),
+      ...(values.intent !== undefined ? { intentLabel: values.intent } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...links, links }, null, 2));
+    } else {
+      console.log(
+        `Linked task ${sanitizeTerminal(taskId)} on ${sanitizeTerminal(project)} (version ${sanitizeTerminal(links.version)})`,
+      );
+      console.log(
+        `  outcomes=${(links.outcomeIds ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} decisions=${(links.decisionIds ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} means=${(links.meansKeys ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} evidence=${(links.evidenceIds ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} prs=${(links.pullRequests ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} code=${(links.codePaths ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'}`,
+      );
     }
     return;
   }

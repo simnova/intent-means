@@ -33,6 +33,23 @@ import {
 } from './agent-discovery.js';
 import { hashToken, safeEqual } from './hash.js';
 import {
+  DEFAULT_LAN_MODEL_MAP,
+  emptyLanTaskLinks,
+  extractGithubPullRequestUrls,
+  type LanModelEvidenceResult,
+  type LanModelMap,
+  type LanModelMeansResult,
+  type LanModelOutcomeDetail,
+  type LanModelProjectSummary,
+  type LanModelStoreLike,
+  LanModelUnavailableError,
+  type LanTaskLinks,
+  type LanTaskLinksInput,
+  normalizeGithubPullRequestUrl,
+  PgliteLanModelStore,
+  parseLanModelMap,
+} from './lan-model.js';
+import {
   compareTasksByRank,
   deriveNodeAgents,
   deriveNodeCapabilities,
@@ -43,6 +60,38 @@ import {
   type TaskMatchContext,
 } from './lan-task-queue.js';
 import type { MachineCapacitySnapshot } from './machine-coordinator.js';
+
+export type {
+  LanModelApprovalStatus,
+  LanModelBoundedContext,
+  LanModelConstraint,
+  LanModelDecision,
+  LanModelEvidence,
+  LanModelIntent,
+  LanModelMap,
+  LanModelMapEntry,
+  LanModelOutcome,
+  LanModelOutcomeDetail,
+  LanModelProjectSummary,
+  LanModelProvenance,
+  LanModelRepo,
+  LanModelStoreLike,
+  LanModelWatchPath,
+  LanTaskLinks,
+  LanTaskLinksInput,
+} from './lan-model.js';
+export {
+  computeLanModelProvenance,
+  countLanModelTables,
+  createPgliteLanModelStore,
+  DEFAULT_LAN_MODEL_MAP,
+  extractGithubPullRequestUrls,
+  LanModelUnavailableError,
+  normalizeGithubPullRequestUrl,
+  PgliteLanModelStore,
+  parseLanModelMap,
+  parseLanModelMapFlag,
+} from './lan-model.js';
 
 export type {
   LanTaskStatus,
@@ -274,6 +323,19 @@ export interface LanTeamServerOptions {
    * An object supplies PEM (or file-path) cert/key material directly.
    */
   tls?: boolean | { cert: string; key: string };
+  /**
+   * PGLite full-model database directory to serve read-only through the
+   * `/model` routes. Defaults to `<dataDir>/model-db` when that directory
+   * exists; without either, model routes report not configured and every
+   * other route behaves exactly as before.
+   */
+  modelDb?: string;
+  modelDbDir?: string;
+  /** Model-map JSON file (default `<dataDir>/model-map.json` when present). */
+  modelMap?: string;
+  modelMapPath?: string;
+  /** Inject a model store (tests / alternative backends); `null` disables. */
+  modelStore?: LanModelStoreLike | null;
 }
 
 export interface ClaimInput {
@@ -1810,6 +1872,9 @@ export class LanTeamServer {
   private readonly allowLanEnabled: boolean;
   private state: PersistedState;
   private readonly pairExchangeAttempts = new Map<string, number[]>();
+  readonly modelDbDir: string | null;
+  private readonly modelStore: LanModelStoreLike | null;
+  private modelLinkRecords: Record<string, LanTaskLinks>;
 
   constructor(options: LanTeamServerOptions = {}) {
     this.host = options.host ?? '127.0.0.1';
@@ -1892,6 +1957,30 @@ export class LanTeamServer {
 
     const loaded = this.loadState();
     this.state = loaded.state;
+
+    // Full-model store (optional, read-only): an injected store wins;
+    // otherwise `<dataDir>/model-db` (or an explicit --model-db dir) is
+    // opened lazily on the first model request. Absent both, model routes
+    // report not-configured and all existing routes are unchanged.
+    this.modelLinkRecords = this.loadModelLinks();
+    if (options.modelStore !== undefined) {
+      this.modelStore = options.modelStore;
+      this.modelDbDir = null;
+    } else {
+      const explicitDir = options.modelDb ?? options.modelDbDir;
+      const defaultDir = path.join(this.dataDir, 'model-db');
+      const resolvedDir =
+        explicitDir !== undefined && explicitDir.trim() !== ''
+          ? path.resolve(explicitDir)
+          : existsSync(defaultDir)
+            ? defaultDir
+            : null;
+      this.modelDbDir = resolvedDir;
+      this.modelStore =
+        resolvedDir !== null
+          ? new PgliteLanModelStore(resolvedDir, this.loadModelMap(options))
+          : null;
+    }
 
     const ownerChanged = this.ensureOwnerToken(options);
     if (ownerChanged || loaded.missing) {
@@ -1989,16 +2078,21 @@ export class LanTeamServer {
     return this.listen();
   }
 
-  close(): Promise<void> {
-    if (!this.server.listening) {
-      return Promise.resolve();
-    }
+  async close(): Promise<void> {
     try {
       this.server.closeAllConnections();
     } catch {
       // Older runtimes may not expose closeAllConnections.
     }
-    return new Promise((resolve, reject) => {
+    // Close the read-only model copy (if opened) so another server process
+    // may open the same LAN data dir afterwards (restart / rehearsal).
+    if (this.modelStore !== null) {
+      await this.modelStore.close().catch(() => undefined);
+    }
+    if (!this.server.listening) {
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
       this.server.close((error?: Error) => {
         if (error !== undefined) {
           reject(error);
@@ -2260,6 +2354,155 @@ export class LanTeamServer {
       }
       throw error;
     }
+  }
+
+  private modelMapPath(options: LanTeamServerOptions): string {
+    const explicit = options.modelMapPath ?? options.modelMap;
+    return explicit !== undefined && explicit.trim() !== ''
+      ? path.resolve(explicit)
+      : path.join(this.dataDir, 'model-map.json');
+  }
+
+  private loadModelMap(options: LanTeamServerOptions): LanModelMap {
+    const target = this.modelMapPath(options);
+    const explicit = options.modelMapPath ?? options.modelMap;
+    if (!existsSync(target)) {
+      if (explicit !== undefined && explicit.trim() !== '') {
+        throw new Error(`Model map file not found at ${target}`);
+      }
+      return DEFAULT_LAN_MODEL_MAP;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(target, 'utf8')) as unknown;
+    } catch (error) {
+      throw new Error(
+        `Failed to load model map at ${target}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    return parseLanModelMap(parsed);
+  }
+
+  private modelLinksPath(): string {
+    return path.join(this.dataDir, 'model-links.json');
+  }
+
+  private static linkKey(projectId: string, taskId: string): string {
+    return `${projectId}::${taskId}`;
+  }
+
+  private loadModelLinks(): Record<string, LanTaskLinks> {
+    const target = this.modelLinksPath();
+    if (!existsSync(target)) {
+      return {};
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(target, 'utf8')) as unknown;
+    } catch (error) {
+      throw new Error(
+        `Failed to load task links at ${target}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const rawLinks = isRecord(parsed) && isRecord(parsed.links) ? parsed.links : parsed;
+    if (!isRecord(rawLinks)) {
+      return {};
+    }
+    const records: Record<string, LanTaskLinks> = {};
+    const cleanList = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? [...new Set(value.filter((e): e is string => typeof e === 'string'))]
+        : [];
+    for (const [key, value] of Object.entries(rawLinks)) {
+      if (!isRecord(value)) {
+        continue;
+      }
+      const projectId = typeof value.projectId === 'string' ? value.projectId : key.split('::')[0];
+      const taskId =
+        typeof value.taskId === 'string' ? value.taskId : key.split('::').slice(1).join('::');
+      if (projectId === undefined || projectId === '' || taskId === undefined || taskId === '') {
+        continue;
+      }
+      records[LanTeamServer.linkKey(projectId, taskId)] = {
+        projectId,
+        taskId,
+        outcomeIds: cleanList(value.outcomeIds),
+        decisionIds: cleanList(value.decisionIds),
+        meansKeys: cleanList(value.meansKeys),
+        evidenceIds: cleanList(value.evidenceIds),
+        pullRequests: cleanList(value.pullRequests),
+        codePaths: cleanList(value.codePaths),
+        intentLabel: typeof value.intentLabel === 'string' ? value.intentLabel : null,
+        version: typeof value.version === 'number' ? value.version : 0,
+        updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : '',
+        updatedBy: typeof value.updatedBy === 'string' ? value.updatedBy : '',
+      };
+    }
+    return records;
+  }
+
+  private persistModelLinks(): void {
+    const serialized = `${JSON.stringify({ version: 1, links: this.modelLinkRecords }, null, 2)}\n`;
+    mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    const target = this.modelLinksPath();
+    const tmpPath = `${target}.tmp-${process.pid}-${randomHex(8)}`;
+    try {
+      writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+      const fd = openSync(tmpPath, 'r+');
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(tmpPath, target);
+      this.chmodQuiet(target, 0o600);
+    } catch (error) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort temp cleanup.
+      }
+      throw error;
+    }
+  }
+
+  private storedLinks(projectId: string, taskId: string): LanTaskLinks {
+    const existing = this.modelLinkRecords[LanTeamServer.linkKey(projectId, taskId)];
+    if (existing === undefined) {
+      return emptyLanTaskLinks(projectId, taskId);
+    }
+    return cloneJson(existing);
+  }
+
+  private modelUnavailable(error: unknown): HttpError {
+    if (error instanceof HttpError) {
+      return error;
+    }
+    if (error instanceof LanModelUnavailableError) {
+      return new HttpError(503, {
+        error: 'MODEL_UNAVAILABLE',
+        message: 'Full-model database is unavailable',
+      });
+    }
+    return new HttpError(503, {
+      error: 'MODEL_UNAVAILABLE',
+      message: 'Full-model database is unavailable',
+    });
+  }
+
+  private requireModelStore(projectId: string): LanModelStoreLike {
+    const project = this.requireProject(projectId);
+    void project;
+    if (this.modelStore === null || !this.modelStore.hasMapping(projectId)) {
+      throw new HttpError(404, {
+        error: 'MODEL_NOT_CONFIGURED',
+        message:
+          this.modelStore === null
+            ? 'No full-model database is configured for this server'
+            : `Project "${projectId}" is not mapped to a model project`,
+      });
+    }
+    return this.modelStore;
   }
 
   private commitMutation<T>(mutation: () => T): T {
@@ -3187,6 +3430,24 @@ export class LanTeamServer {
         return;
       }
     }
+    // Full-model read routes (authenticated exactly like other LAN routes;
+    // the model content itself is read-only over LAN for every role).
+    if (tail.length === 1 && tail[0] === 'model' && method === 'GET') {
+      await this.handleModelSummary(ctx, projectId);
+      return;
+    }
+    if (tail.length === 3 && tail[0] === 'model' && tail[1] === 'outcomes' && method === 'GET') {
+      await this.handleModelOutcome(ctx, projectId, tail[2] ?? '');
+      return;
+    }
+    if (tail.length === 2 && tail[0] === 'model' && tail[1] === 'means' && method === 'GET') {
+      await this.handleModelMeans(ctx, projectId);
+      return;
+    }
+    if (tail.length === 2 && tail[0] === 'model' && tail[1] === 'evidence' && method === 'GET') {
+      await this.handleModelEvidence(ctx, projectId);
+      return;
+    }
     if (tail.length === 1 && tail[0] === 'claims') {
       if (method === 'POST') {
         await this.handleCreateClaim(ctx, projectId);
@@ -3340,6 +3601,21 @@ export class LanTeamServer {
         return;
       }
     }
+    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'context' && method === 'GET') {
+      await this.handleTaskContext(ctx, projectId, tail[1] ?? '');
+      return;
+    }
+    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'links') {
+      const taskId = tail[1] ?? '';
+      if (method === 'GET') {
+        await this.handleGetTaskLinks(ctx, projectId, taskId);
+        return;
+      }
+      if (method === 'PUT' || method === 'POST') {
+        await this.handlePutTaskLinks(ctx, projectId, taskId);
+        return;
+      }
+    }
     if (tail.length === 1 && tail[0] === 'updates' && method === 'POST') {
       await this.handlePublishUpdate(ctx, projectId);
       return;
@@ -3370,6 +3646,550 @@ export class LanTeamServer {
       return;
     }
     throw new HttpError(404, { error: 'NOT_FOUND', message: 'Route not found' });
+  }
+
+  private async handleModelSummary(ctx: RequestContext, projectId: string): Promise<void> {
+    this.requireAuth(ctx);
+    const store = this.requireModelStore(projectId);
+    let summary: LanModelProjectSummary | null;
+    try {
+      summary = await store.getProjectSummary(projectId);
+    } catch (error) {
+      throw this.modelUnavailable(error);
+    }
+    if (summary === null) {
+      throw new HttpError(404, {
+        error: 'MODEL_NOT_CONFIGURED',
+        message: `Project "${projectId}" is not mapped to a model project`,
+      });
+    }
+    sendJson(ctx.res, 200, {
+      projectId,
+      modelProjectId: summary.modelProjectId,
+      repoFullName: summary.repoFullName,
+      modelProject: summary.modelProject,
+      intent: summary.intent,
+      approvalStatus: summary.approvalStatus,
+      approved: summary.approved,
+      outcomes: summary.intent?.outcomes ?? [],
+      constraints: summary.intent?.constraints ?? [],
+      repos: summary.repos,
+      boundedContexts: summary.boundedContexts,
+      counts: summary.counts,
+      model: summary,
+    });
+  }
+
+  private async handleModelOutcome(
+    ctx: RequestContext,
+    projectId: string,
+    outcomeId: string,
+  ): Promise<void> {
+    this.requireAuth(ctx);
+    const store = this.requireModelStore(projectId);
+    const project = this.requireProject(projectId);
+    let detail: LanModelOutcomeDetail | null;
+    let summary: LanModelProjectSummary | null;
+    try {
+      detail = await store.getOutcome(projectId, outcomeId);
+      summary = detail !== null ? await store.getProjectSummary(projectId) : null;
+    } catch (error) {
+      throw this.modelUnavailable(error);
+    }
+    if (detail === null) {
+      throw new HttpError(404, {
+        error: 'OUTCOME_NOT_FOUND',
+        message: `Outcome "${outcomeId}" was not found for project "${projectId}"`,
+      });
+    }
+    const decisionIds = new Set(detail.decisions.map((d) => d.id));
+    const linkedTasks = project.tasks.filter((task) => {
+      const links = this.modelLinkRecords[LanTeamServer.linkKey(projectId, task.id)];
+      if (links === undefined) {
+        return false;
+      }
+      return (
+        links.outcomeIds.includes(outcomeId) || links.decisionIds.some((id) => decisionIds.has(id))
+      );
+    });
+    sendJson(ctx.res, 200, {
+      projectId,
+      modelProjectId: summary?.modelProjectId ?? null,
+      outcome: detail.outcome,
+      decisions: detail.decisions,
+      evidence: detail.evidence,
+      constraints: detail.constraints,
+      prEvaluations: detail.prEvaluations,
+      linkedTasks,
+      tasks: linkedTasks,
+      codePaths: detail.codePaths,
+      watchPaths: detail.watchPaths,
+    });
+  }
+
+  private async handleModelMeans(ctx: RequestContext, projectId: string): Promise<void> {
+    this.requireAuth(ctx);
+    const store = this.requireModelStore(projectId);
+    let means: LanModelMeansResult | null;
+    let summary: LanModelProjectSummary | null;
+    try {
+      means = await store.getMeans(projectId);
+      summary = await store.getProjectSummary(projectId);
+    } catch (error) {
+      throw this.modelUnavailable(error);
+    }
+    if (means === null) {
+      throw new HttpError(404, {
+        error: 'MODEL_NOT_CONFIGURED',
+        message: `Project "${projectId}" is not mapped to a model project`,
+      });
+    }
+    sendJson(ctx.res, 200, {
+      projectId,
+      modelProjectId: summary?.modelProjectId ?? null,
+      approvalStatus: summary?.approvalStatus ?? 'none',
+      intent: summary?.intent ?? null,
+      decisions: means.decisions,
+      operatingMeans: means.operatingMeans,
+      means: means.operatingMeans,
+    });
+  }
+
+  private async handleModelEvidence(ctx: RequestContext, projectId: string): Promise<void> {
+    this.requireAuth(ctx);
+    const store = this.requireModelStore(projectId);
+    const targetType = ctx.url.searchParams.get('targetType')?.trim() || undefined;
+    const targetId = ctx.url.searchParams.get('targetId')?.trim() || undefined;
+    let result: LanModelEvidenceResult | null;
+    let summary: LanModelProjectSummary | null;
+    try {
+      result = await store.getEvidence(projectId, {
+        ...(targetType !== undefined ? { targetType } : {}),
+        ...(targetId !== undefined ? { targetId } : {}),
+      });
+      summary = await store.getProjectSummary(projectId);
+    } catch (error) {
+      throw this.modelUnavailable(error);
+    }
+    if (result === null) {
+      throw new HttpError(404, {
+        error: 'MODEL_NOT_CONFIGURED',
+        message: `Project "${projectId}" is not mapped to a model project`,
+      });
+    }
+    sendJson(ctx.res, 200, {
+      projectId,
+      modelProjectId: summary?.modelProjectId ?? null,
+      evidence: result.evidence,
+    });
+  }
+
+  private dedupeStrings(values: readonly string[]): string[] {
+    return [...new Set(values.filter((v) => typeof v === 'string' && v !== ''))];
+  }
+
+  private async handleTaskContext(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    const task = project.tasks.find((entry) => entry.id === taskId);
+    if (task === undefined) {
+      throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
+    }
+    this.ensureTaskDefaults(task);
+    const publicTask = cloneJson(task);
+    const links = this.storedLinks(projectId, taskId);
+    const parsedPrs = extractGithubPullRequestUrls(
+      typeof task.description === 'string' ? task.description : null,
+      typeof task.resultSummary === 'string' ? task.resultSummary : null,
+    );
+    const pullRequests = this.dedupeStrings([...links.pullRequests, ...parsedPrs]);
+
+    let summary = null;
+    let parentIntent = null;
+    const outcomes: Array<Record<string, unknown>> = [];
+    let decisions: Array<Record<string, unknown>> = [];
+    let operatingMeans: Array<Record<string, unknown>> = [];
+    let evidence: Array<Record<string, unknown>> = [];
+    let constraints: Array<Record<string, unknown>> = [];
+    let prEvaluations: Array<Record<string, unknown>> = [];
+    let missingOutcomeIds: string[] = [];
+    const inferredIds: string[] = [];
+
+    const modelStore = this.modelStore;
+    if (modelStore?.hasMapping(projectId)) {
+      try {
+        const store = modelStore;
+        summary = await store.getProjectSummary(projectId);
+        parentIntent = summary?.intent ?? null;
+        const meansResult = await store.getMeans(projectId);
+        const allEvidence = (await store.getEvidence(projectId))?.evidence ?? [];
+
+        const hintPaths = this.dedupeStrings([...(task.filesHint ?? []), ...links.codePaths]);
+        const overlaps = (prefix: string): boolean => {
+          const clean = prefix.trim().replace(/\/+$/g, '');
+          if (clean === '') {
+            return false;
+          }
+          return hintPaths.some(
+            (hint) =>
+              hint === clean ||
+              hint.startsWith(`${clean}/`) ||
+              clean.startsWith(`${hint.replace(/\/+$/g, '')}/`),
+          );
+        };
+        for (const outcome of summary?.intent?.outcomes ?? []) {
+          if (outcome.codePaths.some(overlaps)) {
+            inferredIds.push(outcome.id);
+          }
+        }
+        const wantedOutcomeIds = this.dedupeStrings([...links.outcomeIds, ...inferredIds]);
+        const collectedDecisions: Array<Record<string, unknown>> = [];
+        const collectedEvidence: Array<Record<string, unknown>> = [];
+        const collectedConstraints: Array<Record<string, unknown>> = [];
+        const collectedPrs: Array<Record<string, unknown>> = [];
+        for (const outcomeId of wantedOutcomeIds) {
+          const detail = await store.getOutcome(projectId, outcomeId);
+          if (detail === null) {
+            missingOutcomeIds.push(outcomeId);
+            continue;
+          }
+          outcomes.push(detail.outcome as unknown as Record<string, unknown>);
+          collectedDecisions.push(
+            ...(detail.decisions as unknown as Array<Record<string, unknown>>),
+          );
+          collectedEvidence.push(...(detail.evidence as unknown as Array<Record<string, unknown>>));
+          collectedConstraints.push(
+            ...(detail.constraints as unknown as Array<Record<string, unknown>>),
+          );
+          collectedPrs.push(...(detail.prEvaluations as unknown as Array<Record<string, unknown>>));
+        }
+        missingOutcomeIds = this.dedupeStrings(missingOutcomeIds);
+        const wantedDecisionIds = new Set([
+          ...links.decisionIds,
+          ...collectedDecisions.map((d) => String(d.id)),
+        ]);
+        const byId = <T extends Record<string, unknown>>(rows: T[]): T[] => {
+          const seen = new Set<string>();
+          return rows.filter((row) => {
+            const id = String(row.id ?? '');
+            if (seen.has(id)) {
+              return false;
+            }
+            seen.add(id);
+            return true;
+          });
+        };
+        decisions =
+          meansResult !== null
+            ? (meansResult.decisions.filter((d) => wantedDecisionIds.has(d.id)) as unknown as Array<
+                Record<string, unknown>
+              >)
+            : byId(collectedDecisions);
+        operatingMeans =
+          meansResult !== null
+            ? ((links.meansKeys.length > 0
+                ? meansResult.operatingMeans.filter((m) => links.meansKeys.includes(m.means_key))
+                : meansResult.operatingMeans) as unknown as Array<Record<string, unknown>>)
+            : [];
+        const linkedEvidence = allEvidence.filter((row) => links.evidenceIds.includes(row.id));
+        evidence = byId([
+          ...(collectedEvidence as Array<Record<string, unknown>>),
+          ...(linkedEvidence as unknown as Array<Record<string, unknown>>),
+        ]);
+        constraints = byId(collectedConstraints);
+        prEvaluations = collectedPrs;
+      } catch (error) {
+        throw this.modelUnavailable(error);
+      }
+    }
+
+    const codePaths = this.dedupeStrings([
+      ...links.codePaths,
+      ...(task.filesHint ?? []),
+      ...outcomes.flatMap((outcome) =>
+        Array.isArray(outcome.codePaths) ? (outcome.codePaths as string[]) : [],
+      ),
+    ]);
+    const linkedOutcomeSet = new Set(links.outcomeIds);
+    const inferredSet = new Set(inferredIds);
+    sendJson(ctx.res, 200, {
+      projectId,
+      taskId,
+      task: publicTask,
+      intentLabel: task.intentId ?? links.intentLabel,
+      intentId: task.intentId ?? links.intentLabel,
+      links,
+      taskLinks: links,
+      parentIntent,
+      intent: parentIntent,
+      lanIntent: project.intent,
+      approvalStatus: summary?.approvalStatus ?? 'none',
+      approved: summary?.approved === true,
+      model:
+        summary !== null
+          ? {
+              mapped: true,
+              modelProjectId: summary.modelProjectId,
+              repoFullName: summary.repoFullName,
+              intentVersion: parentIntent?.version ?? null,
+              approvalStatus: summary.approvalStatus,
+              approved: summary.approved,
+              counts: summary.counts,
+              repos: summary.repos,
+              boundedContexts: summary.boundedContexts,
+            }
+          : { mapped: false, modelProjectId: null },
+      outcomes,
+      linkedOutcomes: outcomes.filter((o) => linkedOutcomeSet.has(String(o.id))),
+      inferredOutcomes: outcomes.filter(
+        (o) => inferredSet.has(String(o.id)) && !linkedOutcomeSet.has(String(o.id)),
+      ),
+      missingOutcomeIds,
+      decisions,
+      means: operatingMeans,
+      operatingMeans,
+      evidence,
+      constraints,
+      pullRequests,
+      prLinks: pullRequests,
+      prEvaluations,
+      codePaths,
+      watchPaths: outcomes.flatMap((outcome) =>
+        Array.isArray(outcome.watchPaths) ? outcome.watchPaths : [],
+      ),
+    });
+  }
+
+  private async handleGetTaskLinks(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    if (!project.tasks.some((entry) => entry.id === taskId)) {
+      throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
+    }
+    const links = this.storedLinks(projectId, taskId);
+    sendJson(ctx.res, 200, { projectId, taskId, links, taskLinks: links });
+  }
+
+  private parseLinkList(
+    body: Record<string, unknown>,
+    keys: readonly string[],
+    field: string,
+  ): string[] | undefined {
+    for (const key of keys) {
+      if (!Object.hasOwn(body, key)) {
+        continue;
+      }
+      const raw = body[key];
+      const values: unknown[] = Array.isArray(raw)
+        ? raw
+        : typeof raw === 'string'
+          ? raw
+              .split(',')
+              .map((e) => e.trim())
+              .filter((e) => e !== '')
+          : [];
+      if (!Array.isArray(raw) && typeof raw !== 'string') {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `${field} must be an array of strings`,
+        });
+      }
+      const out: string[] = [];
+      for (const entry of values) {
+        if (typeof entry !== 'string' || entry.trim() === '' || entry.trim().length > 512) {
+          throw new HttpError(400, {
+            error: 'VALIDATION_ERROR',
+            message: `${field} entries must be non-empty strings`,
+          });
+        }
+        if (!out.includes(entry.trim())) {
+          out.push(entry.trim());
+        }
+      }
+      return out;
+    }
+    return undefined;
+  }
+
+  private async handlePutTaskLinks(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    // Links are relationships only: they can never carry intent content or
+    // approval changes, for any role. Reject attempts explicitly.
+    const forbidden = [
+      'approvalStatus',
+      'approved',
+      'approve',
+      'approval',
+      'purpose',
+      'endState',
+      'end_state',
+      'forbidden',
+      'unlocked',
+      'intentVersion',
+      'actorId',
+      'actor_id',
+    ];
+    for (const key of forbidden) {
+      if (Object.hasOwn(body, key)) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `Field "${key}" cannot be changed through task links`,
+        });
+      }
+    }
+    if (isRecord(body.intent)) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'Intent content cannot be changed through task links',
+      });
+    }
+    const project = this.requireProject(projectId);
+    if (!project.tasks.some((entry) => entry.id === taskId)) {
+      throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
+    }
+    const outcomeIds = this.parseLinkList(body, ['outcomeIds', 'outcomes'], 'outcomeIds');
+    const decisionIds = this.parseLinkList(body, ['decisionIds', 'decisions'], 'decisionIds');
+    const meansKeys = this.parseLinkList(body, ['meansKeys', 'means'], 'meansKeys');
+    const evidenceIds = this.parseLinkList(body, ['evidenceIds', 'evidence'], 'evidenceIds');
+    const rawPrs = this.parseLinkList(body, ['pullRequests', 'prs', 'prLinks'], 'pullRequests');
+    let pullRequests: string[] | undefined;
+    if (rawPrs !== undefined) {
+      pullRequests = [];
+      for (const raw of rawPrs) {
+        const normalized = normalizeGithubPullRequestUrl(raw);
+        if (normalized === null) {
+          throw new HttpError(400, {
+            error: 'VALIDATION_ERROR',
+            message: `Invalid pull request URL "${raw}": expected https://github.com/<owner>/<repo>/pull/<n>`,
+          });
+        }
+        if (!pullRequests.includes(normalized)) {
+          pullRequests.push(normalized);
+        }
+      }
+    }
+    const rawCodePaths = this.parseLinkList(body, ['codePaths', 'code'], 'codePaths');
+    let codePaths: string[] | undefined;
+    if (rawCodePaths !== undefined) {
+      codePaths = normalizeFilesStrict(rawCodePaths, 'codePaths');
+    }
+    let intentLabel: string | null | undefined;
+    if (Object.hasOwn(body, 'intentLabel')) {
+      intentLabel =
+        body.intentLabel === null
+          ? null
+          : typeof body.intentLabel === 'string' && body.intentLabel.trim() !== ''
+            ? body.intentLabel.trim().slice(0, MAX_TASK_INTENT_ID_LENGTH)
+            : (() => {
+                throw new HttpError(400, {
+                  error: 'VALIDATION_ERROR',
+                  message: 'intentLabel must be a non-empty string or null',
+                });
+              })();
+    } else if (Object.hasOwn(body, 'intentId') && typeof body.intentId === 'string') {
+      intentLabel = body.intentId.trim() || null;
+    }
+
+    const provided: LanTaskLinksInput = {
+      ...(outcomeIds !== undefined ? { outcomeIds } : {}),
+      ...(decisionIds !== undefined ? { decisionIds } : {}),
+      ...(meansKeys !== undefined ? { meansKeys } : {}),
+      ...(evidenceIds !== undefined ? { evidenceIds } : {}),
+      ...(pullRequests !== undefined ? { pullRequests } : {}),
+      ...(codePaths !== undefined ? { codePaths } : {}),
+      ...(intentLabel !== undefined ? { intentLabel } : {}),
+    };
+    const referencesModel =
+      (outcomeIds?.length ?? 0) > 0 ||
+      (decisionIds?.length ?? 0) > 0 ||
+      (meansKeys?.length ?? 0) > 0 ||
+      (evidenceIds?.length ?? 0) > 0;
+    if (referencesModel) {
+      if (this.modelStore === null || !this.modelStore.hasMapping(projectId)) {
+        throw new HttpError(400, {
+          error: 'MODEL_NOT_CONFIGURED',
+          message:
+            'Cannot validate model references: no full-model database is configured for this project',
+        });
+      }
+      let errors: string[];
+      try {
+        errors = await this.modelStore.validateLinks(projectId, provided);
+      } catch (error) {
+        throw this.modelUnavailable(error);
+      }
+      if (errors.length > 0) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: errors.join('; '),
+          errors,
+        });
+      }
+    }
+
+    const existing = this.storedLinks(projectId, taskId);
+    const candidate: LanTaskLinks = {
+      ...existing,
+      ...(outcomeIds !== undefined ? { outcomeIds } : {}),
+      ...(decisionIds !== undefined ? { decisionIds } : {}),
+      ...(meansKeys !== undefined ? { meansKeys } : {}),
+      ...(evidenceIds !== undefined ? { evidenceIds } : {}),
+      ...(pullRequests !== undefined ? { pullRequests } : {}),
+      ...(codePaths !== undefined ? { codePaths } : {}),
+      ...(intentLabel !== undefined ? { intentLabel } : {}),
+      version: existing.version + 1,
+      updatedAt: this.nowIso(),
+      updatedBy: principal.nodeId,
+    };
+    let snapshot = '';
+    try {
+      snapshot = JSON.stringify(this.modelLinkRecords);
+    } catch {
+      snapshot = '';
+    }
+    try {
+      this.modelLinkRecords[LanTeamServer.linkKey(projectId, taskId)] = candidate;
+      this.persistModelLinks();
+    } catch (error) {
+      if (snapshot !== '') {
+        try {
+          this.modelLinkRecords = JSON.parse(snapshot) as Record<string, LanTaskLinks>;
+        } catch {
+          // Keep original error.
+        }
+      }
+      throw error;
+    }
+    try {
+      this.appendNdjson({
+        type: 'task_links_updated',
+        projectId,
+        taskId,
+        version: candidate.version,
+        at: candidate.updatedAt,
+      });
+    } catch {
+      // Audit log is best-effort relative to durable links file.
+    }
+    sendJson(ctx.res, 200, {
+      projectId,
+      taskId,
+      links: candidate,
+      taskLinks: candidate,
+    });
   }
 
   private async handlePairCreate(ctx: RequestContext): Promise<void> {
@@ -5423,6 +6243,75 @@ export class LanTeamClient {
   async getProject(projectId: string): Promise<LanProject> {
     const result = await this.request<unknown>(this.projectPath(projectId));
     return this.unwrap<LanProject>(result, 'project');
+  }
+
+  async getModel(projectId: string): Promise<Record<string, unknown>> {
+    const result = await this.request<unknown>(this.projectPath(projectId, '/model'));
+    return (result ?? {}) as Record<string, unknown>;
+  }
+
+  async getModelOutcome(projectId: string, outcomeId: string): Promise<Record<string, unknown>> {
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/model/outcomes/${encodeURIComponent(outcomeId)}`),
+    );
+    return (result ?? {}) as Record<string, unknown>;
+  }
+
+  async getModelMeans(projectId: string): Promise<Record<string, unknown>> {
+    const result = await this.request<unknown>(this.projectPath(projectId, '/model/means'));
+    return (result ?? {}) as Record<string, unknown>;
+  }
+
+  async getModelEvidence(
+    projectId: string,
+    filter?: { targetType?: string; targetId?: string },
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    if (filter?.targetType !== undefined) {
+      params.set('targetType', filter.targetType);
+    }
+    if (filter?.targetId !== undefined) {
+      params.set('targetId', filter.targetId);
+    }
+    const query = params.toString();
+    const result = await this.request<unknown>(
+      `${this.projectPath(projectId, '/model/evidence')}${query === '' ? '' : `?${query}`}`,
+    );
+    return (result ?? {}) as Record<string, unknown>;
+  }
+
+  async getTaskContext(projectId: string, taskId: string): Promise<Record<string, unknown>> {
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/context`),
+    );
+    return (result ?? {}) as Record<string, unknown>;
+  }
+
+  async getTaskLinks(projectId: string, taskId: string): Promise<LanTaskLinks> {
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/links`),
+    );
+    return this.unwrap<LanTaskLinks>(result, 'links');
+  }
+
+  async putTaskLinks(
+    projectId: string,
+    taskId: string,
+    links: LanTaskLinksInput,
+  ): Promise<LanTaskLinks> {
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/links`),
+      { method: 'PUT', body: links },
+    );
+    return this.unwrap<LanTaskLinks>(result, 'links');
+  }
+
+  async linkTask(
+    projectId: string,
+    taskId: string,
+    links: LanTaskLinksInput,
+  ): Promise<LanTaskLinks> {
+    return this.putTaskLinks(projectId, taskId, links);
   }
 
   async revokeNode(nodeId: string): Promise<TeamNode> {
