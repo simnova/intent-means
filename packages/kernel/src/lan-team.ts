@@ -32,6 +32,7 @@ import {
   type DiscoveredAgent,
 } from './agent-discovery.js';
 import { hashToken, safeEqual } from './hash.js';
+import type { MachineCapacitySnapshot } from './machine-coordinator.js';
 
 export type LanRole = 'owner' | 'agent-worker';
 
@@ -153,9 +154,21 @@ export interface TeamNode {
   createdAt: string;
   lastSeenAt: string;
   revoked: boolean;
+  capacity?: MachineCapacitySnapshot;
 }
 
 export type LanTeamNode = TeamNode;
+
+export interface LanHeartbeatInput {
+  agents?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
+  report?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
+  capacity?: MachineCapacitySnapshot;
+  [key: string]: unknown;
+}
+
+export interface LanHeartbeatOptions {
+  capacity?: MachineCapacitySnapshot;
+}
 
 export interface LanHeartbeatResult {
   ok: true;
@@ -1468,6 +1481,105 @@ function extractAgentList(input: unknown): DiscoveredAgent[] {
   return [];
 }
 
+function capacityNumberField(
+  record: Record<string, unknown>,
+  key: string,
+  fallback: number,
+): number {
+  const value = record[key];
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new HttpError(400, {
+      error: 'BAD_REQUEST',
+      message: `capacity.${key} must be a finite number`,
+    });
+  }
+  return value;
+}
+
+function capacityStringField(
+  record: Record<string, unknown>,
+  key: string,
+  fallback: string,
+): string {
+  const value = record[key];
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value !== 'string') {
+    throw new HttpError(400, {
+      error: 'BAD_REQUEST',
+      message: `capacity.${key} must be a string`,
+    });
+  }
+  return value;
+}
+
+function sanitizeCapacitySnapshot(input: unknown, fallbackTime: string): MachineCapacitySnapshot {
+  if (!isRecord(input)) {
+    throw new HttpError(400, {
+      error: 'BAD_REQUEST',
+      message: 'capacity must be a plain object',
+    });
+  }
+  try {
+    assertNoSecretsInReport(input);
+  } catch {
+    throw new HttpError(400, {
+      error: 'SECRET_DETECTED',
+      message: 'Capacity snapshot contains a forbidden secret pattern',
+    });
+  }
+  const quiesced = input.quiesced;
+  if (quiesced !== undefined && typeof quiesced !== 'boolean') {
+    throw new HttpError(400, {
+      error: 'BAD_REQUEST',
+      message: 'capacity.quiesced must be a boolean',
+    });
+  }
+  let pools: MachineCapacitySnapshot['pools'] = [];
+  if (input.pools !== undefined) {
+    if (!Array.isArray(input.pools)) {
+      throw new HttpError(400, {
+        error: 'BAD_REQUEST',
+        message: 'capacity.pools must be an array',
+      });
+    }
+    pools = input.pools.map((entry, index) => {
+      if (!isRecord(entry)) {
+        throw new HttpError(400, {
+          error: 'BAD_REQUEST',
+          message: `capacity.pools[${index}] must be a plain object`,
+        });
+      }
+      return {
+        pool: capacityStringField(entry, 'pool', ''),
+        size: capacityNumberField(entry, 'size', 0),
+        active: capacityNumberField(entry, 'active', 0),
+        waiting: capacityNumberField(entry, 'waiting', 0),
+      };
+    });
+  }
+  const snapshot: MachineCapacitySnapshot = {
+    updatedAt: capacityStringField(input, 'updatedAt', fallbackTime),
+    hostname: capacityStringField(input, 'hostname', ''),
+    cpuCount: capacityNumberField(input, 'cpuCount', 0),
+    loadAvg1m: capacityNumberField(input, 'loadAvg1m', 0),
+    freeMemMb: capacityNumberField(input, 'freeMemMb', 0),
+    totalMemMb: capacityNumberField(input, 'totalMemMb', 0),
+    quiesced: quiesced ?? false,
+    activeSlots: capacityNumberField(input, 'activeSlots', 0),
+    waitingJobs: capacityNumberField(input, 'waitingJobs', 0),
+    pools,
+  };
+  if (input.diskFreeGb !== undefined) {
+    snapshot.diskFreeGb = capacityNumberField(input, 'diskFreeGb', 0);
+  }
+  return snapshot;
+}
+
 interface PairingRecord {
   pairingId: string;
   codeHash: string;
@@ -1490,6 +1602,7 @@ interface InternalNode {
   createdAt: string;
   lastSeenAt: string;
   revoked: boolean;
+  capacity?: MachineCapacitySnapshot;
 }
 
 interface InternalProject {
@@ -2100,6 +2213,7 @@ export class LanTeamServer {
       createdAt: node.createdAt,
       lastSeenAt: node.lastSeenAt,
       revoked: node.revoked === true,
+      ...(node.capacity !== undefined ? { capacity: cloneJson(node.capacity) } : {}),
     };
   }
 
@@ -3241,6 +3355,10 @@ export class LanTeamServer {
           message: 'Heartbeat payload contains a forbidden secret pattern',
         });
       }
+      const capacity =
+        body.capacity !== undefined
+          ? sanitizeCapacitySnapshot(body.capacity, this.nowIso())
+          : undefined;
       assertSafePlatformArchToken(platform, 'platform');
       assertSafePlatformArchToken(arch, 'arch');
       let publicNode: TeamNode | undefined;
@@ -3251,6 +3369,9 @@ export class LanTeamServer {
         }
         if (extracted.length > 0 || 'agents' in body || 'report' in body) {
           node.agents = extracted;
+        }
+        if (capacity !== undefined) {
+          node.capacity = capacity;
         }
         node.lastSeenAt = this.nowIso();
         publicNode = this.publicNode(node);
@@ -3778,12 +3899,39 @@ export class LanTeamClient {
   }
 
   async heartbeat(
-    agents: AgentDiscoveryReport | DiscoveredAgent[] | unknown,
+    agentsOrInput: AgentDiscoveryReport | DiscoveredAgent[] | LanHeartbeatInput | unknown,
+    optionsOrCapacity?: LanHeartbeatOptions | MachineCapacitySnapshot,
   ): Promise<LanHeartbeatResult> {
+    let agents: unknown = agentsOrInput;
+    let capacity: MachineCapacitySnapshot | undefined;
+    if (isRecord(agentsOrInput) && ('capacity' in agentsOrInput || 'agents' in agentsOrInput)) {
+      const input = agentsOrInput as LanHeartbeatInput;
+      // A discovery report also carries `agents` (plus hostname/platform/
+      // arch) but never a top-level `capacity`; only treat the object as a
+      // LanHeartbeatInput wrapper when it carries capacity or when its
+      // agents value is not a discovery report shape. Report objects keep
+      // their original pass-through behaviour.
+      const looksLikeReport =
+        'hostname' in agentsOrInput || 'platform' in agentsOrInput || 'detectedAt' in agentsOrInput;
+      if (input.capacity !== undefined || !looksLikeReport) {
+        capacity = input.capacity;
+        agents = input.agents ?? input.report;
+      }
+    }
+    if (optionsOrCapacity !== undefined) {
+      if (isRecord(optionsOrCapacity) && 'capacity' in optionsOrCapacity) {
+        capacity = (optionsOrCapacity as LanHeartbeatOptions).capacity;
+      } else {
+        capacity = optionsOrCapacity as MachineCapacitySnapshot;
+      }
+    }
     const nodeId = this.nodeId ?? 'owner';
     const result = await this.request<unknown>(
       `/api/lan/nodes/${encodeURIComponent(nodeId)}/heartbeat`,
-      { method: 'POST', body: { agents } },
+      {
+        method: 'POST',
+        body: { agents, ...(capacity !== undefined ? { capacity } : {}) },
+      },
     );
     return result as LanHeartbeatResult;
   }

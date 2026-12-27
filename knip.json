@@ -14,6 +14,7 @@
         "scripts/lan-server.mjs",
         "scripts/lan-join.mjs",
         "scripts/lan-client.mjs",
+        "scripts/machine-coord.mjs",
         "scripts/sync-parallel.mjs"
       ],
       "ignoreDependencies": [

@@ -18,8 +18,11 @@ const USAGE = `Usage:
 Commands:
   agents [--json]
       Detect locally installed & signed-in coding agents (offline).
-  heartbeat [--json]
-      Re-detect local agents and heartbeat to the coordinator.
+  heartbeat [--with-capacity] [--lock-root <dir>] [--json]
+      Re-detect local agents and heartbeat to the coordinator. With
+      --with-capacity, also attach a lightweight machine capacity snapshot
+      (slot pools, CPU/memory/disk, quiesce state) read from --lock-root;
+      the snapshot carries no slot tokens, labels, or credentials.
   nodes [--json]
       List all joined nodes and their advertised agents.
   projects [--json]
@@ -44,6 +47,12 @@ Options:
   --tls-pin <fp>    TLS certificate SHA-256 fingerprint cross-check override
                     (sha256:<64 hex>); defaults to tlsFingerprint saved in
                     the node config by lan-join over pinned HTTPS.
+  --with-capacity   heartbeat only: attach a lightweight machine capacity
+                    snapshot (see above). Optional; omit for a plain
+                    backwards-compatible heartbeat.
+  --lock-root <dir> heartbeat --with-capacity only: machine-coordination
+                    lock root to read the snapshot from (default: the
+                    resolved IntentMeans/OpenClinXR lock root).
   --json            Print machine-readable JSON.
   -h, --help        Show this help.
 `;
@@ -77,6 +86,8 @@ const VALUE_ALIASES = new Map([
   ['symbols', 'symbols'],
   ['since', 'since'],
   ['since-seq', 'since'],
+  ['lock-root', 'lock-root'],
+  ['lockRoot', 'lock-root'],
   ['title', 'title'],
   ['rationale', 'rationale'],
   ['description', 'rationale'],
@@ -89,11 +100,11 @@ const VALUE_ALIASES = new Map([
   ['tlsCert', 'tls-cert'],
   ['tls-cert-pem', 'tls-cert'],
 ]);
-const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin', 'tls-cert']);
-const BOOLEAN_FLAGS = new Set(['json', 'help']);
+const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root']);
+const BOOLEAN_FLAGS = new Set(['json', 'help', 'with-capacity']);
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
-  heartbeat: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  heartbeat: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root']),
   nodes: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   projects: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   claim: new Set([
@@ -572,6 +583,22 @@ function printNodesHuman(nodes) {
       `  ${sanitizeTerminal(node.nodeName ?? node.name ?? 'unknown-node')} ` +
         `(${sanitizeTerminal(node.nodeId ?? node.id)}) role=${sanitizeTerminal(node.role)}`,
     );
+    if (node.capacity !== undefined && node.capacity !== null) {
+      const capacity = node.capacity;
+      const pools = Array.isArray(capacity.pools)
+        ? capacity.pools
+            .map(
+              (pool) =>
+                `${sanitizeTerminal(pool.pool)} ${sanitizeTerminal(pool.active)}/${sanitizeTerminal(pool.size)} active, ${sanitizeTerminal(pool.waiting)} waiting`,
+            )
+            .join('; ')
+        : '';
+      console.log(
+        `    capacity: cpu=${sanitizeTerminal(capacity.cpuCount)} load1m=${sanitizeTerminal(capacity.loadAvg1m)} ` +
+          `activeSlots=${sanitizeTerminal(capacity.activeSlots)} waiting=${sanitizeTerminal(capacity.waitingJobs)} ` +
+          `quiesced=${capacity.quiesced ? 'yes' : 'no'}${pools === '' ? '' : ` pools=[${pools}]`}`,
+      );
+    }
     const agents = Array.isArray(node.agents) ? node.agents : [];
     if (agents.length === 0) {
       console.log('    agents: (none advertised)');
@@ -609,7 +636,17 @@ async function main() {
 
   if (command === 'heartbeat') {
     const report = detectReport(kernel);
-    const result = await client.heartbeat(report.agents);
+    const capacity = booleans.has('with-capacity')
+      ? kernel.readMachineCapacitySnapshot({
+          ...(typeof values['lock-root'] === 'string' && values['lock-root'].trim() !== ''
+            ? { lockRoot: path.resolve(expandHome(values['lock-root'].trim())) }
+            : {}),
+        })
+      : undefined;
+    const result = await client.heartbeat(
+      report.agents,
+      capacity !== undefined ? { capacity } : undefined,
+    );
     if (asJson) {
       console.log(JSON.stringify(result, null, 2));
     } else {
