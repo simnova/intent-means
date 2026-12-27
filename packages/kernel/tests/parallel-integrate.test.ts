@@ -3,12 +3,27 @@ import {
   buildPerBranchCommitMessage,
   type CustomPatternMatcher,
   type IntegrationReport,
-  parseExecutedTestCount,
+  parseExecutedTestCount as parseExecutedTestCountActual,
   summarizeIntegrationReport,
   validateIntegrationConfig,
 } from '@intentmeans/kernel';
 import { describe, expect, it } from 'vitest';
 import { parseTrailersWithGit, trailersIn } from './helpers/parallel-integrate-fixture.js';
+
+// Legacy expectations below assert every pre-`runners` field exactly; the
+// polyglot suite asserts the additive `runners` breakdown.
+function parseExecutedTestCount(
+  output: string,
+  customPatterns?: readonly (string | RegExp)[],
+  matchCustomPattern?: CustomPatternMatcher,
+) {
+  const { runners: _runners, ...rest } = parseExecutedTestCountActual(
+    output,
+    customPatterns,
+    matchCustomPattern,
+  );
+  return rest;
+}
 
 function expectConfigError(config: unknown, needle: string): void {
   const errors = validateIntegrationConfig(config);
