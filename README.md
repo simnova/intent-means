@@ -162,7 +162,7 @@ pnpm --filter @intentmeans/engine test
 `pnpm merge:combine` (`node scripts/combine-insertions.mjs`) helps integrate two parallel branches when both branches independently **inserted** different code at the same place. It is opt-in, never commits, and resolves a diff3 conflict section only when the base section is empty, both sides are non-empty, neither side redeclares a name or repeats a non-trivial line from the other side, and both sides are bracket/string balanced. Identical insertions keep one copy. Everything else — modified or deleted base lines, duplicate declarations, unbalanced insertions, merge-style conflicts without a base section, and files outside `.ts .tsx .js .jsx .mts .cts .mjs .cjs` — stays conflicted with its markers for a human or agent. The pure parser/combiner is `combineDiff3Insertions` / `parseDiff3Conflicts` in `@intentmeans/kernel` (`packages/kernel/src/merge-insertions.ts`); the CLI supplies the git glue (`git merge-file --diff3` from index stages, or `git merge-tree` for replay).
 
 ```bash
-# Inside a conflicted merge (MERGE_HEAD exists): resolve safe sections, git-add fully resolved files
+# Inside a conflicted merge (MERGE_HEAD, or SQUASH_MSG after `git merge --squash`): resolve safe sections, git-add fully resolved files
 node scripts/combine-insertions.mjs [--dry-run] [--order auto|ours-first|theirs-first] [--json]
 
 # Replay ours vs theirs without checkout/merge/refs changes; optionally write resolved contents
@@ -170,6 +170,46 @@ node scripts/combine-insertions.mjs --replay <ours-commit> <theirs-commit> [--re
 ```
 
 Both modes print a JSON summary (files examined, sections total/resolved/left, per-file details) and exit `0` when no sections remain, `1` when some remain, `2` on usage error. Default order is `auto`: the side whose first non-blank line sorts first by code-unit comparison goes first, so the result does not depend on which branch was merged first.
+
+## Integrating parallel branches
+
+`pnpm run integrate:parallel` (`node scripts/integrate-parallel.mjs`) merges several finished branches into the checked-out branch of any git repository, then runs that repository's full test command once under a cross-process lock.
+
+```bash
+pnpm run integrate:parallel --repo ../my-app --refs feat/a,feat/b,feat/c \
+  --prepare "pnpm run generate" --test-cmd "pnpm test" --min-tests 50
+```
+
+| Mode              | Commits                                                                                      | Prepare and hook runs        |
+| ----------------- | -------------------------------------------------------------------------------------------- | ---------------------------- |
+| `batch` (default) | one commit containing every branch, with an `Integrated-Ref: <ref> <sha>` trailer per branch | once, over the combined diff |
+| `per-branch`      | one `--no-ff` merge commit per branch                                                        | once per branch              |
+
+Batch commits have a single parent, so git does not record the branches as merged; use `per-branch` when you need that ancestry.
+
+Settings can live in `<repo>/.intentmeans/integrate.json` (loaded automatically) or a `--config` file; CLI flags win. `testCountPatterns` is available only there.
+
+```json
+{
+  "refs": ["feat/a", "feat/b"],
+  "mode": "batch",
+  "prepareCommands": ["pnpm run generate"],
+  "fullTestCommand": "pnpm test",
+  "minTestCount": 50,
+  "lockTimeoutMs": 1800000,
+  "testCountPatterns": ["^ran (\\d+) specs"]
+}
+```
+
+- **Before changing anything** it requires a clean working tree, a branch checked out (detached HEAD is refused, so the integration commit is always reachable from a branch), and resolves every ref. `--dry-run` stops there.
+- **Conflicts** go to the insertion combiner above. Anything it cannot prove safe stops the run with the markers in place. Standalone, the combiner also refuses to overwrite a conflicted file whose working copy no longer matches its index stages (manual edits are never silently destroyed), and writes never follow symlinked paths outside the repo or `--out`.
+- **Prepare commands** regenerate files the hooks need. Their output must be gitignored, or staged by the command itself; otherwise the run stops, because the tests would not match the commit.
+- **Hooks are never disabled by the tool itself**: it never passes `--no-verify`/`git commit -n`, sets `HUSKY=0`, or overrides `core.hooksPath`, and configured commands containing those literal bypass forms are refused. Whether hooks exist and run is the repository's own git configuration (`core.hooksPath`, `.git/hooks`) — a configured `hooksPath` is the operator's choice, and repositories without hooks simply commit without them. Note that shell commands from an auto-loaded `integrate.json` are trusted operator input, like any shell command.
+- **The zero-test guard** fails a test command that exits `0` when fewer than `--min-tests` (default 1) executed tests can be found in its output. Vitest, Jest, `node --test`, and pytest summaries are recognized as test counts. The OpenClinXR spine gate (`--test-cmd "pnpm spine"`) prints no test counts on stdout, so its per-check counters (`selectedTestFiles=`, `ranTestFiles=`, `python: N files`) are summed as explicitly labelled **file-count evidence** (`spine-files`): the guard compares `--min-tests` against that file count, and reports never present it as a literal test count. Custom `testCountPatterns` (capture group 1, or a named `count` group, is the count; all matches sum) are length-capped and checked for backtracking-prone nested quantifiers before use. Custom patterns also run under a 1 s execution timeout; a pattern that times out is ignored with a warning, and parsing falls through to the next pattern or the builtin summaries.
+- **The lock** defaults to a directory in the git common dir, shared by all worktrees of the repository. Point `--lock-path` at a shared path to serialize across repositories. A lock whose owner process has died on the same host is recovered automatically, as are ownerless/corrupt locks and orphaned recovery mutexes once they are older than a short grace period. Each run also takes a per-worktree lock (`intent-means-integrate.lock` in that worktree's git dir) before preflight; a concurrent run in the same worktree fails fast with exit 2 naming the holder's pid and host instead of waiting. If HEAD moves outside the run (for example an external commit on the branch during prepare or batch staging), the run aborts before committing rather than committing on top of the moved HEAD.
+- **Failures** stop immediately and never reset, stash, or abort: merged work stays staged or committed. The JSON report (`--report`, default `<git dir>/intentmeans-integrate-report.json`) records the stage, timings, and a recovery hint. The report is written atomically and refreshed at each stage; `status: "running"` in a leftover file means the run was killed.
+
+Exit codes: `0` success, `1` failure, `2` usage, config, or preflight refusal (nothing changed), `3` unresolved conflict, `4` lock timeout, `130`/`143` interrupted. If the process is killed with `SIGKILL` during a batch merge, HEAD may be left detached; reattach it with `git symbolic-ref HEAD refs/heads/<branch>`, which keeps the staged work.
 
 ## Production: Grok Build + Postgres
 
