@@ -173,16 +173,36 @@ const activeChildren = new Set();
 let activeKillTimer = null;
 let interruptedSignal = null;
 
-function killActiveChild(signal) {
-  for (const child of [...activeChildren]) {
-    if (typeof child.pid !== 'number') {
-      continue;
-    }
+function killChild(child, signal) {
+  if (typeof child.pid !== 'number') {
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    // No process group with that id: the leader may not have called setsid
+    // yet, or it may already have exited while its group is gone. Signal
+    // the child directly instead of silently dropping the interrupt.
     try {
-      process.kill(-child.pid, signal);
+      process.kill(child.pid, signal);
     } catch {
       // The process may already have exited.
     }
+  }
+}
+
+function killActiveChild(signal) {
+  for (const child of [...activeChildren]) {
+    killChild(child, signal);
+  }
+}
+
+function armActiveKillTimer() {
+  if (activeChildren.size > 0 && !activeKillTimer) {
+    activeKillTimer = setTimeout(() => {
+      activeKillTimer = null;
+      killActiveChild('SIGKILL');
+    }, 10000);
   }
 }
 
@@ -191,12 +211,7 @@ function handleSignal(signal) {
     interruptedSignal = signal;
   }
   killActiveChild(signal);
-  if (activeChildren.size > 0 && !activeKillTimer) {
-    activeKillTimer = setTimeout(() => {
-      activeKillTimer = null;
-      killActiveChild('SIGKILL');
-    }, 10000);
-  }
+  armActiveKillTimer();
 }
 
 function installSignalHandlers() {
@@ -486,6 +501,13 @@ function runCommand({
     }
     if (interruptible) {
       activeChildren.add(child);
+      // A signal delivered before this child was registered found nothing
+      // to kill; re-deliver it now (and arm the SIGKILL escalation) so a
+      // child spawned just after the interrupt cannot run untracked.
+      if (interruptedSignal) {
+        killChild(child, interruptedSignal);
+        armActiveKillTimer();
+      }
     }
     const state = { output: '', stdout: '', spawnError: null };
     wireChildOutput(child, state, forward);
