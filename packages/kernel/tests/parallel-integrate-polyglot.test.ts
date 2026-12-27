@@ -207,6 +207,21 @@ describe('go test -json (go-test-json)', () => {
       }),
     );
   });
+
+  it('ignores source-location-prefixed Go JSON events', () => {
+    const fake = `foo_test.go:10: ${goEvent({ Action: 'pass', Package: 'example.com/fake', Test: 'TestFake' })}`;
+    expect(parseExecutedTestCount(fake)).toEqual(UNDETECTED);
+    expect(parseExecutedTestCount(`pkg:test: ${fake}`)).toEqual(UNDETECTED);
+    const real = goEvent({ Action: 'pass', Package: 'example.com/real', Test: 'TestReal' });
+    expect(parseExecutedTestCount([fake, real].join('\n'))).toEqual(
+      expect.objectContaining({
+        detected: true,
+        count: 1,
+        matchedPattern: 'go-test-json',
+        evidence: 'test-count',
+      }),
+    );
+  });
 });
 
 describe('go test -v (go-test-verbose)', () => {
@@ -262,6 +277,61 @@ describe('go test -v (go-test-verbose)', () => {
       expect.objectContaining({
         detected: true,
         count: 2,
+        matchedPattern: 'go-test-verbose',
+        evidence: 'test-count',
+      }),
+    );
+  });
+
+  it('ignores source-location lines at the file and package tiers too', () => {
+    // Quoted `Test Files` text in a log line must not become file-count
+    // evidence; the real zero-test marker wins instead.
+    expect(parseExecutedTestCount('no tests found\nfoo_test.go:10: Test Files 99 passed')).toEqual(
+      expect.objectContaining({
+        detected: true,
+        count: 0,
+        matchedPattern: 'no-tests',
+        evidence: 'test-count',
+      }),
+    );
+    expect(parseExecutedTestCount('foo_test.go:10: ok example.com/fake 0.2s')).toEqual(UNDETECTED);
+    // Real evidence around a quoted line still counts, without the fake.
+    expect(
+      parseExecutedTestCount('Test Files  2 passed (2)\nfoo_test.go:10: Test Files 99 passed'),
+    ).toEqual(expect.objectContaining({ detected: true, count: 2, evidence: 'file-count' }));
+    expect(
+      parseExecutedTestCount('ok example.com/real 0.2s\nfoo_test.go:10: ok example.com/fake 0.2s'),
+    ).toEqual(expect.objectContaining({ detected: true, count: 1, evidence: 'package-count' }));
+  });
+
+  it('ignores turbo-prefixed source-location lines at every tier', () => {
+    // A turbo prefix before the source location must not defeat the
+    // filter at the file, package, or test tier.
+    expect(parseExecutedTestCount('pkg:test: foo_test.go:10: Test Files 99 passed')).toEqual(
+      UNDETECTED,
+    );
+    expect(parseExecutedTestCount('pkg:test: foo_test.go:10: ok example.com/fake 0.2s')).toEqual(
+      UNDETECTED,
+    );
+    expect(parseExecutedTestCount('pkg:test: foo_test.go:10: Tests 99 passed')).toEqual(UNDETECTED);
+    expect(
+      parseExecutedTestCount('@scope/pkg:test: foo_test.go:10: --- PASS: fake (0.00s)'),
+    ).toEqual(UNDETECTED);
+    // Custom patterns see the same filtered text.
+    expect(
+      parseExecutedTestCount('pkg:test: foo_test.go:10: Tests 99 passed', ['Tests (\\d+) passed']),
+    ).toEqual(UNDETECTED);
+    // Real turbo-prefixed evidence around a quoted line still counts,
+    // without the fake.
+    const mixed = [
+      '@scope/pkg:test: --- PASS: TestA (0.00s)',
+      'pkg:test: foo_test.go:10: --- PASS: fake (0.00s)',
+      'pkg:test: foo_test.go:10: Tests 99 passed',
+    ].join('\n');
+    expect(parseExecutedTestCount(mixed)).toEqual(
+      expect.objectContaining({
+        detected: true,
+        count: 1,
         matchedPattern: 'go-test-verbose',
         evidence: 'test-count',
       }),

@@ -16,6 +16,7 @@ export interface ParallelIntegrationConfig {
   refs: string[];
   mode: IntegrationMode;
   prepareCommands?: string[];
+  prepareParallel?: boolean;
   fullTestCommand?: string;
   lockPath?: string;
   lockTimeoutMs?: number;
@@ -156,6 +157,7 @@ const ALLOWED_CONFIG_KEYS = new Set([
   'mode',
   'order',
   'prepareCommands',
+  'prepareParallel',
   'refs',
   'reportPath',
   'testCountPatterns',
@@ -569,6 +571,9 @@ export function validateIntegrationConfig(config: unknown): string[] {
   validateOptionalStringField(config.fullTestCommand, 'fullTestCommand', errors);
   validateOptionalStringField(config.commitMessagePrefix, 'commitMessagePrefix', errors, true);
   validatePrepareCommands(config.prepareCommands, errors);
+  if (config.prepareParallel !== undefined && typeof config.prepareParallel !== 'boolean') {
+    errors.push('prepareParallel must be a boolean');
+  }
   validateTestCountPatterns(config.testCountPatterns, errors);
 
   const fullTestCommand: unknown = config.fullTestCommand;
@@ -788,17 +793,49 @@ function parsePytestSummaryCount(line: string): number | null {
   return parsePytestBody(body);
 }
 
+// A source-location log prefix (`foo_test.go:10: --- PASS: fake ...`, as
+// printed by `t.Log` under `go test -v`) is not a turbo prefix, even
+// though stripTurboPrefix would strip it: letting it through would turn
+// quoted log text into a summary line and over-count. Turbo prefixes
+// are `pkg:task` with a non-numeric task segment, so they never match.
+// A turbo prefix may precede the source location
+// (`pkg:test: foo_test.go:10: ...`), so check for the source location
+// after each single turbo-prefix strip (the same strip stripTurboPrefix
+// applies) and before the strip that would eat the location itself.
+// Applied at every tier (custom, Go JSON, test, file, package) so
+// quoted `Test Files ...` or `ok <pkg> ...` text cannot manufacture
+// evidence either. A line whose (possibly turbo-stripped) text starts
+// with `{` is a Go JSON event candidate, never a source location: the
+// timestamp inside compact JSON (`"Time":"...T01:00:00..."`) would
+// otherwise match the location pattern.
+function isSourceLocationLine(rawLine: string): boolean {
+  let line = rawLine.trim();
+  for (let count = 0; count < 4; count += 1) {
+    if (line.startsWith('{')) {
+      return false;
+    }
+    if (/^\S+:\d+:/.test(line)) {
+      return true;
+    }
+    const match = /^(\S+:\S+?):\s*(.*)$/.exec(line);
+    if (!match) {
+      return false;
+    }
+    const rest = match[2] ?? '';
+    if (rest === line) {
+      return false;
+    }
+    line = rest.trimStart();
+  }
+  return !line.startsWith('{') && /^\S+:\d+:/.test(line);
+}
+
 function classifyTestLevelLine(rawLine: string): LineTierMatch | null {
   const line = stripTurboPrefix(rawLine).trim();
   if (line === '') {
     return null;
   }
-  // A source-location log prefix (`foo_test.go:10: --- PASS: fake ...`, as
-  // printed by `t.Log` under `go test -v`) is not a turbo prefix, even
-  // though stripTurboPrefix would strip it: letting it through would turn
-  // quoted log text into a summary line and over-count. Turbo prefixes
-  // are `pkg:task` with a non-numeric task segment, so they never match.
-  if (line !== rawLine.trim() && /^\S+:\d+:/.test(rawLine.trim())) {
+  if (isSourceLocationLine(rawLine)) {
     return null;
   }
   const nodeMatch = NODE_TEST_LINE_PATTERN.exec(line);
@@ -824,7 +861,7 @@ function classifyTestLevelLine(rawLine: string): LineTierMatch | null {
 
 function classifyFileLevelLine(rawLine: string): LineTierMatch | null {
   const line = stripTurboPrefix(rawLine).trim();
-  if (line === '') {
+  if (line === '' || isSourceLocationLine(rawLine)) {
     return null;
   }
   const testFilesMatch = /\bTest Files(\s*:|\s+)\s*(.*?)\s*$/i.exec(line);
@@ -908,6 +945,9 @@ function parseGoTestPackages(
   let firstIndex = -1;
   for (let index = 0; index < lines.length; index += 1) {
     const rawLine = lines[index] ?? '';
+    if (isSourceLocationLine(rawLine)) {
+      continue;
+    }
     const line = stripTurboPrefix(rawLine).trim();
     if (!/^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/.test(line)) {
       continue;
@@ -1119,9 +1159,20 @@ export function parseExecutedTestCount(
     return result;
   };
 
+  // Custom patterns run on the same source-location-filtered text as
+  // every built-in tier, so quoted log text cannot manufacture a count
+  // here either.
+  const patterns = customPatterns ?? [];
+  const customText =
+    patterns.length > 0
+      ? text
+          .split('\n')
+          .filter((line) => !isSourceLocationLine(line))
+          .join('\n')
+      : text;
   const custom = parseWithCustomPatterns(
-    text,
-    customPatterns ?? [],
+    customText,
+    patterns,
     matchCustomPattern,
     timedOutPatterns,
   );
@@ -1157,6 +1208,15 @@ export function parseExecutedTestCount(
   };
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex] ?? '';
+    // Drop source-location/quoted lines before Go JSON parsing and every
+    // later tier (file, package, spine, dot, generic) so quoted summary
+    // text in a log line cannot manufacture evidence at any tier, not
+    // just the test tier. A source-location prefix before a JSON event
+    // (`foo_test.go:10: {"Action":"pass",...}`) is quoted log text, not
+    // an event.
+    if (isSourceLocationLine(line)) {
+      continue;
+    }
     const goEvent = parseGoTestEvent(line);
     if (goEvent !== null) {
       hasGoTestEvent = true;

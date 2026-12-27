@@ -1,4 +1,4 @@
-import { copyFileSync, cpSync, existsSync, mkdirSync, symlinkSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -123,6 +123,68 @@ describe('integrate-parallel CLI: preflight and options', () => {
     expect(report.tests?.count).toBe(5);
     expect(report.tests?.matchedPattern).toBe('spine-files');
     expect(report.tests?.evidence).toBe('file-count');
+  }, 30000);
+
+  it('--parallel-prepare runs prepare commands concurrently', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const logPath = path.join(fixture.outside, 'parallel-prepare.log');
+    writeTextFile(logPath, '');
+    const sleepyPrepare = (label: string, fileName: string): string =>
+      writeNodeScript(
+        fixture.outside,
+        fileName,
+        [
+          "import { appendFileSync } from 'node:fs';",
+          "const log = process.env.PARALLEL_PREPARE_LOG ?? '';",
+          `appendFileSync(log, 'start ${label} ' + String(Date.now()) + '\\n');`,
+          'await new Promise((resolve) => { setTimeout(resolve, 700); });',
+          `appendFileSync(log, 'end ${label} ' + String(Date.now()) + '\\n');`,
+          '',
+        ].join('\n'),
+      );
+    const alpha = sleepyPrepare('alpha', 'prepare-alpha.mjs');
+    const beta = sleepyPrepare('beta', 'prepare-beta.mjs');
+    const result = await runIntegrate(
+      fixture.repo,
+      [
+        '--repo',
+        fixture.repo,
+        '--refs',
+        names.join(','),
+        '--mode',
+        'batch',
+        '--prepare',
+        regenerateCommand(fixture),
+        '--prepare',
+        nodeCommand(alpha),
+        '--prepare',
+        nodeCommand(beta),
+        '--parallel-prepare',
+        '--test-cmd',
+        testPassCommand(fixture),
+        '--json',
+      ],
+      { PARALLEL_PREPARE_LOG: logPath },
+    );
+    assertRun(result, 0);
+    expect(parseReport(result.stdout).status).toBe('success');
+    const stamps = new Map<string, number>();
+    for (const line of readFileSync(logPath, 'utf8').split('\n')) {
+      const [phase, label, stamp] = line.split(' ');
+      if (phase && label && stamp) {
+        stamps.set(`${phase}-${label}`, Number(stamp));
+      }
+    }
+    const alphaStart = stamps.get('start-alpha');
+    const alphaEnd = stamps.get('end-alpha');
+    const betaStart = stamps.get('start-beta');
+    const betaEnd = stamps.get('end-beta');
+    expect([alphaStart, alphaEnd, betaStart, betaEnd]).not.toContain(undefined);
+    // Serial execution would finish alpha before beta starts; concurrent
+    // execution overlaps the two sleep windows.
+    expect(alphaStart).toBeLessThan(betaEnd ?? 0);
+    expect(betaStart).toBeLessThan(alphaEnd ?? 0);
   }, 30000);
 
   it('preflight refuses an unknown ref with exit 2 and changes nothing', async () => {

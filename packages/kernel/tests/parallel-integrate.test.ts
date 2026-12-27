@@ -222,6 +222,15 @@ describe('validateIntegrationConfig', () => {
     }
   });
 
+  it('accepts a boolean prepareParallel and rejects non-boolean values', () => {
+    expectValid({ refs: ['a'], mode: 'batch', prepareParallel: true });
+    expectValid({ refs: ['a'], mode: 'batch', prepareParallel: false });
+    expectConfigError(
+      { refs: ['a'], mode: 'batch', prepareParallel: 'yes' },
+      'prepareParallel must be a boolean',
+    );
+  });
+
   it('rejects bad and captureless test count patterns but accepts named captures', () => {
     expectConfigError(
       { refs: ['a'], mode: 'batch', testCountPatterns: ['('] },

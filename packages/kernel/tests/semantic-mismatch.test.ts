@@ -336,6 +336,53 @@ describe('extractVocabularies: Go', () => {
     });
   });
 
+  it('captures every value in multi-name const specs', () => {
+    const content = [
+      'package channels',
+      '',
+      'type Channel string',
+      '',
+      'const (',
+      '\tChannelA, ChannelB = "a", "b"',
+      '\tChannelC, ChannelD Channel = "c", "d"',
+      ')',
+      '',
+      'const SoloA, SoloB = "solo_a", "solo_b"',
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('channels.go', content);
+    const group = vocabs.find((vocab) => vocab.kind === 'const_group' && vocab.values.length === 4);
+    expect(group).toMatchObject({
+      symbol: 'Channel',
+      kind: 'const_group',
+      values: ['a', 'b', 'c', 'd'],
+    });
+    expect(vocabBySymbol(vocabs, 'Solo')).toMatchObject({
+      kind: 'const_group',
+      values: ['solo_a', 'solo_b'],
+    });
+  });
+
+  it('terminates a const entry after a rune literal before a multi-name entry', () => {
+    const content = [
+      'package channels',
+      '',
+      'const (',
+      "\tChanA = 'a'",
+      '\tChanB, ChanC = "b", "c"',
+      '\tChanD = "d"',
+      ')',
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('channels.go', content);
+    const group = vocabs.find((vocab) => vocab.kind === 'const_group' && vocab.values.length === 3);
+    expect(group).toMatchObject({
+      symbol: 'Chan',
+      kind: 'const_group',
+      values: ['b', 'c', 'd'],
+    });
+  });
+
   it('extracts struct json tags, skipping "-" and stripping options', () => {
     const content = [
       'package config',
@@ -691,6 +738,109 @@ describe('detectCrossLaneVocabularyDrift', () => {
     expect(regionWarning?.missingInRight).toEqual(['chin', 'nose']);
     expect(regionWarning?.missingInLeft).toEqual(['neck', 'scalp']);
   });
+
+  it("does not merge a map's keys with its values when comparing across lanes", () => {
+    // ACTOR_ANIM maps actor names (keys) to default animation names
+    // (values). patient/nurse are not animation names and must not be
+    // reported as missing from an animation catalog.
+    const warnings = detectCrossLaneVocabularyDrift([
+      {
+        lane: 'server',
+        files: [
+          {
+            path: 'src/server.mjs',
+            content: 'export const ACTOR_ANIM = { patient: "breathe", nurse: "idle" };\n',
+          },
+        ],
+      },
+      {
+        lane: 'actor',
+        files: [
+          {
+            path: 'src/llm-actor.mjs',
+            content: tsStringList('ANIM_NAMES', [
+              'idle',
+              'breathe',
+              'nod',
+              'cough',
+              'point_chest',
+              'wave',
+            ]),
+          },
+        ],
+      },
+    ]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('does not fold a cross-domain phase-to-animation map into the phase list', () => {
+    const warnings = detectCrossLaneVocabularyDrift([
+      {
+        lane: 'server',
+        files: [
+          {
+            path: 'src/server.mjs',
+            content:
+              'export const PHASES = ["intro", "history", "vitals", "summary"];\n' +
+              'export const PHASE_ANIMS = { intro: "wave", history: "nod", vitals: "point_chest", summary: "nod" };\n',
+          },
+        ],
+      },
+      {
+        lane: 'actor',
+        files: [
+          {
+            path: 'src/llm-actor.mjs',
+            content: tsStringList('ANIM_TAGS', [
+              'idle',
+              'breathe',
+              'nod',
+              'cough',
+              'point_chest',
+              'wave',
+            ]),
+          },
+        ],
+      },
+    ]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('does not flag a narrow allowed-bones list against a spine catalog', () => {
+    const leftContent = tsStringList('FREE_ALLOWED_BONES', [
+      'head',
+      'neck02',
+      'neck03',
+      'spine02',
+      'spine03',
+      'spine04',
+      'shoulder01.L',
+      'shoulder01.R',
+    ]);
+    const spineBones = ['spine01', 'spine02', 'spine03', 'spine04', 'spine05'];
+    const warnings = detectCrossLaneVocabularyDrift([
+      { lane: 'motion', files: [{ path: 'src/movements.ts', content: leftContent }] },
+      {
+        lane: 'collision',
+        files: [{ path: 'src/collision.ts', content: tsStringList('SPINE_BONES', spineBones) }],
+      },
+    ]);
+    expect(warnings).toEqual([]);
+
+    // When both sides have the narrow allowed role, partial overlap is
+    // still comparable drift.
+    const bothAllowed = detectCrossLaneVocabularyDrift([
+      { lane: 'motion', files: [{ path: 'src/movements.ts', content: leftContent }] },
+      {
+        lane: 'collision',
+        files: [
+          { path: 'src/collision.ts', content: tsStringList('SPINE_ALLOWED_BONES', spineBones) },
+        ],
+      },
+    ]);
+    expect(bothAllowed).toHaveLength(1);
+    expect(bothAllowed[0]?.matched).toEqual(['spine02', 'spine03', 'spine04']);
+  });
 });
 
 const CONTRACT_FILES: Record<string, string> = {
@@ -889,6 +1039,55 @@ describe('evaluateSemanticContracts', () => {
     expect(missingRight[0]?.summary).toContain('src/gone.ts');
     expect(missingRight[0]?.right.count).toBe(0);
     expect(missingRight[0]?.missingInRight).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('reports a missing symbol that merely extends a Go group prefix', () => {
+    const goContent = [
+      'package channels',
+      '',
+      'const (',
+      '\tChanWifi = "wifi"',
+      '\tChanBluetooth = "bluetooth"',
+      '\tChanEthernet = "ethernet"',
+      '\tChanCellular = "cellular"',
+      ')',
+      '',
+    ].join('\n');
+    const files: Record<string, string> = {
+      'channels.go': goContent,
+      'src/right.ts': tsStringList('RIGHT', ['wifi', 'bluetooth', 'ethernet', 'cellular']),
+    };
+    const reader = (relPath: string): string | null => files[relPath] ?? null;
+    const missing = evaluateSemanticContracts(
+      [
+        baseContract({
+          left_file: 'channels.go',
+          left_symbol: 'ChannelMissing',
+          right_file: 'src/right.ts',
+          right_symbol: 'RIGHT',
+        }),
+      ],
+      reader,
+    );
+    expect(missing).toHaveLength(1);
+    expect(missing[0]?.severity).toBe('error');
+    expect(missing[0]?.summary).toContain('"ChannelMissing" not found');
+    expect(missing[0]?.left.count).toBe(0);
+
+    // The exact extracted group symbol still resolves.
+    expect(
+      evaluateSemanticContracts(
+        [
+          baseContract({
+            left_file: 'channels.go',
+            left_symbol: 'Chan',
+            right_file: 'src/right.ts',
+            right_symbol: 'RIGHT',
+          }),
+        ],
+        reader,
+      ),
+    ).toEqual([]);
   });
 
   it('summarizes semantic warnings in the integration report summary', () => {
