@@ -258,20 +258,23 @@ function isBinary(buffer) {
   return Boolean(buffer) && buffer.includes(0);
 }
 
-// Structure of a conflicted text ignoring marker labels and any base (`|||||||`
-// diff3) section: the outside-conflict lines plus each section's ours/theirs
-// lines. Comparing the working file against the freshly merged stages with
-// this detects manual edits both outside and inside conflict sections,
-// regardless of the conflict style git used for the working copy.
-function conflictStructure(text) {
-  const outside = [];
-  const sections = [];
+// Style-independent projections of a conflicted text: `oursView` is the
+// outside-conflict lines plus the ours-section lines, in file order, and
+// `theirsView` is the outside lines plus the theirs-section lines (marker
+// and base lines are skipped in both). Git writes the working file in its
+// default "merge" conflict style, which moves lines common to both sides
+// outside the markers, while the script regenerates the text from the index
+// stages with `git merge-file --diff3`, which keeps those lines inside both
+// sections. Moving a common line across a marker leaves both views
+// unchanged, whereas a manual edit outside the markers or in either side
+// changes at least one view, so the working file is unmodified only when
+// both views are equal to the freshly merged text's views.
+function conflictViews(text) {
+  const oursView = [];
+  const theirsView = [];
   let state = 'outside';
-  let current = null;
   for (const line of text.split('\n')) {
     if (line.startsWith('<<<<<<<') && state === 'outside') {
-      current = { ours: [], theirs: [] };
-      sections.push(current);
       state = 'ours';
       continue;
     }
@@ -285,22 +288,22 @@ function conflictStructure(text) {
     }
     if (state === 'theirs' && line.startsWith('>>>>>>>')) {
       state = 'outside';
-      current = null;
       continue;
     }
     if (state === 'outside') {
-      outside.push(line);
-    } else if (state === 'ours' && current) {
-      current.ours.push(line);
-    } else if (state === 'theirs' && current) {
-      current.theirs.push(line);
+      oursView.push(line);
+      theirsView.push(line);
+    } else if (state === 'ours') {
+      oursView.push(line);
+    } else if (state === 'theirs') {
+      theirsView.push(line);
     }
   }
-  return { outside, sections };
+  return { oursView, theirsView };
 }
 
-function sameConflictStructure(left, right) {
-  return JSON.stringify(conflictStructure(left)) === JSON.stringify(conflictStructure(right));
+function sameConflictViews(left, right) {
+  return JSON.stringify(conflictViews(left)) === JSON.stringify(conflictViews(right));
 }
 
 function existingAncestorPath(targetPath) {
@@ -505,7 +508,7 @@ function runResolve(repo, options, kernel) {
         mergedText = merged.stdout.toString('utf8');
       }
 
-      if (workingText !== null && !sameConflictStructure(workingText, mergedText)) {
+      if (workingText !== null && !sameConflictViews(workingText, mergedText)) {
         // The working file no longer matches what the index stages merge to:
         // someone edited it by hand. Refuse to overwrite those edits.
         detail.skipped = true;

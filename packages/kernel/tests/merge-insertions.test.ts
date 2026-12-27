@@ -101,15 +101,103 @@ describe('parseDiff3Conflicts', () => {
 });
 
 describe('supported paths', () => {
-  it('accepts only the listed code extensions', () => {
+  it('accepts only the listed code extensions and JSON files', () => {
     expect(isSupportedMergeInsertionsPath('src/a.ts')).toBe(true);
     expect(isSupportedMergeInsertionsPath('src/a.TSX')).toBe(true);
     expect(isSupportedMergeInsertionsPath('src/a.mjs')).toBe(true);
     expect(isSupportedMergeInsertionsPath('src/main.go')).toBe(true);
     expect(isSupportedMergeInsertionsPath('src/main.GO')).toBe(true);
     expect(isSupportedMergeInsertionsPath('README.md')).toBe(false);
-    expect(isSupportedMergeInsertionsPath('data.json')).toBe(false);
+    expect(isSupportedMergeInsertionsPath('data.json')).toBe(true);
+    expect(isSupportedMergeInsertionsPath('package.json')).toBe(true);
+    expect(isSupportedMergeInsertionsPath('package-lock.json')).toBe(false);
+    expect(isSupportedMergeInsertionsPath('data.jsonc')).toBe(false);
     expect(isSupportedMergeInsertionsPath('dir.with.dots/file')).toBe(false);
+  });
+});
+
+describe('JSON files through combineDiff3Insertions', () => {
+  it('resolves a package.json trailing-comma append conflict', () => {
+    const content = diff3Text({
+      before: ['{', '  "scripts": {'],
+      ours: ['    "test": "vitest",', '    "build": "tsc"'],
+      base: ['    "test": "vitest"'],
+      theirs: ['    "test": "vitest",', '    "lint": "eslint"'],
+      after: ['  }', '}'],
+    });
+    const result = combineDiff3Insertions(content, { filePath: 'package.json' });
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'independent-insertions' });
+    expect(result.hasConflicts).toBe(false);
+    expect(result.content).toBe(
+      [
+        '{',
+        '  "scripts": {',
+        '    "test": "vitest",',
+        '    "build": "tsc",',
+        '    "lint": "eslint"',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('resolves an empty-base insertion of two disjoint dependencies', () => {
+    const content = diff3Text({
+      before: ['{', '  "dependencies": {'],
+      ours: ['    "alpha": "1.0.0"'],
+      theirs: ['    "beta": "2.0.0"'],
+      after: ['  }', '}'],
+    });
+    const result = combineDiff3Insertions(content, { filePath: 'package.json' });
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'independent-insertions' });
+    expect(result.hasConflicts).toBe(false);
+    expect(result.content).toBe(
+      [
+        '{',
+        '  "dependencies": {',
+        '    "alpha": "1.0.0",',
+        '    "beta": "2.0.0"',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('refuses when both sides add the same script key with different values', () => {
+    const content = diff3Text({
+      before: ['{', '  "scripts": {'],
+      ours: ['    "test": "vitest",', '    "coverage": "ours"'],
+      base: ['    "test": "vitest"'],
+      theirs: ['    "test": "vitest",', '    "coverage": "theirs"'],
+      after: ['  }', '}'],
+    });
+    const result = combineDiff3Insertions(content, { filePath: 'package.json' });
+    expect(result.content).toBe(content);
+    expect(result.changed).toBe(false);
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['coverage'],
+    });
+  });
+
+  it('refuses a key that already exists elsewhere in the same object', () => {
+    const content = diff3Text({
+      before: ['{', '  "scripts": {', '    "test": "vitest",'],
+      ours: ['    "test": "ours",'],
+      theirs: ['    "lint": "eslint",'],
+      after: ['    "dev": "vite"', '  }', '}'],
+    });
+    const result = combineDiff3Insertions(content, { filePath: 'package.json' });
+    expect(result.content).toBe(content);
+    expect(result.changed).toBe(false);
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['test'],
+    });
   });
 });
 
@@ -467,7 +555,7 @@ describe('unsafe sections stay unresolved', () => {
     expect(result.content).toBe(content);
   });
 
-  it.each(['notes.md', 'data.json'])('a %s file stays unresolved', (filePath) => {
+  it.each(['notes.md', 'package-lock.json'])('a %s file stays unresolved', (filePath) => {
     const content = diff3Text({
       ours: ['  alphaId: string;'],
       theirs: ['  betaCount: number;'],

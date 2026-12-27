@@ -826,3 +826,152 @@ describe('integrate-parallel CLI: repo manifest (intentmeans.json)', () => {
     expect(result.stderr).not.toContain('co-change pair');
   }, 30000);
 });
+
+describe('JSON package.json combining through the CLIs', () => {
+  afterEach(async () => {
+    await cleanupTmpRoots();
+  });
+
+  const BASE_PACKAGE_JSON = [
+    '{',
+    '  "name": "fixture-app",',
+    '  "scripts": {',
+    '    "test": "vitest"',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+
+  function packageJsonWithScript(key: string, value: string): string {
+    return [
+      '{',
+      '  "name": "fixture-app",',
+      '  "scripts": {',
+      '    "test": "vitest",',
+      `    "${key}": "${value}"`,
+      '  }',
+      '}',
+      '',
+    ].join('\n');
+  }
+
+  function setupPackageJsonSquashConflict(
+    fixture: Fixture,
+    mainScript: { key: string; value: string },
+    branchScript: { key: string; value: string },
+  ): void {
+    fixture.baseSha = advanceMain(fixture, { 'package.json': BASE_PACKAGE_JSON });
+    const tip = createBranch(fixture, 'json-side', {
+      'package.json': packageJsonWithScript(branchScript.key, branchScript.value),
+    });
+    advanceMain(fixture, {
+      'package.json': packageJsonWithScript(mainScript.key, mainScript.value),
+    });
+    const merge = gitResult(fixture.repo, ['merge', '--squash', tip]);
+    if (merge.code === 0) {
+      throw new Error(`Expected squash merge to conflict, got success: ${merge.stdout}`);
+    }
+    expect(unmergedNames(fixture.repo)).toContain('package.json');
+  }
+
+  it('integrates two branches that each append a different package.json script', async () => {
+    const fixture = await createFixture();
+    fixture.baseSha = advanceMain(fixture, { 'package.json': BASE_PACKAGE_JSON });
+    createBranch(fixture, 'json-alpha', {
+      'package.json': packageJsonWithScript('build', 'tsc'),
+    });
+    createBranch(fixture, 'json-beta', {
+      'package.json': packageJsonWithScript('lint', 'eslint'),
+    });
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      'json-alpha,json-beta',
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--test-cmd',
+      testPassCommand(fixture),
+      '--json',
+    ]);
+    assertRun(result, 0);
+    expect(parseReport(result.stdout).status).toBe('success');
+    const integrated: unknown = JSON.parse(readRepoFile(fixture.repo, 'package.json'));
+    expect(integrated).toEqual({
+      name: 'fixture-app',
+      scripts: { test: 'vitest', build: 'tsc', lint: 'eslint' },
+    });
+    expect(statusPorcelain(fixture.repo)).toBe('');
+  }, 30000);
+
+  it('combine-insertions refuses the same script key added by both sides', async () => {
+    const fixture = await createFixture();
+    setupPackageJsonSquashConflict(
+      fixture,
+      { key: 'coverage', value: 'main' },
+      { key: 'coverage', value: 'branch' },
+    );
+    const result = await runScript(
+      COMBINE_SCRIPT,
+      ['--repo', fixture.repo, '--json'],
+      fixture.repo,
+    );
+    assertRun(result, 1);
+    const summary: {
+      sectionsLeft: number;
+      files: { path: string; sections: { reason: string }[] }[];
+    } = JSON.parse(result.stdout);
+    expect(summary.sectionsLeft).toBe(1);
+    expect(summary.files[0]?.path).toBe('package.json');
+    expect(summary.files[0]?.sections[0]?.reason).toBe('conflicting-names');
+    expect(readRepoFile(fixture.repo, 'package.json')).toContain('<<<<<<<');
+    expect(unmergedNames(fixture.repo)).toContain('package.json');
+  }, 30000);
+
+  it('combine-insertions refuses a manual edit inside the conflict markers', async () => {
+    const fixture = await createFixture();
+    setupPackageJsonSquashConflict(
+      fixture,
+      { key: 'build', value: 'tsc' },
+      { key: 'lint', value: 'eslint' },
+    );
+    const conflicted = readRepoFile(fixture.repo, 'package.json');
+    const edited = conflicted.replace('"build": "tsc"', '"build": "tsc-manual-edit"');
+    expect(edited).not.toBe(conflicted);
+    writeRepoFile(fixture.repo, 'package.json', edited);
+    const editedBytes = readFileSync(path.join(fixture.repo, 'package.json'));
+    const result = await runScript(
+      COMBINE_SCRIPT,
+      ['--repo', fixture.repo, '--json'],
+      fixture.repo,
+    );
+    assertRun(result, 1);
+    const summary: { files: { reason?: string }[] } = JSON.parse(result.stdout);
+    expect(summary.files[0]?.reason).toBe('working-tree-modified');
+    expect(readFileSync(path.join(fixture.repo, 'package.json'))).toEqual(editedBytes);
+    expect(unmergedNames(fixture.repo)).toContain('package.json');
+  }, 30000);
+
+  it('combine-insertions combines different script keys added by both sides', async () => {
+    const fixture = await createFixture();
+    setupPackageJsonSquashConflict(
+      fixture,
+      { key: 'build', value: 'tsc' },
+      { key: 'lint', value: 'eslint' },
+    );
+    const result = await runScript(
+      COMBINE_SCRIPT,
+      ['--repo', fixture.repo, '--json'],
+      fixture.repo,
+    );
+    assertRun(result, 0);
+    const integrated: unknown = JSON.parse(readRepoFile(fixture.repo, 'package.json'));
+    expect(integrated).toEqual({
+      name: 'fixture-app',
+      scripts: { test: 'vitest', build: 'tsc', lint: 'eslint' },
+    });
+    expect(unmergedNames(fixture.repo)).toBe('');
+  }, 30000);
+});
