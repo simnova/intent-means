@@ -18,7 +18,7 @@ import path from 'node:path';
 const USAGE = `Usage:
   node scripts/lan-server.mjs serve [--host 127.0.0.1] [--lan] [--tls] [--no-tls]
       [--allow-insecure-lan-http] [--port 4310] [--data-dir <dir>]
-      [--projects openclinxr,opencloudxr,intent-means]
+      [--projects openclinxr,opencloudxr,intent-means] [--model-db <dir>]
   node scripts/lan-server.mjs pair create [--server http://127.0.0.1:4310]
       [--advertise-url https://<lan-ip>:4310] [--tls-cert <base64url-der>]
       [--tls-pin sha256:<fingerprint>] [--data-dir <dir>] [--ttl 300] [--json]
@@ -54,6 +54,9 @@ Options:
                            binding plus an SSH tunnel.
   --port <port>            Listen port (default 4310; 0 picks a free port).
   --data-dir <dir>         Durable state directory (default ~/.intentmeans/lan-data).
+  --model-db <dir>         Read-only full-model PGLite copy to serve (default
+                           <data-dir>/model-db when it exists; see
+                           scripts/lan-model.mjs import and docs/lan-full-model.md).
   --projects <a,b,c>       Projects to seed idempotently on boot.
   --server <url>           Coordinator URL (default https://127.0.0.1:4310 when
                            <data-dir>/lan-tls.crt exists, else
@@ -83,6 +86,10 @@ const VALUE_ALIASES = new Map([
   ['dataDir', 'data-dir'],
   ['projects', 'projects'],
   ['seed-projects', 'projects'],
+  ['model-db', 'model-db'],
+  ['modelDb', 'model-db'],
+  ['model-db-dir', 'model-db'],
+  ['modelDbDir', 'model-db'],
   ['server', 'server'],
   ['server-url', 'server'],
   ['serverUrl', 'server'],
@@ -105,7 +112,7 @@ const VALUE_ALIASES = new Map([
 ]);
 const BOOLEAN_FLAGS = new Set(['lan', 'tls', 'no-tls', 'allow-insecure-lan-http', 'json', 'help']);
 const COMMAND_VALUES = {
-  serve: new Set(['host', 'port', 'data-dir', 'projects']),
+  serve: new Set(['host', 'port', 'data-dir', 'projects', 'model-db']),
   pair: new Set(['server', 'advertise-url', 'data-dir', 'ttl', 'port', 'tls-pin', 'tls-cert']),
   nodes: new Set(['server', 'data-dir', 'port', 'tls-pin', 'tls-cert']),
   status: new Set(['server', 'data-dir', 'port', 'tls-pin', 'tls-cert']),
@@ -569,6 +576,7 @@ async function runServe(values, booleans) {
   const dataDir = resolveDataDir(values);
   const projects = parseProjects(values);
 
+  const modelDbRaw = values['model-db'];
   const server = kernel.createLanTeamServer({
     host,
     port,
@@ -576,6 +584,9 @@ async function runServe(values, booleans) {
     allowLan,
     seedProjects: projects,
     tls: tlsEnabled,
+    ...(typeof modelDbRaw === 'string' && modelDbRaw.trim() !== ''
+      ? { modelDb: path.resolve(expandHome(modelDbRaw.trim())) }
+      : {}),
   });
   try {
     await server.listen();
@@ -589,6 +600,9 @@ async function runServe(values, booleans) {
   console.log(
     `Projects: ${projects.length > 0 ? projects.map((project) => sanitizeTerminal(project)).join(', ') : '(none)'}`,
   );
+  if (typeof server.modelDbDir === 'string') {
+    console.log(`Model DB: ${sanitizeTerminal(server.modelDbDir)}`);
+  }
   if (tlsEnabled && typeof server.tlsFingerprint === 'string') {
     console.log(`TLS certificate fingerprint: ${sanitizeTerminal(server.tlsFingerprint)}`);
     console.log(`TLS fingerprint: ${sanitizeTerminal(server.tlsFingerprint)}`);
