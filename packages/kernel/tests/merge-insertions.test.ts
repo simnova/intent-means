@@ -527,6 +527,560 @@ describe('unsafe sections stay unresolved', () => {
   });
 });
 
+describe('barrel export collisions', () => {
+  it('keeps disjoint single-line re-exports together', () => {
+    const content = diff3Text({
+      ours: ["export { foo, type Bar, baz as qux } from './mod.js';"],
+      theirs: ["export { other, type Other, thing as otherQux } from './other.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+      conflictingNames: [],
+    });
+    expect(result.content).toBe(
+      [
+        "export { foo, type Bar, baz as qux } from './mod.js';",
+        "export { other, type Other, thing as otherQux } from './other.js';",
+        '',
+      ].join('\n'),
+    );
+    expect(result.hasConflicts).toBe(false);
+  });
+
+  it('handles compact spacing in re-export statements', () => {
+    const disjoint = combineDiff3Insertions(
+      diff3Text({
+        ours: ["export{alpha}from './alpha.js';"],
+        theirs: ["export*as betaApi from './beta.js';"],
+      }),
+      { filePath: 'src/barrel.ts', order: 'ours-first' },
+    );
+    expect(disjoint.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+
+    const colliding = combineDiff3Insertions(
+      diff3Text({
+        ours: ["export{shared}from './alpha.js';"],
+        theirs: ["export{baz as shared}from './beta.js';"],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(colliding.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['shared'],
+    });
+  });
+
+  it.each(['src/barrel.ts', 'src/barrel.js', 'src/barrel.tsx', 'src/barrel.jsx', 'src/barrel.mjs'])(
+    'keeps disjoint re-exports in %s together',
+    (filePath) => {
+      const content = diff3Text({
+        ours: ["export { alphaThing } from './alpha.js';"],
+        theirs: ["export { betaThing } from './beta.js';"],
+      });
+
+      const result = combineDiff3Insertions(content, { filePath, order: 'ours-first' });
+
+      expect(result.sections[0]).toMatchObject({
+        resolved: true,
+        reason: 'independent-insertions',
+      });
+      expect(result.content).toContain("export { alphaThing } from './alpha.js';");
+      expect(result.content).toContain("export { betaThing } from './beta.js';");
+      expect(result.hasConflicts).toBe(false);
+    },
+  );
+
+  it('registers only exported alias names, so a local name can be exported twice', () => {
+    const reExport = combineDiff3Insertions(
+      diff3Text({
+        ours: ["export { foo as alphaFoo } from './alpha.js';"],
+        theirs: ["export { foo as betaFoo } from './beta.js';"],
+      }),
+      { filePath: 'src/barrel.ts', order: 'ours-first' },
+    );
+    expect(reExport.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(reExport.content).toContain("export { foo as alphaFoo } from './alpha.js';");
+    expect(reExport.content).toContain("export { foo as betaFoo } from './beta.js';");
+
+    const localList = combineDiff3Insertions(
+      diff3Text({
+        ours: ['export { sharedLocal as alphaExport };'],
+        theirs: ['export { sharedLocal as betaExport };'],
+      }),
+      { filePath: 'src/barrel.ts', order: 'ours-first' },
+    );
+    expect(localList.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(localList.content).toContain('alphaExport');
+    expect(localList.content).toContain('betaExport');
+  });
+
+  it('keeps disjoint multiline re-exports together', () => {
+    const content = diff3Text({
+      ours: [
+        'export {',
+        '  alphaThing,',
+        '  type AlphaOptions,',
+        '  gamma as alphaGamma,',
+        "} from './alpha.js';",
+      ],
+      theirs: [
+        'export {',
+        '  betaThing,',
+        '  type BetaOptions as PublicBetaOptions,',
+        "} from './beta.js';",
+      ],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+      conflictingNames: [],
+    });
+    expect(result.content).toBe(
+      [
+        'export {',
+        '  alphaThing,',
+        '  type AlphaOptions,',
+        '  gamma as alphaGamma,',
+        "} from './alpha.js';",
+        'export {',
+        '  betaThing,',
+        '  type BetaOptions as PublicBetaOptions,',
+        "} from './beta.js';",
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('does not read a multiline type specifier as a local type declaration', () => {
+    const content = diff3Text({
+      ours: ['export {', '  type Shared as AlphaShared,', "} from './alpha.js';"],
+      theirs: ['export {', '  type Shared as BetaShared,', "} from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(result.content).toContain('type Shared as AlphaShared');
+    expect(result.content).toContain('type Shared as BetaShared');
+  });
+
+  it('keeps disjoint type-only re-exports together', () => {
+    const content = diff3Text({
+      ours: ["export type { Alpha, Beta as PublicBeta } from './alpha.js';"],
+      theirs: ["export type { Gamma, Delta as PublicDelta } from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(result.content).toContain('export type { Alpha, Beta as PublicBeta }');
+    expect(result.content).toContain('export type { Gamma, Delta as PublicDelta }');
+  });
+
+  it('keeps a namespace re-export together with a disjoint named re-export', () => {
+    const content = diff3Text({
+      ours: ["export * as alphaApi from './alpha.js';"],
+      theirs: ["export { betaThing } from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(result.content).toContain("export * as alphaApi from './alpha.js';");
+    expect(result.content).toContain("export { betaThing } from './beta.js';");
+  });
+
+  it('keeps an empty export list together with a disjoint re-export', () => {
+    const content = diff3Text({
+      ours: ['export {};'],
+      theirs: ["export { foo } from './foo.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+  });
+
+  it('keeps disjoint multiline re-exports containing comments together', () => {
+    const content = diff3Text({
+      ours: [
+        'export {',
+        '  /* alpha } handled, below */',
+        '  alphaThing, // trailing } comment',
+        "} from './alpha.js';",
+      ],
+      theirs: ['export {', '  // beta } handled, below', '  betaThing,', "} from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(result.content).toContain('alphaThing');
+    expect(result.content).toContain('betaThing');
+  });
+
+  it('fails closed when both sides re-export the same plain name from different modules', () => {
+    const content = diff3Text({
+      ours: ["export { foo } from './alpha.js';"],
+      theirs: ["export { foo } from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['foo'],
+    });
+    expect(result.content).toBe(content);
+    expect(result.hasConflicts).toBe(true);
+  });
+
+  it.each(['src/barrel.ts', 'src/barrel.js', 'src/barrel.tsx', 'src/barrel.jsx', 'src/barrel.mjs'])(
+    'fails closed on the same exported name in %s',
+    (filePath) => {
+      const content = diff3Text({
+        ours: ["export { sharedThing } from './alpha.js';"],
+        theirs: ["export { other as sharedThing } from './beta.js';"],
+      });
+
+      const result = combineDiff3Insertions(content, { filePath });
+
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'conflicting-names',
+        conflictingNames: ['sharedThing'],
+      });
+      expect(result.content).toBe(content);
+    },
+  );
+
+  it('reports colliding exported names sorted across aliases and type specifiers', () => {
+    const content = diff3Text({
+      ours: ["export { zebra, type Alpha, gamma as middle, delta } from './alpha.js';"],
+      theirs: ["export { other as zebra, Beta as Alpha, x as middle, epsilon } from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['Alpha', 'middle', 'zebra'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed on the same exported name in multiline re-export blocks', () => {
+    const content = diff3Text({
+      ours: ['export {', '  foo,', '  bar,', "} from './alpha.js';"],
+      theirs: ['export {', '  baz as foo,', "} from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['foo'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed on the same exported name in multiline type specifiers', () => {
+    const content = diff3Text({
+      ours: ['export {', '  type Config,', "} from './alpha.js';"],
+      theirs: ['export {', '  type Other as Config,', "} from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['Config'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed on colliding export type names, sorted', () => {
+    const content = diff3Text({
+      ours: ["export type { Foo, Bar as Baz } from './alpha.js';"],
+      theirs: ["export type { Other as Foo, Baz } from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['Baz', 'Foo'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed on colliding names in local export lists', () => {
+    const aliased = combineDiff3Insertions(
+      diff3Text({
+        ours: ['export { foo, bar as shared };'],
+        theirs: ['export { baz as shared, qux };'],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(aliased.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['shared'],
+    });
+
+    const plain = combineDiff3Insertions(
+      diff3Text({
+        ours: ['export { foo };'],
+        theirs: ['export { foo as foo };'],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(plain.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['foo'],
+    });
+  });
+
+  it('fails closed when namespace exports collide with each other or with a named export', () => {
+    const namespaceVsNamespace = combineDiff3Insertions(
+      diff3Text({
+        ours: ["export * as api from './alpha.js';"],
+        theirs: ["export * as api from './beta.js';"],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(namespaceVsNamespace.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['api'],
+    });
+    expect(namespaceVsNamespace.content).toContain('<<<<<<< ours');
+
+    const namespaceVsNamed = combineDiff3Insertions(
+      diff3Text({
+        ours: ["export * as api from './alpha.js';"],
+        theirs: ["export { beta as api } from './beta.js';"],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(namespaceVsNamed.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['api'],
+    });
+
+    const typeNamespace = combineDiff3Insertions(
+      diff3Text({
+        ours: ["export type * as apiTypes from './alpha.js';"],
+        theirs: ["export * as apiTypes from './beta.js';"],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(typeNamespace.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['apiTypes'],
+    });
+  });
+
+  it('fails closed on colliding quoted and default exported names', () => {
+    const quoted = combineDiff3Insertions(
+      diff3Text({
+        ours: ['export { alpha as "shared-name" } from \'./alpha.js\';'],
+        theirs: ['export { beta as "shared-name" } from \'./beta.js\';'],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(quoted.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['shared-name'],
+    });
+
+    const defaultExport = combineDiff3Insertions(
+      diff3Text({
+        ours: ["export { alpha as default } from './alpha.js';"],
+        theirs: ["export { beta as default } from './beta.js';"],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(defaultExport.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['default'],
+    });
+  });
+
+  it('fails closed with conflicting-names when the colliding export line is identical', () => {
+    const content = diff3Text({
+      ours: ["export { foo } from './shared.js';", "export { alpha } from './alpha.js';"],
+      theirs: ["export { foo } from './shared.js';", "export { beta } from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['foo'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('still reports duplicate-declaration beside disjoint exports', () => {
+    const content = diff3Text({
+      ours: ['const pageSize = 20;', "export { alpha } from './alpha.js';"],
+      theirs: ['const pageSize = 50;', "export { beta } from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['pageSize'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('still reports duplicate-declaration for duplicated exported declarations', () => {
+    const content = diff3Text({
+      ours: ['export const alphaValue = 1;'],
+      theirs: ['export const alphaValue = 2;'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['alphaValue'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed when an exported declaration collides with a re-export', () => {
+    const declarationVsReExport = combineDiff3Insertions(
+      diff3Text({
+        ours: ['export const foo = 1;'],
+        theirs: ["export { bar as foo } from './beta.js';"],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(declarationVsReExport.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['foo'],
+    });
+
+    const interfaceVsTypeReExport = combineDiff3Insertions(
+      diff3Text({
+        ours: ['export interface Foo {', '  x: number;', '}'],
+        theirs: ["export type { Foo } from './types.js';"],
+      }),
+      { filePath: 'src/barrel.ts' },
+    );
+    expect(interfaceVsTypeReExport.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['Foo'],
+    });
+    expect(interfaceVsTypeReExport.content).toContain('<<<<<<< ours');
+  });
+
+  it('fails closed when both sides add a default export', () => {
+    const content = diff3Text({
+      ours: ['export default function alpha() { return 1; }'],
+      theirs: ['export default class Beta {}'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames: ['default'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('treats a named default export as exporting only default', () => {
+    const content = diff3Text({
+      ours: ['export default function foo() { return 1; }'],
+      theirs: ["export { foo } from './beta.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+  });
+});
+
 describe('Go supported paths and side analysis', () => {
   it('recognizes only .go files as Go paths', () => {
     expect(isGoMergeInsertionsPath('src/main.go')).toBe(true);

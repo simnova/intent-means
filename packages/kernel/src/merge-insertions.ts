@@ -5,7 +5,8 @@
  * conflict section, whether both sides can be kept. It never runs git and
  * never resolves a section it cannot prove is an independent insertion:
  * sections with a non-empty base, duplicate declarations, duplicate
- * declaration/statement lines, or unbalanced brackets/strings are left
+ * declaration/statement lines, duplicate exported names (for example in a
+ * barrel re-export list), or unbalanced brackets/strings are left
  * conflicted, markers intact.
  */
 
@@ -25,6 +26,7 @@ export type CombineReason =
   | 'base-non-empty'
   | 'empty-side'
   | 'duplicate-declaration'
+  | 'conflicting-names'
   | 'unbalanced'
   | 'unsupported-file-type'
   | 'missing-base'
@@ -418,9 +420,259 @@ function addMemberNameFromLine(rawLine: string, names: Set<string>): void {
   }
 }
 
+function stripCommentsPreservingStrings(text: string): string {
+  type CommentScanContext =
+    'code' | 'single' | 'double' | 'template' | 'lineComment' | 'blockComment';
+  const contexts: CommentScanContext[] = ['code'];
+  const brackets: string[] = [];
+  let result = '';
+  let index = 0;
+
+  while (index < text.length) {
+    const ch = text[index] ?? '';
+    const next = text[index + 1] ?? '';
+    const context = contexts[contexts.length - 1] ?? 'code';
+
+    if (context === 'lineComment') {
+      if (ch === '\n') {
+        contexts.pop();
+        result += ch;
+      }
+      index += 1;
+      continue;
+    }
+    if (context === 'blockComment') {
+      if (ch === '*' && next === '/') {
+        contexts.pop();
+        index += 2;
+      } else {
+        if (ch === '\n') {
+          result += ch;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    if (context === 'single' || context === 'double') {
+      result += ch;
+      const quote = context === 'single' ? "'" : '"';
+      if (ch === '\\' && index + 1 < text.length) {
+        result += next;
+        index += 2;
+        continue;
+      }
+      if (ch === quote || ch === '\n') {
+        contexts.pop();
+      }
+      index += 1;
+      continue;
+    }
+    if (context === 'template') {
+      result += ch;
+      if (ch === '\\' && index + 1 < text.length) {
+        result += next;
+        index += 2;
+        continue;
+      }
+      if (ch === '`') {
+        contexts.pop();
+      } else if (ch === '$' && next === '{') {
+        result += next;
+        contexts.push('code');
+        brackets.push('${');
+        index += 2;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      contexts.push('lineComment');
+      result += ' ';
+      index += 2;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      contexts.push('blockComment');
+      result += ' ';
+      index += 2;
+      continue;
+    }
+
+    result += ch;
+    if (ch === "'") {
+      contexts.push('single');
+    } else if (ch === '"') {
+      contexts.push('double');
+    } else if (ch === '`') {
+      contexts.push('template');
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      brackets.push(ch);
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      const expected = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+      if (brackets[brackets.length - 1] === expected) {
+        brackets.pop();
+      } else if (ch === '}' && brackets[brackets.length - 1] === '${') {
+        brackets.pop();
+        contexts.pop();
+      }
+    }
+    index += 1;
+  }
+
+  return result;
+}
+
+function blankExportLists(text: string): string {
+  return text.replace(/\bexport(?:\s+type)?\s*\{[\s\S]*?\}/g, (match) =>
+    match.replace(/[^\n]/g, ' '),
+  );
+}
+
+interface ExportNameToken {
+  name: string;
+  quoted: boolean;
+  next: number;
+}
+
+function parseExportNameToken(text: string, start: number): ExportNameToken | null {
+  let index = start;
+  while (index < text.length && /\s/.test(text[index] ?? '')) {
+    index += 1;
+  }
+  if (index >= text.length) {
+    return null;
+  }
+  const ch = text[index] ?? '';
+  if (ch === "'" || ch === '"') {
+    let name = '';
+    index += 1;
+    while (index < text.length) {
+      const current = text[index] ?? '';
+      if (current === '\\' && index + 1 < text.length) {
+        name += text[index + 1] ?? '';
+        index += 2;
+        continue;
+      }
+      if (current === ch) {
+        return { name, quoted: true, next: index + 1 };
+      }
+      name += current;
+      index += 1;
+    }
+    return { name, quoted: true, next: index };
+  }
+  const match = IDENTIFIER_AT_START.exec(text.slice(index));
+  const name = match?.[1];
+  if (name === undefined) {
+    return null;
+  }
+  return { name, quoted: false, next: index + name.length };
+}
+
+function addExportListNames(inner: string, names: Set<string>): void {
+  let index = 0;
+  while (index < inner.length) {
+    while (index < inner.length && (inner[index] === ',' || /\s/.test(inner[index] ?? ''))) {
+      index += 1;
+    }
+    if (index >= inner.length) {
+      break;
+    }
+    const first = parseExportNameToken(inner, index);
+    if (first === null) {
+      index += 1;
+      continue;
+    }
+    let source = first;
+    let cursor = first.next;
+    const peek = parseExportNameToken(inner, cursor);
+    if (
+      !source.quoted &&
+      source.name === 'type' &&
+      peek !== null &&
+      (peek.quoted || peek.name !== 'as')
+    ) {
+      source = peek;
+      cursor = peek.next;
+    }
+    let exportedName = source.name;
+    const alias = parseExportNameToken(inner, cursor);
+    if (alias !== null && !alias.quoted && alias.name === 'as') {
+      const aliasTarget = parseExportNameToken(inner, alias.next);
+      if (aliasTarget !== null) {
+        exportedName = aliasTarget.name;
+        cursor = aliasTarget.next;
+      } else {
+        cursor = alias.next;
+      }
+    }
+    if (exportedName !== '') {
+      names.add(exportedName);
+    }
+    index = cursor;
+  }
+}
+
+function extractExportedNames(lines: string[]): Set<string> {
+  const names = new Set<string>();
+  const text = stripCommentsPreservingStrings(lines.join('\n'));
+  const listPattern = /\bexport(?:\s+type)?\s*\{([\s\S]*?)\}/g;
+  for (const match of text.matchAll(listPattern)) {
+    addExportListNames(match[1] ?? '', names);
+  }
+  const namespacePattern =
+    /\bexport(?:\s+type)?\s*\*\s*as\s+(?:"([^"\n]+)"|'([^'\n]+)'|([A-Za-z_$][A-Za-z0-9_$]*))/g;
+  for (const match of text.matchAll(namespacePattern)) {
+    const exportedName = match[1] ?? match[2] ?? match[3];
+    if (exportedName !== undefined && exportedName !== '') {
+      names.add(exportedName);
+    }
+  }
+  // An exported declaration also exports its declared name, so it collides
+  // with a re-export of that name from the other side. (`export default`
+  // exports only `default`, even when the declaration itself is named.)
+  // Identical exported declarations on both sides are still reported by
+  // the declared-name scan first, as duplicate declarations.
+  const lineExport = `(?:^|\\n)[ \\t]*export`;
+  const declarationPatterns = [
+    new RegExp(
+      `${lineExport}(?:\\s+declare|\\s+async)*\\s+function\\s*\\*?\\s*(${IDENTIFIER})`,
+      'g',
+    ),
+    new RegExp(`${lineExport}(?:\\s+declare|\\s+abstract)*\\s+class\\s+(${IDENTIFIER})`, 'g'),
+    new RegExp(`${lineExport}(?:\\s+declare)?\\s+const\\s+enum\\s+(${IDENTIFIER})`, 'g'),
+    new RegExp(
+      `${lineExport}\\s+(?:declare\\s+)?(?:interface|type|enum|namespace)\\s+(${IDENTIFIER})`,
+      'g',
+    ),
+    new RegExp(
+      `${lineExport}(?:\\s+declare)*\\s+(?:const|let|var)\\s+(?!enum\\s)(${IDENTIFIER})`,
+      'g',
+    ),
+  ];
+  for (const pattern of declarationPatterns) {
+    for (const match of text.matchAll(pattern)) {
+      addName(names, match[1]);
+    }
+  }
+  if (/(?:^|\n)[ \t]*export\s+default\b/.test(text)) {
+    names.add('default');
+  }
+  return names;
+}
+
 function extractDeclaredNames(lines: string[]): Set<string> {
   const names = new Set<string>();
-  const text = lines.join('\n');
+  const text = stripCommentsPreservingStrings(lines.join('\n'));
+  // Names inside an export list are export specifiers, not declarations in
+  // this file: a multiline `type Bar,` line must not be read as a local
+  // `type Bar` declaration, and a specifier's local/source name must not
+  // collide merely because both sides mention it. Blank export lists for
+  // the declaration-pattern scans; their exported names are tracked
+  // separately by extractExportedNames.
+  const declarationText = blankExportLists(text);
 
   addImportNames(text, names);
 
@@ -434,7 +686,7 @@ function extractDeclaredNames(lines: string[]): Set<string> {
     ),
   ];
   for (const pattern of declarationPatterns) {
-    for (const match of text.matchAll(pattern)) {
+    for (const match of declarationText.matchAll(pattern)) {
       addName(names, match[1]);
     }
   }
@@ -741,6 +993,20 @@ function decideSection(
     const conflictingNames = [...theirsNames].filter((name) => oursNames.has(name)).sort();
     if (conflictingNames.length > 0) {
       return unresolved('duplicate-declaration', conflictingNames);
+    }
+    // Exported names are tracked separately from declared names: an alias
+    // registers only the name it exports, so `foo as alpha` and
+    // `foo as beta` can coexist while `foo as shared` and `bar as shared`
+    // cannot. Checking this before the duplicate-line scan also gives
+    // barrel collisions their specific reason when the colliding export
+    // line happens to be identical on both sides.
+    const oursExportedNames = extractExportedNames(section.ours);
+    const theirsExportedNames = extractExportedNames(section.theirs);
+    const conflictingExportedNames = [...theirsExportedNames]
+      .filter((name) => oursExportedNames.has(name))
+      .sort();
+    if (conflictingExportedNames.length > 0) {
+      return unresolved('conflicting-names', conflictingExportedNames);
     }
     if (duplicateLineIntersection(section.ours, section.theirs)) {
       return unresolved('duplicate-declaration');
