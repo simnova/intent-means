@@ -27,6 +27,7 @@ import {
   startLanServer,
   startLanTeamServer,
 } from './lan-team.js';
+import type { MachineCapacitySnapshot } from './machine-coordinator.js';
 
 const tmpRoots: string[] = [];
 const servers: LanTeamServer[] = [];
@@ -859,6 +860,110 @@ describe('tasks, updates, events, and heartbeat', () => {
     });
     expect(leaky.status).toBe(400);
     expect(leaky.body.error).toBe('SECRET_DETECTED');
+  });
+
+  it('accepts, persists, and returns optional heartbeat capacity, and rejects secret-bearing capacity', async () => {
+    const { url, ownerToken } = await startTestServer();
+    const worker = await joinWorker(url, ownerToken);
+    const capacity: MachineCapacitySnapshot = {
+      updatedAt: '2026-12-27T10:00:00.000Z',
+      hostname: 'worker-host',
+      cpuCount: 12,
+      loadAvg1m: 1.25,
+      freeMemMb: 4096,
+      totalMemMb: 16384,
+      diskFreeGb: 123.5,
+      quiesced: false,
+      activeSlots: 1,
+      waitingJobs: 2,
+      pools: [{ pool: 'heavy', size: 2, active: 1, waiting: 2 }],
+    };
+
+    // Backwards-compatible heartbeat without capacity.
+    const plain = await api(url, `/api/lan/nodes/${worker.nodeId}/heartbeat`, {
+      method: 'POST',
+      token: worker.token,
+      body: { agents: [] },
+    });
+    expect(plain.status).toBe(200);
+    const plainNode = plain.body.node as Record<string, unknown>;
+    expect('capacity' in plainNode).toBe(false);
+    const beforeCapacity = await api(url, '/api/lan/nodes', { token: ownerToken });
+    const beforeNodes = beforeCapacity.body.nodes as Array<Record<string, unknown>>;
+    expect('capacity' in (beforeNodes[0] ?? {})).toBe(false);
+
+    // Heartbeat with capacity persists it on the node and returns it.
+    const withCapacity = await api(url, `/api/lan/nodes/${worker.nodeId}/heartbeat`, {
+      method: 'POST',
+      token: worker.token,
+      body: { agents: [], capacity },
+    });
+    expect(withCapacity.status).toBe(200);
+    expect((withCapacity.body.node as Record<string, unknown>).capacity).toEqual(capacity);
+
+    const listing = await api(url, '/api/lan/nodes', { token: ownerToken });
+    const listed = (listing.body.nodes as Array<Record<string, unknown>>)[0];
+    expect(listed?.capacity).toEqual(capacity);
+
+    // LanTeamClient.heartbeat supports an optional capacity (options form).
+    const client = new LanTeamClient({
+      serverUrl: url,
+      token: worker.token,
+      nodeId: worker.nodeId,
+      role: 'agent-worker',
+    });
+    const viaOptions = await client.heartbeat([], {
+      capacity: { ...capacity, cpuCount: 8, activeSlots: 0 },
+    });
+    expect(viaOptions.node?.capacity?.cpuCount).toBe(8);
+    expect(viaOptions.node?.capacity?.activeSlots).toBe(0);
+
+    // The wrapper-input form carries capacity too.
+    const viaInput = await client.heartbeat({
+      agents: [],
+      capacity: { ...capacity, cpuCount: 6, waitingJobs: 5 },
+    });
+    expect(viaInput.node?.capacity?.cpuCount).toBe(6);
+    expect(viaInput.node?.capacity?.waitingJobs).toBe(5);
+
+    // Omitting capacity on a later heartbeat is accepted and keeps the
+    // last reported snapshot instead of erasing it.
+    const plainAgain = await client.heartbeat([]);
+    expect(plainAgain.ok).toBe(true);
+    const afterPlain = await api(url, '/api/lan/nodes', { token: ownerToken });
+    const retained = (afterPlain.body.nodes as Array<Record<string, unknown>>)[0];
+    expect((retained?.capacity as Record<string, unknown> | undefined)?.cpuCount).toBe(6);
+
+    // Secret-bearing strings anywhere in capacity are rejected before
+    // any field is persisted, leaving the previous snapshot intact.
+    const leaky = await api(url, `/api/lan/nodes/${worker.nodeId}/heartbeat`, {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        agents: [],
+        capacity: { ...capacity, hostname: 'worker-host password=hunter2' },
+      },
+    });
+    expect(leaky.status).toBe(400);
+    expect(leaky.body.error).toBe('SECRET_DETECTED');
+
+    const leakyPool = await api(url, `/api/lan/nodes/${worker.nodeId}/heartbeat`, {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        agents: [],
+        capacity: {
+          ...capacity,
+          pools: [{ pool: 'ghp_exampletokenvalue', size: 1, active: 0, waiting: 0 }],
+        },
+      },
+    });
+    expect(leakyPool.status).toBe(400);
+    expect(leakyPool.body.error).toBe('SECRET_DETECTED');
+
+    const afterLeaky = await api(url, '/api/lan/nodes', { token: ownerToken });
+    const unchanged = (afterLeaky.body.nodes as Array<Record<string, unknown>>)[0];
+    expect((unchanged?.capacity as Record<string, unknown> | undefined)?.cpuCount).toBe(6);
   });
 
   it('rejects oversized request bodies with 413', async () => {

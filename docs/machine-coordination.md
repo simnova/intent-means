@@ -1,0 +1,283 @@
+# Machine coordination & cleanup
+
+IntentMeans coordinates heavy work on one machine with filesystem slot
+pools, an exclusive still-state quiesce, an optional lightweight capacity
+snapshot on LAN heartbeats, and conservative, backup-verified worktree
+cleanup. Everything is machine-local: coordination files live under one
+lock root and are claimed atomically on the local filesystem, never over a
+network filesystem.
+
+## Architecture
+
+The kernel implementation is `packages/kernel/src/machine-coordinator.ts`
+(slot pools, quiesce, status/capacity); worktree cleanup lives in
+`packages/kernel/src/worktree-cleanup.ts`. The CLI is
+`scripts/machine-coord.mjs` (`machine:run`, `machine:quiesce`,
+`machine:status`, `machine:cleanup`, `machine:snippet`).
+
+Lock-root resolution, in order:
+
+1. Explicit `--lock-root` / `lockRoot` option.
+2. `$INTENTMEANS_LOCK_ROOT`.
+3. OpenClinXR interop: `$OPENCLINXR_LOCK_ROOT`, else an existing
+   `~/.openclinxr/locks` directory.
+4. `~/.intentmeans/locks`.
+
+`--no-openclinxr-interop` skips step 3. Layout under the root:
+
+```text
+<lock-root>/
+  heavy/slot-0.json          holder: pid, hostname, startedAt, cwd, label, token, expiresAt?
+  heavy/queue/<ms>-<pid>-<uuid>.json
+  blender/  gpu/  browser-capture/  xr-headset/  ...   (one directory per pool)
+  quiesce/active.json        holder: pid, hostname, label, token, state, pools, expiresAt?
+  quiesce/queue/<ticket>.json
+  usage.jsonl                append-only slot usage log
+```
+
+Claims are published with a hard link (`linkSync`), so exactly one process
+wins each `slot-<index>.json`. Waiters take FIFO queue tickets; only the
+head ticket may claim a free slot. Holders whose PID is dead, whose lease
+expired, or whose file is corrupt beyond a short unreadable grace window
+(10s default, so a half-written file is not stolen) are reclaimed, and
+release only ever deletes a file whose token still matches the releaser's
+token, so a stale holder can never delete a successor's claim.
+
+Built-in pool sizes are `heavy: 2`, `blender: 2`, `gpu: 1`,
+`browser-capture: 1`, and `xr-headset: 1`; unknown pools default to 1.
+`xr-headset` is exclusive (size 1) for a USB-connected XR headset (e.g. a
+Meta Quest 3 over ADB) so validation and XR perf runs never contend for the
+one headset; `withQuiesce` drains and barrier-holds it along with the other
+default pools. Sizes can be overridden
+per pool with `INTENTMEANS_SLOTS_<POOL>` (or the OpenClinXR
+`OPENCLINXR_SLOTS_<POOL>`) environment variables, or the `poolSizes`
+option.
+
+A running slot also protects its own process tree: `withMachineSlot` sets
+`INTENTMEANS_SLOT_HELD_<POOL>=1` (plus `OPENCLINXR_HEAVY_SLOT_HELD=1` for
+`heavy`, and capped `TURBO_CONCURRENCY` / `CELLIX_VITEST_MAX_WORKERS` /
+`VITEST_MAX_WORKERS` job widths for `heavy`) in the environment, and
+nested acquisitions in the same process (or in a child that inherited the
+marker) are reentrant instead of deadlocking against themselves.
+
+## OpenClinXR interop
+
+IntentMeans deliberately speaks the same on-disk protocol as OpenClinXR so
+both toolchains can share one machine safely:
+
+- Same lock root (`~/.openclinxr/locks` when it already exists, or
+  `$OPENCLINXR_LOCK_ROOT`), same `<pool>/slot-<n>.json` holder files with
+  the same fields, same FIFO queue tickets.
+- An IntentMeans slot respects a pre-existing OpenClinXR holder (live PID)
+  and reclaims it only when dead/expired; OpenClinXR does the symmetric
+  thing.
+- Pool sizes honour `OPENCLINXR_SLOTS_<POOL>` as well as
+  `INTENTMEANS_SLOTS_<POOL>`.
+- `heavy` slot-holders set `OPENCLINXR_HEAVY_SLOT_HELD=1` so OpenClinXR
+  children recognise the slot as held, and vice versa.
+
+Pass `--no-openclinxr-interop` (or `interopOpenClinXR: false`) to stay on
+the IntentMeans-local root (`~/.intentmeans/locks`) when testing or when
+the machine must not touch the shared OpenClinXR state.
+
+## Exclusive still-state quiesce
+
+`withQuiesce` / `quiesce` produces a moment when the machine is
+exclusively yours — the state benchmarks and measurements actually need:
+
+1. The requester takes a FIFO ticket in the quiesce queue, then publishes
+   `quiesce/active.json` in the `draining` state with a lease TTL
+   (default 10 minutes, overridable with `--ttl-ms`).
+2. New slot admissions block: a pool waiter that sees a live quiesce
+   (without the holder's bypass token) does not claim a slot.
+3. The quiescer drains: it waits (bounded by `--drain-timeout-ms`, default
+   30s) until every currently running job finishes, then claims every
+   slot of every pool as barrier claims labelled `quiesce:<label>`.
+4. The holder flips to `active`. Only the quiescer's own token
+   (`INTENTMEANS_QUIESCE_HELD`, propagated to child processes) may run
+   inside the still state; everyone else keeps waiting.
+5. Release removes the barrier claims and `active.json` (token-verified),
+   and queued jobs resume in ticket order. Two quiesce requests serialise
+   through the queue. Expired or dead-PID holders are reclaimed the same
+   way as stale slot holders, and a failed drain releases its barrier
+   claims without touching foreign holders.
+
+## CLI
+
+```bash
+# Run one command inside a heavy slot (exit code is propagated).
+node scripts/machine-coord.mjs run --pool heavy --label build -- -- turbo build
+
+# Exclusive slot for a USB-connected XR headset (e.g. Meta Quest 3 over ADB
+# validation or XR perf runs).
+node scripts/machine-coord.mjs run --pool xr-headset --label quest3-validation -- <command>
+
+# Still-state run for benchmarks.
+node scripts/machine-coord.mjs quiesce --label perf --drain-timeout-ms 60000 -- ./bench.sh
+
+# Who is using the machine? (add --json for machine-readable output)
+node scripts/machine-coord.mjs status
+node scripts/machine-coord.mjs status --lock-root /path/to/locks --json
+
+# Worktree cleanup: dry run by default, --apply to actually remove.
+node scripts/machine-coord.mjs cleanup --root ~/worktrees --lock-root /path/to/locks --json
+node scripts/machine-coord.mjs cleanup --root ~/worktrees --apply
+
+# Integration snippets for agent instruction files (print-only).
+node scripts/machine-coord.mjs snippet
+node scripts/machine-coord.mjs snippet --agent codex
+```
+
+Equivalent pnpm scripts: `machine:run`, `machine:quiesce`,
+`machine:status`, `machine:cleanup`, `machine:snippet` (append flags after
+`--`, e.g. `pnpm machine:status -- --lock-root …`; for `run`/`quiesce` the
+command itself follows the CLI's `--`).
+
+With `--json`, `run`/`quiesce` capture the child output and print one JSON
+result object (`exitCode`, `signal`, `pool`/`label`, `waitedMs`, `heldMs`,
+`stdout`, `stderr`, `quiesced`); without `--json` the child inherits stdio.
+Slot tokens and holder labels of other processes are never included in
+status or capacity output.
+
+### Kernel API
+
+```ts
+import {
+  cleanupManagedWorktrees,
+  readMachineCapacitySnapshot,
+  readMachineCoordinatorStatus,
+  runCommandWithMachineSlot,
+  withMachineSlot,
+  withQuiesce,
+} from '@intentmeans/kernel';
+
+const locks = { lockRoot: '/path/to/locks' };
+
+await withMachineSlot(
+  'heavy',
+  'build',
+  async () => {
+    /* heavy work; nested same-pool calls are reentrant */
+  },
+  locks,
+);
+
+await runCommandWithMachineSlot({
+  ...locks,
+  pool: 'heavy',
+  label: 'turbo',
+  command: 'pnpm',
+  args: ['build'],
+});
+
+await withQuiesce({ ...locks, label: 'perf', drainTimeoutMs: 60_000 }, async () => {
+  /* the machine is still: every pool is barrier-held by this quiesce */
+});
+
+const status = readMachineCoordinatorStatus(locks);
+const capacity = readMachineCapacitySnapshot(locks); // status.capacity
+
+const report = await cleanupManagedWorktrees({
+  managedRoots: ['/path/to/worktrees'],
+  ...locks,
+  dryRun: true, // default; set false (or pass --apply) to remove
+});
+```
+
+## Occasional LAN capacity reporting
+
+Capacity is deliberately _occasional_, pushed with a heartbeat the node
+was already sending — there is no polling loop and no coordinator-side
+probing of other machines.
+
+- `scripts/lan-client.mjs heartbeat --with-capacity [--lock-root <dir>]`
+  attaches `readMachineCapacitySnapshot({ lockRoot })` (pool
+  sizes/active/waiting, CPU count, 1-minute load, free/total memory, free
+  disk, active slot and waiting-job totals, quiesced flag) to the
+  heartbeat. `LanTeamClient.heartbeat(agents, { capacity })` is the
+  programmatic equivalent; the `{ agents, capacity }` wrapper form works
+  too.
+- On the server, `capacity` is accepted only as a plain object. It is
+  scanned with `assertNoSecretsInReport` exactly like the agents payload
+  (secret-bearing strings anywhere in it are rejected with
+  `SECRET_DETECTED`), then re-built field-by-field: only the known
+  numeric/string/boolean fields and pool entries survive, so extra keys
+  cannot smuggle data onto the coordinator.
+- The sanitised snapshot is persisted on the node and returned by
+  `GET /api/lan/nodes` (each node's `capacity` field). Omitting `capacity`
+  is fully backwards-compatible: older clients keep working, and a plain
+  heartbeat leaves the node's last reported snapshot in place.
+- Snapshots contain no slot tokens, labels, cwds, or credentials — counts
+  and machine counters only.
+
+## Conservative, backup-verified cleanup
+
+`cleanup` never guesses. Every candidate worktree under each `--root` is
+classified before anything happens:
+
+- `skip-main` — the main working copy (`.git` is a directory).
+- `skip-protected` — matches a `--protect` path (overlap either way).
+- `skip-active` — a live slot or quiesce holder's cwd is inside it.
+- `skip-recent` — modified within `--min-age-hours` (default 24).
+- `skip-uncertain` — not a linked worktree, unreadable git state, or a
+  symlink escaping the managed root.
+- `removable-clean` — linked worktree, clean, head covered by a
+  remote/main/master ref, no preserved assets.
+- `removable-after-backup` — has unpushed commits, uncommitted/staged
+  changes, or non-regenerable assets (`.glb`, `.gltf`, `.blend`, `.fbx`,
+  `.usd`/`.usdz`, `.onnx`, `.pt`/`.pth`, `.safetensors`, `.ckpt`, `.gguf`,
+  `.mp4`, `.mov`, `.exr`, `.hdr`, `.sqlite`, `.db`; overridable via kernel
+  `preserveExtensions`). Files under regenerable directories
+  (`node_modules`, `.next`, `dist`, `build`, `.turbo`, `coverage`,
+  `target`, `__pycache__`, `.venv`, `.cache`, `.parcel-cache`) are never
+  preserved. Tracked-and-clean assets are not backed up; untracked or
+  modified ones are.
+
+Removal is opt-in: cleanup is a dry run unless `--apply` is passed (kernel
+`dryRun: false`). `removable-after-backup` entries are removed only after
+a backup under `--backup-root` (default `~/.intentmeans/worktree-backups`)
+has been created **and verified**: a git bundle (`repo.bundle`, when there
+are unpushed commits), `uncommitted.patch` / `staged.patch` diffs (when
+dirty), copies of preserved assets under `preserved/`, and a
+`manifest.json` whose SHA-256 and byte counts are re-checked against disk
+(plus `git bundle verify`). If verification fails, the entry becomes
+`skip-backup-failed` and the worktree is left untouched. Clean entries are
+removed with `git worktree remove` (forced only after backup, falling back
+to a plain recursive delete plus `git worktree prune`).
+
+## Integration snippets (Claude, Antigravity, Codex, OpenCode)
+
+`node scripts/machine-coord.mjs snippet [--agent claude|antigravity|codex|opencode|all]`
+prints copy-pasteable project-instruction snippets. It only prints text —
+it never modifies global agent configuration (`~/.claude`, `~/.codex`,
+`~/.gemini`, `~/.opencode`); paste the snippet into the project's own
+instruction file (`CLAUDE.md` for Claude, the project's Antigravity rules
+or GEMINI instructions, `AGENTS.md` for Codex and OpenCode).
+
+Core guidance in every snippet:
+
+```markdown
+# Machine coordination (IntentMeans)
+
+This machine is shared. Coordinate heavy work through the machine slot
+pools instead of running unbounded parallel jobs:
+
+- Wrap heavy commands in a slot:
+  `node scripts/machine-coord.mjs run --pool heavy --label "<short-label>" -- <command>`
+- Pools: `heavy`, `blender`, `gpu`, `browser-capture`, `xr-headset`.
+  Slot-held child processes get capped `TURBO_CONCURRENCY` / vitest worker
+  counts.
+- For a USB-connected XR headset (e.g. Meta Quest 3 over ADB validation or
+  XR perf runs), use the exclusive `xr-headset` pool:
+  `node scripts/machine-coord.mjs run --pool xr-headset --label "<short-label>" -- <command>`
+- Before benchmarks or measurements that need a still machine, quiesce:
+  `node scripts/machine-coord.mjs quiesce --label "<label>" --drain-timeout-ms 60000 -- <command>`
+  Quiesce drains running jobs, holds every pool, and releases afterwards.
+- Check who is using the machine first:
+  `node scripts/machine-coord.mjs status --json`
+- Worktree cleanup is dry-run by default and backup-verified with
+  `--apply`; never delete worktrees by hand:
+  `node scripts/machine-coord.mjs cleanup --root <managed-dir> --json`
+- In TypeScript, prefer `withMachineSlot` / `withQuiesce` /
+  `runCommandWithMachineSlot` from `@intentmeans/kernel`.
+```
