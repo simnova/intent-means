@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -25,15 +25,26 @@ function fakeDeps(overrides: Partial<AgentProbeDeps> = {}): AgentProbeDeps {
     ['codex', '/usr/local/bin/codex'],
     ['grok', '/usr/local/bin/grok'],
     ['opencode', '/usr/local/bin/opencode'],
+    ['cursor-agent', '/usr/local/bin/cursor-agent'],
+    ['agy', '/usr/local/bin/agy'],
   ]);
   const existing = new Set<string>();
   const nonEmpty = new Set<string>();
+  const executables = new Set<string>();
   return {
     which: (command) => binaries.get(command) ?? null,
-    exists: (target) => existing.has(target) || nonEmpty.has(target),
+    exists: (target) => existing.has(target) || nonEmpty.has(target) || executables.has(target),
     isNonEmptyFile: (target) => nonEmpty.has(target),
     readJsonKeysOnly: () => null,
     runVersion: (binaryPath) => `tool 1.2.3 (${binaryPath})`,
+    // Hermetic Cursor probes: no real binary is executed unless a test
+    // explicitly overrides runCursorStatus with a fixture.
+    runCursorStatus: () => null,
+    // Hermetic Antigravity probe: the real `security` command never runs
+    // unless a test explicitly overrides keychainItemExists with a fixture.
+    keychainItemExists: () => false,
+    isExecutable: (target) => executables.has(target),
+    realpath: (target) => target,
     homeDir: HOME,
     hostname: 'dev-mac',
     platform: 'darwin',
@@ -52,16 +63,27 @@ function agentById(report = detectLocalAgents(fakeDeps()), id: CodingAgentId) {
 }
 
 describe('detectLocalAgents', () => {
-  it('reports all four agents in order with injected metadata', () => {
+  it('reports all six agents in order with injected metadata', () => {
     const report = detectLocalAgents(fakeDeps());
     expect(report.detectedAt).toBe(NOW);
     expect(report.hostname).toBe('dev-mac');
     expect(report.platform).toBe('darwin');
     expect(report.arch).toBe('arm64');
-    expect(report.agents.map((entry) => entry.id)).toEqual(['claude', 'codex', 'grok', 'opencode']);
+    expect(report.agents.map((entry) => entry.id)).toEqual([
+      'claude',
+      'codex',
+      'grok',
+      'opencode',
+      'cursor',
+      'antigravity',
+    ]);
     expect(agentById(report, 'claude').binaryPath).toBe('/usr/local/bin/claude');
     expect(agentById(report, 'claude').version).toContain('tool 1.2.3');
     expect(agentById(report, 'claude').displayName).toBe('Claude');
+    expect(agentById(report, 'cursor').displayName).toBe('Cursor');
+    expect(agentById(report, 'cursor').binaryPath).toBe('/usr/local/bin/cursor-agent');
+    expect(agentById(report, 'antigravity').displayName).toBe('Antigravity');
+    expect(agentById(report, 'antigravity').binaryPath).toBe('/usr/local/bin/agy');
   });
 
   it('marks installed-but-not-signed-in agents as local-cli and cannot delegate', () => {
@@ -179,6 +201,473 @@ describe('detectLocalAgents', () => {
     expect(agentById(detectLocalAgents(deps), 'opencode').binaryPath).toBe(fallback);
   });
 
+  it('detects cursor-agent on PATH as installed but not signed in by default', () => {
+    const cursor = agentById(detectLocalAgents(fakeDeps()), 'cursor');
+    expect(cursor.installed).toBe(true);
+    expect(cursor.binaryPath).toBe('/usr/local/bin/cursor-agent');
+    expect(cursor.displayName).toBe('Cursor');
+    expect(cursor.signedIn).toBe(false);
+    expect(cursor.authSource).toBe('local-cli');
+    expect(cursor.canDelegate).toBe(false);
+  });
+
+  it('falls back to ~/.local/bin/cursor-agent when it is executable', () => {
+    const fallback = path.join(HOME, '.local', 'bin', 'cursor-agent');
+    const deps = fakeDeps({
+      which: () => null,
+      exists: (target) => target === fallback,
+      isExecutable: (target) => target === fallback,
+    });
+    const cursor = agentById(detectLocalAgents(deps), 'cursor');
+    expect(cursor.installed).toBe(true);
+    expect(cursor.binaryPath).toBe(fallback);
+  });
+
+  it('does not count a non-executable ~/.local/bin/cursor-agent fallback', () => {
+    const fallback = path.join(HOME, '.local', 'bin', 'cursor-agent');
+    const deps = fakeDeps({
+      which: () => null,
+      exists: (target) => target === fallback,
+      isExecutable: () => false,
+    });
+    const cursor = agentById(detectLocalAgents(deps), 'cursor');
+    expect(cursor.installed).toBe(false);
+    expect(cursor.binaryPath).toBeNull();
+  });
+
+  it('does not report a Grok "agent" on PATH as cursor', () => {
+    const grokAgent = path.join(HOME, '.grok', 'bin', 'agent');
+    const deps = fakeDeps({
+      which: (command) => {
+        if (command === 'agent') {
+          return grokAgent;
+        }
+        if (command === 'cursor-agent') {
+          return null;
+        }
+        return '/usr/local/bin/grok';
+      },
+      realpath: (target) =>
+        target === grokAgent ? path.join(HOME, '.grok', 'bin', 'grok-1.0.89') : target,
+    });
+    const report = detectLocalAgents(deps);
+    expect(agentById(report, 'cursor').installed).toBe(false);
+    expect(agentById(report, 'cursor').binaryPath).toBeNull();
+    expect(agentById(report, 'grok').installed).toBe(true);
+  });
+
+  it('reports an "agent" that resolves to cursor-agent as cursor', () => {
+    const agentPath = path.join(HOME, '.local', 'bin', 'agent');
+    const realCursor = path.join(
+      HOME,
+      '.local',
+      'share',
+      'cursor-agent',
+      'versions',
+      '2026.10.12-d47ca18',
+      'cursor-agent',
+    );
+    const deps = fakeDeps({
+      which: (command) => {
+        if (command === 'agent') {
+          return agentPath;
+        }
+        if (command === 'cursor-agent') {
+          return null;
+        }
+        return '/usr/local/bin/x';
+      },
+      realpath: (target) => (target === agentPath ? realCursor : target),
+    });
+    const cursor = agentById(detectLocalAgents(deps), 'cursor');
+    expect(cursor.installed).toBe(true);
+    expect(cursor.binaryPath).toBe(agentPath);
+  });
+
+  it('reports ~/.local/bin/agent resolving under a cursor-agent directory as cursor', () => {
+    const agentPath = path.join(HOME, '.local', 'bin', 'agent');
+    const realAgent = path.join(
+      HOME,
+      '.local',
+      'share',
+      'cursor-agent',
+      'versions',
+      '2026.10.12-d47ca18',
+      'agent',
+    );
+    const deps = fakeDeps({
+      which: (command) =>
+        command === 'agent' || command === 'cursor-agent' ? null : '/usr/local/bin/x',
+      exists: (target) => target === agentPath,
+      isExecutable: (target) => target === agentPath,
+      realpath: (target) => (target === agentPath ? realAgent : target),
+    });
+    const cursor = agentById(detectLocalAgents(deps), 'cursor');
+    expect(cursor.installed).toBe(true);
+    expect(cursor.binaryPath).toBe(agentPath);
+  });
+
+  it('does not count an "agent" whose realpath fails', () => {
+    const deps = fakeDeps({
+      which: (command) => {
+        if (command === 'agent') {
+          return '/some/bin/agent';
+        }
+        if (command === 'cursor-agent') {
+          return null;
+        }
+        return '/usr/local/bin/x';
+      },
+      realpath: () => {
+        throw new Error('no such file');
+      },
+    });
+    expect(agentById(detectLocalAgents(deps), 'cursor').installed).toBe(false);
+  });
+
+  it('does not count the Cursor editor app without the agent CLI', () => {
+    const editorApps = ['/Applications/Cursor.app', path.join(HOME, 'Applications', 'Cursor.app')];
+    const deps = fakeDeps({
+      which: (command) =>
+        command === 'cursor-agent' || command === 'agent' ? null : '/usr/local/bin/x',
+      exists: (target) => editorApps.includes(target),
+      isExecutable: () => false,
+    });
+    const cursor = agentById(detectLocalAgents(deps), 'cursor');
+    expect(cursor.installed).toBe(false);
+    expect(cursor.binaryPath).toBeNull();
+    expect(cursor.signedIn).toBe(false);
+    expect(cursor.canDelegate).toBe(false);
+  });
+
+  it('marks cursor signed in only when the status probe reports isAuthenticated true', () => {
+    const seenBinaryPaths: string[] = [];
+    const signedInDeps = fakeDeps({
+      runCursorStatus: (binaryPath) => {
+        seenBinaryPaths.push(binaryPath);
+        return JSON.stringify({
+          isAuthenticated: true,
+          status: 'authenticated',
+          hasAccessToken: true,
+          hasRefreshToken: true,
+        });
+      },
+    });
+    const signedIn = agentById(detectLocalAgents(signedInDeps), 'cursor');
+    expect(seenBinaryPaths).toEqual(['/usr/local/bin/cursor-agent']);
+    expect(signedIn.signedIn).toBe(true);
+    expect(signedIn.authSource).toBe('local-subscription');
+    expect(signedIn.canDelegate).toBe(true);
+
+    const signedOutDeps = fakeDeps({
+      runCursorStatus: () => JSON.stringify({ isAuthenticated: false, status: 'unauthenticated' }),
+    });
+    const signedOut = agentById(detectLocalAgents(signedOutDeps), 'cursor');
+    expect(signedOut.signedIn).toBe(false);
+    expect(signedOut.authSource).toBe('local-cli');
+    expect(signedOut.canDelegate).toBe(false);
+  });
+
+  it('treats malformed cursor status output as signed out', () => {
+    for (const raw of ['not json', '{"isAuthenticated":"true"}', '{"status":"ok"}', '']) {
+      const deps = fakeDeps({ runCursorStatus: () => raw });
+      const cursor = agentById(detectLocalAgents(deps), 'cursor');
+      expect(cursor.signedIn).toBe(false);
+      expect(cursor.canDelegate).toBe(false);
+    }
+
+    const throwingDeps = fakeDeps({
+      runCursorStatus: () => {
+        throw new Error('status failed');
+      },
+    });
+    expect(agentById(detectLocalAgents(throwingDeps), 'cursor').signedIn).toBe(false);
+  });
+
+  it('never copies cursor status fields or secrets into the report', () => {
+    const secretValue = 'cursor-secret-value-12345';
+    const deps = fakeDeps({
+      runCursorStatus: () =>
+        JSON.stringify({
+          isAuthenticated: true,
+          status: 'authenticated',
+          access_token: secretValue,
+          refresh_token: secretValue,
+        }),
+    });
+    const report = detectLocalAgents(deps);
+    const cursor = agentById(report, 'cursor');
+    expect(cursor.signedIn).toBe(true);
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain(secretValue);
+    expect(serialized).not.toContain('access_token');
+    expect(serialized).not.toContain('refresh_token');
+    expect(() => assertNoSecretsInReport(report)).not.toThrow();
+  });
+
+  it('does not shell out to a real cursor-agent status when other probes are injected without runCursorStatus', () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'agent-discovery-cursor-gate-'));
+    tmpRoots.push(home);
+    const script = path.join(home, '.local', 'bin', 'cursor-agent');
+    mkdirSync(path.dirname(script), { recursive: true });
+    writeFileSync(
+      script,
+      '#!/bin/sh\nif [ "$1" = "status" ]; then echo \'{"isAuthenticated":true}\'; else echo "2026.10.12-d47ca18"; fi\n',
+      'utf8',
+    );
+    chmodSync(script, 0o755);
+    // `which` is injected (other probes stay real) but runCursorStatus is
+    // not: detection/version use the real filesystem, yet the real status
+    // command must not run unexpectedly.
+    const report = detectLocalAgents({
+      homeDir: home,
+      hostname: 'dev-mac',
+      platform: 'darwin',
+      arch: 'arm64',
+      now: NOW,
+      which: () => null,
+    });
+    const cursor = agentById(report, 'cursor');
+    expect(cursor.installed).toBe(true);
+    expect(cursor.binaryPath).toBe(script);
+    expect(cursor.version).toContain('2026.10.12-d47ca18');
+    expect(cursor.signedIn).toBe(false);
+  });
+
+  it('runs the real cursor-agent status probe with default probes found on PATH', () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'agent-discovery-cursor-path-'));
+    tmpRoots.push(home);
+    const binDir = path.join(home, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const script = path.join(binDir, 'cursor-agent');
+    writeFileSync(
+      script,
+      '#!/bin/sh\nif [ "$1" = "status" ]; then echo \'{"isAuthenticated":true,"status":"authenticated"}\'; else echo "2026.10.12-d47ca18"; fi\n',
+      'utf8',
+    );
+    chmodSync(script, 0o755);
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ''}`;
+    try {
+      const report = detectLocalAgents({
+        homeDir: home,
+        hostname: 'dev-mac',
+        platform: 'darwin',
+        arch: 'arm64',
+        now: NOW,
+      });
+      const cursor = agentById(report, 'cursor');
+      expect(cursor.installed).toBe(true);
+      expect(cursor.binaryPath).toBe(script);
+      expect(cursor.signedIn).toBe(true);
+      expect(cursor.canDelegate).toBe(true);
+    } finally {
+      if (originalPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = originalPath;
+      }
+    }
+  });
+
+  it('does not report a Grok "agent" symlink on the real PATH as cursor', () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'agent-discovery-grok-agent-'));
+    tmpRoots.push(home);
+    const grokBin = path.join(home, '.grok', 'bin');
+    mkdirSync(grokBin, { recursive: true });
+    const grokBinary = path.join(grokBin, 'grok-1.0.89');
+    writeFileSync(grokBinary, '#!/bin/sh\necho grok-1.0.89\n', 'utf8');
+    chmodSync(grokBinary, 0o755);
+    symlinkSync(grokBinary, path.join(grokBin, 'agent'));
+    const originalPath = process.env.PATH;
+    process.env.PATH = grokBin;
+    try {
+      const report = detectLocalAgents({
+        homeDir: home,
+        hostname: 'dev-mac',
+        platform: 'darwin',
+        arch: 'arm64',
+        now: NOW,
+      });
+      const cursor = agentById(report, 'cursor');
+      expect(cursor.installed).toBe(false);
+      expect(cursor.binaryPath).toBeNull();
+    } finally {
+      if (originalPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = originalPath;
+      }
+    }
+  });
+
+  it('detects agy on PATH as installed but not signed in by default', () => {
+    const antigravity = agentById(detectLocalAgents(fakeDeps()), 'antigravity');
+    expect(antigravity.installed).toBe(true);
+    expect(antigravity.binaryPath).toBe('/usr/local/bin/agy');
+    expect(antigravity.displayName).toBe('Antigravity');
+    expect(antigravity.signedIn).toBe(false);
+    expect(antigravity.authSource).toBe('local-cli');
+    expect(antigravity.canDelegate).toBe(false);
+  });
+
+  it('falls back to ~/.local/bin/agy when executable (preferred over ~/.gemini/bin/agy)', () => {
+    const localBin = path.join(HOME, '.local', 'bin', 'agy');
+    const geminiBin = path.join(HOME, '.gemini', 'bin', 'agy');
+    const deps = fakeDeps({
+      which: (command) => (command === 'agy' ? null : '/usr/local/bin/x'),
+      exists: (target) => target === localBin || target === geminiBin,
+      isExecutable: (target) => target === localBin || target === geminiBin,
+    });
+    const antigravity = agentById(detectLocalAgents(deps), 'antigravity');
+    expect(antigravity.installed).toBe(true);
+    expect(antigravity.binaryPath).toBe(localBin);
+  });
+
+  it('falls back to ~/.gemini/bin/agy when ~/.local/bin/agy is not executable', () => {
+    const localBin = path.join(HOME, '.local', 'bin', 'agy');
+    const geminiBin = path.join(HOME, '.gemini', 'bin', 'agy');
+    const deps = fakeDeps({
+      which: (command) => (command === 'agy' ? null : '/usr/local/bin/x'),
+      exists: (target) => target === localBin || target === geminiBin,
+      isExecutable: (target) => target === geminiBin,
+    });
+    const antigravity = agentById(detectLocalAgents(deps), 'antigravity');
+    expect(antigravity.installed).toBe(true);
+    expect(antigravity.binaryPath).toBe(geminiBin);
+  });
+
+  it('does not count non-executable agy fallbacks', () => {
+    const deps = fakeDeps({
+      which: (command) => (command === 'agy' ? null : '/usr/local/bin/x'),
+      exists: (target) =>
+        target === path.join(HOME, '.local', 'bin', 'agy') ||
+        target === path.join(HOME, '.gemini', 'bin', 'agy'),
+      isExecutable: () => false,
+    });
+    const antigravity = agentById(detectLocalAgents(deps), 'antigravity');
+    expect(antigravity.installed).toBe(false);
+    expect(antigravity.binaryPath).toBeNull();
+  });
+
+  it('does not count the Antigravity IDE app without the agy CLI', () => {
+    const editorApps = [
+      '/Applications/Antigravity.app',
+      path.join(HOME, 'Applications', 'Antigravity.app'),
+      '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+    ];
+    const deps = fakeDeps({
+      which: (command) => (command === 'agy' ? null : '/usr/local/bin/x'),
+      exists: (target) => editorApps.includes(target),
+      isExecutable: () => false,
+    });
+    const antigravity = agentById(detectLocalAgents(deps), 'antigravity');
+    expect(antigravity.installed).toBe(false);
+    expect(antigravity.binaryPath).toBeNull();
+    expect(antigravity.signedIn).toBe(false);
+    expect(antigravity.authSource).toBe('none');
+    expect(antigravity.canDelegate).toBe(false);
+  });
+
+  it('marks antigravity signed in when the injected keychain probe finds the login item', () => {
+    const seen: Array<[string, string]> = [];
+    const deps = fakeDeps({
+      keychainItemExists: (service, account) => {
+        seen.push([service, account]);
+        return true;
+      },
+    });
+    const antigravity = agentById(detectLocalAgents(deps), 'antigravity');
+    expect(seen).toEqual([['gemini', 'antigravity']]);
+    expect(antigravity.signedIn).toBe(true);
+    expect(antigravity.authSource).toBe('local-subscription');
+    expect(antigravity.canDelegate).toBe(true);
+  });
+
+  it('detects antigravity sign-in from the google_accounts.json "active" key name only', () => {
+    const accountsPath = path.join(HOME, '.gemini', 'google_accounts.json');
+    const deps = fakeDeps({
+      exists: (target) => target === accountsPath,
+      readJsonKeysOnly: (target) => (target === accountsPath ? ['active', 'old'] : null),
+      keychainItemExists: () => false,
+    });
+    const antigravity = agentById(detectLocalAgents(deps), 'antigravity');
+    expect(antigravity.signedIn).toBe(true);
+    expect(antigravity.authSource).toBe('local-subscription');
+    expect(antigravity.canDelegate).toBe(true);
+
+    const oldOnlyDeps = fakeDeps({
+      exists: (target) => target === accountsPath,
+      readJsonKeysOnly: (target) => (target === accountsPath ? ['old'] : null),
+      keychainItemExists: () => false,
+    });
+    expect(agentById(detectLocalAgents(oldOnlyDeps), 'antigravity').signedIn).toBe(false);
+  });
+
+  it('marks antigravity signed out when neither sign-in signal is present', () => {
+    const deps = fakeDeps({
+      keychainItemExists: () => false,
+      readJsonKeysOnly: () => null,
+    });
+    const antigravity = agentById(detectLocalAgents(deps), 'antigravity');
+    expect(antigravity.installed).toBe(true);
+    expect(antigravity.signedIn).toBe(false);
+    expect(antigravity.authSource).toBe('local-cli');
+    expect(antigravity.canDelegate).toBe(false);
+
+    const throwingDeps = fakeDeps({
+      keychainItemExists: () => {
+        throw new Error('keychain unavailable');
+      },
+      readJsonKeysOnly: () => {
+        throw new Error('unreadable');
+      },
+    });
+    expect(agentById(detectLocalAgents(throwingDeps), 'antigravity').signedIn).toBe(false);
+  });
+
+  it('never copies google_accounts values into the report', () => {
+    const secretValue = 'antigravity-secret-value-12345';
+    const accountsPath = path.join(HOME, '.gemini', 'google_accounts.json');
+    const deps = fakeDeps({
+      keychainItemExists: () => true,
+      readJsonKeysOnly: (target) =>
+        target === accountsPath ? { active: secretValue, old: secretValue } : null,
+    });
+    const report = detectLocalAgents(deps);
+    const antigravity = agentById(report, 'antigravity');
+    expect(antigravity.signedIn).toBe(true);
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain(secretValue);
+    expect(serialized).not.toContain('google_accounts');
+    expect(() => assertNoSecretsInReport(report)).not.toThrow();
+  });
+
+  it('does not shell out to the real security command when other probes are injected without keychainItemExists', () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'agent-discovery-antigravity-gate-'));
+    tmpRoots.push(home);
+    const script = path.join(home, '.local', 'bin', 'agy');
+    mkdirSync(path.dirname(script), { recursive: true });
+    writeFileSync(script, '#!/bin/sh\necho "1.6.4"\n', 'utf8');
+    chmodSync(script, 0o755);
+    // `which` is injected (other probes stay real) but keychainItemExists is
+    // not: detection/version use the real filesystem, yet the real
+    // `security find-generic-password` command must not run unexpectedly.
+    const report = detectLocalAgents({
+      homeDir: home,
+      hostname: 'dev-mac',
+      platform: 'darwin',
+      arch: 'arm64',
+      now: NOW,
+      which: () => null,
+    });
+    const antigravity = agentById(report, 'antigravity');
+    expect(antigravity.installed).toBe(true);
+    expect(antigravity.binaryPath).toBe(script);
+    expect(antigravity.version).toContain('1.6.4');
+    expect(antigravity.signedIn).toBe(false);
+  });
+
   it('reports not-installed agents with none auth source and null fields', () => {
     const deps = fakeDeps({
       which: () => null,
@@ -239,9 +728,21 @@ describe('detectLocalAgents', () => {
       runVersion: () => {
         throw new Error('boom');
       },
+      runCursorStatus: () => {
+        throw new Error('boom');
+      },
+      keychainItemExists: () => {
+        throw new Error('boom');
+      },
+      isExecutable: () => {
+        throw new Error('boom');
+      },
+      realpath: () => {
+        throw new Error('boom');
+      },
     });
     const report = detectLocalAgents(deps);
-    expect(report.agents).toHaveLength(4);
+    expect(report.agents).toHaveLength(6);
     expect(report.agents.every((entry) => !entry.installed)).toBe(true);
   });
 
@@ -258,6 +759,10 @@ describe('detectLocalAgents', () => {
       isNonEmptyFile: undefined,
       readJsonKeysOnly: undefined,
       runVersion: undefined,
+      runCursorStatus: undefined,
+      keychainItemExists: undefined,
+      isExecutable: undefined,
+      realpath: undefined,
     });
     const report = detectLocalAgents(deps);
     expect(agentById(report, 'codex').signedIn).toBe(true);

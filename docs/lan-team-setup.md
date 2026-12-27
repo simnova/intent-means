@@ -43,7 +43,13 @@ insecure fallback only.
   `409`; stale claim/intent versions conflict on optimistic concurrency.
 - Agent discovery only checks that a CLI binary exists, that a
   credential/config file exists and is non-empty, and top-level JSON key
-  names. **Credential values are never read into reports or transmitted.**
+  names — except Cursor, whose sign-in is the `isAuthenticated` boolean
+  reported by `cursor-agent status` (its login lives in the macOS
+  keychain, so there is no credential file to check, and no other status
+  field is read), and Antigravity, whose sign-in is the existence of its
+  macOS keychain login item (the credential value is never requested) or
+  an `active` top-level key name in `~/.gemini/google_accounts.json`.
+  **Credential values are never read into reports or transmitted.**
 
 Certificate pinning mechanics: the pinned HTTPS client connects with
 `rejectUnauthorized: true` and `ca: [<pinned cert PEM>]`, so OpenSSL
@@ -318,16 +324,30 @@ Each Mac keeps using its own signed-in agent subscriptions. Discovery
 advertises what is installed **and** signed in locally, and heartbeats
 refresh that advertisement — nothing is shared between machines:
 
-| Agent    | Detected on PATH                          | Signed-in signal (presence/size/keys only)                                    | Advertised as        |
-| -------- | ----------------------------------------- | ----------------------------------------------------------------------------- | -------------------- |
-| Claude   | `claude`, or `~/.local/bin/claude`        | `~/.claude/.credentials.json` or `~/.claude.json` non-empty                   | `local-subscription` |
-| Codex    | `codex`                                   | `~/.codex/auth.json` non-empty                                                | `local-subscription` |
-| Grok     | `grok`                                    | `~/.grok/config.json` or `~/.grok/sessions` present                           | `local-subscription` |
-| OpenCode | `opencode`, or `~/.opencode/bin/opencode` | `~/.local/share/opencode/auth.json` non-empty or `~/.config/opencode` present | `local-subscription` |
+| Agent       | Detected on PATH                                                                                                                                                                                                                                             | Signed-in signal (presence/size/keys only)                                                                                                                                                     | Advertised as        |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| Claude      | `claude`, or `~/.local/bin/claude`                                                                                                                                                                                                                           | `~/.claude/.credentials.json` or `~/.claude.json` non-empty                                                                                                                                    | `local-subscription` |
+| Codex       | `codex`                                                                                                                                                                                                                                                      | `~/.codex/auth.json` non-empty                                                                                                                                                                 | `local-subscription` |
+| Grok        | `grok`                                                                                                                                                                                                                                                       | `~/.grok/config.json` or `~/.grok/sessions` present                                                                                                                                            | `local-subscription` |
+| OpenCode    | `opencode`, or `~/.opencode/bin/opencode`                                                                                                                                                                                                                    | `~/.local/share/opencode/auth.json` non-empty or `~/.config/opencode` present                                                                                                                  | `local-subscription` |
+| Cursor      | `cursor-agent` on PATH, or `~/.local/bin/cursor-agent` (executable); an `agent` command (`agent` on PATH or `~/.local/bin/agent`) only when it resolves through symlinks to `cursor-agent` or under a `cursor-agent` directory — a Grok `agent` never counts | `cursor-agent status --format json` reports `isAuthenticated: true` (only that boolean is read)                                                                                                | `local-subscription` |
+| Antigravity | `agy` on PATH, or `~/.local/bin/agy` (executable), or `~/.gemini/bin/agy` (executable)                                                                                                                                                                       | macOS keychain login item exists (service `gemini`, account `antigravity`; existence only, value never read) or `~/.gemini/google_accounts.json` has an `active` top-level key (key name only) | `local-subscription` |
+
+The Cursor editor app (`/Applications/Cursor.app`) alone does **not**
+count as the Cursor agent CLI: installing the editor does not make Cursor
+installed or delegatable — the `cursor-agent` CLI above must be present.
+
+The Antigravity IDE app (`/Applications/Antigravity.app`) alone likewise
+does **not** count as the Antigravity CLI: the `agy` binary above must be
+present for Antigravity to be installed or delegatable. Discovery never
+runs an Antigravity prompt (nor `agy usage`, `agy models`, or anything
+else that contacts the service) — the only Antigravity invocation is
+`agy --version` for the version string.
 
 `canDelegate` is true only when the agent is both installed and signed in.
 Authenticate each agent on its own machine with its own CLI (e.g.
-`claude`, `codex login`, Grok sign-in, `opencode auth`) — never copy
+`claude`, `codex login`, Grok sign-in, `opencode auth`, Cursor sign-in via
+the `cursor-agent` CLI, Antigravity sign-in via the `agy` CLI) — never copy
 credential files between Macs; the LAN protocol does not need them.
 
 Daily worker commands:

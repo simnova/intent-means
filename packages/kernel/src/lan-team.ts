@@ -287,7 +287,14 @@ const MAX_PAIRING_TTL_SECONDS = 900;
 const PAIR_EXCHANGE_RATE_LIMIT = 5;
 const PAIR_EXCHANGE_WINDOW_MS = 60_000;
 const DEFAULT_SEED_PROJECTS: readonly string[] = ['openclinxr', 'opencloudxr', 'intent-means'];
-const CODING_AGENT_IDS: ReadonlySet<string> = new Set(['claude', 'codex', 'grok', 'opencode']);
+const CODING_AGENT_IDS: ReadonlySet<string> = new Set([
+  'claude',
+  'codex',
+  'grok',
+  'opencode',
+  'cursor',
+  'antigravity',
+]);
 
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
@@ -3037,7 +3044,8 @@ export class LanTeamServer {
       if (preferredRaw !== undefined && !CODING_AGENT_IDS.has(preferredRaw)) {
         throw new HttpError(400, {
           error: 'VALIDATION_ERROR',
-          message: 'preferredAgent must be one of claude, codex, grok, opencode',
+          message:
+            'preferredAgent must be one of claude, codex, grok, opencode, cursor, antigravity',
         });
       }
       const now = this.nowIso();
@@ -3122,7 +3130,8 @@ export class LanTeamServer {
         } else {
           throw new HttpError(400, {
             error: 'VALIDATION_ERROR',
-            message: 'preferredAgent must be one of claude, codex, grok, opencode',
+            message:
+              'preferredAgent must be one of claude, codex, grok, opencode, cursor, antigravity',
           });
         }
       }
