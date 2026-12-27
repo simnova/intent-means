@@ -21,6 +21,18 @@ export { IntentMeansError, isIntentMeansError } from './errors.js';
 export { hashToken, randomId, randomToken, safeEqual } from './hash.js';
 export { type ImCommand, imErrorReply, parseImCommand, shaPrefixMatches } from './im-commands.js';
 export { parseAdvisoryList, parseConstraints, parseOutcomes } from './intent.js';
+export {
+  type CombinedSectionResult,
+  type CombineInsertionsOptions,
+  type CombineInsertionsResult,
+  type CombineOrder,
+  type CombineReason,
+  combineDiff3Insertions,
+  isSupportedMergeInsertionsPath,
+  type ParseDiff3Result,
+  type ParsedConflictSection,
+  parseDiff3Conflicts,
+} from './merge-insertions.js';
 export { type PathTreeLookup, pathTreeSha } from './path-tree-sha.js';
 export {
   filterRepoPrefixes,

@@ -157,6 +157,20 @@ pnpm --filter @intentmeans/db test
 pnpm --filter @intentmeans/engine test
 ```
 
+## Combining parallel insertions (opt-in)
+
+`pnpm merge:combine` (`node scripts/combine-insertions.mjs`) helps integrate two parallel branches when both branches independently **inserted** different code at the same place. It is opt-in, never commits, and resolves a diff3 conflict section only when the base section is empty, both sides are non-empty, neither side redeclares a name or repeats a non-trivial line from the other side, and both sides are bracket/string balanced. Identical insertions keep one copy. Everything else — modified or deleted base lines, duplicate declarations, unbalanced insertions, merge-style conflicts without a base section, and files outside `.ts .tsx .js .jsx .mts .cts .mjs .cjs` — stays conflicted with its markers for a human or agent. The pure parser/combiner is `combineDiff3Insertions` / `parseDiff3Conflicts` in `@intentmeans/kernel` (`packages/kernel/src/merge-insertions.ts`); the CLI supplies the git glue (`git merge-file --diff3` from index stages, or `git merge-tree` for replay).
+
+```bash
+# Inside a conflicted merge (MERGE_HEAD exists): resolve safe sections, git-add fully resolved files
+node scripts/combine-insertions.mjs [--dry-run] [--order auto|ours-first|theirs-first] [--json]
+
+# Replay ours vs theirs without checkout/merge/refs changes; optionally write resolved contents
+node scripts/combine-insertions.mjs --replay <ours-commit> <theirs-commit> [--repo path] [--out dir]
+```
+
+Both modes print a JSON summary (files examined, sections total/resolved/left, per-file details) and exit `0` when no sections remain, `1` when some remain, `2` on usage error. Default order is `auto`: the side whose first non-blank line sorts first by code-unit comparison goes first, so the result does not depend on which branch was merged first.
+
 ## Production: Grok Build + Postgres
 
 Grok Build publishes this repo as a Next.js app from the repository root. `cursor-app.json` declares Postgres; the platform sets `DATABASE_URL` at build and runtime. `pnpm build` runs `next build` and then `scripts/migrate.mjs`, which applies `packages/db/migrations/*.sql` under an advisory lock. The API also migrates on first connection.
