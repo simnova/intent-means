@@ -9,6 +9,14 @@
  * conflicted, markers intact.
  */
 
+import {
+  analyzeGoSide,
+  goConflictingNames,
+  goHasCaseOrderHazard,
+  goHasDuplicateFragmentStatement,
+  isGoMergeInsertionsPath,
+} from './merge-insertions-go.js';
+
 export type CombineOrder = 'auto' | 'ours-first' | 'theirs-first';
 
 export type CombineReason =
@@ -77,6 +85,7 @@ const SUPPORTED_EXTENSIONS = new Set([
   '.cts',
   '.mjs',
   '.cjs',
+  '.go',
 ]);
 
 export function isSupportedMergeInsertionsPath(filePath: string): boolean {
@@ -677,6 +686,7 @@ function decideSection(
   section: ParsedConflictSection,
   unsupported: boolean,
   order: CombineOrder,
+  isGo: boolean,
 ): SectionDecision {
   const unresolved = (reason: CombineReason, conflictingNames: string[] = []): SectionDecision => ({
     resolved: false,
@@ -709,17 +719,35 @@ function decideSection(
     };
   }
 
-  const oursNames = extractDeclaredNames(section.ours);
-  const theirsNames = extractDeclaredNames(section.theirs);
-  const conflictingNames = [...theirsNames].filter((name) => oursNames.has(name)).sort();
-  if (conflictingNames.length > 0) {
-    return unresolved('duplicate-declaration', conflictingNames);
-  }
-  if (duplicateLineIntersection(section.ours, section.theirs)) {
-    return unresolved('duplicate-declaration');
-  }
-  if (!isBalancedSide(section.ours) || !isBalancedSide(section.theirs)) {
-    return unresolved('unbalanced');
+  if (isGo) {
+    const oursAnalysis = analyzeGoSide(section.ours);
+    const theirsAnalysis = analyzeGoSide(section.theirs);
+    const conflictingGoNames = goConflictingNames(oursAnalysis, theirsAnalysis);
+    if (conflictingGoNames.length > 0) {
+      return unresolved('duplicate-declaration', conflictingGoNames);
+    }
+    if (!oursAnalysis.balanced || !theirsAnalysis.balanced) {
+      return unresolved('unbalanced');
+    }
+    if (
+      goHasDuplicateFragmentStatement(oursAnalysis, theirsAnalysis) ||
+      goHasCaseOrderHazard(oursAnalysis, theirsAnalysis)
+    ) {
+      return unresolved('duplicate-declaration');
+    }
+  } else {
+    const oursNames = extractDeclaredNames(section.ours);
+    const theirsNames = extractDeclaredNames(section.theirs);
+    const conflictingNames = [...theirsNames].filter((name) => oursNames.has(name)).sort();
+    if (conflictingNames.length > 0) {
+      return unresolved('duplicate-declaration', conflictingNames);
+    }
+    if (duplicateLineIntersection(section.ours, section.theirs)) {
+      return unresolved('duplicate-declaration');
+    }
+    if (!isBalancedSide(section.ours) || !isBalancedSide(section.theirs)) {
+      return unresolved('unbalanced');
+    }
   }
 
   let replacement: string[];
@@ -749,6 +777,7 @@ export function combineDiff3Insertions(
   const order = options.order ?? 'auto';
   const unsupported =
     options.filePath !== undefined && !isSupportedMergeInsertionsPath(options.filePath);
+  const isGo = options.filePath !== undefined && isGoMergeInsertionsPath(options.filePath);
   const parsed = parseDiff3Conflicts(content);
   const outputLines: string[] = [];
   const sections: CombinedSectionResult[] = [];
@@ -763,7 +792,7 @@ export function combineDiff3Insertions(
       }
     }
 
-    const decision = decideSection(section, unsupported, order);
+    const decision = decideSection(section, unsupported, order, isGo);
     sections.push({
       index: section.index,
       startLine: section.startLine,

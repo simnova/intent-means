@@ -1,7 +1,10 @@
 import type { SqlClient } from '@intentmeans/db';
 import {
   type BoundedContext,
+  type CoChangePair,
+  type CoChangeWarning,
   crossedBoundedContexts,
+  evaluateCoChangePairs,
   type GlossaryTerm,
   IntentMeansError,
   parseBoundedContextInput,
@@ -13,6 +16,7 @@ import {
 import { type AuthPrincipal, requireOwner, requireRole } from './auth.js';
 import { recordEvent } from './events.js';
 import { asIso, asJson, asString, asStringOrNull } from './json.js';
+import { OPENCLOUDXR_CO_CHANGE_PAIRS, OPENCLOUDXR_PROJECT_ID } from './opencloudxr-model.js';
 import type { Runtime } from './runtime.js';
 
 type Json = Record<string, unknown>;
@@ -332,17 +336,25 @@ export async function archiveGlossaryTerm(
 export async function blastRadiusForPaths(
   db: SqlClient,
   projectId: string,
-  paths: string[],
+  paths: readonly string[],
+  coChangePairs?: readonly CoChangePair[],
 ): Promise<{
   changed_file_count: number;
   crossed_context_count: number;
   crossed_bounded_contexts: ReturnType<typeof crossedBoundedContexts>;
+  co_change_warnings: CoChangeWarning[];
+  co_change_paired_complete: string[];
 }> {
   const contexts = await loadBoundedContexts(db, projectId);
-  const crossed = crossedBoundedContexts(paths, contexts);
+  const crossed = crossedBoundedContexts([...paths], contexts);
+  const effectivePairs =
+    coChangePairs ?? (projectId === OPENCLOUDXR_PROJECT_ID ? OPENCLOUDXR_CO_CHANGE_PAIRS : []);
+  const evaluation = evaluateCoChangePairs(paths, effectivePairs);
   return {
     changed_file_count: paths.length,
     crossed_context_count: crossed.length,
     crossed_bounded_contexts: crossed,
+    co_change_warnings: evaluation.warnings,
+    co_change_paired_complete: evaluation.paired_complete,
   };
 }

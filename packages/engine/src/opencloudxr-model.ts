@@ -1,10 +1,12 @@
 import {
+  type CoChangePair,
   mintContenderIds,
   parseAdvisoryList,
   parseBoundedContextInput,
   parseConstraints,
   parseGlossaryTermInput,
   parseOutcomes,
+  validateCoChangePairs,
   validateProfile,
 } from '@intentmeans/kernel';
 import { OPENCLOUDXR_REPO_ID } from './openclinxr-model.js';
@@ -14,6 +16,35 @@ import { upsertContext, upsertTerm } from './self-model.js';
 export const OPENCLOUDXR_PROJECT_ID = 'prj_opencloudxr';
 export const OPENCLOUDXR_SEED_KEY = 'opencloudxr-model-v1';
 export const OPENCLOUDXR_SEED_VERSION = 1;
+
+export const OPENCLOUDXR_CO_CHANGE_PAIRS: CoChangePair[] = validateCoChangePairs([
+  {
+    id: 'opencloudxr-q72-wire-parity',
+    label: 'Q72 wire codec parity (Go <-> JS)',
+    left_paths: ['internal/transport/wire.go'],
+    right_paths: ['internal/viewer/web/q72-wire.mjs'],
+    parity_test_paths: ['internal/viewer/test/q72_wire_ltr.test.mjs'],
+    rationale:
+      'The Go Q72 wire codec in internal/transport/wire.go and the viewer codec in internal/viewer/web/q72-wire.mjs must stay byte-for-byte identical; editing one side without the other drifts the Q72 wire format proven by the LTR parity test.',
+  },
+  {
+    id: 'opencloudxr-audio-wire-parity',
+    label: 'Audio wire parity (Go <-> viewer test)',
+    left_paths: ['internal/transport/audio_wire.go'],
+    right_paths: ['internal/viewer/test/audio_wire.test.mjs'],
+    parity_test_paths: ['internal/viewer/test/audio_wire.test.mjs'],
+    rationale:
+      'The Go audio wire codec in internal/transport/audio_wire.go is held by the viewer audio_wire parity test; editing the codec without that test leaves the audio wire contract unverified.',
+  },
+  {
+    id: 'opencloudxr-health-summary-parity',
+    label: 'Health summary parity (Go <-> viewer dashboard helpers)',
+    left_paths: ['internal/transport/health_summary.go'],
+    right_paths: ['internal/viewer/web/dashboard-helpers.mjs'],
+    rationale:
+      'The Go health summary in internal/transport/health_summary.go and the viewer dashboard helpers in internal/viewer/web/dashboard-helpers.mjs describe the same health contract; editing one side without the other drifts how health is summarized and displayed.',
+  },
+]);
 
 const OWNER_ID = 'own_patrick';
 const RELATED_PROJECT_ID = 'prj_openclinxr';

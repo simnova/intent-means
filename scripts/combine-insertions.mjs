@@ -47,6 +47,40 @@ Exit codes: 0 = no sections remain, 1 = some sections remain, 2 = usage error.`;
 
 class UsageError extends Error {}
 
+async function loadKernelFromSource() {
+  // The TypeScript source imports sibling modules with `.js` specifiers
+  // (for example `./merge-insertions-go.js`), which only exist as `.ts`
+  // files before a build. Map a missing relative `.js` specifier to its
+  // `.ts` counterpart so Node's type stripping can load the source tree.
+  try {
+    const { registerHooks } = await import('node:module');
+    if (typeof registerHooks === 'function') {
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (
+            (specifier.startsWith('./') || specifier.startsWith('../')) &&
+            specifier.endsWith('.js')
+          ) {
+            try {
+              return nextResolve(specifier, context);
+            } catch (error) {
+              if (error?.code !== 'ERR_MODULE_NOT_FOUND') {
+                throw error;
+              }
+            }
+            return nextResolve(`${specifier.slice(0, -3)}.ts`, context);
+          }
+          return nextResolve(specifier, context);
+        },
+      });
+    }
+  } catch {
+    // registerHooks is unavailable on older Node; the plain import below
+    // still works for import-free sources.
+  }
+  return import(new URL('../packages/kernel/src/merge-insertions.ts', import.meta.url).href);
+}
+
 async function loadKernel() {
   try {
     const kernel = await import('@intentmeans/kernel');
@@ -54,9 +88,9 @@ async function loadKernel() {
       return kernel;
     }
   } catch {
-    return import(new URL('../packages/kernel/src/merge-insertions.ts', import.meta.url).href);
+    return loadKernelFromSource();
   }
-  return import(new URL('../packages/kernel/src/merge-insertions.ts', import.meta.url).href);
+  return loadKernelFromSource();
 }
 
 function parseArgs(rawArgv) {

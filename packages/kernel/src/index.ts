@@ -1,6 +1,14 @@
 export { buildCapsule, type CapsuleRequest } from './capsule.js';
 export type { OperatingMeansEntry } from './capsule-session.js';
 export {
+  type CoChangeEvaluationResult,
+  type CoChangePair,
+  type CoChangeWarning,
+  evaluateCoChangePairs,
+  type ManifestCoChangeWarning,
+  validateCoChangePairs,
+} from './co-change.js';
+export {
   decisionCertifiedPrefixes,
   defaultWinnerId,
   findContender,
@@ -34,6 +42,12 @@ export {
   parseDiff3Conflicts,
 } from './merge-insertions.js';
 export {
+  analyzeGoSide,
+  type GoSideAnalysis,
+  goConflictingNames,
+  isGoMergeInsertionsPath,
+} from './merge-insertions-go.js';
+export {
   buildBatchCommitMessage,
   buildPerBranchCommitMessage,
   type CustomPatternMatcher,
@@ -61,6 +75,15 @@ export {
   prefixesOverlap,
 } from './paths.js';
 export { validateProfile } from './profile.js';
+export {
+  computeCoChangeWarnings,
+  loadRepoManifestFromJson,
+  parseRepoManifest,
+  type RepoManifest,
+  type RepoManifestCoChangePair,
+  type RepoManifestIntegration,
+  type RepoManifestTest,
+} from './repo-manifest.js';
 
 export {
   constraintSatisfied,
