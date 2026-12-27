@@ -36,6 +36,7 @@ export {
 export {
   buildBatchCommitMessage,
   buildPerBranchCommitMessage,
+  type CustomPatternMatcher,
   type IntegrationMode,
   type IntegrationOrder,
   type IntegrationReport,

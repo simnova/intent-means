@@ -31,8 +31,15 @@ import { hostname } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import { Script } from 'node:vm';
 
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
+// Wall-clock limit for one custom test-count pattern, executed in a vm
+// context below. A pattern that passes the static backtracking checks can
+// still run for arbitrarily long on up to 16 MB of output, so execution is
+// cut off; 1000 ms leaves headroom for a loaded machine to finish honest
+// patterns over large output.
+const CUSTOM_PATTERN_TIMEOUT_MS = 1000;
 const DEFAULT_LOCK_TIMEOUT_MS = 1800000;
 const DEFAULT_MIN_TEST_COUNT = 1;
 // An ownerless/corrupt lock (crash between mkdir and owner.json) or an
@@ -41,6 +48,7 @@ const DEFAULT_MIN_TEST_COUNT = 1;
 // mkdir, so the grace only ever expires for abandoned locks.
 const LOCK_RECOVERY_GRACE_MS = 5000;
 const LOCK_FILE_NAME = 'intentmeans-integrate.lock';
+const WORKTREE_LOCK_FILE_NAME = 'intent-means-integrate.lock';
 const REPORT_FILE_NAME = 'intentmeans-integrate-report.json';
 const BATCH_STAGING_MESSAGE = 'integrate-parallel staging';
 const STRIPPED_ENV_KEYS = [
@@ -62,6 +70,39 @@ const OPERATION_MARKERS = [
   'rebase-merge',
   'rebase-apply',
 ];
+
+// Precompiled once: RegExp construction, the match loop, token extraction and
+// JSON.stringify of the tokens all run inside the vm context, so only a JSON
+// string crosses back to the host.
+const CUSTOM_PATTERN_SCRIPT = new Script(`
+  const regex = new RegExp(source, flags);
+  const tokens = [];
+  for (const match of text.matchAll(regex)) {
+    const named = match.groups?.count;
+    const token =
+      named !== undefined ? named : match.slice(1).find((group) => group !== undefined);
+    tokens.push(token ?? '');
+  }
+  JSON.stringify(tokens);
+`);
+
+function matchCustomPattern(source, flags, text) {
+  const sandbox = Object.create(null);
+  sandbox.source = source;
+  sandbox.flags = flags;
+  sandbox.text = text;
+  try {
+    const json = CUSTOM_PATTERN_SCRIPT.runInNewContext(sandbox, {
+      timeout: CUSTOM_PATTERN_TIMEOUT_MS,
+    });
+    return JSON.parse(json);
+  } catch (error) {
+    if (error?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
+      return 'timeout';
+    }
+    throw error;
+  }
+}
 
 const USAGE = `Usage:
   node scripts/integrate-parallel.mjs [--repo path] [--config path] --refs a,b,c [--mode batch|per-branch] [options]
@@ -166,7 +207,13 @@ function checkSignal() {
 async function loadKernel() {
   try {
     const kernel = await import('@intentmeans/kernel');
-    if (typeof kernel.validateIntegrationConfig === 'function') {
+    // A stale dist has a 2-parameter parseExecutedTestCount and would
+    // silently ignore the vm matcher argument; only the 3-parameter
+    // signature actually enforces the custom-pattern timeout.
+    if (
+      typeof kernel.validateIntegrationConfig === 'function' &&
+      kernel.parseExecutedTestCount?.length >= 3
+    ) {
       return kernel;
     }
   } catch {
@@ -576,6 +623,31 @@ async function recordHeadSha(ctx) {
   return sha;
 }
 
+// HEAD must not move under a run: an external commit on the branch (or an
+// external switch while batch staging is detached) would otherwise be
+// silently committed on top of, reverting it, or stranded.
+async function verifyHeadUnchanged(ctx, stage) {
+  const expected = ctx.expectedHead;
+  const refResult = await runGit(ctx, ['symbolic-ref', '-q', 'HEAD']);
+  checkSignal();
+  const foundRef = refResult.code === 0 ? firstLine(refResult.stdout) || null : null;
+  const shaResult = await gitCapture(ctx, ['rev-parse', '--verify', 'HEAD^{commit}']);
+  checkSignal();
+  const foundSha = shaResult.code === 0 ? firstLine(shaResult.text) : '';
+  if (foundSha === expected.sha && foundRef === expected.ref) {
+    return;
+  }
+  throw new IntegrationError(
+    stage,
+    1,
+    `HEAD changed outside this run: expected ${expected.sha} on ${expected.ref ?? 'detached HEAD'}, found ${foundSha || '(none)'} on ${foundRef ?? 'detached HEAD'}; refusing to continue`,
+    withRemaining(
+      ctx,
+      'Check `git status` and review HEAD manually; merged changes remain staged if any and nothing destructive was done',
+    ),
+  );
+}
+
 async function getConflictedPaths(ctx) {
   const hint = withRemaining(ctx, 'Check `git status` manually');
   const result = await gitChecked(
@@ -687,11 +759,17 @@ async function runShell(ctx, command, timing) {
 async function runPrepare(ctx) {
   const commands = ctx.config.prepareCommands ?? [];
   setStage(ctx, 'prepare');
+  persistSnapshot(ctx);
   for (const command of commands) {
     checkSignal();
     const result = await runShell(ctx, command, 'prepareMs');
     checkSignal();
     if (result.code !== 0) {
+      try {
+        await unstageReportIfStaged(ctx);
+      } catch {
+        // A failed unstage must not mask the prepare error below.
+      }
       throw new IntegrationError(
         'prepare',
         1,
@@ -703,11 +781,17 @@ async function runPrepare(ctx) {
       );
     }
   }
+  await unstageReportIfStaged(ctx);
+  persistSnapshot(ctx);
   await verifyClean(ctx, 'prepare', 'prepare');
 }
 
 async function runCommit(ctx, message, { perBranch, refs }) {
   setStage(ctx, 'commit');
+  // Prepare can take long; re-check HEAD immediately before committing so an
+  // external commit made meanwhile is never built on silently.
+  await verifyHeadUnchanged(ctx, 'commit');
+  persistSnapshot(ctx);
   const args = ['commit', ...(perBranch ? ['--no-edit'] : []), '-m', message];
   const started = performance.now();
   const result = await runGit(ctx, args, { forward: true, interruptible: true });
@@ -725,9 +809,13 @@ async function runCommit(ctx, message, { perBranch, refs }) {
     );
   }
   const commitSha = await recordHeadSha(ctx);
+  if (commitSha !== '') {
+    ctx.expectedHead.sha = commitSha;
+  }
   for (const refResolution of refs) {
     refResolution.commit = commitSha;
   }
+  persistSnapshot(ctx);
   checkSignal();
   await verifyClean(ctx, 'commit', 'commit');
   return commitSha;
@@ -736,24 +824,50 @@ async function runCommit(ctx, message, { perBranch, refs }) {
 async function stageBatchRef(ctx, refResolution) {
   const hint = withRemaining(ctx, 'Check `git status`; staged batch changes remain');
   const options = { timing: 'mergeMs', hint };
+  const expectedSha = ctx.expectedHead.sha;
   const tree = await gitLine(ctx, ['write-tree'], 'git write-tree failed', options);
   const tempCommit = await gitLine(
     ctx,
-    ['commit-tree', tree, '-p', 'HEAD', '-p', refResolution.sha, '-m', BATCH_STAGING_MESSAGE],
+    ['commit-tree', tree, '-p', expectedSha, '-p', refResolution.sha, '-m', BATCH_STAGING_MESSAGE],
     'git commit-tree failed',
     options,
   );
+  // Compare-and-swap on the expected HEAD: if HEAD moved externally, this
+  // fails instead of moving a HEAD we no longer own.
   await gitLine(
     ctx,
-    ['update-ref', '--no-deref', 'HEAD', tempCommit],
+    ['update-ref', '--no-deref', 'HEAD', tempCommit, expectedSha],
     'git update-ref failed',
     options,
   );
+  ctx.expectedHead = { sha: tempCommit, ref: null };
 }
 
 async function restoreBatchHead(ctx, batch) {
   if (!batch.active) {
     return;
+  }
+  // If HEAD is now symbolic, someone switched it externally: after we
+  // detached it any symbolic HEAD is foreign, and before the first detach
+  // a symbolic HEAD on a different branch is foreign. Leave HEAD where it
+  // is instead of forcing it back onto our branch. No checkSignal here:
+  // restoring must run even after an interrupt.
+  const refResult = await runGit(ctx, ['symbolic-ref', '-q', 'HEAD']);
+  const currentRef = refResult.code === 0 ? firstLine(refResult.stdout) || null : null;
+  if (currentRef && (ctx.expectedHead?.ref === null || currentRef !== batch.branch)) {
+    batch.active = false;
+    const expectedSha = ctx.expectedHead?.sha ?? batch.baseSha;
+    const error = new IntegrationError(
+      'merge',
+      1,
+      `HEAD was switched to ${currentRef} during batch staging; leaving HEAD there, batch staging commit ${expectedSha} remains findable by sha.`,
+      withRemaining(
+        ctx,
+        `Check \`git status\`; HEAD left on ${currentRef} and not forced back during batch staging, and nothing destructive was done`,
+      ),
+    );
+    error.headLeftAlone = true;
+    throw error;
   }
   const args = batch.branch
     ? ['symbolic-ref', 'HEAD', batch.branch]
@@ -769,6 +883,7 @@ async function restoreBatchHead(ctx, batch) {
   // net (restoreBatchQuietly) must be able to retry instead of believing
   // HEAD was already put back.
   batch.active = false;
+  ctx.expectedHead = { sha: batch.baseSha, ref: batch.branch };
 }
 
 // Refs that merged but were not committed yet keep their status (without a
@@ -782,6 +897,7 @@ function markUnmergedRefFailed(refResolution) {
 // Returns false when the ref is already an ancestor of HEAD (nothing to do).
 async function mergeUnlessAncestor(ctx, refResolution) {
   checkSignal();
+  await verifyHeadUnchanged(ctx, 'merge');
   if (await isAncestor(ctx, refResolution.sha, 'HEAD')) {
     refResolution.status = 'already-merged';
     return false;
@@ -797,6 +913,7 @@ async function stageBatchRefs(ctx, integrated) {
       if (await mergeUnlessAncestor(ctx, refResolution)) {
         await stageBatchRef(ctx, refResolution);
         integrated.push(refResolution);
+        persistSnapshot(ctx);
       }
     } catch (error) {
       markUnmergedRefFailed(refResolution);
@@ -815,20 +932,32 @@ async function finishBatchStaging(ctx, batch, pendingError) {
     restoreError = error;
   }
   if (pendingError && restoreError) {
-    // Never swallow a restore failure behind a staging error: HEAD may be
-    // left detached at a temp commit, and the operator (plus the outer
-    // retry in executeIntegration) needs to know and how to fix it.
-    const manualCommand = batch.branch
-      ? `git symbolic-ref HEAD ${batch.branch}`
-      : `git update-ref --no-deref HEAD ${batch.baseSha}`;
-    process.stderr.write(
-      `Warning: failed to restore HEAD after batch staging: ${errorMessage(restoreError)}\n`,
-    );
-    if (pendingError instanceof Error) {
-      pendingError.message = `${pendingError.message}\nAlso failed to restore HEAD: ${errorMessage(restoreError)}; restore manually with \`${manualCommand}\``;
-    }
-    if (pendingError instanceof IntegrationError) {
-      pendingError.recoveryHint = `${pendingError.recoveryHint} Also restore HEAD manually with \`${manualCommand}\`.`;
+    if (restoreError.headLeftAlone) {
+      // HEAD was switched externally and deliberately left alone: say so
+      // instead of suggesting a manual restore onto our branch.
+      process.stderr.write(`Warning: ${errorMessage(restoreError)}\n`);
+      if (pendingError instanceof Error) {
+        pendingError.message = `${pendingError.message}\n${errorMessage(restoreError)}`;
+      }
+      if (pendingError instanceof IntegrationError && restoreError instanceof IntegrationError) {
+        pendingError.recoveryHint = `${pendingError.recoveryHint} ${restoreError.recoveryHint}`;
+      }
+    } else {
+      // Never swallow a restore failure behind a staging error: HEAD may be
+      // left detached at a temp commit, and the operator (plus the outer
+      // retry in executeIntegration) needs to know and how to fix it.
+      const manualCommand = batch.branch
+        ? `git symbolic-ref HEAD ${batch.branch}`
+        : `git update-ref --no-deref HEAD ${batch.baseSha}`;
+      process.stderr.write(
+        `Warning: failed to restore HEAD after batch staging: ${errorMessage(restoreError)}\n`,
+      );
+      if (pendingError instanceof Error) {
+        pendingError.message = `${pendingError.message}\nAlso failed to restore HEAD: ${errorMessage(restoreError)}; restore manually with \`${manualCommand}\``;
+      }
+      if (pendingError instanceof IntegrationError) {
+        pendingError.recoveryHint = `${pendingError.recoveryHint} Also restore HEAD manually with \`${manualCommand}\`.`;
+      }
     }
   }
   if (pendingError) {
@@ -869,6 +998,11 @@ async function runBatch(ctx) {
     pendingError = error;
   }
   await finishBatchStaging(ctx, batch, pendingError);
+  persistSnapshot(ctx);
+  // The branch ref may have moved externally while HEAD was detached for
+  // staging; committing the staged tree on top of it would silently revert
+  // that commit, so re-check HEAD now that it is back on the branch.
+  await verifyHeadUnchanged(ctx, 'merge');
 
   const diffResult = await runGit(ctx, ['diff', '--cached', '--quiet']);
   checkSignal();
@@ -937,9 +1071,16 @@ function isOwnerStale(owner) {
   }
 }
 
-function lockError(ctx, message, hintBase, exitCode = 1) {
+// One handle per lock: the shared full-test lock (stage 'lock') and the
+// per-worktree lock taken before preflight (stage 'preflight'). All lock
+// helpers work on the handle instead of on ctx.config / ctx fields.
+function createLockHandle(lockPath, stage, exitCode) {
+  return { path: lockPath, stage, exitCode, held: false, token: null };
+}
+
+function lockError(ctx, lock, message, hintBase, exitCode = lock.exitCode) {
   return new IntegrationError(
-    'lock',
+    lock.stage,
     exitCode,
     message,
     `${hintBase}. Remaining refs: ${remainingRefsText(ctx)}.`,
@@ -1020,7 +1161,7 @@ function isRecoverableOwnerlessLock(lockPath) {
 // Take the `.recover` mutex, stealing it when an orphaned mutex (SIGKILL
 // inside the critical section) is older than the grace period. Stealing is
 // safe here because removal of the lock itself is re-verified under the mutex.
-function tryTakeRecoverMutex(ctx, recoverPath) {
+function tryTakeRecoverMutex(ctx, lock, recoverPath) {
   try {
     mkdirSync(recoverPath);
     return true;
@@ -1028,8 +1169,9 @@ function tryTakeRecoverMutex(ctx, recoverPath) {
     if (error?.code !== 'EEXIST') {
       throw lockError(
         ctx,
+        lock,
         `Failed to take lock recovery directory ${recoverPath}: ${errorMessage(error)}`,
-        `Check the lock path ${ctx.config.lockPath} and its parent directory, then re-run`,
+        `Check the lock path ${lock.path} and its parent directory, then re-run`,
       );
     }
   }
@@ -1047,18 +1189,19 @@ function tryTakeRecoverMutex(ctx, recoverPath) {
     }
     throw lockError(
       ctx,
+      lock,
       `Failed to take lock recovery directory ${recoverPath}: ${errorMessage(error)}`,
-      `Check the lock path ${ctx.config.lockPath} and its parent directory, then re-run`,
+      `Check the lock path ${lock.path} and its parent directory, then re-run`,
     );
   }
 }
 
 // `staleOwner === null` recovers an ownerless/corrupt lock or a lock-as-file
 // past the grace period; otherwise only the exact stale owner is removed.
-function tryRecoverStaleLock(ctx, staleOwner) {
-  const lockPath = ctx.config.lockPath;
+function tryRecoverStaleLock(ctx, lock, staleOwner) {
+  const lockPath = lock.path;
   const recoverPath = `${lockPath}.recover`;
-  if (!tryTakeRecoverMutex(ctx, recoverPath)) {
+  if (!tryTakeRecoverMutex(ctx, lock, recoverPath)) {
     return false;
   }
   try {
@@ -1076,10 +1219,10 @@ function tryRecoverStaleLock(ctx, staleOwner) {
   }
 }
 
-function writeLockOwner(ctx) {
-  const lockPath = ctx.config.lockPath;
-  ctx.lockToken = randomUUID();
-  ctx.lockHeld = true;
+function writeLockOwner(ctx, lock) {
+  const lockPath = lock.path;
+  lock.token = randomUUID();
+  lock.held = true;
   try {
     // Tmp + rename inside the lock dir: contenders never observe a torn
     // owner.json, and a crash mid-write leaves at most an ownerless lock
@@ -1093,7 +1236,10 @@ function writeLockOwner(ctx) {
           hostname: hostname(),
           startedAt: new Date().toISOString(),
           repo: ctx.root,
-          token: ctx.lockToken,
+          token: lock.token,
+          // A run refused by a live lock uses this to avoid clobbering the
+          // holder's report file.
+          reportPath: ctx.reportPath,
         },
         null,
         2,
@@ -1103,44 +1249,46 @@ function writeLockOwner(ctx) {
     renameSync(tmpOwnerPath, path.join(lockPath, 'owner.json'));
   } catch (error) {
     removeQuietly(lockPath);
-    ctx.lockHeld = false;
-    ctx.lockToken = null;
+    lock.held = false;
+    lock.token = null;
     throw lockError(
       ctx,
+      lock,
       `Failed to write lock owner file in ${lockPath}: ${errorMessage(error)}`,
       `Check the lock path ${lockPath}, then re-run`,
     );
   }
 }
 
-function tryTakeLock(ctx) {
-  const lockPath = ctx.config.lockPath;
+function tryTakeLock(ctx, lock) {
+  const lockPath = lock.path;
   try {
     mkdirSync(lockPath);
   } catch (error) {
     if (error?.code !== 'EEXIST') {
       throw lockError(
         ctx,
+        lock,
         `Failed to acquire lock at ${lockPath}: ${errorMessage(error)}`,
         `Check the lock path ${lockPath} and its parent directory, then re-run`,
       );
     }
     return false;
   }
-  writeLockOwner(ctx);
+  writeLockOwner(ctx, lock);
   return true;
 }
 
-function maybeRecoverStale(ctx, state) {
-  if (ctx.config.lockTimeoutMs === 0 && state.recoveryDone) {
+function maybeRecoverStale(ctx, lock, state) {
+  if (lock === ctx.testLock && ctx.config.lockTimeoutMs === 0 && state.recoveryDone) {
     return false;
   }
-  const owner = readLockOwner(ctx.config.lockPath);
+  const owner = readLockOwner(lock.path);
   let removed = false;
   if (isOwnerStale(owner)) {
-    removed = tryRecoverStaleLock(ctx, owner);
-  } else if (isRecoverableOwnerlessLock(ctx.config.lockPath)) {
-    removed = tryRecoverStaleLock(ctx, null);
+    removed = tryRecoverStaleLock(ctx, lock, owner);
+  } else if (isRecoverableOwnerlessLock(lock.path)) {
+    removed = tryRecoverStaleLock(ctx, lock, null);
   }
   if (removed) {
     state.recoveryDone = true;
@@ -1148,13 +1296,14 @@ function maybeRecoverStale(ctx, state) {
   return removed;
 }
 
-async function waitForLock(ctx, deadline) {
-  const lockPath = ctx.config.lockPath;
+async function waitForLock(ctx, lock, deadline) {
+  const lockPath = lock.path;
   try {
     mkdirSync(path.dirname(lockPath), { recursive: true });
   } catch (error) {
     throw lockError(
       ctx,
+      lock,
       `Failed to create lock parent directory for ${lockPath}: ${errorMessage(error)}`,
       `Check the lock path ${lockPath} and its parent directory, then re-run`,
     );
@@ -1162,10 +1311,10 @@ async function waitForLock(ctx, deadline) {
   const state = { recoveryDone: false };
   while (true) {
     checkSignal();
-    if (tryTakeLock(ctx)) {
+    if (tryTakeLock(ctx, lock)) {
       return;
     }
-    if (maybeRecoverStale(ctx, state)) {
+    if (maybeRecoverStale(ctx, lock, state)) {
       continue;
     }
     if (performance.now() >= deadline) {
@@ -1176,17 +1325,18 @@ async function waitForLock(ctx, deadline) {
   }
 }
 
-async function acquireLock(ctx) {
+async function acquireLock(ctx, lock) {
   const started = performance.now();
   try {
-    await waitForLock(ctx, started + ctx.config.lockTimeoutMs);
-    if (ctx.lockHeld) {
+    await waitForLock(ctx, lock, started + ctx.config.lockTimeoutMs);
+    if (lock.held) {
       return;
     }
     throw lockError(
       ctx,
-      `Timed out acquiring lock at ${ctx.config.lockPath} after ${ctx.config.lockTimeoutMs}ms`,
-      `Lock at ${ctx.config.lockPath} is still held (or its owner record is missing, corrupt, or from another host, or the recovery mutex ${ctx.config.lockPath}.recover is held); wait for it to be released or investigate ${ctx.config.lockPath} and ${ctx.config.lockPath}.recover, then re-run`,
+      lock,
+      `Timed out acquiring lock at ${lock.path} after ${ctx.config.lockTimeoutMs}ms`,
+      `Lock at ${lock.path} is still held (or its owner record is missing, corrupt, or from another host, or the recovery mutex ${lock.path}.recover is held); wait for it to be released or investigate ${lock.path} and ${lock.path}.recover, then re-run`,
       4,
     );
   } finally {
@@ -1194,22 +1344,82 @@ async function acquireLock(ctx) {
   }
 }
 
-function releaseLock(ctx) {
-  if (!ctx.lockHeld || !ctx.lockToken) {
+function worktreeLockBlockedError(ctx, lock, owner) {
+  // Remember the holder so finishReportWrite can leave its report alone.
+  ctx.blockedLockOwner = owner;
+  return lockError(
+    ctx,
+    lock,
+    `Worktree is already being integrated by pid ${owner.pid} on host ${owner.hostname}; refusing to run concurrently (lock at ${lock.path})`,
+    `Wait for pid ${owner.pid} on host ${owner.hostname} to finish, or if that process is certainly gone remove the directory ${lock.path}`,
+  );
+}
+
+// Fail fast on a live fellow run in this worktree: two integrators in one
+// worktree would corrupt each other's index. Poll only while there is no
+// usable owner record yet (a holder between mkdir and owner.json, a crashed
+// holder there, or another process recovering the lock), so abandoned
+// ownerless locks are still recovered by the grace-period logic above.
+async function acquireWorktreeLock(ctx) {
+  const lock = ctx.worktreeLock;
+  const lockPath = lock.path;
+  try {
+    mkdirSync(path.dirname(lockPath), { recursive: true });
+  } catch (error) {
+    throw lockError(
+      ctx,
+      lock,
+      `Failed to create lock parent directory for ${lockPath}: ${errorMessage(error)}`,
+      `Check the lock path ${lockPath} and its parent directory, then re-run`,
+    );
+  }
+  const deadline = performance.now() + LOCK_RECOVERY_GRACE_MS + 1000;
+  const state = { recoveryDone: false };
+  while (true) {
+    checkSignal();
+    if (tryTakeLock(ctx, lock)) {
+      return;
+    }
+    const owner = readLockOwner(lockPath);
+    if (hasValidOwnerShape(owner) && !isOwnerStale(owner)) {
+      throw worktreeLockBlockedError(ctx, lock, owner);
+    }
+    if (maybeRecoverStale(ctx, lock, state)) {
+      continue;
+    }
+    if (performance.now() >= deadline) {
+      const finalOwner = readLockOwner(lockPath);
+      if (hasValidOwnerShape(finalOwner) && !isOwnerStale(finalOwner)) {
+        throw worktreeLockBlockedError(ctx, lock, finalOwner);
+      }
+      throw lockError(
+        ctx,
+        lock,
+        `Timed out acquiring worktree lock at ${lockPath} after ${LOCK_RECOVERY_GRACE_MS + 1000}ms (lock at ${lockPath} has no usable owner record or its recovery is still in progress)`,
+        `Check the lock path ${lockPath} and the recovery mutex ${lockPath}.recover; wait for any recovering process to finish, then re-run`,
+      );
+    }
+    await sleep(50);
+    checkSignal();
+  }
+}
+
+function releaseLock(lock) {
+  if (!lock?.held || !lock.token) {
     return;
   }
   try {
-    const owner = readLockOwner(ctx.config.lockPath);
-    if (owner && owner.token === ctx.lockToken) {
-      rmSync(ctx.config.lockPath, { recursive: true, force: true });
+    const owner = readLockOwner(lock.path);
+    if (owner && owner.token === lock.token) {
+      rmSync(lock.path, { recursive: true, force: true });
     }
   } catch (error) {
     process.stderr.write(
-      `Warning: failed to release lock at ${ctx.config.lockPath}: ${errorMessage(error)}\n`,
+      `Warning: failed to release lock at ${lock.path}: ${errorMessage(error)}\n`,
     );
   } finally {
-    ctx.lockHeld = false;
-    ctx.lockToken = null;
+    lock.held = false;
+    lock.token = null;
   }
 }
 
@@ -1228,10 +1438,14 @@ function requireTestOutcome(ctx, result, parsed) {
     const reason = parsed.detected
       ? `Only ${parsed.count} ${unit} counted (evidence: ${parsed.evidence ?? 'test-count'}), below the minimum ${ctx.config.minTestCount}`
       : 'Could not detect any executed tests in the full test output';
+    const timedOutNote =
+      parsed.timedOutPatterns && parsed.timedOutPatterns.length > 0
+        ? ` (custom test count pattern(s) timed out and were ignored: ${parsed.timedOutPatterns.join(', ')})`
+        : '';
     throw new IntegrationError(
       'zero-test-guard',
       1,
-      `Zero-test guard triggered: ${reason}`,
+      `Zero-test guard triggered: ${reason}${timedOutNote}`,
       withRemaining(
         ctx,
         'Make sure the test command actually runs tests; commits already made stay on the branch',
@@ -1247,11 +1461,13 @@ async function runFullTest(ctx) {
     return;
   }
   setStage(ctx, 'lock');
-  await acquireLock(ctx);
+  persistSnapshot(ctx);
+  await acquireLock(ctx, ctx.testLock);
   let result = null;
   let shellError = null;
   try {
     setStage(ctx, 'full-test');
+    persistSnapshot(ctx);
     try {
       result = await runShell(ctx, ctx.config.fullTestCommand, 'fullTestMs');
     } catch (error) {
@@ -1261,12 +1477,16 @@ async function runFullTest(ctx) {
     // The lock serializes test *execution* only. Output is fully captured by
     // now, so parsing (custom patterns included) happens after release and
     // can never wedge other integrators waiting on the lock.
-    releaseLock(ctx);
+    releaseLock(ctx.testLock);
   }
   if (shellError) {
     throw shellError;
   }
-  const parsed = ctx.kernel.parseExecutedTestCount(result.output, ctx.config.testCountPatterns);
+  const parsed = ctx.kernel.parseExecutedTestCount(
+    result.output,
+    ctx.config.testCountPatterns,
+    matchCustomPattern,
+  );
   ctx.report.tests = {
     detected: parsed.detected,
     count: parsed.count,
@@ -1276,6 +1496,15 @@ async function runFullTest(ctx) {
     exitCode: result.code,
     minTestCount: ctx.config.minTestCount,
   };
+  if (parsed.timedOutPatterns && parsed.timedOutPatterns.length > 0) {
+    ctx.report.tests.timedOutPatterns = [...parsed.timedOutPatterns];
+    for (const pattern of parsed.timedOutPatterns) {
+      process.stderr.write(
+        `Warning: custom test count pattern(s) timed out and were ignored: ${pattern}\n`,
+      );
+    }
+  }
+  persistSnapshot(ctx);
   checkSignal();
   requireTestOutcome(ctx, result, parsed);
 }
@@ -1386,6 +1615,19 @@ function loadConfig(ctx, options) {
   ctx.report.mode = ctx.config.mode;
   ctx.reportPath = ctx.config.reportPath;
   ctx.explicitReport = options.reportPath !== undefined || Object.hasOwn(fileConfig, 'reportPath');
+  const worktreeLockPath = path.join(ctx.gitDir, WORKTREE_LOCK_FILE_NAME);
+  ctx.testLock = createLockHandle(ctx.config.lockPath, 'lock', 1);
+  ctx.worktreeLock = createLockHandle(worktreeLockPath, 'preflight', 2);
+  if (canonicalPath(ctx.config.lockPath) === canonicalPath(worktreeLockPath)) {
+    // The run would wait on (and eventually time out against) its own
+    // worktree lock in the full-test phase.
+    throw new IntegrationError(
+      'config',
+      2,
+      `Invalid integration config: lockPath ${ctx.config.lockPath} must not equal the worktree lock path ${worktreeLockPath}`,
+      withRemaining(ctx, 'Choose a different --lock-path; no changes were made'),
+    );
+  }
 }
 
 function preflightError(ctx, message, hint) {
@@ -1497,6 +1739,7 @@ async function runPreflight(ctx) {
       'Check the ref names; all refs are resolved before any change',
     );
   }
+  ctx.expectedHead = { sha: baseSha, ref: ctx.branch };
 }
 
 function recordFailure(ctx, error) {
@@ -1535,7 +1778,18 @@ async function executeIntegration(ctx, options) {
   let exitCode = 0;
   try {
     loadConfig(ctx, options);
+    // Hold the per-worktree lock before preflight touches git at all, so a
+    // concurrent run in this worktree cannot start changing anything.
+    // Dry runs change nothing and skip it. Released in main() after the
+    // final report write, not here.
+    if (!options.dryRun) {
+      await acquireWorktreeLock(ctx);
+    }
     await runPreflight(ctx);
+    if (!options.dryRun) {
+      await detectTrackedReportPath(ctx);
+      persistSnapshot(ctx);
+    }
     if (options.dryRun) {
       checkSignal();
       ctx.report.status = 'dry-run';
@@ -1558,7 +1812,9 @@ async function executeIntegration(ctx, options) {
   } finally {
     await restoreBatchQuietly(ctx);
     try {
-      releaseLock(ctx);
+      // Only the full-test lock: the worktree lock is released in main()
+      // after the final report write.
+      releaseLock(ctx.testLock);
     } catch {
       // releaseLock warns on its own failures.
     }
@@ -1567,17 +1823,116 @@ async function executeIntegration(ctx, options) {
   return exitCode;
 }
 
+function reportRelativePath(ctx) {
+  if (!ctx.reportPath || !ctx.root) {
+    return null;
+  }
+  const relative = path.relative(canonicalPath(ctx.root), canonicalPath(ctx.reportPath));
+  if (
+    relative === '' ||
+    relative === '..' ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    return null;
+  }
+  return relative;
+}
+
+// Checked once after preflight: an already tracked report file must not be
+// rewritten mid-run, or its changes could leak into the integration commit.
+async function detectTrackedReportPath(ctx) {
+  ctx.reportRelPath = reportRelativePath(ctx);
+  ctx.reportTracked = false;
+  if (!ctx.reportRelPath) {
+    return;
+  }
+  const result = await runGit(ctx, [
+    'ls-files',
+    '--error-unmatch',
+    '--',
+    `:(literal)${ctx.reportRelPath}`,
+  ]);
+  checkSignal();
+  if (result.code === 0) {
+    ctx.reportTracked = true;
+    process.stderr.write(
+      `Warning: report path ${ctx.reportPath} is already tracked by git; skipping interim report snapshots and writing only the final report.\n`,
+    );
+  }
+}
+
+// A prepare command running `git add -A` stages the untracked report file;
+// unstage only that path so it stays untracked (and exempt) for the commit.
+async function unstageReportIfStaged(ctx) {
+  if (!ctx.reportRelPath || ctx.reportTracked) {
+    return;
+  }
+  const result = await runGit(ctx, [
+    'ls-files',
+    '--error-unmatch',
+    '--',
+    `:(literal)${ctx.reportRelPath}`,
+  ]);
+  checkSignal();
+  if (result.code !== 0) {
+    return;
+  }
+  await gitChecked(
+    ctx,
+    ['rm', '--cached', '-q', '-f', '--', `:(literal)${ctx.reportRelPath}`],
+    'Failed to unstage report file after prepare',
+    {
+      stage: 'prepare',
+      hint: withRemaining(ctx, 'Check `git status` manually'),
+    },
+  );
+}
+
 function tryWriteReport(ctx) {
+  let tmpPath = null;
   try {
-    mkdirSync(path.dirname(ctx.reportPath), { recursive: true });
-    writeFileSync(ctx.reportPath, `${JSON.stringify(ctx.report, null, 2)}\n`, 'utf8');
+    const target = canonicalPath(ctx.reportPath);
+    tmpPath = `${target}.tmp.${process.pid}.${randomUUID()}`;
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(tmpPath, `${JSON.stringify(ctx.report, null, 2)}\n`, 'utf8');
+    renameSync(tmpPath, target);
     return null;
   } catch (error) {
+    if (tmpPath) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Best effort: the tmp file may not have been created.
+      }
+    }
     return error;
   }
 }
 
-function createContext(options, kernel, startedAt) {
+// Interim snapshot: refreshed at each stage so a killed run leaves a report
+// that says `running` instead of a stale or torn finished result. A failed
+// snapshot only warns (once); the final write keeps its strict semantics.
+function persistSnapshot(ctx) {
+  if (ctx.dryRun || ctx.reportTracked || !ctx.reportPath || ctx.blockedLockOwner) {
+    return;
+  }
+  if (!ctx.worktreeLock?.held) {
+    return;
+  }
+  ctx.report.timings.totalMs = Math.round(
+    performance.now() - (ctx.startedPerf ?? performance.now()),
+  );
+  const error = tryWriteReport(ctx);
+  if (error && !ctx.snapshotWarningShown) {
+    ctx.snapshotWarningShown = true;
+    process.stderr.write(
+      `Warning: failed to write interim report snapshot to ${ctx.reportPath}: ${errorMessage(error)}\n`,
+    );
+  }
+}
+
+function createContext(options, kernel, startedAt, startedPerf) {
   // Path/config/lock fields start absent and are filled in as the run proceeds.
   return {
     repoPath: options.repo,
@@ -1586,11 +1941,18 @@ function createContext(options, kernel, startedAt) {
     dryRun: options.dryRun,
     rawRefs: [],
     currentStage: 'config',
-    lockHeld: false,
+    testLock: null,
+    worktreeLock: null,
+    blockedLockOwner: null,
+    expectedHead: null,
+    startedPerf,
+    reportRelPath: null,
+    reportTracked: false,
+    snapshotWarningShown: false,
     kernel,
     report: {
-      status: 'success',
-      exitCode: 0,
+      status: 'running',
+      exitCode: null,
       stage: 'config',
       mode: 'batch',
       repo: options.repo,
@@ -1612,7 +1974,7 @@ function createContext(options, kernel, startedAt) {
       error: null,
       recoveryHint: null,
       startedAt,
-      finishedAt: startedAt,
+      finishedAt: null,
     },
   };
 }
@@ -1674,8 +2036,29 @@ async function resolveRepo(ctx, options) {
   return true;
 }
 
+// A run refused by a live worktree lock must not clobber the holder's
+// report file (it still prints its own report on stdout).
+function shouldSkipReportWriteForLiveLock(ctx) {
+  const owner = ctx.blockedLockOwner;
+  if (!owner) {
+    return false;
+  }
+  if (!ctx.explicitReport) {
+    return true;
+  }
+  return (
+    typeof owner.reportPath === 'string' &&
+    owner.reportPath !== '' &&
+    Boolean(ctx.reportPath) &&
+    canonicalPath(ctx.reportPath) === canonicalPath(owner.reportPath)
+  );
+}
+
 function finishReportWrite(ctx, exitCode) {
   if (ctx.dryRun && !ctx.explicitReport) {
+    return exitCode;
+  }
+  if (shouldSkipReportWriteForLiveLock(ctx)) {
     return exitCode;
   }
   const writeError = tryWriteReport(ctx);
@@ -1743,7 +2126,7 @@ async function main(rawArgv) {
       );
       return 2;
     }
-    const ctx = createContext(options, kernel, startedAt);
+    const ctx = createContext(options, kernel, startedAt, startedPerf);
     try {
       if (!(await resolveRepo(ctx, options))) {
         return 2;
@@ -1759,13 +2142,20 @@ async function main(rawArgv) {
       options.reportPath !== undefined
         ? path.resolve(ctx.root, options.reportPath)
         : path.join(ctx.gitDir, REPORT_FILE_NAME);
-    let exitCode = await executeIntegration(ctx, options);
-    ctx.report.timings.totalMs = Math.round(performance.now() - startedPerf);
-    ctx.report.finishedAt = new Date().toISOString();
-    ctx.report.exitCode = exitCode;
-    exitCode = finishReportWrite(ctx, exitCode);
-    printReport(ctx, kernel, options);
-    return exitCode;
+    try {
+      let exitCode = await executeIntegration(ctx, options);
+      ctx.report.timings.totalMs = Math.round(performance.now() - startedPerf);
+      ctx.report.finishedAt = new Date().toISOString();
+      ctx.report.exitCode = exitCode;
+      exitCode = finishReportWrite(ctx, exitCode);
+      printReport(ctx, kernel, options);
+      return exitCode;
+    } finally {
+      // Release the worktree lock only after the final report write above,
+      // so a waiting second run cannot have its report clobbered; this
+      // finally also covers unexpected throws from execute/report/print.
+      releaseLock(ctx.worktreeLock);
+    }
   } finally {
     removeSignalHandlers();
   }

@@ -1,6 +1,7 @@
 import {
   buildBatchCommitMessage,
   buildPerBranchCommitMessage,
+  type CustomPatternMatcher,
   type IntegrationReport,
   parseExecutedTestCount,
   summarizeIntegrationReport,
@@ -573,6 +574,83 @@ describe('parseExecutedTestCount', () => {
     expect(performance.now() - started).toBeLessThan(1500);
     expect(result.detected).toBe(false);
   });
+
+  it('falls through to the next custom pattern when a matcher times out', () => {
+    const matcher: CustomPatternMatcher = (source) =>
+      source === '(\\d+) slow' ? 'timeout' : ['4', '5'];
+    expect(parseExecutedTestCount('irrelevant', ['(\\d+) slow', '(\\d+) done'], matcher)).toEqual({
+      detected: true,
+      count: 9,
+      matchedPattern: '(\\d+) done',
+      evidence: 'test-count',
+      timedOutPatterns: ['(\\d+) slow'],
+    });
+  });
+
+  it('falls through to builtins when a matcher times out', () => {
+    const matcher: CustomPatternMatcher = () => 'timeout';
+    expect(parseExecutedTestCount('Tests  2 passed (2)', ['(\\d+) slow'], matcher)).toEqual({
+      detected: true,
+      count: 2,
+      matchedPattern: 'vitest-tests',
+      evidence: 'test-count',
+      timedOutPatterns: ['(\\d+) slow'],
+    });
+    expect(parseExecutedTestCount('nothing here', ['(\\d+) slow'], matcher)).toEqual({
+      detected: false,
+      count: 0,
+      matchedPattern: null,
+      evidence: 'none',
+      timedOutPatterns: ['(\\d+) slow'],
+    });
+  });
+
+  it('sums raw matcher tokens through parseCountToken', () => {
+    const calls: { source: string; flags: string; text: string }[] = [];
+    const matcher: CustomPatternMatcher = (source, flags, text) => {
+      calls.push({ source, flags, text });
+      return ['1,234', '2', 'not-a-count', ''];
+    };
+    const result = parseExecutedTestCount('some output', ['(\\d+) done'], matcher);
+    expect(result.count).toBe(1236);
+    expect(result.matchedPattern).toBe('(\\d+) done');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.source).toBe('(\\d+) done');
+    expect(calls[0]?.flags).toContain('g');
+    expect(calls[0]?.flags).toContain('m');
+    expect(calls[0]?.text).toBe('some output');
+  });
+
+  it('never calls the matcher for dangerous or over-long patterns', () => {
+    const calls: string[] = [];
+    const matcher: CustomPatternMatcher = (source) => {
+      calls.push(source);
+      return ['1'];
+    };
+    const dangerous = '(a+)+end';
+    const overLong = `(${'x'.repeat(250)}\\d+) passed`;
+    const result = parseExecutedTestCount(
+      '7 passed',
+      [dangerous, overLong, '(\\d+) passed'],
+      matcher,
+    );
+    expect(calls).toEqual(['(\\d+) passed']);
+    expect(result).toEqual({
+      detected: true,
+      count: 1,
+      matchedPattern: '(\\d+) passed',
+      evidence: 'test-count',
+    });
+  });
+
+  it('omits timedOutPatterns when no pattern times out', () => {
+    expect(parseExecutedTestCount.length).toBe(3);
+    const matcher: CustomPatternMatcher = () => ['3'];
+    const viaMatcher = parseExecutedTestCount('3 done', ['(\\d+) done'], matcher);
+    expect(viaMatcher).not.toHaveProperty('timedOutPatterns');
+    expect(parseExecutedTestCount('Tests  2 passed (2)')).not.toHaveProperty('timedOutPatterns');
+    expect(parseExecutedTestCount('nothing')).not.toHaveProperty('timedOutPatterns');
+  });
 });
 
 describe('commit message builders', () => {
@@ -761,6 +839,34 @@ describe('summarizeIntegrationReport', () => {
     expect(summary).toContain('826 file(s) counted (file-count evidence)');
     expect(summary).toContain('evidence: file-count');
     expect(summary).toContain('spine-files');
+  });
+
+  it('warns when custom test count patterns timed out', () => {
+    const summary = summarizeIntegrationReport(
+      baseReport({
+        tests: {
+          detected: true,
+          count: 3,
+          matchedPattern: 'vitest-tests',
+          command: 'npm test',
+          exitCode: 0,
+          minTestCount: 1,
+          timedOutPatterns: ['(\\d+) slow', '(\\d+) other'],
+        },
+      }),
+    );
+    expect(summary).toContain(
+      'Warning: custom test count pattern(s) timed out and were ignored: (\\d+) slow, (\\d+) other',
+    );
+  });
+
+  it('summarizes a running snapshot with null exit code and finish time', () => {
+    const summary = summarizeIntegrationReport(
+      baseReport({ status: 'running', exitCode: null, stage: 'prepare', finishedAt: null }),
+    );
+    expect(summary).toContain('running');
+    expect(summary).toContain('stage prepare');
+    expect(summary).not.toContain('exit code null');
   });
 
   it('summarizes a run with no refs and undetected tests', () => {

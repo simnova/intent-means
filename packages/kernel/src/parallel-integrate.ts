@@ -55,7 +55,20 @@ export interface TestCountResult {
   count: number;
   matchedPattern: string | null;
   evidence?: TestCountEvidence;
+  timedOutPatterns?: string[];
 }
+
+/**
+ * Runs one custom pattern over the full test output and returns one raw count
+ * token per match (the named `count` group, else the first participating
+ * capture group, else ''), [] when nothing matched, or 'timeout' when
+ * execution was cut off.
+ */
+export type CustomPatternMatcher = (
+  source: string,
+  flags: string,
+  text: string,
+) => readonly string[] | 'timeout';
 
 export type IntegrationStage =
   | 'config'
@@ -70,8 +83,8 @@ export type IntegrationStage =
   | 'done';
 
 export interface IntegrationReport {
-  status: 'success' | 'failed' | 'dry-run';
-  exitCode: number;
+  status: 'success' | 'failed' | 'dry-run' | 'running';
+  exitCode: number | null;
   stage: IntegrationStage;
   mode: IntegrationMode;
   repo: string;
@@ -91,7 +104,7 @@ export interface IntegrationReport {
   error: string | null;
   recoveryHint: string | null;
   startedAt: string;
-  finishedAt: string;
+  finishedAt: string | null;
 }
 
 const DEFAULT_COMMIT_MESSAGE_PREFIX = 'chore(integrate):';
@@ -592,10 +605,31 @@ function customPatternFlags(pattern: string | RegExp): string {
   return [...flags].join('');
 }
 
+function defaultCustomPatternMatcher(
+  source: string,
+  flags: string,
+  text: string,
+): readonly string[] {
+  const regex = new RegExp(source, flags);
+  const tokens: string[] = [];
+  for (const match of text.matchAll(regex)) {
+    // A named `count` group wins; otherwise the first capture group that
+    // participated (alternation branches leave earlier groups undefined,
+    // so reading only group 1 would report a detected zero).
+    const named = match.groups?.count;
+    const token = named !== undefined ? named : match.slice(1).find((group) => group !== undefined);
+    tokens.push(token ?? '');
+  }
+  return tokens;
+}
+
 function parseWithCustomPatterns(
   text: string,
   patterns: readonly (string | RegExp)[],
+  matchCustomPattern: CustomPatternMatcher | undefined,
+  timedOutPatterns: string[],
 ): TestCountResult | null {
+  const matcher = matchCustomPattern ?? defaultCustomPatternMatcher;
   for (const pattern of patterns) {
     const source = pattern instanceof RegExp ? pattern.source : pattern;
     // Defence in depth for direct API callers that bypass config validation:
@@ -603,20 +637,16 @@ function parseWithCustomPatterns(
     if (source.length > MAX_TEST_COUNT_PATTERN_LENGTH || hasDangerousQuantifier(source)) {
       continue;
     }
-    const regex = new RegExp(source, customPatternFlags(pattern));
-    let count = 0;
-    let found = false;
-    for (const match of text.matchAll(regex)) {
-      found = true;
-      // A named `count` group wins; otherwise the first capture group that
-      // participated (alternation branches leave earlier groups undefined,
-      // so reading only group 1 would report a detected zero).
-      const named = match.groups?.count;
-      const token =
-        named !== undefined ? named : match.slice(1).find((group) => group !== undefined);
-      count += parseCountToken(token);
+    const tokens = matcher(source, customPatternFlags(pattern), text);
+    if (tokens === 'timeout') {
+      timedOutPatterns.push(source);
+      continue;
     }
-    if (found) {
+    if (tokens.length > 0) {
+      let count = 0;
+      for (const token of tokens) {
+        count += parseCountToken(token);
+      }
       return { detected: true, count, matchedPattern: source, evidence: 'test-count' };
     }
   }
@@ -817,19 +847,32 @@ function hasZeroTestMarker(lines: readonly string[]): boolean {
 export function parseExecutedTestCount(
   output: string,
   customPatterns?: readonly (string | RegExp)[],
+  matchCustomPattern?: CustomPatternMatcher,
 ): TestCountResult {
   const text = normalizeOutput(output);
+  const timedOutPatterns: string[] = [];
+  const withTimedOutPatterns = (result: TestCountResult): TestCountResult => {
+    if (timedOutPatterns.length > 0) {
+      result.timedOutPatterns = [...timedOutPatterns];
+    }
+    return result;
+  };
 
-  const custom = parseWithCustomPatterns(text, customPatterns ?? []);
+  const custom = parseWithCustomPatterns(
+    text,
+    customPatterns ?? [],
+    matchCustomPattern,
+    timedOutPatterns,
+  );
   if (custom !== null) {
-    return custom;
+    return withTimedOutPatterns(custom);
   }
 
   const lines = text.split('\n');
 
   const testLevel = scanLinesForTier(lines, classifyTestLevelLine);
   if (testLevel.detected) {
-    return testLevel;
+    return withTimedOutPatterns(testLevel);
   }
 
   const fileLevel = scanLinesForTier(lines, classifyFileLevelLine);
@@ -838,29 +881,39 @@ export function parseExecutedTestCount(
     // Disjoint file-count evidence (vitest `Test Files` lines and spine
     // per-check file counters) sums; the spine label wins when present so
     // reports keep the `file-count` evidence explicit.
-    return {
+    return withTimedOutPatterns({
       detected: true,
       count: (fileLevel.detected ? fileLevel.count : 0) + (spineCount ?? 0),
       matchedPattern: spineCount !== null ? 'spine-files' : fileLevel.matchedPattern,
       evidence: 'file-count',
-    };
+    });
   }
 
   if (hasZeroTestMarker(lines)) {
-    return { detected: true, count: 0, matchedPattern: 'no-tests', evidence: 'test-count' };
+    return withTimedOutPatterns({
+      detected: true,
+      count: 0,
+      matchedPattern: 'no-tests',
+      evidence: 'test-count',
+    });
   }
 
   const genericCount = countGenericPassed(text);
   if (genericCount !== null) {
-    return {
+    return withTimedOutPatterns({
       detected: true,
       count: genericCount,
       matchedPattern: 'generic-passed',
       evidence: 'test-count',
-    };
+    });
   }
 
-  return { detected: false, count: 0, matchedPattern: null, evidence: 'none' };
+  return withTimedOutPatterns({
+    detected: false,
+    count: 0,
+    matchedPattern: null,
+    evidence: 'none',
+  });
 }
 
 function buildSubject(prefix: string | undefined, action: string): string {
@@ -938,7 +991,7 @@ function formatTestsLine(tests: IntegrationReport['tests']): string {
 export function summarizeIntegrationReport(report: IntegrationReport): string {
   const lines: string[] = [];
   lines.push(
-    `Integration ${report.status} at stage ${report.stage} (exit code ${report.exitCode})`,
+    `Integration ${report.status} at stage ${report.stage}${report.exitCode === null ? '' : ` (exit code ${report.exitCode})`}`,
   );
 
   let modeLine = `Mode: ${report.mode}`;
@@ -966,6 +1019,11 @@ export function summarizeIntegrationReport(report: IntegrationReport): string {
 
   lines.push(formatTestsLine(report.tests));
 
+  if (report.tests?.timedOutPatterns && report.tests.timedOutPatterns.length > 0) {
+    lines.push(
+      `Warning: custom test count pattern(s) timed out and were ignored: ${report.tests.timedOutPatterns.join(', ')}`,
+    );
+  }
   if (report.conflictedFiles.length > 0) {
     lines.push(`Conflicted files: ${report.conflictedFiles.join(', ')}`);
   }

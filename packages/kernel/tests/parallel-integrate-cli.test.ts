@@ -243,6 +243,116 @@ describe('integrate-parallel CLI: preflight and options', () => {
   }, 30000);
 });
 
+describe('integrate-parallel CLI: custom test count patterns', () => {
+  afterEach(async () => {
+    await cleanupTmpRoots();
+  });
+
+  // Passes config validation (no quantified group with a quantified or
+  // alternation body) but backtracks polynomially on `1` followed by many
+  // `a`s with no trailing `b`.
+  const BACKTRACKING_PATTERN = String.raw`^(\d+)a*a*a*a*a*a*b$`;
+
+  async function runWithPatterns(
+    scriptName: string,
+    scriptBody: string,
+    patterns: string[],
+  ): Promise<{ result: Awaited<ReturnType<typeof runIntegrate>> }> {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const testScript = writeNodeScript(fixture.outside, scriptName, scriptBody);
+    const configPath = path.join(fixture.outside, 'integrate.json');
+    writeTextFile(
+      configPath,
+      `${JSON.stringify({ refs: names, mode: 'batch', testCountPatterns: patterns }, null, 2)}\n`,
+    );
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--config',
+      configPath,
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--test-cmd',
+      nodeCommand(testScript),
+      '--json',
+    ]);
+    return { result };
+  }
+
+  it('times out a polynomially backtracking pattern and fails the zero-test guard naming it', async () => {
+    const { result } = await runWithPatterns(
+      'test-backtrack.mjs',
+      "console.log('1' + 'a'.repeat(5000));\n",
+      [BACKTRACKING_PATTERN],
+    );
+    // Completion itself is the assertion: the run ended through the vm
+    // timeout path (timedOutPatterns below), not a tight wall-clock bound,
+    // which would flake on a loaded machine.
+    assertRun(result, 1);
+    const report = parseReport(result.stdout);
+    expect(report.stage).toBe('zero-test-guard');
+    expect(report.error ?? '').toContain(BACKTRACKING_PATTERN);
+    expect(report.tests?.timedOutPatterns).toEqual([BACKTRACKING_PATTERN]);
+    expect(result.stderr).toContain(
+      `Warning: custom test count pattern(s) timed out and were ignored: ${BACKTRACKING_PATTERN}`,
+    );
+  }, 30000);
+
+  it('falls through to builtin summaries after a pattern times out', async () => {
+    const { result } = await runWithPatterns(
+      'test-backtrack-builtin.mjs',
+      ["console.log('1' + 'a'.repeat(5000));", "console.log('Tests  3 passed (3)');", ''].join(
+        '\n',
+      ),
+      [BACKTRACKING_PATTERN],
+    );
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.tests?.count).toBe(3);
+    expect(report.tests?.matchedPattern).toBe('vitest-tests');
+    expect(report.tests?.timedOutPatterns).toEqual([BACKTRACKING_PATTERN]);
+    expect(result.stderr).toContain(
+      `Warning: custom test count pattern(s) timed out and were ignored: ${BACKTRACKING_PATTERN}`,
+    );
+  }, 30000);
+
+  it('counts a named count group through the vm matcher', async () => {
+    const pattern = String.raw`(?<count>\d+) specs`;
+    const { result } = await runWithPatterns(
+      'test-named-pattern.mjs',
+      ["console.log('3 specs');", "console.log('4 specs');", ''].join('\n'),
+      [pattern],
+    );
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.tests?.count).toBe(7);
+    expect(report.tests?.matchedPattern).toBe(pattern);
+    expect(report.tests?.timedOutPatterns).toBeUndefined();
+  }, 30000);
+
+  it('counts an alternation pattern through the vm matcher', async () => {
+    const pattern = String.raw`ran (\d+) specs|(\d+) checks ok`;
+    const { result } = await runWithPatterns(
+      'test-alternation-pattern.mjs',
+      [
+        "console.log('ran 2 specs');",
+        "console.log('3 checks ok');",
+        "console.log('ran 4 specs');",
+        '',
+      ].join('\n'),
+      [pattern],
+    );
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.tests?.count).toBe(9);
+    expect(report.tests?.matchedPattern).toBe(pattern);
+    expect(report.tests?.timedOutPatterns).toBeUndefined();
+  }, 30000);
+});
+
 describe('combine-insertions CLI directly', () => {
   afterEach(async () => {
     await cleanupTmpRoots();
