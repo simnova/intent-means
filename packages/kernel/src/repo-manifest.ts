@@ -12,6 +12,7 @@
  */
 
 import type { CoChangePair, ManifestCoChangeWarning } from './co-change.js';
+import type { SemanticContract, SemanticMismatchMode } from './semantic-mismatch.js';
 import type { EnvironmentTier, WorkflowMode } from './types.js';
 
 export interface RepoManifestTest {
@@ -43,6 +44,7 @@ export interface RepoManifest {
   test?: RepoManifestTest;
   watch_paths?: string[];
   co_change_pairs?: RepoManifestCoChangePair[];
+  semantic_contracts?: SemanticContract[];
   integration?: RepoManifestIntegration;
 }
 
@@ -57,6 +59,7 @@ const TOP_LEVEL_KEYS = new Set([
   'test',
   'watch_paths',
   'co_change_pairs',
+  'semantic_contracts',
   'integration',
 ]);
 const TEST_KEYS = new Set(['command', 'parser', 'environment_tier', 'min_test_count']);
@@ -69,6 +72,23 @@ const CO_CHANGE_PAIR_KEYS = new Set([
   'parity_test_paths',
   'rationale',
 ]);
+const SEMANTIC_CONTRACT_KEYS = new Set([
+  'id',
+  'label',
+  'mode',
+  'left_file',
+  'left_symbol',
+  'left_alias_symbol',
+  'right_file',
+  'right_symbol',
+  'rationale',
+]);
+const SEMANTIC_MODES: readonly SemanticMismatchMode[] = [
+  'exact',
+  'subset_of_left',
+  'subset_of_right',
+  'mapped_coverage',
+];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -412,6 +432,78 @@ function parseCoChangePairs(
   return pairs;
 }
 
+function parseSemanticContracts(value: unknown, errors: string[]): SemanticContract[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    errors.push('manifest.semantic_contracts must be an array');
+    return undefined;
+  }
+  const seenIds = new Set<string>();
+  const contracts: SemanticContract[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const field = `manifest.semantic_contracts[${index}]`;
+    const raw: unknown = value[index];
+    if (!isPlainObject(raw)) {
+      errors.push(`${field} must be a plain object`);
+      continue;
+    }
+    collectUnknownKeys(raw, SEMANTIC_CONTRACT_KEYS, field, errors);
+    const id = requireString(raw, 'id', `${field}.id`, errors, { token: true });
+    if (id !== '') {
+      if (seenIds.has(id)) {
+        errors.push(`${field}.id duplicates an earlier semantic contract id "${id}"`);
+      } else {
+        seenIds.add(id);
+      }
+    }
+    const label = optionalString(raw, 'label', `${field}.label`, errors, {
+      singleLine: true,
+    });
+    const mode = parseEnum<SemanticMismatchMode>(raw.mode, `${field}.mode`, SEMANTIC_MODES, errors);
+    const leftFile = normalizePathPattern(raw.left_file, `${field}.left_file`, errors);
+    const rightFile = normalizePathPattern(raw.right_file, `${field}.right_file`, errors);
+    const leftSymbol = requireString(raw, 'left_symbol', `${field}.left_symbol`, errors, {
+      token: true,
+    });
+    const leftAliasSymbol = optionalString(
+      raw,
+      'left_alias_symbol',
+      `${field}.left_alias_symbol`,
+      errors,
+    );
+    if (leftAliasSymbol !== undefined && hasWhitespaceOrControl(leftAliasSymbol)) {
+      errors.push(`${field}.left_alias_symbol must not contain whitespace or control characters`);
+    }
+    const rightSymbol = requireString(raw, 'right_symbol', `${field}.right_symbol`, errors, {
+      token: true,
+    });
+    const rationale = optionalString(raw, 'rationale', `${field}.rationale`, errors);
+    const contract: SemanticContract = {
+      id,
+      // Reachable only through the error-collecting parse; invalid entries
+      // keep empty placeholders so every problem is reported at once.
+      mode: mode as SemanticMismatchMode,
+      left_file: leftFile ?? '',
+      left_symbol: leftSymbol,
+      right_file: rightFile ?? '',
+      right_symbol: rightSymbol,
+    };
+    if (label !== undefined) {
+      contract.label = label;
+    }
+    if (leftAliasSymbol !== undefined) {
+      contract.left_alias_symbol = leftAliasSymbol;
+    }
+    if (rationale !== undefined) {
+      contract.rationale = rationale;
+    }
+    contracts.push(contract);
+  }
+  return contracts;
+}
+
 /**
  * Validates an unknown value as a repo manifest and returns a normalized
  * copy (trimmed strings, `./`-stripped path patterns, de-duplicated path
@@ -454,6 +546,7 @@ export function parseRepoManifest(raw: unknown): RepoManifest {
     nonEmpty: false,
   });
   const coChangePairs = parseCoChangePairs(raw.co_change_pairs, errors);
+  const semanticContracts = parseSemanticContracts(raw.semantic_contracts, errors);
   const integration = parseIntegrationSection(raw.integration, errors);
 
   if (errors.length > 0) {
@@ -476,10 +569,22 @@ export function parseRepoManifest(raw: unknown): RepoManifest {
   if (coChangePairs !== undefined) {
     manifest.co_change_pairs = coChangePairs;
   }
+  if (semanticContracts !== undefined) {
+    manifest.semantic_contracts = semanticContracts;
+  }
   if (integration !== undefined) {
     manifest.integration = integration;
   }
   return manifest;
+}
+
+/**
+ * Alias for `parseRepoManifest`: validates an unknown value as a repo
+ * manifest (including any `semantic_contracts`) and returns the normalized
+ * manifest, throwing a descriptive Error listing every problem found.
+ */
+export function validateRepoManifest(raw: unknown): RepoManifest {
+  return parseRepoManifest(raw);
 }
 
 export function loadRepoManifestFromJson(jsonText: string): RepoManifest {
