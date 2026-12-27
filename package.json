@@ -24,6 +24,7 @@
     "machine:quiesce": "node scripts/machine-coord.mjs quiesce",
     "machine:status": "node scripts/machine-coord.mjs status",
     "machine:cleanup": "node scripts/machine-coord.mjs cleanup",
+    "machine:protect": "node scripts/machine-coord.mjs protect",
     "machine:snippet": "node scripts/machine-coord.mjs snippet",
     "audit": "node scripts/agent-run.mjs audit -- pnpm audit --audit-level=high",
     "knip": "node scripts/agent-run.mjs knip -- knip",

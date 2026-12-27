@@ -38,6 +38,7 @@ function cleanEnv(extra = {}) {
   for (const key of Object.keys(env)) {
     if (
       key === 'INTENTMEANS_LOCK_ROOT' ||
+      key === 'INTENTMEANS_PROTECTED_WORKTREES_FILE' ||
       key === 'OPENCLINXR_LOCK_ROOT' ||
       key === 'INTENTMEANS_QUIESCE_HELD' ||
       key === 'OPENCLINXR_HEAVY_SLOT_HELD' ||
@@ -451,6 +452,8 @@ describe('machine-coord CLI', () => {
       '--protect',
       path.join(base, 'never-a'),
       path.join(base, 'never-b'),
+      '--protected-file',
+      path.join(base, 'protected-worktrees.json'),
       '--backup-root',
       backups,
       '--min-age-hours',
@@ -492,6 +495,86 @@ describe('machine-coord CLI', () => {
     assert.ok(manifest.files.length >= 3);
     assert.ok(manifest.files.some((file) => file.path === 'repo.bundle'));
     assert.ok(manifest.files.some((file) => file.path === 'preserved/assets/model.glb'));
+  });
+
+  test('protect add/list/remove persistently protects a worktree from cleanup', () => {
+    const base = makeTempRoot();
+    const main = path.join(base, 'main');
+    const remote = path.join(base, 'remote.git');
+    const managed = path.join(base, 'managed');
+    const backups = path.join(base, 'backups');
+    const locks = path.join(base, 'locks');
+    const protectedFile = path.join(base, 'protected-worktrees.json');
+    mkdirSync(main, { recursive: true });
+    mkdirSync(managed, { recursive: true });
+    git(main, ['init', '-b', 'main']);
+    git(main, ['config', 'user.email', 'machine-coord@example.invalid']);
+    git(main, ['config', 'user.name', 'Machine Coord Test']);
+    writeFileSync(path.join(main, 'a.txt'), 'a-one\n', 'utf8');
+    git(main, ['add', '.']);
+    git(main, ['commit', '-m', 'initial']);
+    git(base, ['init', '--bare', remote]);
+    git(main, ['remote', 'add', 'origin', remote]);
+    git(main, ['push', '-u', 'origin', 'main']);
+
+    const keep = path.join(managed, 'keep-wt');
+    git(main, ['worktree', 'add', '--detach', keep, 'HEAD']);
+    const removable = path.join(managed, 'remove-wt');
+    git(main, ['worktree', 'add', '--detach', removable, 'HEAD']);
+
+    const added = runJson(['protect', 'add', keep, '--protected-file', protectedFile]);
+    assert.equal(added.ok, true);
+    assert.equal(added.action, 'add');
+    assert.ok(
+      added.paths.map((entry) => normalizeTmpPath(entry)).includes(normalizeTmpPath(keep)),
+      `expected protected paths to include ${keep}; saw ${added.paths.join(', ')}`,
+    );
+    assert.equal(existsSync(protectedFile), true);
+
+    const listed = runJson(['protect', 'list', '--protected-file', protectedFile]);
+    assert.equal(listed.ok, true);
+    assert.equal(listed.action, 'list');
+    assert.ok(
+      listed.paths.map((entry) => normalizeTmpPath(entry)).includes(normalizeTmpPath(keep)),
+    );
+
+    const humanList = runOk(['protect', 'list', '--protected-file', protectedFile]);
+    assert.match(humanList.stdout, /keep-wt/);
+
+    const cleanupArgs = [
+      'cleanup',
+      '--root',
+      managed,
+      '--protected-file',
+      protectedFile,
+      '--backup-root',
+      backups,
+      '--min-age-hours',
+      '0',
+      '--lock-root',
+      locks,
+    ];
+    const dry = runJson(cleanupArgs);
+    assert.equal(entryNamed(dry, 'keep-wt').classification, 'skip-protected');
+
+    const applied = runJson([...cleanupArgs, '--apply']);
+    assert.equal(entryNamed(applied, 'keep-wt').classification, 'skip-protected');
+    assert.equal(entryNamed(applied, 'keep-wt').removed, false);
+    assert.equal(existsSync(keep), true);
+    assert.equal(entryNamed(applied, 'remove-wt').removed, true);
+    assert.equal(existsSync(removable), false);
+
+    const removed = runJson(['protect', 'remove', keep, '--protected-file', protectedFile]);
+    assert.equal(removed.ok, true);
+    assert.equal(removed.action, 'remove');
+    assert.deepEqual(removed.paths, []);
+
+    const listedAfterRemove = runJson(['protect', 'list', '--protected-file', protectedFile]);
+    assert.deepEqual(listedAfterRemove.paths, []);
+
+    const appliedAfterRemove = runJson([...cleanupArgs, '--apply']);
+    assert.equal(entryNamed(appliedAfterRemove, 'keep-wt').removed, true);
+    assert.equal(existsSync(keep), false);
   });
 
   test('snippet prints per-agent sections, validates --agent, and writes no global config', () => {

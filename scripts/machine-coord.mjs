@@ -6,7 +6,9 @@
  * `quiesce` drains every pool into an exclusive still state and then runs a
  * command, `status` reports slot pools and a lightweight capacity snapshot,
  * `cleanup` conservatively scans (dry-run by default) or removes managed
- * git worktrees after verified backups, and `snippet` prints copy-pasteable
+ * git worktrees after verified backups (with live-process detection that
+ * fails safe, and persistent protected paths), `protect` manages that
+ * persistent protected-paths list, and `snippet` prints copy-pasteable
  * agent integration snippets. `snippet` only prints text: it never modifies
  * ~/.claude, ~/.codex, ~/.gemini, ~/.opencode, or any other global agent
  * configuration.
@@ -27,7 +29,13 @@ const USAGE = `Usage:
       [--no-openclinxr-interop] [--json]
   node scripts/machine-coord.mjs cleanup --root <dir> [--root <dir2>...]
       [--backup-root <dir>] [--min-age-hours <n>] [--protect <path>...]
-      [--lock-root <dir>] [--no-openclinxr-interop] [--apply] [--json]
+      [--protected-file <path>] [--lock-root <dir>] [--no-openclinxr-interop]
+      [--apply] [--json]
+  node scripts/machine-coord.mjs protect list [--protected-file <path>] [--json]
+  node scripts/machine-coord.mjs protect add <path> [path2...]
+      [--protected-file <path>] [--json]
+  node scripts/machine-coord.mjs protect remove <path> [path2...]
+      [--protected-file <path>] [--json]
   node scripts/machine-coord.mjs snippet [--agent claude|antigravity|codex|opencode|all]
 
 Commands:
@@ -49,7 +57,21 @@ Commands:
             changes, or non-regenerable assets are removed only after a
             verified, checksummed backup (git bundle, diffs, preserved
             files, manifest.json). Main, protected, active, recent, and
-            uncertain entries are always skipped.
+            uncertain entries are always skipped. Cleanup also performs
+            live-process detection (process cwds via lsof on macOS or
+            /proc on Linux, plus ps command lines): a worktree with a live
+            process inside or executing from it is skip-active, and if live
+            process inspection fails, cleanup fails safe to skip-uncertain
+            and removes nothing. Persistent protected paths (see protect)
+            are merged with --protect.
+  protect   Manage the persistent protected-worktrees list so important
+            worktrees stay protected without passing --protect every time:
+            "protect list" shows it, "protect add <path>..." adds paths, and
+            "protect remove <path>..." removes them. The file defaults to
+            ~/.intentmeans/protected-worktrees.json (or
+            $INTENTMEANS_PROTECTED_WORKTREES_FILE); pass --protected-file to
+            use another file. A corrupt protected-paths file is an error:
+            cleanup refuses to run rather than deleting anything.
   snippet   Print copy-pasteable integration snippets for Claude,
             Antigravity, Codex, or OpenCode (default: all). Printing only;
             global agent configuration is never modified.
@@ -83,6 +105,10 @@ Options:
                             recently than <n> hours (default 24).
   --protect <path>          cleanup only: path to always skip. Repeatable,
                             and one flag may take several paths in a row.
+  --protected-file <path>   cleanup/protect only: persistent protected
+                            worktrees file (default:
+                            ~/.intentmeans/protected-worktrees.json, or
+                            $INTENTMEANS_PROTECTED_WORKTREES_FILE).
   --apply                   cleanup only: actually remove entries that
                             are classified removable (after a verified
                             backup when one is required). Without it,
@@ -110,6 +136,8 @@ const VALUE_ALIASES = new Map([
   ['min-age-hours', 'min-age-hours'],
   ['minAgeHours', 'min-age-hours'],
   ['protect', 'protect'],
+  ['protected-file', 'protected-file'],
+  ['protectedFile', 'protected-file'],
   ['agent', 'agent'],
 ]);
 const BOOLEAN_ALIASES = new Map([
@@ -126,7 +154,15 @@ const COMMAND_VALUES = {
   run: new Set(['pool', 'label', 'timeout-ms', 'lock-root']),
   quiesce: new Set(['label', 'drain-timeout-ms', 'ttl-ms', 'timeout-ms', 'lock-root']),
   status: new Set(['lock-root']),
-  cleanup: new Set(['root', 'backup-root', 'min-age-hours', 'protect', 'lock-root']),
+  cleanup: new Set([
+    'root',
+    'backup-root',
+    'min-age-hours',
+    'protect',
+    'protected-file',
+    'lock-root',
+  ]),
+  protect: new Set(['protected-file']),
   snippet: new Set(['agent']),
 };
 const COMMAND_BOOLEANS = {
@@ -134,6 +170,7 @@ const COMMAND_BOOLEANS = {
   quiesce: new Set(['json', 'no-openclinxr-interop']),
   status: new Set(['json', 'no-openclinxr-interop']),
   cleanup: new Set(['json', 'apply', 'no-openclinxr-interop']),
+  protect: new Set(['json']),
   snippet: new Set(),
 };
 
@@ -192,6 +229,8 @@ function parseArgs(argv) {
       multi: { root: [], protect: [] },
       booleans: new Set(['help']),
       commandArgs: [],
+      protectAction: undefined,
+      protectPaths: [],
     };
   }
   const command = first.replace(/_/g, '-');
@@ -203,6 +242,8 @@ function parseArgs(argv) {
   const multi = { root: [], protect: [] };
   const booleans = new Set();
   let commandArgs = [];
+  let protectAction;
+  const protectPaths = [];
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i] ?? '';
     if (token === '--') {
@@ -217,6 +258,14 @@ function parseArgs(argv) {
       if (command === 'run' || command === 'quiesce') {
         commandArgs = rest.slice(i);
         break;
+      }
+      if (command === 'protect') {
+        if (protectAction === undefined) {
+          protectAction = token;
+        } else {
+          protectPaths.push(token);
+        }
+        continue;
       }
       throw new UsageError(`Unexpected argument: ${token}`);
     }
@@ -256,6 +305,17 @@ function parseArgs(argv) {
       values[canonical] = read.value;
     }
   }
+  if (command === 'protect' && commandArgs.length > 0) {
+    // Tokens after `--` are the protect subcommand and/or its paths.
+    const [firstAfterDashDash, ...remainingAfterDashDash] = commandArgs;
+    if (protectAction === undefined && firstAfterDashDash !== undefined) {
+      protectAction = firstAfterDashDash;
+      protectPaths.push(...remainingAfterDashDash);
+    } else {
+      protectPaths.push(...commandArgs);
+    }
+    commandArgs = [];
+  }
   if (command !== 'run' && command !== 'quiesce' && commandArgs.length > 0) {
     throw new UsageError(`Unexpected argument: ${commandArgs[0]}`);
   }
@@ -265,6 +325,8 @@ function parseArgs(argv) {
     multi,
     booleans,
     commandArgs,
+    protectAction,
+    protectPaths,
   };
 }
 
@@ -633,6 +695,101 @@ function printCleanupHuman(report) {
   }
 }
 
+function protectedFileOptions(parsed) {
+  return typeof parsed.values['protected-file'] === 'string' &&
+    parsed.values['protected-file'].trim() !== ''
+    ? { protectedPathsFile: resolveDirectory(parsed.values['protected-file']) }
+    : {};
+}
+
+function requireProtectKernel(kernel) {
+  for (const name of [
+    'readPersistentProtectedPaths',
+    'addPersistentProtectedPaths',
+    'removePersistentProtectedPaths',
+  ]) {
+    if (typeof kernel[name] !== 'function') {
+      throw new Error(
+        `Kernel does not export ${name}. Build the kernel first: pnpm --filter @intentmeans/kernel build`,
+      );
+    }
+  }
+}
+
+async function runProtect(parsed, kernel) {
+  const action = parsed.protectAction;
+  if (action !== 'list' && action !== 'add' && action !== 'remove') {
+    throw new UsageError(
+      'Missing or invalid protect subcommand: expected "protect list", ' +
+        '"protect add <path>...", or "protect remove <path>..."',
+    );
+  }
+  const asJson = parsed.booleans.has('json');
+  const fileOptions = protectedFileOptions(parsed);
+  try {
+    requireProtectKernel(kernel);
+    if (action === 'list') {
+      if (parsed.protectPaths.length > 0) {
+        throw new UsageError(`Unexpected argument for protect list: ${parsed.protectPaths[0]}`);
+      }
+      const result = kernel.readPersistentProtectedPaths(fileOptions);
+      if (asJson) {
+        printJson({
+          ok: true,
+          action,
+          file: result.file,
+          exists: result.exists,
+          paths: result.paths,
+        });
+        return;
+      }
+      console.log(`Persistent protected worktrees (${sanitizeTerminal(result.file)}):`);
+      if (result.paths.length === 0) {
+        console.log('  (none)');
+      } else {
+        for (const entry of result.paths) {
+          console.log(`  ${sanitizeTerminal(entry)}`);
+        }
+      }
+      return;
+    }
+    if (parsed.protectPaths.length === 0) {
+      throw new UsageError(`Missing path for protect ${action}: pass at least one path`);
+    }
+    const targets = parsed.protectPaths.map((target) => resolveDirectory(target));
+    const result =
+      action === 'add'
+        ? kernel.addPersistentProtectedPaths(targets, fileOptions)
+        : kernel.removePersistentProtectedPaths(targets, fileOptions);
+    if (asJson) {
+      printJson({
+        ok: true,
+        action,
+        file: result.file,
+        exists: result.exists,
+        paths: result.paths,
+      });
+      return;
+    }
+    const verb = action === 'add' ? 'Protected' : 'Removed protection from';
+    for (const target of targets) {
+      console.log(`${verb}: ${sanitizeTerminal(target)}`);
+    }
+    console.log(
+      `Persistent protected worktrees (${sanitizeTerminal(result.file)}): ${result.paths.length} path(s)`,
+    );
+    for (const entry of result.paths) {
+      console.log(`  ${sanitizeTerminal(entry)}`);
+    }
+  } catch (error) {
+    if (asJson && !(error instanceof UsageError)) {
+      printJsonError(error, { action });
+      return;
+    }
+    throw error;
+  }
+}
+
 async function runCleanup(parsed, kernel) {
   if (parsed.multi.root.length === 0) {
     throw new UsageError('Missing required option: --root');
@@ -645,6 +802,7 @@ async function runCleanup(parsed, kernel) {
       : undefined;
   const report = await kernel.cleanupManagedWorktrees({
     ...coordinatorOptions(parsed),
+    ...protectedFileOptions(parsed),
     managedRoots,
     ...(protectedPaths.length > 0 ? { protectedPaths } : {}),
     ...(typeof parsed.values['backup-root'] === 'string' &&
@@ -816,6 +974,8 @@ async function main() {
     await runStatus(parsed, kernel);
   } else if (parsed.command === 'cleanup') {
     await runCleanup(parsed, kernel);
+  } else if (parsed.command === 'protect') {
+    await runProtect(parsed, kernel);
   } else {
     throw new UsageError(`Unknown command: ${parsed.command}`);
   }
