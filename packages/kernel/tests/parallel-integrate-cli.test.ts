@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, symlinkSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -468,5 +468,299 @@ describe('combine-insertions CLI directly', () => {
     assertRun(result, 2);
     expect(result.stderr).toContain('outside');
     expect(readRepoFile(fixture.outside, 'victim/src/registry.ts')).toBe('VICTIM SENTINEL\n');
+  }, 30000);
+
+  it('loads the kernel TypeScript source in a copied tree without a built dist', async () => {
+    const fixture = await createFixture();
+    const branchTip = createBranch(fixture, 'insert-side', {
+      'src/registry.ts': insertionRegistry('alpha: string;'),
+    });
+    const mainTip = advanceMain(fixture, {
+      'src/registry.ts': insertionRegistry('mainline: string;'),
+    });
+    // Copy only the script and its `packages/kernel/src` fallback tree into a
+    // fresh root with no `dist` and no `@intentmeans/kernel` package, so the
+    // child process must use loadKernel's source fallback (which imports
+    // packages/kernel/src/merge-insertions.ts) instead of the built kernel.
+    // The real dist in this repository is neither used nor touched.
+    const unbuiltRoot = path.join(fixture.outside, 'unbuilt-kernel');
+    const copiedScript = path.join(unbuiltRoot, 'scripts/combine-insertions.mjs');
+    mkdirSync(path.dirname(copiedScript), { recursive: true });
+    copyFileSync(COMBINE_SCRIPT, copiedScript);
+    const repoRoot = path.resolve(path.dirname(COMBINE_SCRIPT), '..');
+    cpSync(
+      path.join(repoRoot, 'packages/kernel/src'),
+      path.join(unbuiltRoot, 'packages/kernel/src'),
+      { recursive: true },
+    );
+    expect(existsSync(path.join(unbuiltRoot, 'packages/kernel/dist'))).toBe(false);
+    const result = await runScript(
+      copiedScript,
+      ['--repo', fixture.repo, '--replay', mainTip, branchTip, '--json'],
+      fixture.repo,
+    );
+    assertRun(result, 0);
+    const summary = JSON.parse(result.stdout) as { sectionsResolved: number };
+    expect(summary.sectionsResolved).toBeGreaterThanOrEqual(1);
+  }, 30000);
+});
+
+describe('integrate-parallel CLI: repo manifest (intentmeans.json)', () => {
+  afterEach(async () => {
+    await cleanupTmpRoots();
+  });
+
+  function manifestFor(fixture: Fixture, overrides: Record<string, unknown> = {}): object {
+    return {
+      schema_version: 1,
+      project_id: 'prj_cli_manifest',
+      repo_slug: 'acme/cli-manifest',
+      workflow_mode: 'pr_gated',
+      test: { command: testPassCommand(fixture), min_test_count: 3 },
+      integration: { commit_prefix: 'feat(manifest):' },
+      ...overrides,
+    };
+  }
+
+  function commitManifest(fixture: Fixture, manifest: object): void {
+    advanceMain(fixture, {
+      'intentmeans.json': `${JSON.stringify(manifest, null, 2)}\n`,
+    });
+  }
+
+  it('uses manifest test command, min_test_count and commit prefix when CLI flags are absent', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const manifest = manifestFor(fixture);
+    commitManifest(fixture, manifest);
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      names.join(','),
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--json',
+    ]);
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.tests?.command).toBe(testPassCommand(fixture));
+    expect(report.tests?.minTestCount).toBe(3);
+    expect(commitMessage(fixture.repo)).toContain('feat(manifest): combine 1 parallel branch');
+    // No co-change pairs declared: the additive field stays absent.
+    expect(report.co_change_warnings).toBeUndefined();
+    expect(statusPorcelain(fixture.repo)).toBe('');
+  }, 30000);
+
+  it('lets explicit CLI flags override manifest defaults', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const failingTest = writeNodeScript(
+      fixture.outside,
+      'test-manifest-fail.mjs',
+      'process.exit(9);\n',
+    );
+    commitManifest(
+      fixture,
+      manifestFor(fixture, {
+        test: { command: nodeCommand(failingTest), min_test_count: 99 },
+        integration: { commit_prefix: 'feat(manifest):' },
+      }),
+    );
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      names.join(','),
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--test-cmd',
+      testPassCommand(fixture),
+      '--min-tests',
+      '1',
+      '--message-prefix',
+      'feat(cli):',
+      '--json',
+    ]);
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.tests?.command).toBe(testPassCommand(fixture));
+    expect(report.tests?.minTestCount).toBe(1);
+    expect(commitMessage(fixture.repo)).toContain('feat(cli): combine 1 parallel branch');
+    expect(statusPorcelain(fixture.repo)).toBe('');
+  }, 30000);
+
+  it('loads an explicit --manifest path outside the repo', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const manifestPath = path.join(fixture.outside, 'custom-manifest.json');
+    writeTextFile(
+      manifestPath,
+      `${JSON.stringify(
+        manifestFor(fixture, { test: { command: testPassCommand(fixture), min_test_count: 2 } }),
+        null,
+        2,
+      )}\n`,
+    );
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--manifest',
+      manifestPath,
+      '--refs',
+      names.join(','),
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--json',
+    ]);
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.tests?.command).toBe(testPassCommand(fixture));
+    expect(report.tests?.minTestCount).toBe(2);
+  }, 30000);
+
+  it('refuses a missing explicit --manifest path at the config stage', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--manifest',
+      path.join(fixture.outside, 'missing.json'),
+      '--refs',
+      names.join(','),
+      '--mode',
+      'batch',
+      '--json',
+    ]);
+    assertRun(result, 2);
+    const report = parseReport(result.stdout);
+    expect(report.stage).toBe('config');
+    expect(report.error ?? '').toContain('Manifest file not found');
+  }, 30000);
+
+  it('refuses an invalid auto-discovered intentmeans.json at the config stage', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    commitManifest(fixture, {
+      schema_version: 2,
+      project_id: 'p',
+      repo_slug: 'a/b',
+      workflow_mode: 'pr_gated',
+    });
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      names.join(','),
+      '--mode',
+      'batch',
+      '--json',
+    ]);
+    assertRun(result, 2);
+    const report = parseReport(result.stdout);
+    expect(report.stage).toBe('config');
+    expect(report.error ?? '').toContain('schema_version must be 1');
+  }, 30000);
+
+  function coChangeManifest(fixture: Fixture): object {
+    return manifestFor(fixture, {
+      co_change_pairs: [
+        {
+          id: 'shared-registry',
+          label: 'Shared values and registry',
+          left_paths: ['src/shared.ts'],
+          right_paths: ['src/registry.ts'],
+          rationale: 'Registry changes must accompany shared value changes',
+        },
+      ],
+    });
+  }
+
+  it('reports a one-sided co-change pair without failing the integration', async () => {
+    const fixture = await createFixture();
+    createBranch(fixture, 'left-only', {
+      'src/shared.ts': 'export const sharedValues = [99];\n',
+    });
+    commitManifest(fixture, coChangeManifest(fixture));
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      'left-only',
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--json',
+    ]);
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.co_change_warnings).toHaveLength(1);
+    expect(report.co_change_warnings?.[0]).toMatchObject({
+      id: 'shared-registry',
+      pair_id: 'shared-registry',
+      touched_side: 'left',
+      missing_side: 'right',
+      touched_paths: ['src/shared.ts'],
+      expected_counterpart_paths: ['src/registry.ts'],
+    });
+    expect(result.stderr).toContain('Warning: co-change pair "shared-registry"');
+    expect(statusPorcelain(fixture.repo)).toBe('');
+  }, 30000);
+
+  it('fails at the co-change-check stage with --strict-co-change', async () => {
+    const fixture = await createFixture();
+    createBranch(fixture, 'left-only', {
+      'src/shared.ts': 'export const sharedValues = [99];\n',
+    });
+    commitManifest(fixture, coChangeManifest(fixture));
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      'left-only',
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--strict-co-change',
+      '--json',
+    ]);
+    assertRun(result, 1);
+    const report = parseReport(result.stdout);
+    expect(report.stage).toBe('co-change-check');
+    expect(report.error ?? '').toContain('Co-change check failed');
+    expect(report.co_change_warnings).toHaveLength(1);
+  }, 30000);
+
+  it('reports an empty co_change_warnings array when both sides changed', async () => {
+    const fixture = await createFixture();
+    createBranch(fixture, 'both-sides', {
+      'src/shared.ts': 'export const sharedValues = [99];\n',
+      'src/registry.ts': `${REGISTRY_BASE}// touched\n`,
+    });
+    commitManifest(fixture, coChangeManifest(fixture));
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      'both-sides',
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--json',
+    ]);
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.co_change_warnings).toEqual([]);
+    expect(result.stderr).not.toContain('co-change pair');
   }, 30000);
 });

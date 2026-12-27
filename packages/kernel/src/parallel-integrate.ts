@@ -1,9 +1,12 @@
 /**
  * Pure helpers for integrating parallel branches into one worktree.
  *
- * No I/O and no imports: the CLI loads this file directly through Node type
- * stripping, so it must stay free of imports, enums and namespaces.
+ * No I/O and no runtime imports: the CLI loads this file directly through
+ * Node type stripping, so it must stay free of runtime imports, enums and
+ * namespaces. The type-only import below is erased by type stripping.
  */
+
+import type { ManifestCoChangeWarning } from './co-change.js';
 
 export type IntegrationMode = 'batch' | 'per-branch';
 export type IntegrationOrder = 'auto' | 'ours-first' | 'theirs-first';
@@ -101,6 +104,7 @@ export type IntegrationStage =
   | 'lock'
   | 'full-test'
   | 'zero-test-guard'
+  | 'co-change-check'
   | 'done';
 
 export interface IntegrationReport {
@@ -122,6 +126,11 @@ export interface IntegrationReport {
       })
     | null;
   conflictedFiles: string[];
+  /**
+   * Additive: present only when the repo manifest declares co-change pairs.
+   * Empty when every declared pair was touched on both sides (or neither).
+   */
+  co_change_warnings?: ManifestCoChangeWarning[];
   error: string | null;
   recoveryHint: string | null;
   startedAt: string;
@@ -1454,6 +1463,15 @@ export function summarizeIntegrationReport(report: IntegrationReport): string {
   }
   if (report.conflictedFiles.length > 0) {
     lines.push(`Conflicted files: ${report.conflictedFiles.join(', ')}`);
+  }
+  if (report.co_change_warnings) {
+    if (report.co_change_warnings.length === 0) {
+      lines.push('Co-change warnings: none');
+    } else {
+      for (const warning of report.co_change_warnings) {
+        lines.push(`Co-change warning: ${warning.message}`);
+      }
+    }
   }
   if (report.error !== null && report.error !== '') {
     lines.push(`Error: ${report.error}`);

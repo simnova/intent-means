@@ -110,6 +110,8 @@ const USAGE = `Usage:
 Options:
   --repo <path>           Repository to operate on (default: current directory).
   --config <path>         Integration config JSON (default: <repo>/.intentmeans/integrate.json if present).
+  --manifest <path>       Repo manifest JSON (default: <repo>/intentmeans.json if present).
+  --strict-co-change      Fail when a manifest co-change pair is touched on only one side.
   --refs <a,b,c>          Comma-separated refs to integrate.
   --mode <mode>          batch or per-branch (default: batch).
   --prepare <cmd>         Prepare command to run before committing (repeatable).
@@ -204,6 +206,25 @@ function checkSignal() {
   }
 }
 
+// repo-manifest.ts is import-free at runtime, so its source can be loaded
+// directly when a stale dist predates the manifest exports.
+async function loadManifestModule() {
+  try {
+    const manifestModule = await import(
+      new URL('../packages/kernel/src/repo-manifest.ts', import.meta.url).href
+    );
+    if (
+      typeof manifestModule.loadRepoManifestFromJson === 'function' &&
+      typeof manifestModule.computeCoChangeWarnings === 'function'
+    ) {
+      return manifestModule;
+    }
+  } catch {
+    // Manifest support is unavailable; readManifest reports that cleanly.
+  }
+  return null;
+}
+
 async function loadKernel() {
   try {
     const kernel = await import('@intentmeans/kernel');
@@ -214,12 +235,23 @@ async function loadKernel() {
       typeof kernel.validateIntegrationConfig === 'function' &&
       kernel.parseExecutedTestCount?.length >= 3
     ) {
-      return kernel;
+      if (
+        typeof kernel.loadRepoManifestFromJson === 'function' &&
+        typeof kernel.computeCoChangeWarnings === 'function'
+      ) {
+        return kernel;
+      }
+      const manifestModule = await loadManifestModule();
+      return manifestModule ? { ...kernel, ...manifestModule } : kernel;
     }
   } catch {
     // Not built yet: Node can load the import-free source directly.
   }
-  return import(new URL('../packages/kernel/src/parallel-integrate.ts', import.meta.url).href);
+  const parallelIntegrate = await import(
+    new URL('../packages/kernel/src/parallel-integrate.ts', import.meta.url).href
+  );
+  const manifestModule = await loadManifestModule();
+  return manifestModule ? { ...parallelIntegrate, ...manifestModule } : parallelIntegrate;
 }
 
 function parseNumberOption(flag, value) {
@@ -234,6 +266,7 @@ function parseNumberOption(flag, value) {
 const VALUE_OPTIONS = new Map([
   ['--repo', { key: 'repo' }],
   ['--config', { key: 'config' }],
+  ['--manifest', { key: 'manifest' }],
   ['--refs', { key: 'refs', parse: (_flag, value) => value.split(',').map((part) => part.trim()) }],
   ['--mode', { key: 'mode' }],
   ['--prepare', { key: 'prepareCommands', append: true }],
@@ -265,6 +298,7 @@ const BOOLEAN_OPTIONS = new Map([
   ['--help', 'help'],
   ['--json', 'json'],
   ['--dry-run', 'dryRun'],
+  ['--strict-co-change', 'strictCoChange'],
 ]);
 
 function assignEqualsOption(options, arg) {
@@ -286,10 +320,12 @@ function parseArgs(rawArgv) {
   const options = {
     repo: process.cwd(),
     config: null,
+    manifest: null,
     refs: null,
     prepareCommands: null,
     json: false,
     dryRun: false,
+    strictCoChange: false,
     help: false,
   };
   const positionals = [];
@@ -555,6 +591,9 @@ function canonicalPath(filePath) {
 function isExemptUntracked(ctx, relPath) {
   const candidate = canonicalPath(path.resolve(ctx.root, relPath));
   if (ctx.configFilePath && candidate === canonicalPath(ctx.configFilePath)) {
+    return true;
+  }
+  if (ctx.manifestFilePath && candidate === canonicalPath(ctx.manifestFilePath)) {
     return true;
   }
   if (ctx.reportPath && candidate === canonicalPath(ctx.reportPath)) {
@@ -1459,6 +1498,65 @@ function requireTestOutcome(ctx, result, parsed) {
   }
 }
 
+async function getIntegratedChangedFiles(ctx) {
+  const result = await runGit(ctx, ['diff', '--name-only', '-z', ctx.report.baseSha, 'HEAD', '--']);
+  checkSignal();
+  if (result.code !== 0) {
+    throw new IntegrationError(
+      'co-change-check',
+      1,
+      `Failed to compute integrated changed files${resultDetail(result)}`,
+      withRemaining(ctx, 'Check `git status` manually; commits already made stay on the branch'),
+    );
+  }
+  return result.stdout.split('\0').filter((part) => part !== '');
+}
+
+// Additive: warnings never fail a run unless --strict-co-change was passed.
+// The report field is set only when the manifest declares pairs, so runs
+// without a manifest stay byte-compatible with earlier reports.
+async function checkCoChangePairs(ctx, options) {
+  const pairs = ctx.manifest?.co_change_pairs;
+  if (!pairs || pairs.length === 0) {
+    return;
+  }
+  const changedFiles = await getIntegratedChangedFiles(ctx);
+  if (typeof ctx.kernel.computeCoChangeWarnings !== 'function') {
+    // Fail closed: with declared pairs, silently reporting no warnings
+    // would let --strict-co-change pass without ever checking.
+    throw new IntegrationError(
+      'co-change-check',
+      1,
+      'Co-change check unavailable: loaded kernel does not export computeCoChangeWarnings',
+      withRemaining(
+        ctx,
+        'Rebuild @intentmeans/kernel or run from a worktree that contains packages/kernel/src/repo-manifest.ts; commits already made stay on the branch',
+      ),
+    );
+  }
+  const warnings = ctx.kernel.computeCoChangeWarnings(pairs, changedFiles);
+  ctx.report.co_change_warnings = warnings;
+  if (warnings.length === 0) {
+    return;
+  }
+  setStage(ctx, 'co-change-check');
+  for (const warning of warnings) {
+    process.stderr.write(`Warning: ${warning.message}\n`);
+  }
+  persistSnapshot(ctx);
+  if (options.strictCoChange) {
+    throw new IntegrationError(
+      'co-change-check',
+      1,
+      `Co-change check failed (--strict-co-change): ${warnings.map((warning) => warning.message).join('; ')}`,
+      withRemaining(
+        ctx,
+        'Update the missing counterpart side(s) listed above; commits already made stay on the branch. Re-run without --strict-co-change only if the one-sided change is intentional',
+      ),
+    );
+  }
+}
+
 async function runFullTest(ctx) {
   if (!ctx.config.fullTestCommand) {
     process.stderr.write('No full test command configured; skipping full tests.\n');
@@ -1568,10 +1666,81 @@ function readFileConfig(ctx) {
   throw configFileError(`Invalid integration config: ${detail}`);
 }
 
+function findManifestPath(ctx, options) {
+  if (options.manifest !== null && options.manifest !== undefined) {
+    if (path.isAbsolute(options.manifest)) {
+      ctx.manifestFilePath = options.manifest;
+    } else {
+      // A relative --manifest resolves against the repo root when the file
+      // is there, otherwise against the caller's working directory.
+      const fromRoot = path.resolve(ctx.root ?? process.cwd(), options.manifest);
+      ctx.manifestFilePath = existsSync(fromRoot) ? fromRoot : path.resolve(options.manifest);
+    }
+    if (!existsSync(ctx.manifestFilePath)) {
+      throw configFileError(
+        `Manifest file not found: ${ctx.manifestFilePath}`,
+        'Pass an existing --manifest path or create the file; no changes were made. Remaining refs: none.',
+      );
+    }
+    return;
+  }
+  const autoPath = path.join(ctx.root, 'intentmeans.json');
+  if (existsSync(autoPath)) {
+    ctx.manifestFilePath = autoPath;
+  }
+}
+
+function readManifest(ctx) {
+  if (!ctx.manifestFilePath) {
+    return null;
+  }
+  let text;
+  try {
+    text = readFileSync(ctx.manifestFilePath, 'utf8');
+  } catch (error) {
+    throw configFileError(
+      `Could not read manifest file ${ctx.manifestFilePath}: ${errorMessage(error)}`,
+    );
+  }
+  if (typeof ctx.kernel.loadRepoManifestFromJson !== 'function') {
+    throw configFileError(
+      'Loaded kernel does not export loadRepoManifestFromJson; rebuild @intentmeans/kernel or run from a worktree that contains packages/kernel/src/repo-manifest.ts',
+    );
+  }
+  try {
+    return ctx.kernel.loadRepoManifestFromJson(text);
+  } catch (error) {
+    throw configFileError(
+      `Could not load repo manifest ${ctx.manifestFilePath}: ${errorMessage(error)}`,
+    );
+  }
+}
+
+// Precedence, highest first: explicit CLI flags, then the integration
+// config file, then manifest defaults, then built-in defaults. A manifest
+// value therefore applies only when the corresponding CLI flag (and the
+// config file) did not set one.
+function manifestConfigDefaults(manifest) {
+  if (!manifest) {
+    return {};
+  }
+  const defaults = {};
+  if (manifest.test?.command !== undefined) {
+    defaults.fullTestCommand = manifest.test.command;
+  }
+  if (manifest.test?.min_test_count !== undefined) {
+    defaults.minTestCount = manifest.test.min_test_count;
+  }
+  if (manifest.integration?.commit_prefix !== undefined) {
+    defaults.commitMessagePrefix = manifest.integration.commit_prefix;
+  }
+  return defaults;
+}
+
 function mergeConfigOptions(fileConfig, options) {
   const merged = { ...fileConfig };
   for (const { key } of VALUE_OPTIONS.values()) {
-    if (key === 'repo' || key === 'config') {
+    if (key === 'repo' || key === 'config' || key === 'manifest') {
       continue;
     }
     const value = options[key];
@@ -1586,13 +1755,18 @@ function mergeConfigOptions(fileConfig, options) {
 function loadConfig(ctx, options) {
   setStage(ctx, 'config');
   findConfigPath(ctx, options);
+  findManifestPath(ctx, options);
+  ctx.manifest = readManifest(ctx);
   const fileConfig = readFileConfig(ctx);
   if (options.reportPath === undefined && typeof fileConfig.reportPath === 'string') {
     ctx.reportPath = path.resolve(ctx.root, fileConfig.reportPath);
     ctx.explicitReport = true;
   }
 
-  const merged = mergeConfigOptions(fileConfig, options);
+  const merged = mergeConfigOptions(
+    { ...manifestConfigDefaults(ctx.manifest), ...fileConfig },
+    options,
+  );
 
   ctx.rawRefs = Array.isArray(merged.refs)
     ? merged.refs.filter((value) => typeof value === 'string').map((value) => value.trim())
@@ -1817,6 +1991,7 @@ async function executeIntegration(ctx, options) {
     } else {
       await runBatch(ctx);
     }
+    await checkCoChangePairs(ctx, options);
     await runFullTest(ctx);
     checkSignal();
     ctx.report.status = 'success';
@@ -1964,6 +2139,8 @@ function createContext(options, kernel, startedAt, startedPerf) {
     reportRelPath: null,
     reportTracked: false,
     snapshotWarningShown: false,
+    manifestFilePath: null,
+    manifest: null,
     kernel,
     report: {
       status: 'running',

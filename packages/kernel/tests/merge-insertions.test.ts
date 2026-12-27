@@ -1,5 +1,8 @@
 import {
+  analyzeGoSide,
   combineDiff3Insertions,
+  goConflictingNames,
+  isGoMergeInsertionsPath,
   isSupportedMergeInsertionsPath,
   parseDiff3Conflicts,
 } from '@intentmeans/kernel';
@@ -102,6 +105,8 @@ describe('supported paths', () => {
     expect(isSupportedMergeInsertionsPath('src/a.ts')).toBe(true);
     expect(isSupportedMergeInsertionsPath('src/a.TSX')).toBe(true);
     expect(isSupportedMergeInsertionsPath('src/a.mjs')).toBe(true);
+    expect(isSupportedMergeInsertionsPath('src/main.go')).toBe(true);
+    expect(isSupportedMergeInsertionsPath('src/main.GO')).toBe(true);
     expect(isSupportedMergeInsertionsPath('README.md')).toBe(false);
     expect(isSupportedMergeInsertionsPath('data.json')).toBe(false);
     expect(isSupportedMergeInsertionsPath('dir.with.dots/file')).toBe(false);
@@ -520,4 +525,974 @@ describe('unsafe sections stay unresolved', () => {
     expect(result.content).toContain("const mode = 'theirs';\n>>>>>>> theirs");
     expect(result.hasConflicts).toBe(true);
   });
+});
+
+describe('Go supported paths and side analysis', () => {
+  it('recognizes only .go files as Go paths', () => {
+    expect(isGoMergeInsertionsPath('src/main.go')).toBe(true);
+    expect(isGoMergeInsertionsPath('src\\main.GO')).toBe(true);
+    expect(isGoMergeInsertionsPath('src/main.go.txt')).toBe(false);
+    expect(isGoMergeInsertionsPath('src/main.ts')).toBe(false);
+    expect(isGoMergeInsertionsPath('go')).toBe(false);
+  });
+
+  it('ignores braces in raw strings, rune literals, and comments', () => {
+    const analysis = analyzeGoSide([
+      "// comment with {[( \"unterminated and 'rune'",
+      '/* block {[( "quoted" \'x\' `raw` */',
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: Go raw string content, not a TS template
+      'const alphaRaw = `raw {[( )]} ${notCode} "quoted"`',
+      "const alphaBrace = '{'",
+      "const alphaQuote = '\\''",
+      "const alphaDouble = '\"'",
+    ]);
+    expect(analysis.balanced).toBe(true);
+    expect(goConflictingNames(analysis, analyzeGoSide(['const alphaRaw = 1']))).toEqual([
+      'alphaRaw',
+    ]);
+  });
+
+  it('reports unbalanced Go snippets', () => {
+    const unbalancedSnippets: string[][] = [
+      ['func Alpha() {'],
+      ['var alpha = compute('],
+      ['var alpha = values['],
+      ['var alpha = (]'],
+      ['const alpha = "unterminated'],
+      ['const alpha = `unterminated'],
+      ["const alpha = 'a"],
+      ['/* unterminated'],
+    ];
+    for (const snippet of unbalancedSnippets) {
+      expect(analyzeGoSide(snippet).balanced).toBe(false);
+    }
+  });
+});
+
+describe('Go imports', () => {
+  it('keeps both import specs inserted inside an import block', () => {
+    const content = diff3Text({
+      before: ['import ('],
+      ours: ['\t"fmt"'],
+      theirs: ['\t"os"'],
+      after: [')'],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/main.go',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'independent-insertions' });
+    expect(result.content).toBe(['import (', '\t"fmt"', '\t"os"', ')', ''].join('\n'));
+    expect(result.hasConflicts).toBe(false);
+  });
+
+  it('fails closed when both sides import the same path', () => {
+    const content = diff3Text({
+      before: ['import ('],
+      ours: ['\t"fmt"', '\t"os"'],
+      theirs: ['\t"fmt"', '\t"strings"'],
+      after: [')'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['fmt'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed when both sides use the same import alias', () => {
+    const content = diff3Text({
+      before: ['import ('],
+      ours: ['\talpha "example.com/alpha"'],
+      theirs: ['\talpha "example.com/beta"'],
+      after: [')'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['alpha'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed when an explicit alias matches a derived import name', () => {
+    const content = diff3Text({
+      before: ['import ('],
+      ours: ['\t"fmt"'],
+      theirs: ['\tfmt "example.com/otherfmt"'],
+      after: [')'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['fmt'],
+    });
+  });
+
+  it('keeps an aliased import and a plain import together', () => {
+    const content = diff3Text({
+      before: ['import ('],
+      ours: ['\talpha "example.com/alpha"'],
+      theirs: ['\t"os"'],
+      after: [')'],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/main.go',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'independent-insertions' });
+    expect(result.content).toContain('\talpha "example.com/alpha"\n\t"os"');
+  });
+
+  it('keeps blank imports of different paths together', () => {
+    const content = diff3Text({
+      before: ['import ('],
+      ours: ['\t_ "example.com/alpha"'],
+      theirs: ['\t_ "example.com/beta"'],
+      after: [')'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]?.resolved).toBe(true);
+  });
+
+  it('keeps single import declarations and whole import blocks together', () => {
+    const single = combineDiff3Insertions(
+      diff3Text({ ours: ['import "fmt"'], theirs: ['import "os"'] }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(single.sections[0]?.resolved).toBe(true);
+    expect(single.content).toContain('import "fmt"\nimport "os"');
+
+    const grouped = combineDiff3Insertions(
+      diff3Text({
+        ours: ['import (', '\t"fmt"', '\t"os"', ')'],
+        theirs: ['import (', '\t"strings"', ')'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(grouped.sections[0]?.resolved).toBe(true);
+  });
+});
+
+describe('Go top-level declarations', () => {
+  it('keeps both independent funcs', () => {
+    const content = diff3Text({
+      ours: ['func Alpha() int {', '\treturn 1', '}'],
+      theirs: ['func Beta() int {', '\treturn 2', '}'],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/main.go',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'independent-insertions' });
+    expect(result.content).toContain('func Alpha() int {\n\treturn 1\n}\nfunc Beta() int {');
+  });
+
+  it('keeps independent receiver methods and generic funcs', () => {
+    const methods = combineDiff3Insertions(
+      diff3Text({
+        ours: ['func (s *Server) Start() {}'],
+        theirs: ['func (s *Server) Stop() {}'],
+      }),
+      { filePath: 'src/server.go', order: 'ours-first' },
+    );
+    expect(methods.sections[0]?.resolved).toBe(true);
+    expect(methods.content).toContain('func (s *Server) Start() {}\nfunc (s *Server) Stop() {}');
+
+    const generic = combineDiff3Insertions(
+      diff3Text({
+        ours: ['func Identity[T any](value T) T { return value }'],
+        theirs: ['func Double[T any](value T) T { return value }'],
+      }),
+      { filePath: 'src/generic.go' },
+    );
+    expect(generic.sections[0]?.resolved).toBe(true);
+  });
+
+  it('fails closed on duplicate func and method names', () => {
+    const duplicateFunc = combineDiff3Insertions(
+      diff3Text({
+        ours: ['func Alpha() int { return 1 }'],
+        theirs: ['func Alpha() int { return 2 }'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicateFunc.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['Alpha'],
+    });
+
+    const duplicateMethod = combineDiff3Insertions(
+      diff3Text({
+        ours: ['func (s *Server) Start() { s.alpha() }'],
+        theirs: ['func (s *Server) Start() { s.beta() }'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicateMethod.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['Start'],
+    });
+    expect(duplicateMethod.content).toContain('<<<<<<< ours');
+  });
+
+  it('keeps independent types, consts, and vars', () => {
+    const types = combineDiff3Insertions(
+      diff3Text({
+        ours: ['type Alpha struct {', '\tID int', '}'],
+        theirs: ['type Beta struct {', '\tName string', '}'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(types.sections[0]?.resolved).toBe(true);
+
+    const consts = combineDiff3Insertions(
+      diff3Text({
+        ours: ['const Alpha = 1'],
+        theirs: ['const Beta int = 2'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(consts.sections[0]?.resolved).toBe(true);
+    expect(consts.content).toContain('const Alpha = 1\nconst Beta int = 2');
+
+    const vars = combineDiff3Insertions(
+      diff3Text({
+        ours: ['var Alpha int'],
+        theirs: ['var Beta = 2'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(vars.sections[0]?.resolved).toBe(true);
+  });
+
+  it('fails closed on duplicate type, const, and var names', () => {
+    const cases: { ours: string[]; theirs: string[]; name: string }[] = [
+      {
+        ours: ['type Alpha struct { ID int }'],
+        theirs: ['type Alpha struct { Name string }'],
+        name: 'Alpha',
+      },
+      { ours: ['const Alpha = 1'], theirs: ['const Alpha = 2'], name: 'Alpha' },
+      { ours: ['var Alpha int'], theirs: ['var Alpha string'], name: 'Alpha' },
+    ];
+    for (const testCase of cases) {
+      const result = combineDiff3Insertions(
+        diff3Text({ ours: testCase.ours, theirs: testCase.theirs }),
+        { filePath: 'src/main.go' },
+      );
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'duplicate-declaration',
+        conflictingNames: [testCase.name],
+      });
+    }
+  });
+
+  it('handles grouped const declarations', () => {
+    const independent = combineDiff3Insertions(
+      diff3Text({
+        ours: ['const (', '\tAlpha = 1', '\tBeta = 2', ')'],
+        theirs: ['const (', '\tGamma = 3', ')'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(independent.sections[0]?.resolved).toBe(true);
+
+    const duplicate = combineDiff3Insertions(
+      diff3Text({
+        ours: ['const (', '\tAlpha = 1', ')'],
+        theirs: ['const (', '\tAlpha = 2', '\tBeta = 3', ')'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicate.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['Alpha'],
+    });
+  });
+
+  it('keeps independent interface methods and fails closed on duplicates', () => {
+    const independent = combineDiff3Insertions(
+      diff3Text({
+        before: ['type Sink interface {'],
+        ours: ['\tRelease() error'],
+        theirs: ['\tClose() error'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(independent.sections[0]?.resolved).toBe(true);
+
+    const duplicate = combineDiff3Insertions(
+      diff3Text({
+        before: ['type Sink interface {'],
+        ours: ['\tRelease() error'],
+        theirs: ['\tRelease(id string) error'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicate.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['Release'],
+    });
+  });
+});
+
+describe('Go strings, comments, and unbalanced insertions', () => {
+  it('keeps insertions whose raw strings and comments contain braces and quotes', () => {
+    const content = diff3Text({
+      ours: [
+        '/* braces {[( and "quote" and \'rune\' and `tick` */',
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: Go raw string content, not a TS template
+        'const alphaText = `raw {[( )]} ${interp} "quoted"`',
+      ],
+      theirs: ['// }][( "unterminated comment', 'const betaText = "done"'],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/main.go',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'independent-insertions' });
+    expect(result.hasConflicts).toBe(false);
+  });
+
+  it('keeps insertions with rune literals containing brackets and quotes', () => {
+    const content = diff3Text({
+      ours: ["const alphaBrace = '{'", "const alphaQuote = '\\''"],
+      theirs: ["const betaParen = '('", "const betaQuote = '\"'"],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]?.resolved).toBe(true);
+  });
+
+  it('does not treat commented-out declarations as declarations', () => {
+    const content = diff3Text({
+      ours: ['// func Alpha() {}', 'const alpha = 1'],
+      theirs: ['const beta = 2'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]?.resolved).toBe(true);
+  });
+
+  it('fails closed when a Go insertion leaves a brace open', () => {
+    const content = diff3Text({
+      ours: ['func Alpha() {'],
+      theirs: ['func Beta() {}'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]).toMatchObject({ resolved: false, reason: 'unbalanced' });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed when a Go insertion leaves parens or brackets unbalanced', () => {
+    const cases: { ours: string[]; theirs: string[] }[] = [
+      { ours: ['var alpha = compute('], theirs: ['var beta = compute(1)'] },
+      { ours: ['var alpha = values['], theirs: ['var beta = values[0]'] },
+      { ours: ['var alpha = (]'], theirs: ['var beta = 1'] },
+    ];
+    for (const testCase of cases) {
+      const content = diff3Text({ ours: testCase.ours, theirs: testCase.theirs });
+      const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+      expect(result.sections[0]).toMatchObject({ resolved: false, reason: 'unbalanced' });
+      expect(result.content).toBe(content);
+    }
+  });
+
+  it('fails closed when a Go insertion leaves a string, raw string, rune, or comment open', () => {
+    const cases: { ours: string[]; theirs: string[] }[] = [
+      { ours: ['const alpha = "unterminated'], theirs: ['const beta = "done"'] },
+      { ours: ['const alpha = `unterminated'], theirs: ['const beta = 2'] },
+      { ours: ["const alpha = 'a"], theirs: ["const beta = 'b'"] },
+      { ours: ['/* unterminated', 'const alpha = 1'], theirs: ['const beta = 2'] },
+    ];
+    for (const testCase of cases) {
+      const content = diff3Text({ ours: testCase.ours, theirs: testCase.theirs });
+      const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+      expect(result.sections[0]).toMatchObject({ resolved: false, reason: 'unbalanced' });
+      expect(result.content).toBe(content);
+    }
+  });
+});
+
+describe('Go unsafe sections stay unresolved', () => {
+  it('fails closed when the Go base section is non-empty', () => {
+    const content = diff3Text({
+      ours: ['const alpha = 1'],
+      base: ['const mode = "base"'],
+      theirs: ['const beta = 2'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]).toMatchObject({ resolved: false, reason: 'base-non-empty' });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed when one Go side is empty', () => {
+    const content = diff3Text({
+      ours: [],
+      theirs: ['const beta = 2'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]).toMatchObject({ resolved: false, reason: 'empty-side' });
+    expect(result.content).toBe(content);
+  });
+
+  it('keeps one copy of identical Go insertions', () => {
+    const content = diff3Text({
+      ours: ['const alpha = 1'],
+      theirs: ['const alpha = 1'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'src/main.go' });
+
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'identical' });
+    expect(result.content.match(/const alpha/g)).toHaveLength(1);
+  });
+});
+
+describe('Go switch, select, and literal entries', () => {
+  it('keeps independent switch cases', () => {
+    const content = diff3Text({
+      before: ['switch value {'],
+      ours: ['case "alpha":', '\treturn 1'],
+      theirs: ['case "beta":', '\treturn 2'],
+      after: ['}'],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/main.go',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'independent-insertions' });
+    expect(result.content).toBe(
+      ['switch value {', 'case "alpha":', '\treturn 1', 'case "beta":', '\treturn 2', '}', ''].join(
+        '\n',
+      ),
+    );
+  });
+
+  it('fails closed on duplicate switch case expressions', () => {
+    const stringCase = combineDiff3Insertions(
+      diff3Text({
+        before: ['switch value {'],
+        ours: ['case "alpha":', '\treturn 1'],
+        theirs: ['case "alpha":', '\treturn 2'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(stringCase.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['alpha'],
+    });
+
+    const numericCase = combineDiff3Insertions(
+      diff3Text({
+        before: ['switch value {'],
+        ours: ['case 1:', '\treturn 1'],
+        theirs: ['case 2:', '\treturn 2'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(numericCase.sections[0]?.resolved).toBe(true);
+
+    const duplicateNumeric = combineDiff3Insertions(
+      diff3Text({
+        before: ['switch value {'],
+        ours: ['case 1:', '\treturn 1'],
+        theirs: ['case 1:', '\treturn 2'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicateNumeric.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['1'],
+    });
+
+    const overlapping = combineDiff3Insertions(
+      diff3Text({
+        before: ['switch value {'],
+        ours: ['case 1, 2:', '\treturn 1'],
+        theirs: ['case 2, 3:', '\treturn 2'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(overlapping.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['2'],
+    });
+  });
+
+  it('keeps independent select cases and fails closed on duplicates', () => {
+    const independent = combineDiff3Insertions(
+      diff3Text({
+        before: ['select {'],
+        ours: ['case item := <-alphaCh:', '\tuseAlpha(item)'],
+        theirs: ['case item := <-betaCh:', '\tuseBeta(item)'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(independent.sections[0]?.resolved).toBe(true);
+
+    const duplicate = combineDiff3Insertions(
+      diff3Text({
+        before: ['select {'],
+        ours: ['case item := <-alphaCh:', '\tuseAlpha(item)'],
+        theirs: ['case item := <-alphaCh:', '\tuseBeta(item)'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicate.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+    });
+  });
+
+  it('keeps cases in whole switch blocks with different expressions', () => {
+    const result = combineDiff3Insertions(
+      diff3Text({
+        ours: ['switch {', 'case alpha:', '\treturn 1', '}'],
+        theirs: ['switch {', 'case beta:', '\treturn 2', '}'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+
+    expect(result.sections[0]?.resolved).toBe(true);
+  });
+
+  it('keeps independent struct literal fields and fails closed on duplicate keys', () => {
+    const independent = combineDiff3Insertions(
+      diff3Text({
+        before: ['const config = Config{'],
+        ours: ['\tName: "alpha",'],
+        theirs: ['\tAge: 3,'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(independent.sections[0]?.resolved).toBe(true);
+    expect(independent.content).toContain('\tName: "alpha",\n\tAge: 3,');
+
+    const duplicate = combineDiff3Insertions(
+      diff3Text({
+        before: ['const config = Config{'],
+        ours: ['\tName: "alpha",'],
+        theirs: ['\tName: "beta",'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicate.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['Name'],
+    });
+  });
+
+  it('keeps independent map entries and fails closed on duplicate keys', () => {
+    const independent = combineDiff3Insertions(
+      diff3Text({
+        before: ['var counts = map[string]int{'],
+        ours: ['\t"alpha": 1,'],
+        theirs: ['\t"beta": 2,'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(independent.sections[0]?.resolved).toBe(true);
+
+    const duplicate = combineDiff3Insertions(
+      diff3Text({
+        before: ['var counts = map[string]int{'],
+        ours: ['\t"alpha": 1,'],
+        theirs: ['\t"alpha": 2,'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicate.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['alpha'],
+    });
+  });
+
+  it('keeps independent slice literal entries', () => {
+    const content = diff3Text({
+      before: ['var names = []string{'],
+      ours: ['\t"alpha",'],
+      theirs: ['\t"beta",'],
+      after: ['}'],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/main.go',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]?.resolved).toBe(true);
+    expect(result.content).toContain('\t"alpha",\n\t"beta",');
+  });
+
+  it('keeps independent struct type fields and fails closed on duplicates', () => {
+    const independent = combineDiff3Insertions(
+      diff3Text({
+        before: ['type Config struct {'],
+        ours: ['\tName string'],
+        theirs: ['\tAge int'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go', order: 'ours-first' },
+    );
+    expect(independent.sections[0]?.resolved).toBe(true);
+
+    const duplicate = combineDiff3Insertions(
+      diff3Text({
+        before: ['type Config struct {'],
+        ours: ['\tName string'],
+        theirs: ['\tName int'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicate.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['Name'],
+    });
+  });
+
+  it('detects duplicate embedded struct fields by type name', () => {
+    const duplicate = combineDiff3Insertions(
+      diff3Text({
+        before: ['type Config struct {'],
+        ours: ['\tpkg.Address'],
+        theirs: ['\tAddress'],
+        after: ['}'],
+      }),
+      { filePath: 'src/main.go' },
+    );
+    expect(duplicate.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['Address'],
+    });
+  });
+});
+
+describe('Go duplicate expression keys and bare declarations', () => {
+  it('fails closed on duplicate qualified keys', () => {
+    const content = diff3Text({ ours: ['pkg.A: 1,'], theirs: ['pkg.A: 2,'] });
+
+    const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['pkg.A'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed on duplicate keys that are not a single identifier', () => {
+    const cases: { ours: string[]; theirs: string[]; name: string }[] = [
+      { ours: ['-1: "a",'], theirs: ['-1: "b",'], name: '-1' },
+      { ours: ['{1, 2}: "a",'], theirs: ['{1, 2}: "b",'], name: '{1,2}' },
+      {
+        ours: ['[2]int{1, 2}: "a",'],
+        theirs: ['[2]int{1, 2}: "b",'],
+        name: '[2]int{1,2}',
+      },
+    ];
+    for (const testCase of cases) {
+      const content = diff3Text({ ours: testCase.ours, theirs: testCase.theirs });
+      const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'duplicate-declaration',
+        conflictingNames: [testCase.name],
+      });
+      expect(result.content).toBe(content);
+    }
+  });
+
+  it('fails closed on an interface method without results matching one with results', () => {
+    const content = diff3Text({ ours: ['Close()'], theirs: ['Close() error'] });
+
+    const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['Close'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('shares one namespace between bare names and const/var/field specs', () => {
+    const cases: { ours: string[]; theirs: string[] }[] = [
+      { ours: ['Foo'], theirs: ['Foo = 3'] },
+      { ours: ['Foo int = 3'], theirs: ['Foo = 4'] },
+    ];
+    for (const testCase of cases) {
+      const content = diff3Text({ ours: testCase.ours, theirs: testCase.theirs });
+      const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'duplicate-declaration',
+        conflictingNames: ['Foo'],
+      });
+      expect(result.content).toBe(content);
+    }
+  });
+});
+
+describe('Go duplicate fragment statements and case order hazards', () => {
+  it('fails closed on identical complete fragment-level statement lines', () => {
+    const content = diff3Text({
+      ours: ['mu.Lock()', 'a()'],
+      theirs: ['mu.Lock()', 'b()'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('does not resolve a loose statement against a leading case clause', () => {
+    const cases: { ours: string[]; theirs: string[] }[] = [
+      { ours: ['x++'], theirs: ['case 3:', '\ty()'] },
+      { ours: ['case 3:', '\ty()'], theirs: ['x++'] },
+      { ours: ['case 1:', '\ta()'], theirs: ['x++', 'case 3:', '\ty()'] },
+    ];
+    for (const testCase of cases) {
+      const content = diff3Text({ ours: testCase.ours, theirs: testCase.theirs });
+      const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'duplicate-declaration',
+      });
+      expect(result.content).toBe(content);
+    }
+  });
+
+  it('does not resolve a trailing fallthrough combined with another case side', () => {
+    const cases: { ours: string[]; theirs: string[] }[] = [
+      { ours: ['case 1:', '\tfallthrough'], theirs: ['case 2:', '\ty()'] },
+      { ours: ['case 2:', '\ty()'], theirs: ['case 1:', '\tfallthrough'] },
+      { ours: ['fallthrough'], theirs: ['case 3:', '\ty()'] },
+    ];
+    for (const testCase of cases) {
+      const content = diff3Text({ ours: testCase.ours, theirs: testCase.theirs });
+      const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'duplicate-declaration',
+      });
+      expect(result.content).toBe(content);
+    }
+  });
+});
+
+describe('Go duplicate default clauses', () => {
+  it('fails closed when both sides insert a default clause', () => {
+    const content = diff3Text({
+      ours: ['default:', '\ta()'],
+      theirs: ['default:', '\tb()'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['default'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it('keeps a case clause and a default clause together', () => {
+    const content = diff3Text({
+      ours: ['case 1:', '\ta()'],
+      theirs: ['default:', '\tb()'],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'a.go',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(result.content).toContain('case 1:\n\ta()\ndefault:\n\tb()');
+    expect(result.hasConflicts).toBe(false);
+  });
+
+  it('keeps case 1 and case 2 with identical bodies together', () => {
+    const content = diff3Text({
+      ours: ['case 1:', '\ta()'],
+      theirs: ['case 2:', '\ta()'],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'a.go',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(result.content).toContain('case 1:\n\ta()\ncase 2:\n\ta()');
+    expect(result.hasConflicts).toBe(false);
+  });
+});
+
+describe('Go independent insertions that must still resolve', () => {
+  interface ResolvingCase {
+    name: string;
+    before?: string[];
+    ours: string[];
+    theirs: string[];
+    after?: string[];
+  }
+
+  const resolvingCases: ResolvingCase[] = [
+    {
+      name: 'different qualified and expression map keys',
+      ours: ['pkg.A: 1,'],
+      theirs: ['pkg.B: 2,'],
+    },
+    {
+      name: 'different numeric expression keys',
+      ours: ['-1: "a",'],
+      theirs: ['-2: "b",'],
+    },
+    {
+      name: 'different composite expression keys',
+      ours: ['{1, 2}: "a",'],
+      theirs: ['{1, 3}: "b",'],
+    },
+    {
+      name: 'different string map keys',
+      ours: ['"alpha": 1,'],
+      theirs: ['"beta": 2,'],
+    },
+    {
+      name: 'identical inner lines in two different funcs',
+      ours: ['func Alpha() {', '\treturn nil', '}'],
+      theirs: ['func Beta() {', '\treturn nil', '}'],
+    },
+    {
+      name: 'identical bodies in two different cases',
+      ours: ['case 1:', '\treturn nil'],
+      theirs: ['case 2:', '\treturn nil'],
+    },
+    {
+      name: 'different import specs',
+      before: ['import ('],
+      ours: ['\t"fmt"'],
+      theirs: ['\t"os"'],
+      after: [')'],
+    },
+    {
+      name: 'different struct fields',
+      before: ['type Config struct {'],
+      ours: ['\tName string'],
+      theirs: ['\tAge int'],
+      after: ['}'],
+    },
+    {
+      name: 'a method and an unrelated type',
+      ours: ['Close() error'],
+      theirs: ['type Server struct {', '\tPort int', '}'],
+    },
+    {
+      name: 'a method without results and an unrelated type',
+      ours: ['Close()'],
+      theirs: ['type Server struct {}'],
+    },
+    {
+      name: 'identical comment and blank lines around different statements',
+      ours: ['// same comment', '', 'a()'],
+      theirs: ['// same comment', '', 'b()'],
+    },
+    {
+      name: 'a statement line only inside a raw string on one side',
+      ours: ['const alphaText = `start', 'mu.Lock()', 'end`'],
+      theirs: ['mu.Lock()', 'b()'],
+    },
+    {
+      name: 'a statement line only inside a block comment on one side',
+      ours: ['/* start', 'mu.Lock()', 'end */', 'a()'],
+      theirs: ['mu.Lock()', 'b()'],
+    },
+  ];
+
+  for (const testCase of resolvingCases) {
+    it(`keeps ${testCase.name} together`, () => {
+      const result = combineDiff3Insertions(
+        diff3Text({
+          before: testCase.before,
+          ours: testCase.ours,
+          theirs: testCase.theirs,
+          after: testCase.after,
+        }),
+        { filePath: 'a.go', order: 'ours-first' },
+      );
+
+      expect(result.sections[0]).toMatchObject({
+        resolved: true,
+        reason: 'independent-insertions',
+      });
+      expect(result.hasConflicts).toBe(false);
+    });
+  }
 });
