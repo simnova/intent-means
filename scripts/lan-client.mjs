@@ -1,0 +1,798 @@
+#!/usr/bin/env node
+/**
+ * IntentMeans LAN team node client CLI.
+ *
+ * Reads the per-node config written by lan-join.mjs (default
+ * ~/.intentmeans/lan-node.json), detects locally installed coding agents
+ * without reading credential values, and talks to the LAN coordinator via
+ * LanTeamClient. The `agents` command works offline without a config file.
+ */
+
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+
+const USAGE = `Usage:
+  node scripts/lan-client.mjs [--config <path>] <command> [options]
+
+Commands:
+  agents [--json]
+      Detect locally installed & signed-in coding agents (offline).
+  heartbeat [--json]
+      Re-detect local agents and heartbeat to the coordinator.
+  nodes [--json]
+      List all joined nodes and their advertised agents.
+  projects [--json]
+      List projects on the coordinator.
+  claim --project <p> --branch <b> --files <f1,f2> [--worktree <w>] [--agent <id>] [--json]
+      Claim files on a branch; conflicts with other nodes/agents fail.
+  release --project <p> --claim <id> --version <v> [--json]
+      Release a claim with optimistic-concurrency version checking.
+  publish --project <p> --kind <k> --summary <s> [--json]
+      Publish an update event to a project.
+  poll --project <p> [--since <seq>] [--json]
+      Poll project events after a sequence cursor (default 0).
+  propose-intent --project <p> --title <t> --rationale <r> [--json]
+      Propose an intent change for human owner approval.
+
+Options:
+  --config <path>   Node config file (default ~/.intentmeans/lan-node.json).
+  --server <url>    Coordinator URL override (default from config file).
+  --tls-cert <value> Pinned TLS certificate override: compact base64url DER
+                    or a PEM file path; defaults to tlsCertPem saved in the
+                    node config by lan-join over pinned HTTPS.
+  --tls-pin <fp>    TLS certificate SHA-256 fingerprint cross-check override
+                    (sha256:<64 hex>); defaults to tlsFingerprint saved in
+                    the node config by lan-join over pinned HTTPS.
+  --json            Print machine-readable JSON.
+  -h, --help        Show this help.
+`;
+
+const VALUE_ALIASES = new Map([
+  ['config', 'config'],
+  ['config-path', 'config'],
+  ['server', 'server'],
+  ['server-url', 'server'],
+  ['serverUrl', 'server'],
+  ['url', 'server'],
+  ['base-url', 'server'],
+  ['project', 'project'],
+  ['project-id', 'project'],
+  ['branch', 'branch'],
+  ['files', 'files'],
+  ['paths', 'files'],
+  ['path', 'files'],
+  ['ttl-ms', 'ttl'],
+  ['ttlMs', 'ttl'],
+  ['worktree', 'worktree'],
+  ['agent', 'agent'],
+  ['agent-id', 'agent'],
+  ['claim', 'claim'],
+  ['claim-id', 'claim'],
+  ['version', 'version'],
+  ['expected-version', 'version'],
+  ['kind', 'kind'],
+  ['summary', 'summary'],
+  ['message', 'summary'],
+  ['symbols', 'symbols'],
+  ['since', 'since'],
+  ['since-seq', 'since'],
+  ['title', 'title'],
+  ['rationale', 'rationale'],
+  ['description', 'rationale'],
+  ['content', 'rationale'],
+  ['tls-pin', 'tls-pin'],
+  ['tlsPin', 'tls-pin'],
+  ['tls-fingerprint', 'tls-pin'],
+  ['tlsFingerprint', 'tls-pin'],
+  ['tls-cert', 'tls-cert'],
+  ['tlsCert', 'tls-cert'],
+  ['tls-cert-pem', 'tls-cert'],
+]);
+const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin', 'tls-cert']);
+const BOOLEAN_FLAGS = new Set(['json', 'help']);
+const COMMAND_VALUES = {
+  agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  heartbeat: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  nodes: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  projects: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  claim: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'branch',
+    'files',
+    'worktree',
+    'agent',
+    'ttl',
+  ]),
+  release: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'claim', 'version']),
+  publish: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'kind',
+    'summary',
+    'files',
+    'agent',
+    'symbols',
+  ]),
+  poll: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'since']),
+  'propose-intent': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'title',
+    'rationale',
+    'agent',
+  ]),
+};
+
+class UsageError extends Error {}
+
+let kernelPromise;
+function loadKernel() {
+  kernelPromise ??= import(new URL('../packages/kernel/dist/index.js', import.meta.url).href).catch(
+    (error) => {
+      throw new Error(
+        `Failed to load ../packages/kernel/dist/index.js (${error instanceof Error ? error.message : String(error)}). ` +
+          'Build the kernel first: pnpm --filter @intentmeans/kernel build',
+      );
+    },
+  );
+  return kernelPromise;
+}
+
+function expandHome(target) {
+  if (target === '~') {
+    return homedir();
+  }
+  if (target.startsWith('~/') || target.startsWith('~\\')) {
+    return path.join(homedir(), target.slice(2));
+  }
+  return target;
+}
+
+function readFlagValue(argv, index, rawName, inline) {
+  if (inline !== undefined) {
+    if (inline === '') {
+      throw new UsageError(`Missing value for --${rawName}`);
+    }
+    return { value: inline, nextIndex: index };
+  }
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith('--')) {
+    throw new UsageError(`Missing value for --${rawName}`);
+  }
+  return { value, nextIndex: index + 1 };
+}
+
+function parseCommandFlags(rest, command) {
+  const allowed = COMMAND_VALUES[command];
+  const values = {};
+  const booleans = new Set();
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] ?? '';
+    if (token === '-h' || token === '--help') {
+      booleans.add('help');
+      continue;
+    }
+    if (!token.startsWith('--') || token === '--') {
+      throw new UsageError(`Unexpected argument: ${token}`);
+    }
+    const eq = token.indexOf('=');
+    const rawName = eq === -1 ? token.slice(2) : token.slice(2, eq);
+    const inline = eq === -1 ? undefined : token.slice(eq + 1);
+    if (BOOLEAN_FLAGS.has(rawName)) {
+      if (inline === undefined || inline === 'true') {
+        booleans.add(rawName);
+      } else if (inline !== 'false') {
+        throw new UsageError(`Option --${rawName} does not take a value: ${inline}`);
+      }
+      continue;
+    }
+    const canonical = VALUE_ALIASES.get(rawName);
+    if (canonical === undefined || !allowed.has(canonical)) {
+      throw new UsageError(`Unknown option for ${command}: --${rawName}`);
+    }
+    const read = readFlagValue(rest, i, rawName, inline);
+    i = read.nextIndex;
+    values[canonical] = read.value;
+  }
+  return { values, booleans };
+}
+
+function parseArgs(argv) {
+  const leading = {};
+  const leadingBooleans = new Set();
+  let index = 0;
+  while (index < argv.length) {
+    const token = argv[index] ?? '';
+    if (token === '-h' || token === '--help' || token === 'help') {
+      return { command: '__help', values: leading, booleans: new Set(['help']) };
+    }
+    if (!token.startsWith('--')) {
+      break;
+    }
+    const eq = token.indexOf('=');
+    const rawName = eq === -1 ? token.slice(2) : token.slice(2, eq);
+    const inline = eq === -1 ? undefined : token.slice(eq + 1);
+    if (BOOLEAN_FLAGS.has(rawName)) {
+      if (rawName === 'help') {
+        return { command: '__help', values: leading, booleans: new Set(['help']) };
+      }
+      if (inline === undefined || inline === 'true') {
+        leadingBooleans.add(rawName);
+      }
+      index += 1;
+      continue;
+    }
+    const canonical = VALUE_ALIASES.get(rawName);
+    if (canonical === undefined || !GLOBAL_VALUE_FLAGS.has(canonical)) {
+      throw new UsageError(`Unknown option before command: --${rawName}`);
+    }
+    const read = readFlagValue(argv, index, rawName, inline);
+    leading[canonical] = read.value;
+    index = read.nextIndex + 1;
+  }
+  const rawCommand = argv[index];
+  if (rawCommand === undefined) {
+    throw new UsageError('Missing command');
+  }
+  const command = rawCommand.replace(/_/g, '-');
+  if (!Object.hasOwn(COMMAND_VALUES, command)) {
+    throw new UsageError(`Unknown command: ${rawCommand}`);
+  }
+  const parsed = parseCommandFlags(argv.slice(index + 1), command);
+  const values = { ...leading, ...parsed.values };
+  const booleans = new Set([...leadingBooleans, ...parsed.booleans]);
+  return {
+    command: booleans.has('help') ? '__help' : command,
+    values,
+    booleans,
+  };
+}
+
+function requireValue(values, name) {
+  const value = values[name];
+  if (value === undefined || value === '') {
+    throw new UsageError(`Missing required option: --${name}`);
+  }
+  return value;
+}
+
+function defaultConfigPath() {
+  return path.join(homedir(), '.intentmeans', 'lan-node.json');
+}
+
+function resolveConfigPath(values) {
+  return values.config !== undefined && values.config.trim() !== ''
+    ? path.resolve(expandHome(values.config.trim()))
+    : defaultConfigPath();
+}
+
+function loadConfig(values) {
+  const configPath = resolveConfigPath(values);
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+  } catch {
+    throw new Error(
+      `Node config not found or invalid at ${configPath}. ` +
+        'Join the team first: node scripts/lan-join.mjs --server <url> --code <CODE>',
+    );
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Node config at ${configPath} must be a JSON object`);
+  }
+  const serverUrlRaw =
+    values.server ?? parsed.serverUrl ?? parsed.server ?? parsed.baseUrl ?? parsed.url;
+  const nodeToken = parsed.token;
+  if (typeof serverUrlRaw !== 'string' || serverUrlRaw.trim() === '') {
+    throw new Error(`Node config at ${configPath} does not contain a server URL`);
+  }
+  if (typeof nodeToken !== 'string' || nodeToken === '') {
+    throw new Error(`Node config at ${configPath} does not contain a node credential`);
+  }
+  const savedPin =
+    typeof parsed.tlsFingerprint === 'string' && parsed.tlsFingerprint.trim() !== ''
+      ? parsed.tlsFingerprint.trim()
+      : typeof parsed.tlsPin === 'string' && parsed.tlsPin.trim() !== ''
+        ? parsed.tlsPin.trim()
+        : undefined;
+  const savedCert =
+    typeof parsed.tlsCertPem === 'string' && parsed.tlsCertPem.trim() !== ''
+      ? parsed.tlsCertPem.trim()
+      : typeof parsed.tlsCert === 'string' && parsed.tlsCert.trim() !== ''
+        ? parsed.tlsCert.trim()
+        : undefined;
+  return {
+    configPath,
+    serverUrl: serverUrlRaw.trim().replace(/\/+$/g, ''),
+    token: nodeToken,
+    nodeId: typeof parsed.nodeId === 'string' ? parsed.nodeId : undefined,
+    role: parsed.role === 'owner' || parsed.role === 'agent-worker' ? parsed.role : undefined,
+    tlsFingerprint: savedPin,
+    tlsCertPem: savedCert,
+  };
+}
+
+// Resolve a --tls-cert value or a saved cert: inline PEM, compact
+// base64url DER, or a path to a file containing either. Returns canonical PEM.
+function resolveTlsCertInput(kernel, raw) {
+  const trimmed = raw.trim();
+  if (trimmed.includes('-----BEGIN')) {
+    return kernel.decodeCertDerBase64Url(trimmed);
+  }
+  const candidate = path.resolve(expandHome(trimmed));
+  if (existsSync(candidate)) {
+    return kernel.decodeCertDerBase64Url(readFileSync(candidate, 'utf8').trim());
+  }
+  return kernel.decodeCertDerBase64Url(trimmed);
+}
+
+function makeClient(kernel, values) {
+  const config = loadConfig(values);
+  const explicitPin =
+    typeof values['tls-pin'] === 'string' && values['tls-pin'].trim() !== ''
+      ? values['tls-pin'].trim()
+      : null;
+  const explicitCert =
+    typeof values['tls-cert'] === 'string' && values['tls-cert'].trim() !== ''
+      ? values['tls-cert'].trim()
+      : null;
+  const savedCert = typeof config.tlsCertPem === 'string' ? config.tlsCertPem : null;
+  const savedPin = typeof config.tlsFingerprint === 'string' ? config.tlsFingerprint : null;
+  const hasExplicit = explicitPin !== null || explicitCert !== null;
+  const hasAnyPinMaterial = hasExplicit || savedCert !== null || savedPin !== null;
+  let tlsFingerprint = null;
+  let tlsCertPem = null;
+  if (hasAnyPinMaterial) {
+    let protocol = null;
+    let hostname = '';
+    try {
+      const parsed = new URL(config.serverUrl);
+      protocol = parsed.protocol;
+      hostname = parsed.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+    } catch {
+      protocol = null;
+    }
+    if (protocol !== 'https:') {
+      const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+      if (!hasExplicit && isLoopback) {
+        // A saved cert/pin from an earlier HTTPS join must not block the
+        // loopback HTTP + SSH-tunnel mode; the credential stays on
+        // loopback inside the tunnel and no pin is applicable.
+        tlsFingerprint = null;
+        tlsCertPem = null;
+      } else {
+        throw new UsageError(
+          `--tls-cert/--tls-pin requires an https:// server URL (config serverUrl is "${config.serverUrl}"). ` +
+            'Use the saved pinned https:// server from lan-join, or drop --tls-cert/--tls-pin for loopback http:// over an SSH tunnel.',
+        );
+      }
+    } else {
+      const certRaw = explicitCert ?? savedCert;
+      if (certRaw !== null) {
+        tlsCertPem = resolveTlsCertInput(kernel, certRaw);
+        tlsFingerprint = kernel.computeCertFingerprintSha256(tlsCertPem);
+        const pinToCheck = explicitPin ?? (savedCert === null ? savedPin : null);
+        if (pinToCheck !== null) {
+          const normalized = kernel.normalizeCertFingerprintSha256(pinToCheck);
+          if (normalized !== tlsFingerprint) {
+            throw new Error(
+              `TLS certificate fingerprint mismatch: expected ${normalized}, certificate fingerprint is ${tlsFingerprint}`,
+            );
+          }
+        }
+      } else {
+        const rawPin = explicitPin ?? savedPin;
+        tlsFingerprint = rawPin !== null ? kernel.normalizeCertFingerprintSha256(rawPin) : null;
+      }
+    }
+  }
+  return {
+    config,
+    client: new kernel.LanTeamClient({
+      serverUrl: config.serverUrl,
+      token: config.token,
+      nodeId: config.nodeId,
+      role: config.role,
+      tlsFingerprint,
+      tlsCertPem,
+    }),
+  };
+}
+
+function parseCommaList(name, value) {
+  const parts = value.split(',').map((part) => part.trim());
+  if (parts.some((part) => part === '')) {
+    throw new UsageError(
+      `Invalid --${name}: expected a comma-separated list without empty entries`,
+    );
+  }
+  return parts;
+}
+
+function parseNonNegativeInteger(name, raw) {
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new UsageError(`Invalid --${name}: expected a non-negative integer, got ${raw}`);
+  }
+  return Number(raw);
+}
+
+function parsePositiveInteger(name, raw) {
+  if (!/^\d+$/.test(raw.trim()) || Number(raw) <= 0) {
+    throw new UsageError(`Invalid --${name}: expected a positive integer, got ${raw}`);
+  }
+  return Number(raw);
+}
+
+// Strip ANSI escape sequences and replace terminal control characters
+// (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted server-supplied
+// strings (node/agent names, event kind/summary, ...) cannot forge extra
+// terminal lines or smuggle escape sequences into human-readable output.
+function sanitizeTerminal(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  const text = String(value);
+  let result = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x1b) {
+      // Skip an ANSI escape sequence: CSI (ESC [ ... final byte), OSC
+      // (ESC ] ... BEL or ESC \), or a short ESC sequence of intermediate
+      // bytes (0x20-0x2f) followed by one final printable byte.
+      const next = text[index + 1];
+      if (next === '[') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner >= 0x40 && inner <= 0x7e) {
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next === ']') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
+            if (inner === 0x1b) {
+              index += 1;
+            }
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next !== undefined) {
+        let cursor = index + 1;
+        while (cursor < text.length) {
+          const inner = text.charCodeAt(cursor);
+          if (inner >= 0x20 && inner <= 0x2f) {
+            cursor += 1;
+            continue;
+          }
+          if (inner >= 0x30 && inner <= 0x7e) {
+            cursor += 1;
+          }
+          break;
+        }
+        index = cursor - 1;
+      }
+      continue;
+    }
+    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
+  }
+  return result;
+}
+
+function formatError(error) {
+  if (error !== null && typeof error === 'object') {
+    const status = typeof error.status === 'number' ? error.status : undefined;
+    const body = error.body !== null && typeof error.body === 'object' ? error.body : undefined;
+    const bodyMessage =
+      body !== undefined && typeof body.message === 'string' ? body.message : undefined;
+    const message = bodyMessage ?? (error instanceof Error ? error.message : String(error));
+    return sanitizeTerminal(status !== undefined ? `${message} (status ${status})` : message);
+  }
+  return sanitizeTerminal(error);
+}
+
+function agentLine(agent) {
+  const parts = [
+    `displayName=${sanitizeTerminal(agent.displayName ?? agent.id)}`,
+    `installed=${agent.installed ? 'yes' : 'no'}`,
+    `signedIn=${agent.signedIn ? 'yes' : 'no'}`,
+    `authSource=${sanitizeTerminal(agent.authSource ?? 'none')}`,
+    `canDelegate=${agent.canDelegate ? 'yes' : 'no'}`,
+  ];
+  if (typeof agent.version === 'string' && agent.version !== '') {
+    parts.push(`version=${sanitizeTerminal(agent.version)}`);
+  }
+  if (typeof agent.binaryPath === 'string' && agent.binaryPath !== '') {
+    parts.push(`binary=${sanitizeTerminal(agent.binaryPath)}`);
+  }
+  return `  ${sanitizeTerminal(agent.id)}: ${parts.join(' ')}`;
+}
+
+function printAgentsHuman(report) {
+  const where = [report.hostname, report.platform, report.arch]
+    .filter(Boolean)
+    .map((part) => sanitizeTerminal(part))
+    .join('/');
+  console.log(
+    `Detected coding agents${where === '' ? '' : ` on ${where}`} at ${sanitizeTerminal(report.detectedAt)}:`,
+  );
+  const agents = Array.isArray(report.agents) ? report.agents : [];
+  if (agents.length === 0) {
+    console.log('  (none)');
+    return;
+  }
+  for (const agent of agents) {
+    console.log(agentLine(agent));
+  }
+}
+
+function detectReport(kernel) {
+  const report = kernel.detectLocalAgents();
+  if (typeof kernel.assertNoSecretsInReport === 'function') {
+    kernel.assertNoSecretsInReport(report);
+  }
+  return report;
+}
+
+function pickDefaultAgentId(report) {
+  const agents = Array.isArray(report?.agents) ? report.agents : [];
+  const delegable = agents.find((agent) => agent.canDelegate === true);
+  if (delegable !== undefined) {
+    return delegable.id;
+  }
+  const installed = agents.find((agent) => agent.installed === true);
+  return installed?.id;
+}
+
+function printNodesHuman(nodes) {
+  console.log(`Nodes (${nodes.length}):`);
+  if (nodes.length === 0) {
+    console.log('  (none)');
+    return;
+  }
+  for (const node of nodes) {
+    console.log(
+      `  ${sanitizeTerminal(node.nodeName ?? node.name ?? 'unknown-node')} ` +
+        `(${sanitizeTerminal(node.nodeId ?? node.id)}) role=${sanitizeTerminal(node.role)}`,
+    );
+    const agents = Array.isArray(node.agents) ? node.agents : [];
+    if (agents.length === 0) {
+      console.log('    agents: (none advertised)');
+    } else {
+      for (const agent of agents) {
+        console.log(
+          `    ${sanitizeTerminal(agent.id)}: ${sanitizeTerminal(agent.displayName ?? agent.id)} ` +
+            `(installed=${agent.installed ? 'yes' : 'no'}, signedIn=${agent.signedIn ? 'yes' : 'no'})`,
+        );
+      }
+    }
+  }
+}
+
+async function main() {
+  const { command, values, booleans } = parseArgs(process.argv.slice(2));
+  if (command === '__help') {
+    console.log(USAGE);
+    return;
+  }
+  const kernel = await loadKernel();
+  const asJson = booleans.has('json');
+
+  if (command === 'agents') {
+    const report = detectReport(kernel);
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      printAgentsHuman(report);
+    }
+    return;
+  }
+
+  const { client } = makeClient(kernel, values);
+
+  if (command === 'heartbeat') {
+    const report = detectReport(kernel);
+    const result = await client.heartbeat(report.agents);
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`Heartbeat ok at ${sanitizeTerminal(result.serverTime ?? '')}`.trimEnd());
+      if (result.node !== undefined) {
+        printAgentsHuman({ ...report, agents: result.node.agents ?? report.agents });
+      } else {
+        printAgentsHuman(report);
+      }
+    }
+    return;
+  }
+
+  if (command === 'nodes') {
+    const nodes = await client.listNodes();
+    if (asJson) {
+      console.log(JSON.stringify({ nodes }, null, 2));
+    } else {
+      printNodesHuman(nodes);
+    }
+    return;
+  }
+
+  if (command === 'projects') {
+    const projects = await client.listProjects();
+    if (asJson) {
+      console.log(JSON.stringify({ projects }, null, 2));
+    } else {
+      console.log(`Projects (${projects.length}):`);
+      if (projects.length === 0) {
+        console.log('  (none)');
+      } else {
+        for (const project of projects) {
+          console.log(
+            `  ${sanitizeTerminal(project.id)} (${sanitizeTerminal(project.name)}) latestSeq=${sanitizeTerminal(project.latestSeq ?? project.seq ?? 0)}`,
+          );
+        }
+      }
+    }
+    return;
+  }
+
+  if (command === 'claim') {
+    const project = requireValue(values, 'project');
+    const branch = requireValue(values, 'branch');
+    const files = parseCommaList('files', requireValue(values, 'files'));
+    let agentId = values.agent;
+    if (agentId === undefined || agentId === '') {
+      try {
+        agentId = pickDefaultAgentId(detectReport(kernel));
+      } catch {
+        agentId = undefined;
+      }
+    }
+    const claim = await client.claim(project, {
+      branch,
+      files,
+      ...(typeof values.worktree === 'string' && values.worktree !== ''
+        ? { worktree: values.worktree }
+        : {}),
+      ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
+      ...(values.ttl !== undefined ? { ttlMs: parsePositiveInteger('ttl-ms', values.ttl) } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...claim, claim }, null, 2));
+    } else {
+      console.log(
+        `Claimed files on ${sanitizeTerminal(project)} branch ${sanitizeTerminal(branch)}:`,
+      );
+      console.log(`  claim: ${sanitizeTerminal(claim.id)}`);
+      console.log(`  agent: ${sanitizeTerminal(claim.agentId ?? agentId ?? '')}`.trimEnd());
+      console.log(`  files: ${claim.files.map((file) => sanitizeTerminal(file)).join(', ')}`);
+      console.log(`  version: ${sanitizeTerminal(claim.version)}`);
+      console.log(`  expires: ${sanitizeTerminal(claim.expiresAt)}`);
+    }
+    return;
+  }
+
+  if (command === 'release') {
+    const project = requireValue(values, 'project');
+    const claimId = requireValue(values, 'claim');
+    const version = parseNonNegativeInteger('version', requireValue(values, 'version'));
+    const claim = await client.releaseClaim(project, claimId, version);
+    if (asJson) {
+      console.log(JSON.stringify({ ...claim, claim }, null, 2));
+    } else {
+      console.log(
+        `Released claim ${sanitizeTerminal(claim.id)} on ${sanitizeTerminal(project)} (status ${sanitizeTerminal(claim.status)}, version ${sanitizeTerminal(claim.version)})`,
+      );
+    }
+    return;
+  }
+
+  if (command === 'publish') {
+    const project = requireValue(values, 'project');
+    const kind = requireValue(values, 'kind');
+    const summary = requireValue(values, 'summary');
+    const event = await client.publishUpdate(project, {
+      kind,
+      summary,
+      ...(values.files !== undefined ? { paths: parseCommaList('files', values.files) } : {}),
+      ...(values.symbols !== undefined
+        ? { symbols: parseCommaList('symbols', values.symbols) }
+        : {}),
+      ...(values.agent !== undefined ? { agentId: values.agent } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...event, event, update: event }, null, 2));
+    } else {
+      console.log(
+        `Published #${sanitizeTerminal(event.seq)} [${sanitizeTerminal(kind)}] on ${sanitizeTerminal(project)}: ${sanitizeTerminal(event.summary ?? summary)}`,
+      );
+    }
+    return;
+  }
+
+  if (command === 'poll') {
+    const project = requireValue(values, 'project');
+    const since =
+      values.since !== undefined ? parseNonNegativeInteger('since', values.since) : undefined;
+    const result = await client.pollEvents(
+      project,
+      since !== undefined ? { sinceSeq: since } : undefined,
+    );
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(
+        `Project ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(result.sinceSeq)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
+      );
+      if (result.events.length === 0) {
+        console.log('  (none)');
+      } else {
+        for (const event of result.events) {
+          const kindLabel = sanitizeTerminal(event.kind ?? event.type ?? 'update');
+          // Trusted server-stamped fields come FIRST (seq, type, role,
+          // nodeId) and every interpolated string is sanitized, so a
+          // worker-controlled kind/summary cannot forge a new terminal
+          // line or disguise the origin of an event in poll output.
+          const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
+          const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
+          const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
+          console.log(
+            `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} [kind=${kindLabel}] ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
+          );
+        }
+      }
+    }
+    return;
+  }
+
+  if (command === 'propose-intent') {
+    const project = requireValue(values, 'project');
+    const title = requireValue(values, 'title');
+    const rationale = requireValue(values, 'rationale');
+    const proposal = await client.proposeIntent(project, {
+      title,
+      rationale,
+      content: rationale,
+      ...(values.agent !== undefined ? { agentId: values.agent } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...proposal, proposal }, null, 2));
+    } else {
+      console.log(
+        `Proposal ${sanitizeTerminal(proposal.id)} on ${sanitizeTerminal(project)} is ${sanitizeTerminal(proposal.status)}: ${sanitizeTerminal(proposal.title ?? title)}`,
+      );
+    }
+    return;
+  }
+
+  throw new UsageError(`Unknown command: ${command}`);
+}
+
+try {
+  await main();
+} catch (error) {
+  if (error instanceof UsageError) {
+    console.error(`Error: ${sanitizeTerminal(error.message)}`);
+    console.error(USAGE);
+    process.exitCode = 2;
+  } else {
+    console.error(`Error: ${formatError(error)}`);
+    process.exitCode = 1;
+  }
+}
