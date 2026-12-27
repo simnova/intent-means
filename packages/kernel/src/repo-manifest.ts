@@ -12,11 +12,7 @@
  */
 
 import type { CoChangePair, ManifestCoChangeWarning } from './co-change.js';
-import type {
-  EvidenceTier,
-  ReachabilityConfig,
-  VerificationTierConfig,
-} from './evidence-reachability.js';
+import type { EvidenceTier, ReachabilityConfig } from './evidence-reachability.js';
 import type { SemanticContract, SemanticMismatchMode } from './semantic-mismatch.js';
 import type { EnvironmentTier, WorkflowMode } from './types.js';
 
@@ -53,7 +49,6 @@ export interface RepoManifest {
   co_change_pairs?: RepoManifestCoChangePair[];
   semantic_contracts?: SemanticContract[];
   integration?: RepoManifestIntegration;
-  verification_tiers?: VerificationTierConfig[];
   entrypoints?: string[];
   reachability?: ReachabilityConfig;
 }
@@ -73,7 +68,6 @@ const TOP_LEVEL_KEYS = new Set([
   'co_change_pairs',
   'semantic_contracts',
   'integration',
-  'verification_tiers',
   'entrypoints',
   'reachability',
 ]);
@@ -83,14 +77,6 @@ const TEST_KEYS = new Set([
   'environment_tier',
   'min_test_count',
   'evidence_tier',
-]);
-const VERIFICATION_TIER_KEYS = new Set([
-  'id',
-  'tier',
-  'command',
-  'parser',
-  'min_test_count',
-  'required',
 ]);
 const REACHABILITY_KEYS = new Set(['mode', 'ignore_paths']);
 const INTEGRATION_KEYS = new Set(['commit_prefix', 'merge_languages', 'prepare_parallel']);
@@ -564,68 +550,6 @@ function parseSemanticContracts(value: unknown, errors: string[]): SemanticContr
   return contracts;
 }
 
-function parseVerificationTiers(
-  value: unknown,
-  errors: string[],
-): VerificationTierConfig[] | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (!Array.isArray(value)) {
-    errors.push('manifest.verification_tiers must be an array');
-    return undefined;
-  }
-  const seenIds = new Set<string>();
-  const tiers: VerificationTierConfig[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const field = `manifest.verification_tiers[${index}]`;
-    const raw: unknown = value[index];
-    if (!isPlainObject(raw)) {
-      errors.push(`${field} must be a plain object`);
-      continue;
-    }
-    collectUnknownKeys(raw, VERIFICATION_TIER_KEYS, field, errors);
-    const id = requireString(raw, 'id', `${field}.id`, errors, { token: true });
-    if (id !== '') {
-      if (seenIds.has(id)) {
-        errors.push(`${field}.id duplicates an earlier verification tier id "${id}"`);
-      } else {
-        seenIds.add(id);
-      }
-    }
-    const tier = parseEnum<EvidenceTier>(raw.tier, `${field}.tier`, EVIDENCE_TIERS, errors);
-    const command = requireString(raw, 'command', `${field}.command`, errors);
-    const parser = optionalString(raw, 'parser', `${field}.parser`, errors);
-    const minTestCount = parseMinTestCount(raw.min_test_count, `${field}.min_test_count`, errors);
-    let required: boolean | undefined;
-    if (raw.required !== undefined) {
-      if (typeof raw.required !== 'boolean') {
-        errors.push(`${field}.required must be a boolean`);
-      } else {
-        required = raw.required;
-      }
-    }
-    const tierConfig: VerificationTierConfig = {
-      id,
-      // Reachable only through the error-collecting parse; invalid entries
-      // keep empty placeholders so every problem is reported at once.
-      tier: tier as EvidenceTier,
-      command,
-    };
-    if (parser !== undefined) {
-      tierConfig.parser = parser;
-    }
-    if (minTestCount !== undefined) {
-      tierConfig.min_test_count = minTestCount;
-    }
-    if (required !== undefined) {
-      tierConfig.required = required;
-    }
-    tiers.push(tierConfig);
-  }
-  return tiers;
-}
-
 function parseEntrypoints(value: unknown, errors: string[]): string[] | undefined {
   const entrypoints = parsePathList(value, 'manifest.entrypoints', errors, {
     required: false,
@@ -725,7 +649,6 @@ export function parseRepoManifest(raw: unknown): RepoManifest {
   const coChangePairs = parseCoChangePairs(raw.co_change_pairs, errors);
   const semanticContracts = parseSemanticContracts(raw.semantic_contracts, errors);
   const integration = parseIntegrationSection(raw.integration, errors);
-  const verificationTiers = parseVerificationTiers(raw.verification_tiers, errors);
   const entrypoints = parseEntrypoints(raw.entrypoints, errors);
   const reachability = parseReachabilitySection(raw.reachability, errors);
 
@@ -754,9 +677,6 @@ export function parseRepoManifest(raw: unknown): RepoManifest {
   }
   if (integration !== undefined) {
     manifest.integration = integration;
-  }
-  if (verificationTiers !== undefined) {
-    manifest.verification_tiers = verificationTiers;
   }
   if (entrypoints !== undefined) {
     manifest.entrypoints = entrypoints;
@@ -792,50 +712,53 @@ export function loadRepoManifestFromJson(jsonText: string): RepoManifest {
   return parseRepoManifest(parsed);
 }
 
-const REGEXP_SPECIAL_CHARS: ReadonlySet<string> = new Set([
-  '.',
-  '+',
-  '?',
-  '^',
-  '$',
-  '{',
-  '}',
-  '(',
-  ')',
-  '|',
-  '[',
-  ']',
-  '\\',
-]);
-
-function escapeRegExpChar(ch: string): string {
-  return REGEXP_SPECIAL_CHARS.has(ch) ? `\\${ch}` : ch;
-}
-
-function globPatternToRegExp(pattern: string): RegExp {
-  let source = '';
-  for (let index = 0; index < pattern.length; ) {
-    const ch = pattern[index] ?? '';
-    if (ch === '*' && pattern[index + 1] === '*') {
-      if (pattern[index + 2] === '/') {
-        source += '(?:.*/)?';
-        index += 3;
-      } else {
-        source += '.*';
-        index += 2;
-      }
-    } else if (ch === '*') {
-      source += '[^/]*';
-      index += 1;
-    } else if (ch === '?') {
-      source += '[^/]';
-      index += 1;
+function segmentMatches(patternSegment: string, textSegment: string): boolean {
+  let p = 0;
+  let t = 0;
+  let star = -1;
+  let starText = 0;
+  while (t < textSegment.length) {
+    const pc = patternSegment[p] ?? '';
+    if (pc !== '' && (pc === '?' || pc === textSegment[t])) {
+      p += 1;
+      t += 1;
+    } else if (pc === '*') {
+      star = p;
+      p += 1;
+      starText = t;
+    } else if (star !== -1) {
+      p = star + 1;
+      starText += 1;
+      t = starText;
     } else {
-      source += escapeRegExpChar(ch);
-      index += 1;
+      return false;
     }
   }
-  return new RegExp(`^${source}$`);
+  while (patternSegment[p] === '*') {
+    p += 1;
+  }
+  return p === patternSegment.length;
+}
+
+function globMatches(pattern: string, filePath: string): boolean {
+  const patternSegments = pattern.split('/');
+  const pathSegments = filePath === '' ? [] : filePath.split('/');
+  const n = pathSegments.length;
+  let next: boolean[] = Array.from({ length: n + 1 }, (_value, index) => index === n);
+  for (let p = patternSegments.length - 1; p >= 0; p -= 1) {
+    const segment = patternSegments[p] ?? '';
+    const current: boolean[] = Array.from({ length: n + 1 }, () => false);
+    for (let s = n; s >= 0; s -= 1) {
+      if (segment === '**') {
+        current[s] = (next[s] ?? false) || (s < n && (current[s + 1] ?? false));
+      } else {
+        current[s] =
+          s < n && segmentMatches(segment, pathSegments[s] ?? '') && (next[s + 1] ?? false);
+      }
+    }
+    next = current;
+  }
+  return next[0] ?? false;
 }
 
 function normalizeChangedPath(filePath: string): string {
@@ -855,7 +778,7 @@ function normalizeChangedPath(filePath: string): string {
 function pathMatchesPattern(pattern: string, filePath: string): boolean {
   const normalizedPattern = pattern.endsWith('/') ? pattern.slice(0, -1) : pattern;
   if (normalizedPattern.includes('*') || normalizedPattern.includes('?')) {
-    return globPatternToRegExp(normalizedPattern).test(filePath);
+    return globMatches(normalizedPattern, filePath);
   }
   return filePath === normalizedPattern || filePath.startsWith(`${normalizedPattern}/`);
 }

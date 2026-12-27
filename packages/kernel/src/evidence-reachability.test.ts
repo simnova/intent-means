@@ -497,6 +497,24 @@ describe('analyzeReachability: workspace packages', () => {
     expect(result.reachable_files).toContain('packages/lib/src/feature.ts');
     expect(result.reachable_files).toContain('packages/lib/src/features/extra.ts');
   });
+
+  it('discovers a nested workspace package and maps dist exports to src', () => {
+    const root = makeRepo({
+      'apps/web/src/main.ts': "import '@org/pkg-a/sub';\n",
+      'packages/org/pkg-a/package.json': JSON.stringify({
+        name: '@org/pkg-a',
+        exports: { './sub': './dist/sub.js' },
+      }),
+      'packages/org/pkg-a/src/sub.ts': 'export const s = 1;\n',
+    });
+    const result = analyzeReachability({
+      repoRoot: root,
+      entrypoints: ['apps/web/src/main.ts'],
+      changedFiles: ['packages/org/pkg-a/src/sub.ts'],
+    });
+    expect(result.reachable_files).toContain('packages/org/pkg-a/src/sub.ts');
+    expect(result.unreachable_files).toEqual([]);
+  });
 });
 
 describe('analyzeReachability: Go', () => {
@@ -713,5 +731,59 @@ describe('analyzeReachability precision', () => {
   it('does not treat yield from / raise from as Python imports', () => {
     const source = 'def f():\n    yield from feature\n    raise E from other\n';
     expect(extractStaticDependencies('a.py', source)).toEqual([]);
+  });
+});
+
+describe('analyzeReachability: directory entrypoints and glob safety', () => {
+  it('seeds a directory without index from direct-child non-test source files', () => {
+    const root = makeRepo({
+      'src/main.ts': "import './feature.js';\n",
+      'src/feature.ts': 'export const f = 1;\n',
+      'src/main.test.ts': 'export const t = 1;\n',
+    });
+    const result = analyzeReachability({
+      repoRoot: root,
+      entrypoints: ['src'],
+      changedFiles: ['src/feature.ts'],
+    });
+    expect(result.checked).toBe(true);
+    expect(result.entrypoints_checked).toEqual(['src']);
+    expect(result.reachable_files).toEqual(['src/feature.ts', 'src/main.ts']);
+  });
+
+  it('treats a directory with no seedable files as missing', () => {
+    const root = makeRepo({
+      'empty/main.test.ts': 'export const t = 1;\n',
+      'src/feature.ts': 'export const f = 1;\n',
+    });
+    const result = analyzeReachability({
+      repoRoot: root,
+      entrypoints: ['empty'],
+      changedFiles: ['src/feature.ts'],
+    });
+    expect(result).toEqual({
+      checked: false,
+      entrypoints_checked: [],
+      reachable_files: [],
+      unreachable_files: [],
+      ignored_files: [],
+    });
+  });
+
+  it('matches a pathological globstar pattern without backtracking delay', () => {
+    const deepFile = 'a/b/c/d/e/f/g/h/i/j/k/y.ts';
+    const root = makeRepo({
+      'src/main.ts': 'export const main = 1;\n',
+      [deepFile]: 'export const y = 1;\n',
+    });
+    const started = performance.now();
+    const result = analyzeReachability({
+      repoRoot: root,
+      entrypoints: ['src/main.ts'],
+      changedFiles: [deepFile],
+      ignorePaths: ['/**/**/**/**/**/**/**/**/**/**/**/**/x'],
+    });
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(result.reachable_files).toEqual(['src/main.ts']);
   });
 });

@@ -1386,56 +1386,59 @@ export function extractStaticDependencies(relPath: string, content: string): str
 // Glob / ignore-path matching (mirrors pathMatchesPattern in repo-manifest.ts)
 // ---------------------------------------------------------------------------
 
-const REGEXP_SPECIAL_CHARS: ReadonlySet<string> = new Set([
-  '.',
-  '+',
-  '?',
-  '^',
-  '$',
-  '{',
-  '}',
-  '(',
-  ')',
-  '|',
-  '[',
-  ']',
-  '\\',
-]);
-
-function escapeRegExpChar(ch: string): string {
-  return REGEXP_SPECIAL_CHARS.has(ch) ? `\\${ch}` : ch;
-}
-
-function globPatternToRegExp(pattern: string): RegExp {
-  let source = '';
-  for (let index = 0; index < pattern.length; ) {
-    const ch = pattern[index] ?? '';
-    if (ch === '*' && pattern[index + 1] === '*') {
-      if (pattern[index + 2] === '/') {
-        source += '(?:.*/)?';
-        index += 3;
-      } else {
-        source += '.*';
-        index += 2;
-      }
-    } else if (ch === '*') {
-      source += '[^/]*';
-      index += 1;
-    } else if (ch === '?') {
-      source += '[^/]';
-      index += 1;
+function segmentMatches(patternSegment: string, textSegment: string): boolean {
+  let p = 0;
+  let t = 0;
+  let star = -1;
+  let starText = 0;
+  while (t < textSegment.length) {
+    const pc = patternSegment[p] ?? '';
+    if (pc !== '' && (pc === '?' || pc === textSegment[t])) {
+      p += 1;
+      t += 1;
+    } else if (pc === '*') {
+      star = p;
+      p += 1;
+      starText = t;
+    } else if (star !== -1) {
+      p = star + 1;
+      starText += 1;
+      t = starText;
     } else {
-      source += escapeRegExpChar(ch);
-      index += 1;
+      return false;
     }
   }
-  return new RegExp(`^${source}$`);
+  while (patternSegment[p] === '*') {
+    p += 1;
+  }
+  return p === patternSegment.length;
+}
+
+function globMatches(pattern: string, filePath: string): boolean {
+  const patternSegments = pattern.split('/');
+  const pathSegments = filePath === '' ? [] : filePath.split('/');
+  const n = pathSegments.length;
+  let next: boolean[] = Array.from({ length: n + 1 }, (_value, index) => index === n);
+  for (let p = patternSegments.length - 1; p >= 0; p -= 1) {
+    const segment = patternSegments[p] ?? '';
+    const current: boolean[] = Array.from({ length: n + 1 }, () => false);
+    for (let s = n; s >= 0; s -= 1) {
+      if (segment === '**') {
+        current[s] = (next[s] ?? false) || (s < n && (current[s + 1] ?? false));
+      } else {
+        current[s] =
+          s < n && segmentMatches(segment, pathSegments[s] ?? '') && (next[s + 1] ?? false);
+      }
+    }
+    next = current;
+  }
+  return next[0] ?? false;
 }
 
 function pathMatchesPattern(pattern: string, filePath: string): boolean {
   const normalizedPattern = pattern.endsWith('/') ? pattern.slice(0, -1) : pattern;
   if (normalizedPattern.includes('*') || normalizedPattern.includes('?')) {
-    return globPatternToRegExp(normalizedPattern).test(filePath);
+    return globMatches(normalizedPattern, filePath);
   }
   return filePath === normalizedPattern || filePath.startsWith(`${normalizedPattern}/`);
 }
@@ -1775,12 +1778,32 @@ export function analyzeReachability(options: {
       }
     };
     consider('');
-    for (const container of ['packages', 'apps']) {
-      for (const child of listDir(container)) {
-        const dir = `${container}/${child}`;
-        if (statRel(dir) === 'dir') {
-          consider(dir);
+    const skippedDirs: ReadonlySet<string> = new Set([
+      'node_modules',
+      '.git',
+      'dist',
+      'build',
+      '.next',
+      '.turbo',
+    ]);
+    const walk = (dir: string, depth: number): void => {
+      consider(dir);
+      if (depth >= 4) {
+        return;
+      }
+      for (const child of listDir(dir)) {
+        if (skippedDirs.has(child)) {
+          continue;
         }
+        const childDir = joinDirRel(dir, child);
+        if (statRel(childDir) === 'dir') {
+          walk(childDir, depth + 1);
+        }
+      }
+    };
+    for (const container of ['packages', 'apps', 'libs', 'services']) {
+      if (statRel(container) === 'dir') {
+        walk(container, 0);
       }
     }
     workspaceCache = packages;
@@ -1842,7 +1865,20 @@ export function analyzeReachability(options: {
       }
       const before = segments.slice(0, index);
       const after = segments.slice(index + 1);
-      probeExtensionVariants([...before, 'src', ...after].join('/'), mapped);
+      const srcCandidate = [...before, 'src', ...after].join('/');
+      probeExtensionVariants(srcCandidate, mapped);
+      if ((segments[index] ?? '') === 'dist') {
+        const srcExt = getExtension(srcCandidate);
+        if (srcExt === '.js' || srcExt === '.mjs' || srcExt === '.cjs') {
+          const stem = srcCandidate.slice(0, srcCandidate.length - srcExt.length);
+          for (const srcExtension of ['.ts', '.tsx', '.mts', '.js', '.mjs']) {
+            const rel = `${stem}${srcExtension}`;
+            if (isFileRel(rel)) {
+              mapped.add(rel);
+            }
+          }
+        }
+      }
       probeExtensionVariants([...before, ...after].join('/'), mapped);
     }
     for (const file of mapped) {
@@ -2141,11 +2177,6 @@ export function analyzeReachability(options: {
       normalizedEntrypoints.push(normalized);
     }
   }
-  const entrypointsChecked = normalizedEntrypoints.filter(
-    (entrypoint) => statRel(entrypoint) !== 'missing',
-  );
-  const checked = entrypointsChecked.length > 0;
-
   const visited = new Set<string>();
   const queue: QueueItem[] = [];
   const enqueue = (file: string, depth: number): void => {
@@ -2156,9 +2187,10 @@ export function analyzeReachability(options: {
     queue.push({ file, depth });
   };
 
-  const seedDirectory = (dirRaw: string): void => {
+  const seedDirectory = (dirRaw: string): number => {
     const dir = dirRaw === '.' ? '' : dirRaw;
     const names = listDir(dir);
+    const candidates = new Set<string>();
     const goFiles = names.filter((name) => {
       if (!name.endsWith('.go') || name.endsWith('_test.go')) {
         return false;
@@ -2167,34 +2199,55 @@ export function analyzeReachability(options: {
     });
     if (goFiles.length > 0) {
       for (const name of goFiles) {
-        enqueue(joinDirRel(dir, name), 0);
+        candidates.add(joinDirRel(dir, name));
       }
-      return;
-    }
-    for (const name of names) {
-      if (name.startsWith('index.') && JS_EXTENSION_SET.has(getExtension(name))) {
-        const rel = joinDirRel(dir, name);
+    } else {
+      for (const name of names) {
+        if (name.startsWith('index.') && JS_EXTENSION_SET.has(getExtension(name))) {
+          const rel = joinDirRel(dir, name);
+          if (isFileRel(rel)) {
+            candidates.add(rel);
+          }
+        }
+      }
+      for (const pythonName of ['__main__.py', '__init__.py']) {
+        const rel = joinDirRel(dir, pythonName);
         if (isFileRel(rel)) {
-          enqueue(rel, 0);
+          candidates.add(rel);
+        }
+      }
+      if (candidates.size === 0) {
+        for (const name of names) {
+          const rel = joinDirRel(dir, name);
+          if (!isFileRel(rel) || !SUPPORTED_EXTENSION_SET.has(getExtension(rel))) {
+            continue;
+          }
+          if (isTestOrNonRuntimePath(name)) {
+            continue;
+          }
+          candidates.add(rel);
         }
       }
     }
-    for (const pythonName of ['__main__.py', '__init__.py']) {
-      const rel = joinDirRel(dir, pythonName);
-      if (isFileRel(rel)) {
-        enqueue(rel, 0);
-      }
+    for (const rel of candidates) {
+      enqueue(rel, 0);
     }
+    return candidates.size;
   };
 
-  for (const entrypoint of entrypointsChecked) {
+  const entrypointsChecked: string[] = [];
+  for (const entrypoint of normalizedEntrypoints) {
     const kind = statRel(entrypoint);
-    if (kind === 'file') {
-      enqueue(entrypoint, 0);
-    } else if (kind === 'dir') {
-      seedDirectory(entrypoint);
+    if (kind === 'file' || kind === 'other') {
+      entrypointsChecked.push(entrypoint);
+      if (kind === 'file') {
+        enqueue(entrypoint, 0);
+      }
+    } else if (kind === 'dir' && seedDirectory(entrypoint) > 0) {
+      entrypointsChecked.push(entrypoint);
     }
   }
+  const checked = entrypointsChecked.length > 0;
 
   let head = 0;
   while (head < queue.length) {

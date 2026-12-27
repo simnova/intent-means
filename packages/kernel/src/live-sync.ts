@@ -102,6 +102,7 @@ export interface ReleaseLaneOptions {
 }
 
 export const DEFAULT_CLAIM_TTL_MS = 15 * 60 * 1000;
+const MAX_CLAIM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const BROADCAST_KINDS: ReadonlySet<string> = new Set([
   'contract',
@@ -314,7 +315,7 @@ function validateTtlMs(ttlMs: unknown): number {
   if (typeof ttlMs !== 'number' || !Number.isInteger(ttlMs) || ttlMs <= 0) {
     throw new Error('Invalid ttlMs: expected a positive integer number of milliseconds');
   }
-  return ttlMs;
+  return Math.min(ttlMs, MAX_CLAIM_TTL_MS);
 }
 
 function validateSinceSeq(sinceSeq: unknown): number | undefined {
@@ -756,6 +757,23 @@ function tryRecoverStaleLock(lockDir: string): boolean {
     }
     return false;
   }
+  const trashOwner = readLockOwner(trashPath);
+  const ownerMismatch =
+    staleOwner !== null
+      ? trashOwner === null ||
+        trashOwner.token !== staleOwner.token ||
+        trashOwner.pid !== staleOwner.pid
+      : trashOwner !== null;
+  if (ownerMismatch) {
+    try {
+      if (!existsSync(lockDir)) {
+        renameSync(trashPath, lockDir);
+      }
+    } catch {
+      // Leave the recovered path for manual inspection.
+    }
+    return false;
+  }
   try {
     rmSync(trashPath, { recursive: true, force: true });
   } catch {
@@ -810,7 +828,10 @@ function acquirePublishLock(dirs: SyncDirs): string {
       renameSync(tmpOwnerPath, path.join(dirs.lockDir, 'owner.json'));
     } catch (error) {
       try {
-        rmSync(dirs.lockDir, { recursive: true, force: true });
+        const owner = readLockOwner(dirs.lockDir);
+        if (owner !== null && owner.token === token) {
+          rmSync(dirs.lockDir, { recursive: true, force: true });
+        }
       } catch {
         // Best effort cleanup after a failed lock acquisition.
       }
@@ -853,42 +874,44 @@ export function claimLane(syncDir: string, opts: ClaimLaneOptions): ClaimLaneRes
   const branch = optionalText(opts.branch, 'branch');
   const host = optionalText(opts.host, 'host');
   const dirs = syncDirs(syncDir);
-  ensureLedgerDirs(dirs);
 
-  const existing = readClaimFile(claimPathFor(dirs, lane), lane);
-  const claimedAt = existing === null ? now.toISOString() : existing.claimed_at;
-  const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
-  const claim: LaneClaim = {
-    lane,
-    paths,
-    claimed_at: claimedAt,
-    expires_at: expiresAt,
-    updated_at: now.toISOString(),
-  };
-  const resolvedBranch = branch ?? existing?.branch;
-  const resolvedHost = host ?? existing?.host;
-  if (resolvedBranch !== undefined) {
-    claim.branch = resolvedBranch;
-  }
-  if (resolvedHost !== undefined) {
-    claim.host = resolvedHost;
-  }
-
-  const overlaps: PathOverlap[] = [];
-  for (const other of listClaims(dirs)) {
-    if (other.lane === lane) {
-      continue;
+  return withPublishLock(dirs, () => {
+    ensureLedgerDirs(dirs);
+    const existing = readClaimFile(claimPathFor(dirs, lane), lane);
+    const claimedAt = existing === null ? now.toISOString() : existing.claimed_at;
+    const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+    const claim: LaneClaim = {
+      lane,
+      paths,
+      claimed_at: claimedAt,
+      expires_at: expiresAt,
+      updated_at: now.toISOString(),
+    };
+    const resolvedBranch = branch ?? existing?.branch;
+    const resolvedHost = host ?? existing?.host;
+    if (resolvedBranch !== undefined) {
+      claim.branch = resolvedBranch;
     }
-    if (isExpired(other, now)) {
-      // Ignore expired claims without deleting them: pruning here could race a
-      // concurrent renewal of that lane and remove its fresh claim.
-      continue;
+    if (resolvedHost !== undefined) {
+      claim.host = resolvedHost;
     }
-    overlaps.push(...overlapsBetween(paths, other));
-  }
 
-  atomicWriteJson(claimPathFor(dirs, lane), claim);
-  return { claim, overlaps };
+    const overlaps: PathOverlap[] = [];
+    for (const other of listClaims(dirs)) {
+      if (other.lane === lane) {
+        continue;
+      }
+      if (isExpired(other, now)) {
+        // Ignore expired claims without deleting them: pruning here could race a
+        // concurrent renewal of that lane and remove its fresh claim.
+        continue;
+      }
+      overlaps.push(...overlapsBetween(paths, other));
+    }
+
+    atomicWriteJson(claimPathFor(dirs, lane), claim);
+    return { claim, overlaps };
+  });
 }
 
 export function publishBroadcast(syncDir: string, opts: PublishBroadcastOptions): SyncBroadcast {
@@ -962,11 +985,11 @@ export function pollSync(syncDir: string, opts: PollSyncOptions): PollSyncResult
 
   let cursor = effectiveSince;
   if (advanceCursor) {
-    const target = Math.max(storedCursor, effectiveSince, latestSeq);
+    const target = Math.min(Math.max(storedCursor, effectiveSince, latestSeq), latestSeq);
     cursor = withPublishLock(dirs, () => {
       ensureLedgerDirs(dirs);
       const current = readCursor(dirs, lane);
-      const finalCursor = Math.max(current, target);
+      const finalCursor = Math.min(Math.max(current, target), latestSeq);
       writeCursor(dirs, lane, finalCursor);
       return finalCursor;
     });
@@ -1044,19 +1067,25 @@ export function releaseLane(syncDir: string, optsOrLane: string | ReleaseLaneOpt
   const laneInput = typeof optsOrLane === 'string' ? optsOrLane : optsOrLane?.lane;
   const lane = validateLane(laneInput);
   const dirs = syncDirs(syncDir);
-  let released = false;
-
-  const claimPath = claimPathFor(dirs, lane);
-  if (existsSync(claimPath) && readClaimFile(claimPath, lane) !== null) {
-    rmSync(claimPath, { force: true });
-    released = true;
+  if (!existsSync(dirs.claimsDir) && !existsSync(dirs.cursorsDir)) {
+    return false;
   }
 
-  const cursorPath = cursorPathFor(dirs, lane);
-  if (existsSync(cursorPath) && readCursorRecord(cursorPath) !== null) {
-    rmSync(cursorPath, { force: true });
-    released = true;
-  }
+  return withPublishLock(dirs, () => {
+    let released = false;
 
-  return released;
+    const claimPath = claimPathFor(dirs, lane);
+    if (existsSync(claimPath) && readClaimFile(claimPath, lane) !== null) {
+      rmSync(claimPath, { force: true });
+      released = true;
+    }
+
+    const cursorPath = cursorPathFor(dirs, lane);
+    if (existsSync(cursorPath) && readCursorRecord(cursorPath) !== null) {
+      rmSync(cursorPath, { force: true });
+      released = true;
+    }
+
+    return released;
+  });
 }

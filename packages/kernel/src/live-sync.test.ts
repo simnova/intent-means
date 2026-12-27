@@ -210,6 +210,20 @@ describe('claimLane TTL and renewal', () => {
     }
   });
 
+  it('caps ttlMs at 30 days so expires_at is always a valid date', () => {
+    const dir = makeSyncDir();
+    const { claim } = claimLane(dir, {
+      lane: 'lane-a',
+      paths: ['src/a.ts'],
+      ttlMs: 365 * 24 * 60 * 60 * 1000,
+      now: T0,
+    });
+
+    expect(claim.expires_at).toBe(
+      new Date(Date.parse(T0) + 30 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+  });
+
   it('ignores expired other lanes when claiming without deleting their claim files', () => {
     const dir = makeSyncDir();
     const expired = claimLane(dir, {
@@ -550,6 +564,28 @@ describe('pollSync cursors and events', () => {
     for (const sinceSeq of [-1, 1.5, Number.NaN]) {
       expect(() => pollSync(dir, { lane: 'lane-a', sinceSeq, now: T0 })).toThrow(/sinceSeq/);
     }
+  });
+
+  it('clamps a sinceSeq beyond the latest event so the persisted cursor cannot poison future polls', () => {
+    const dir = makeSyncDir();
+    const empty = pollSync(dir, { lane: 'lane-a', sinceSeq: 999, now: T0 });
+    expect(empty.events).toEqual([]);
+    expect(empty.cursor).toBe(0);
+    expect(readJson(cursorFile(dir, 'lane-a'))).toEqual({ last_seq: 0 });
+
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    expect(pollSync(dir, { lane: 'lane-a', now: T0 }).events.map((e) => e.summary)).toEqual([
+      'one',
+    ]);
+
+    const clamped = pollSync(dir, { lane: 'lane-a', sinceSeq: 999, now: T0 });
+    expect(clamped.cursor).toBe(1);
+    expect(readJson(cursorFile(dir, 'lane-a'))).toEqual({ last_seq: 1 });
+
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'two', now: T0 });
+    expect(pollSync(dir, { lane: 'lane-a', now: T0 }).events.map((e) => e.summary)).toEqual([
+      'two',
+    ]);
   });
 
   it('tracks cursors independently per lane', () => {

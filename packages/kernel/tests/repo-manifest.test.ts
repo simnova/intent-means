@@ -132,40 +132,15 @@ describe('parseRepoManifest: valid manifests', () => {
     expect(manifest.co_change_pairs?.[0]?.id).toBe('rust-ts-parity');
   });
 
-  it('parses evidence tier, verification tiers, entrypoints and reachability', () => {
+  it('parses evidence tier, entrypoints and reachability', () => {
     const manifest = parseRepoManifest(
       minimalManifest({
         test: { command: 'pnpm test', evidence_tier: 'integration' },
-        verification_tiers: [
-          {
-            id: 'unit-tier',
-            tier: 'unit',
-            command: 'pnpm test:unit',
-            parser: 'vitest',
-            min_test_count: 10,
-            required: true,
-          },
-          { id: 'e2e-tier', tier: 'e2e', command: 'pnpm test:e2e' },
-        ],
         entrypoints: ['./src/main.ts', 'src/main.ts', 'src/cli.ts'],
         reachability: { mode: 'block', ignore_paths: ['src/*.generated.ts', 'src/legacy.ts'] },
       }),
     );
     expect(manifest.test).toEqual({ command: 'pnpm test', evidence_tier: 'integration' });
-    expect(manifest.verification_tiers).toEqual([
-      {
-        id: 'unit-tier',
-        tier: 'unit',
-        command: 'pnpm test:unit',
-        parser: 'vitest',
-        min_test_count: 10,
-        required: true,
-      },
-      { id: 'e2e-tier', tier: 'e2e', command: 'pnpm test:e2e' },
-    ]);
-    expect(manifest.verification_tiers?.[1]).not.toHaveProperty('parser');
-    expect(manifest.verification_tiers?.[1]).not.toHaveProperty('min_test_count');
-    expect(manifest.verification_tiers?.[1]).not.toHaveProperty('required');
     expect(manifest.entrypoints).toEqual(['src/main.ts', 'src/cli.ts']);
     expect(manifest.reachability).toEqual({
       mode: 'block',
@@ -178,7 +153,6 @@ describe('parseRepoManifest: valid manifests', () => {
       minimalManifest({ reachability: { mode: 'warn', ignore_paths: [] } }),
     );
     expect(manifest.reachability).toEqual({ mode: 'warn', ignore_paths: [] });
-    expect(Object.hasOwn(manifest, 'verification_tiers')).toBe(false);
     expect(Object.hasOwn(manifest, 'entrypoints')).toBe(false);
     const bare = parseRepoManifest(minimalManifest());
     expect(Object.hasOwn(bare, 'reachability')).toBe(false);
@@ -451,97 +425,6 @@ describe('parseRepoManifest: invalid manifests', () => {
       'invalid test evidence_tier',
       minimalManifest({ test: { command: 'make test', evidence_tier: 'smoke' } }),
       /test\.evidence_tier must be one of: unit, integration, e2e/,
-    ],
-    [
-      'verification_tiers not an array',
-      minimalManifest({ verification_tiers: {} }),
-      /verification_tiers must be an array/,
-    ],
-    [
-      'verification tier entry not an object',
-      minimalManifest({ verification_tiers: ['unit'] }),
-      /verification_tiers\[0\] must be a plain object/,
-    ],
-    [
-      'verification tier missing id',
-      minimalManifest({ verification_tiers: [{ tier: 'unit', command: 'make test' }] }),
-      /verification_tiers\[0\]\.id is required/,
-    ],
-    [
-      'verification tier id with whitespace',
-      minimalManifest({
-        verification_tiers: [{ id: 'a b', tier: 'unit', command: 'make test' }],
-      }),
-      /verification_tiers\[0\]\.id must not contain whitespace/,
-    ],
-    [
-      'duplicate verification tier ids',
-      minimalManifest({
-        verification_tiers: [
-          { id: 'unit-tier', tier: 'unit', command: 'make unit' },
-          { id: 'unit-tier', tier: 'e2e', command: 'make e2e' },
-        ],
-      }),
-      /duplicates an earlier verification tier id "unit-tier"/,
-    ],
-    [
-      'verification tier missing tier',
-      minimalManifest({ verification_tiers: [{ id: 'x', command: 'make test' }] }),
-      /verification_tiers\[0\]\.tier is required/,
-    ],
-    [
-      'verification tier invalid tier',
-      minimalManifest({
-        verification_tiers: [{ id: 'x', tier: 'smoke', command: 'make test' }],
-      }),
-      /verification_tiers\[0\]\.tier must be one of: unit, integration, e2e/,
-    ],
-    [
-      'verification tier missing command',
-      minimalManifest({ verification_tiers: [{ id: 'x', tier: 'unit' }] }),
-      /verification_tiers\[0\]\.command is required/,
-    ],
-    [
-      'verification tier blank command',
-      minimalManifest({
-        verification_tiers: [{ id: 'x', tier: 'unit', command: ' ' }],
-      }),
-      /verification_tiers\[0\]\.command must be a non-blank string/,
-    ],
-    [
-      'verification tier blank parser',
-      minimalManifest({
-        verification_tiers: [{ id: 'x', tier: 'unit', command: 'make test', parser: ' ' }],
-      }),
-      /verification_tiers\[0\]\.parser must be a non-blank string/,
-    ],
-    [
-      'verification tier min_test_count zero',
-      minimalManifest({
-        verification_tiers: [{ id: 'x', tier: 'unit', command: 'make test', min_test_count: 0 }],
-      }),
-      /verification_tiers\[0\]\.min_test_count must be an integer >= 1/,
-    ],
-    [
-      'verification tier min_test_count fractional',
-      minimalManifest({
-        verification_tiers: [{ id: 'x', tier: 'unit', command: 'make test', min_test_count: 1.5 }],
-      }),
-      /verification_tiers\[0\]\.min_test_count must be an integer >= 1/,
-    ],
-    [
-      'verification tier required not boolean',
-      minimalManifest({
-        verification_tiers: [{ id: 'x', tier: 'unit', command: 'make test', required: 'yes' }],
-      }),
-      /verification_tiers\[0\]\.required must be a boolean/,
-    ],
-    [
-      'verification tier unknown key',
-      minimalManifest({
-        verification_tiers: [{ id: 'x', tier: 'unit', command: 'make test', retries: 2 }],
-      }),
-      /verification_tiers\[0\] has unknown key "retries"/,
     ],
     [
       'entrypoints not an array',
