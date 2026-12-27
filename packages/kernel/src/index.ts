@@ -33,6 +33,22 @@ export {
   type ParsedConflictSection,
   parseDiff3Conflicts,
 } from './merge-insertions.js';
+export {
+  buildBatchCommitMessage,
+  buildPerBranchCommitMessage,
+  type IntegrationMode,
+  type IntegrationOrder,
+  type IntegrationReport,
+  type IntegrationStage,
+  type ParallelIntegrationConfig,
+  type PhaseTimings,
+  parseExecutedTestCount,
+  type RefResolution,
+  type RefStatus,
+  summarizeIntegrationReport,
+  type TestCountResult,
+  validateIntegrationConfig,
+} from './parallel-integrate.js';
 export { type PathTreeLookup, pathTreeSha } from './path-tree-sha.js';
 export {
   filterRepoPrefixes,

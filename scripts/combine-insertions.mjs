@@ -2,7 +2,8 @@
 /**
  * Opt-in CLI for combining independent insertions left by parallel branches.
  *
- * Resolve mode (default) runs inside a conflicted merge and rewrites only
+ * Resolve mode (default) runs inside a conflicted merge (MERGE_HEAD) or a
+ * conflicted squash merge (SQUASH_MSG with unmerged paths) and rewrites only
  * conflicted files whose diff3 sections are independent insertions.
  * Replay mode performs an in-memory merge-tree and reports the same
  * resolution without touching the checked-out branch, index, or refs.
@@ -252,11 +253,6 @@ function runResolve(repo, options, kernel) {
   if (inside.error || inside.status !== 0 || (inside.stdout ?? '').trim() !== 'true') {
     throw new UsageError(`Not inside a git work tree: ${repo}`);
   }
-  const mergeHead = gitText(repo, ['rev-parse', '--verify', '-q', 'MERGE_HEAD^{commit}']);
-  if (mergeHead.error || mergeHead.status !== 0) {
-    throw new UsageError('Not in the middle of a conflicted merge (no MERGE_HEAD)');
-  }
-
   const diffResult = gitBuffer(repo, ['diff', '--name-only', '--diff-filter=U', '-z', '--']);
   if (diffResult.error) {
     throw diffResult.error;
@@ -267,6 +263,29 @@ function runResolve(repo, options, kernel) {
     );
   }
   const conflictedPaths = bufferToLines(diffResult.stdout);
+
+  const mergeHead = gitText(repo, ['rev-parse', '--verify', '-q', 'MERGE_HEAD^{commit}']);
+  const hasMergeHead = !mergeHead.error && mergeHead.status === 0;
+  let hasSquashMerge = false;
+  if (!hasMergeHead && conflictedPaths.length > 0) {
+    const squashMsg = gitText(repo, [
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-path',
+      'SQUASH_MSG',
+    ]);
+    const squashMsgPath = (squashMsg.stdout ?? '').trim();
+    hasSquashMerge =
+      !squashMsg.error &&
+      squashMsg.status === 0 &&
+      squashMsgPath !== '' &&
+      existsSync(squashMsgPath);
+  }
+  if (!hasMergeHead && !hasSquashMerge) {
+    throw new UsageError(
+      'Not in the middle of a conflicted merge (no MERGE_HEAD, or SQUASH_MSG with unmerged paths)',
+    );
+  }
 
   const tempRoot = mkdtempSync(path.join(tmpdir(), 'merge-insertions-'));
   const files = [];

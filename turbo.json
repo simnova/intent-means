@@ -57,6 +57,15 @@
       "dependsOn": ["build"],
       "outputs": []
     },
+    "@intentmeans/kernel#test": {
+      "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/combine-insertions.mjs",
+        "$TURBO_ROOT$/scripts/integrate-parallel.mjs"
+      ],
+      "outputs": []
+    },
     "lint": {
       "outputs": []
     }

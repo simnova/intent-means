@@ -16,6 +16,7 @@
     "test": "node scripts/agent-run.mjs turbo -- turbo run test",
     "db:migrate": "pnpm --filter @intentmeans/db migrate",
     "merge:combine": "node scripts/combine-insertions.mjs",
+    "integrate:parallel": "node scripts/integrate-parallel.mjs",
     "audit": "node scripts/agent-run.mjs audit -- pnpm audit --audit-level=high",
     "knip": "node scripts/agent-run.mjs knip -- knip",
     "e18e": "node scripts/agent-run.mjs e18e -- e18e-cli analyze --log-level=error --report-level=info",
