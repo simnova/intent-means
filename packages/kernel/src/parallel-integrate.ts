@@ -1099,16 +1099,6 @@ export function parseExecutedTestCount(
       evidence: testEvidence,
     });
   }
-  if (hasGoTestEvent) {
-    // Go events ran but no test passed (and no other test-level evidence):
-    // detected with count 0 so the zero-test guard fires, not undetected.
-    return withTimedOutPatterns({
-      detected: true,
-      count: 0,
-      matchedPattern: 'go-test-json',
-      evidence: 'test-count',
-    });
-  }
   const filteredText = filteredLines.join('\n');
 
   // Node dot-reporter output has no summary line; it runs only when there
@@ -1144,6 +1134,25 @@ export function parseExecutedTestCount(
   const goPackages = parseGoTestPackages(filteredLines);
   if (goPackages !== null) {
     return withTimedOutPatterns(goPackages);
+  }
+
+  if (hasGoTestEvent) {
+    // Go events ran but no test passed and no other runner left test-level,
+    // dot, file-level or package evidence in the non-event lines: detected
+    // with count 0 so the zero-test guard fires, not undetected. This is
+    // deliberately after the dot/file/package tiers above: a zero from
+    // `go test -json` contributes nothing, so it must not mask executed
+    // tests reported by another runner (e.g. node dot output) in the same
+    // polyglot output. Event Output text stays filtered out above, so it
+    // cannot manufacture that lower-tier evidence. Checked before the
+    // zero markers and generic tier so a go-json zero still wins over
+    // prose leftovers.
+    return withTimedOutPatterns({
+      detected: true,
+      count: 0,
+      matchedPattern: 'go-test-json',
+      evidence: 'test-count',
+    });
   }
 
   if (hasZeroTestMarker(filteredLines)) {

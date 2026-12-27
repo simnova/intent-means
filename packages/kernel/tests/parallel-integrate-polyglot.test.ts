@@ -119,6 +119,51 @@ describe('go test -json (go-test-json)', () => {
       evidence: 'test-count',
     });
   });
+
+  it('a zero-pass event stream does not mask dot, file or package evidence from other runners', () => {
+    const zeroEvents = [
+      goEvent({ Action: 'skip', Package: 'p', Test: 'TestSkipped' }),
+      goEvent({ Action: 'pass', Package: 'p' }),
+    ].join('\n');
+    // Real node dot-reporter shape: 11 wrapped lines of 20 dots plus a
+    // closing line of 16 dots, then the following make output.
+    const realDots = [
+      ...Array.from({ length: 11 }, () => '.'.repeat(20)),
+      '.'.repeat(16),
+      'node --check internal/viewer/web/feedback.mjs',
+      'PASS test-js',
+    ].join('\n');
+    expect(parseExecutedTestCount(`${zeroEvents}\n${realDots}`)).toEqual({
+      detected: true,
+      count: 236,
+      matchedPattern: 'node-test-dot',
+      evidence: 'test-count',
+    });
+    expect(parseExecutedTestCount(`${zeroEvents}\nTest Files  2 passed (2)`)).toEqual({
+      detected: true,
+      count: 2,
+      matchedPattern: 'vitest-files',
+      evidence: 'file-count',
+    });
+    expect(
+      parseExecutedTestCount(
+        `${zeroEvents}\nok  \tgithub.com/simnova/open-cloudxr/internal/transport\t2.180s`,
+      ),
+    ).toEqual({
+      detected: true,
+      count: 1,
+      matchedPattern: 'go-test-packages',
+      evidence: 'package-count',
+    });
+    // With no lower-tier evidence at all, the zero still wins over the
+    // zero marker and generic tiers.
+    expect(parseExecutedTestCount(`${zeroEvents}\nNo tests found`)).toEqual({
+      detected: true,
+      count: 0,
+      matchedPattern: 'go-test-json',
+      evidence: 'test-count',
+    });
+  });
 });
 
 describe('go test -v (go-test-verbose)', () => {
@@ -213,6 +258,25 @@ describe('go test default summaries (go-test-packages)', () => {
     });
   });
 
+  it('counts the exact real OpenCloudXR tabbed summaries, timed and cached', () => {
+    expect(
+      parseExecutedTestCount('ok  \tgithub.com/simnova/open-cloudxr/internal/transport\t2.180s'),
+    ).toEqual({
+      detected: true,
+      count: 1,
+      matchedPattern: 'go-test-packages',
+      evidence: 'package-count',
+    });
+    expect(
+      parseExecutedTestCount('ok  \tgithub.com/simnova/open-cloudxr/internal/transport\t(cached)'),
+    ).toEqual({
+      detected: true,
+      count: 1,
+      matchedPattern: 'go-test-packages',
+      evidence: 'package-count',
+    });
+  });
+
   it('counts cached and coverage summaries', () => {
     expect(parseExecutedTestCount('ok pkg (cached)')).toEqual({
       detected: true,
@@ -294,6 +358,21 @@ describe('node --test dot reporter (node-test-dot)', () => {
     expect(parseExecutedTestCount(`${dots(20)}\n${dots(20)}`)).toEqual({
       detected: true,
       count: 40,
+      matchedPattern: 'node-test-dot',
+      evidence: 'test-count',
+    });
+  });
+
+  it('counts the exact real 236-dot output followed by node --check and PASS lines', () => {
+    const output = [
+      ...Array.from({ length: 11 }, () => '.'.repeat(20)),
+      '.'.repeat(16),
+      'node --check internal/viewer/web/feedback.mjs',
+      'PASS test-js',
+    ].join('\n');
+    expect(parseExecutedTestCount(output)).toEqual({
+      detected: true,
+      count: 236,
       matchedPattern: 'node-test-dot',
       evidence: 'test-count',
     });

@@ -483,6 +483,75 @@ describe('workflow_mode with PGLite', () => {
     expect(events[0]?.hard_constraint_touched).toBe(true);
   });
 
+  it('falls back to compare when the payload commits array is empty', async () => {
+    await registerRepo({ workflow_mode: 'trunk_direct' });
+    github.compares.set(`simnova/demo:${BEFORE}...${AFTER}`, [
+      { filename: 'packages/auth/login.ts', status: 'modified' },
+    ]);
+    await deliverPush({ commits: [] });
+    const events = await loadTrunkEvents();
+    expect(events[0]?.path_source).toBe('compare');
+    expect(events[0]?.evaluation_complete).toBe(true);
+    expect(events[0]?.changed_paths).toEqual(['packages/auth/login.ts']);
+    expect(events[0]?.matched_constraint_ids).toEqual(['C-1']);
+    expect(events[0]?.hard_constraint_touched).toBe(true);
+  });
+
+  it('treats an empty commit (no paths in any commit) as a complete no-touch evaluation', async () => {
+    await registerRepo({ workflow_mode: 'trunk_direct' });
+    // No compares are seeded: falling back to compare would throw in the
+    // fake and fail closed, so a complete payload-sourced event proves the
+    // empty-but-wellformed payload was trusted.
+    await deliverPush({ commits: [{ added: [], modified: [], removed: [] }] });
+    const events = await loadTrunkEvents();
+    expect(events[0]?.path_source).toBe('payload');
+    expect(events[0]?.evaluation_complete).toBe(true);
+    expect(events[0]?.changed_paths).toEqual([]);
+    expect(events[0]?.matched_constraint_ids).toEqual([]);
+    expect(events[0]?.hard_constraint_touched).toBe(false);
+  });
+
+  it('evaluates a SHA-256 (64-hex) trunk push from the payload', async () => {
+    await registerRepo({ workflow_mode: 'trunk_direct' });
+    const before256 = 'a'.repeat(64);
+    const after256 = 'b'.repeat(64);
+    await deliverPush({
+      before: before256,
+      after: after256,
+      commits: [{ added: [], modified: ['packages/auth/login.ts'], removed: [] }],
+    });
+    const events = await loadTrunkEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.before).toBe(before256);
+    expect(events[0]?.after).toBe(after256);
+    expect(events[0]?.path_source).toBe('payload');
+    expect(events[0]?.evaluation_complete).toBe(true);
+    expect(events[0]?.matched_constraint_ids).toEqual(['C-1']);
+    expect(events[0]?.hard_constraint_touched).toBe(true);
+  });
+
+  it('fails closed when the reverse compare of a forced push is unavailable', async () => {
+    await registerRepo({ workflow_mode: 'trunk_direct' });
+    github.compares.set(`simnova/demo:${BEFORE}...${AFTER}`, [
+      { filename: 'packages/auth/forward.ts', status: 'modified' },
+    ]);
+    // No reverse compare seeded: the fake throws for AFTER...BEFORE, so the
+    // dropped-by-rewrite paths cannot be fully determined.
+    await deliverPush({
+      forced: true,
+      commits: [{ added: [], modified: ['packages/auth/from-payload.ts'], removed: [] }],
+    });
+    const events = await loadTrunkEvents();
+    expect(events[0]?.path_source).toBe('partial');
+    expect(events[0]?.evaluation_complete).toBe(false);
+    expect(events[0]?.changed_paths).toEqual([
+      'packages/auth/forward.ts',
+      'packages/auth/from-payload.ts',
+    ]);
+    expect(events[0]?.matched_constraint_ids).toEqual(['C-1']);
+    expect(events[0]?.hard_constraint_touched).toBe(true);
+  });
+
   it('fails closed when compare fails', async () => {
     await registerRepo({ workflow_mode: 'trunk_direct' });
     github.failCompareCommits = true;
