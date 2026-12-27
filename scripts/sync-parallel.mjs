@@ -5,7 +5,9 @@
  * Claims, broadcasts, cursors, and status live in a shared directory under
  * the repository common git directory (`intentmeans-live-sync`), so linked
  * worktrees of the same repository automatically share one ledger. Pass
- * --sync-dir to use an explicit directory instead.
+ * --repo <path> to target another repository (default: the current
+ * directory, like integrate-parallel.mjs), or --sync-dir to use an explicit
+ * directory instead.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -15,36 +17,42 @@ import path from 'node:path';
 const USAGE = `Usage: sync-parallel.mjs <command> [options]
 
 Commands:
-  claim    --lane <lane> --paths <comma-separated-paths> [--branch <branch>] [--ttl-ms <ms>] [--sync-dir <dir>] [--json]
-  publish  --lane <lane> --kind <contract|interface|schema|hotspot|note> --summary <text> [--paths <comma-separated-paths>] [--symbols <comma-separated-symbols>] [--sync-dir <dir>] [--json]
-  poll     --lane <lane> [--since <seq>] [--no-advance] [--sync-dir <dir>] [--json]
-  status   [--sync-dir <dir>] [--json]
-  release  --lane <lane> [--sync-dir <dir>] [--json]
+  claim    --lane <lane> --paths <comma-separated-paths> [--branch <branch>] [--ttl-ms <ms>] [--repo <path>] [--sync-dir <dir>] [--json]
+  publish  --lane <lane> --kind <contract|interface|schema|hotspot|note> --summary <text> [--paths <comma-separated-paths>] [--symbols <comma-separated-symbols>] [--repo <path>] [--sync-dir <dir>] [--json]
+  poll     --lane <lane> [--since <seq>] [--no-advance] [--repo <path>] [--sync-dir <dir>] [--json]
+  status   [--repo <path>] [--sync-dir <dir>] [--json]
+  release  --lane <lane> [--repo <path>] [--sync-dir <dir>] [--json]
+
+--repo <path>           Repository to operate on (default: current directory).
+                        Like integrate-parallel.mjs, a relative --repo is
+                        resolved against the current directory, and --repo
+                        may also precede the command.
 
 Without --sync-dir, the ledger is stored in <git-common-dir>/intentmeans-live-sync,
-resolved with "git rev-parse --git-common-dir" relative to the current directory.
+resolved with "git -C <repo> rev-parse --git-common-dir"; a relative result
+is resolved against <repo>. An explicit --sync-dir takes precedence over --repo.
 `;
 
 const KINDS = new Set(['contract', 'interface', 'schema', 'hotspot', 'note']);
 const COMMANDS = {
   claim: {
-    values: new Set(['lane', 'paths', 'branch', 'ttl-ms', 'sync-dir']),
+    values: new Set(['lane', 'paths', 'branch', 'ttl-ms', 'repo', 'sync-dir']),
     booleans: new Set(['json']),
   },
   publish: {
-    values: new Set(['lane', 'kind', 'summary', 'paths', 'symbols', 'sync-dir']),
+    values: new Set(['lane', 'kind', 'summary', 'paths', 'symbols', 'repo', 'sync-dir']),
     booleans: new Set(['json']),
   },
   poll: {
-    values: new Set(['lane', 'since', 'sync-dir']),
+    values: new Set(['lane', 'since', 'repo', 'sync-dir']),
     booleans: new Set(['no-advance', 'json']),
   },
   status: {
-    values: new Set(['sync-dir']),
+    values: new Set(['repo', 'sync-dir']),
     booleans: new Set(['json']),
   },
   release: {
-    values: new Set(['lane', 'sync-dir']),
+    values: new Set(['lane', 'repo', 'sync-dir']),
     booleans: new Set(['json']),
   },
 };
@@ -63,7 +71,30 @@ function parseArgs(argv) {
   if (argv.length === 0) {
     throw new UsageError('Missing command');
   }
-  const [command, ...rest] = argv;
+  // Like integrate-parallel.mjs, --repo is a top-level option and may also
+  // precede the subcommand: sync-parallel.mjs --repo <path> <command> ...
+  let args = argv;
+  const leadingValues = {};
+  if (args[0] === '--repo' || args[0].startsWith('--repo=')) {
+    if (args[0] === '--repo') {
+      if (args[1] === undefined || args[1] === '') {
+        throw new UsageError('Missing value for --repo');
+      }
+      leadingValues.repo = args[1];
+      args = args.slice(2);
+    } else {
+      const value = args[0].slice('--repo='.length);
+      if (value === '') {
+        throw new UsageError('Missing value for --repo');
+      }
+      leadingValues.repo = value;
+      args = args.slice(1);
+    }
+    if (args.length === 0) {
+      throw new UsageError('Missing command');
+    }
+  }
+  const [command, ...rest] = args;
   if (command === '--help' || command === '-h' || command === 'help') {
     return { command: '__help' };
   }
@@ -116,6 +147,12 @@ function parseArgs(argv) {
     }
     values[name] = value;
   }
+  if (leadingValues.repo !== undefined) {
+    if (values.repo !== undefined) {
+      throw new UsageError('Duplicate option: --repo');
+    }
+    values.repo = leadingValues.repo;
+  }
   return { command, values, booleans };
 }
 
@@ -160,23 +197,28 @@ function resolveSyncDir(values) {
   if (values['sync-dir'] !== undefined) {
     return path.resolve(process.cwd(), values['sync-dir']);
   }
+  // Match integrate-parallel.mjs: --repo defaults to the current directory
+  // and a relative --repo is resolved against the current directory.
+  const repo = values.repo !== undefined ? path.resolve(process.cwd(), values.repo) : process.cwd();
   let output;
   try {
-    output = execFileSync('git', ['rev-parse', '--git-common-dir'], {
-      cwd: process.cwd(),
+    output = execFileSync('git', ['-C', repo, 'rev-parse', '--git-common-dir'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch {
     throw new Error(
-      'Could not resolve the git common directory; run inside a git repository or pass --sync-dir',
+      `Could not resolve the git common directory for repository ${repo}; ` +
+        'run inside a git repository, pass --repo pointing at one, or pass --sync-dir',
     );
   }
   const commonDir = output.trim();
   if (commonDir === '') {
-    throw new Error('Could not resolve the git common directory; pass --sync-dir explicitly');
+    throw new Error(
+      'Could not resolve the git common directory; pass --repo or --sync-dir explicitly',
+    );
   }
-  const absolute = path.isAbsolute(commonDir) ? commonDir : path.resolve(process.cwd(), commonDir);
+  const absolute = path.isAbsolute(commonDir) ? commonDir : path.resolve(repo, commonDir);
   return path.join(absolute, 'intentmeans-live-sync');
 }
 
@@ -236,8 +278,9 @@ function printBroadcastLine(broadcast) {
 }
 
 function printPublishHuman(broadcast) {
+  const deduplicated = broadcast.deduplicated === true ? ' (deduplicated)' : '';
   console.log(
-    `Published #${broadcast.seq} [${broadcast.kind}] ${broadcast.lane}: ${broadcast.summary}`,
+    `Published #${broadcast.seq} [${broadcast.kind}] ${broadcast.lane}: ${broadcast.summary}${deduplicated}`,
   );
   if (broadcast.paths.length > 0) {
     console.log(`  id: ${broadcast.id}`);

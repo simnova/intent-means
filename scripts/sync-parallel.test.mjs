@@ -121,6 +121,8 @@ describe('sync-parallel CLI', () => {
     assert.match(help.stdout, /poll/);
     assert.match(help.stdout, /status/);
     assert.match(help.stdout, /release/);
+    assert.match(help.stdout, /--repo <path>/);
+    assert.ok((help.stdout.match(/--repo <path>/g) ?? []).length >= 5);
 
     const cases = [
       [],
@@ -466,6 +468,350 @@ describe('sync-parallel CLI', () => {
     assert.deepEqual(
       statusAfterRelease.active_claims.map((claim) => claim.lane),
       ['lane-b'],
+    );
+  });
+
+  test('--repo targets another repository for claim, publish, poll, status, and release', {
+    timeout: 60000,
+  }, () => {
+    const root = makeTempRoot('sync-parallel-repo-');
+    const targetRepo = path.join(root, 'target');
+    const otherRepo = path.join(root, 'other');
+    for (const repo of [targetRepo, otherRepo]) {
+      mkdirSync(repo, { recursive: true });
+      runGit(repo, ['init', '-b', 'main']);
+      runGit(repo, ['config', 'user.email', 'test@example.com']);
+      runGit(repo, ['config', 'user.name', 'Sync Test']);
+      runGit(repo, ['config', 'commit.gpgsign', 'false']);
+      writeFileSync(path.join(repo, 'README.md'), '# fixture\n', 'utf8');
+      runGit(repo, ['add', 'README.md']);
+      runGit(repo, ['commit', '-m', 'initial']);
+    }
+    const targetLedger = path.join(realpathSync(targetRepo), '.git', 'intentmeans-live-sync');
+    const otherLedger = path.join(realpathSync(otherRepo), '.git', 'intentmeans-live-sync');
+
+    // Every command below runs with cwd in otherRepo and no --sync-dir: the
+    // ledger must come from --repo (targetRepo), never from the cwd repo.
+    const claimA = runScriptJson(
+      ['claim', '--lane', 'lane-a', '--paths', 'src/shared.ts,src/a.ts', '--repo', targetRepo],
+      otherRepo,
+    );
+    assert.equal(claimA.claim.lane, 'lane-a');
+    assert.deepEqual(claimA.overlaps, []);
+    assert.ok(existsSync(path.join(targetLedger, 'claims', 'lane-a.json')));
+    assert.equal(existsSync(path.join(otherLedger, 'claims', 'lane-a.json')), false);
+
+    // A relative --repo resolves against the cwd (otherRepo -> ../target).
+    const claimB = runScriptJson(
+      ['claim', '--lane', 'lane-b', '--paths', 'src/shared.ts', '--repo', '../target'],
+      otherRepo,
+    );
+    assert.deepEqual(claimB.overlaps, [
+      { other_lane: 'lane-a', my_path: 'src/shared.ts', other_path: 'src/shared.ts' },
+    ]);
+
+    const published = runScriptJson(
+      [
+        'publish',
+        '--lane',
+        'lane-a',
+        '--kind',
+        'contract',
+        '--summary',
+        'API changed',
+        '--paths',
+        'src/shared.ts',
+        '--symbols',
+        'renderA',
+        '--repo=../target',
+      ],
+      otherRepo,
+    );
+    assert.equal(published.seq, 1);
+    assert.equal(published.deduplicated, undefined);
+
+    const duplicate = runScriptJson(
+      [
+        'publish',
+        '--lane',
+        'lane-a',
+        '--kind',
+        'contract',
+        '--summary',
+        'API changed',
+        '--paths',
+        './src/shared.ts',
+        '--symbols',
+        ' renderA ',
+        '--repo',
+        targetRepo,
+      ],
+      otherRepo,
+    );
+    assert.equal(duplicate.seq, 1);
+    assert.equal(duplicate.id, published.id);
+    assert.equal(duplicate.deduplicated, true);
+
+    const polled = runScriptJson(['poll', '--lane', 'lane-b', '--repo', '../target'], otherRepo);
+    assert.deepEqual(
+      polled.events.map((event) => event.summary),
+      ['API changed'],
+    );
+    assert.equal(polled.cursor, 1);
+    assert.deepEqual(
+      polled.active_lanes.map((claim) => claim.lane),
+      ['lane-a', 'lane-b'],
+    );
+
+    const status = runScriptJson(['status', '--repo', targetRepo], otherRepo);
+    assert.deepEqual(
+      status.active_claims.map((claim) => claim.lane),
+      ['lane-a', 'lane-b'],
+    );
+    assert.deepEqual(
+      status.broadcasts.map((broadcast) => broadcast.seq),
+      [1],
+    );
+
+    // Without --repo, the cwd repository (other) has its own empty ledger.
+    const otherStatus = runScriptJson(['status'], otherRepo);
+    assert.deepEqual(otherStatus.active_claims, []);
+    assert.deepEqual(otherStatus.broadcasts, []);
+
+    const released = runScriptJson(
+      ['release', '--lane', 'lane-a', '--repo', '../target'],
+      otherRepo,
+    );
+    assert.deepEqual(released, { lane: 'lane-a', released: true });
+    assert.equal(existsSync(path.join(targetLedger, 'claims', 'lane-a.json')), false);
+
+    // --repo may also precede the command, as in integrate-parallel.mjs.
+    const statusAfterRelease = runScriptJson(['--repo', targetRepo, 'status'], otherRepo);
+    assert.deepEqual(
+      statusAfterRelease.active_claims.map((claim) => claim.lane),
+      ['lane-b'],
+    );
+  });
+
+  test('publish deduplicates consecutive retries and publishes nonduplicates with new sequences', () => {
+    const cwd = makeTempRoot('sync-parallel-dedup-');
+    const syncDir = path.join(cwd, 'ledger');
+    const publishJson = (args) =>
+      runScriptJson(
+        [
+          'publish',
+          '--lane',
+          'lane-a',
+          '--kind',
+          'contract',
+          '--summary',
+          'API changed',
+          '--paths',
+          'src/a.ts,src/b.ts',
+          '--symbols',
+          'Foo,Bar',
+          ...args,
+        ],
+        cwd,
+      );
+
+    const first = runScriptJson(
+      [
+        'publish',
+        '--lane',
+        'lane-a',
+        '--kind',
+        'contract',
+        '--summary',
+        'API changed',
+        '--paths',
+        './src/a.ts,src//a.ts/,src/b.ts',
+        '--symbols',
+        ' Foo ,Foo,Bar',
+        '--sync-dir',
+        syncDir,
+      ],
+      cwd,
+    );
+    assert.equal(first.seq, 1);
+    assert.equal(first.deduplicated, undefined);
+    assert.deepEqual(first.paths, ['src/a.ts', 'src/b.ts']);
+    assert.deepEqual(first.symbols, ['Foo', 'Bar']);
+
+    // Same lane/kind/summary and paths/symbols that only differ before
+    // normalization is a retry of seq 1, not a new broadcast.
+    const retry = publishJson(['--sync-dir', syncDir]);
+    assert.equal(retry.seq, 1);
+    assert.equal(retry.id, first.id);
+    assert.equal(retry.deduplicated, true);
+    const retryAgain = publishJson(['--sync-dir', syncDir]);
+    assert.equal(retryAgain.seq, 1);
+    assert.equal(retryAgain.deduplicated, true);
+
+    const humanRetry = runScript(
+      [
+        'publish',
+        '--lane',
+        'lane-a',
+        '--kind',
+        'contract',
+        '--summary',
+        'API changed',
+        '--paths',
+        'src/a.ts,src/b.ts',
+        '--symbols',
+        'Foo,Bar',
+        '--sync-dir',
+        syncDir,
+      ],
+      cwd,
+    );
+    assert.equal(humanRetry.code, 0, humanRetry.stderr);
+    assert.match(humanRetry.stdout, /Published #1 /);
+    assert.match(humanRetry.stdout, /deduplicated/);
+
+    const statusAfterRetries = runScriptJson(['status', '--sync-dir', syncDir], cwd);
+    assert.deepEqual(
+      statusAfterRetries.broadcasts.map((broadcast) => broadcast.seq),
+      [1],
+    );
+
+    // Differing in any one field, or from another lane, publishes anew.
+    // First: a different summary (seq 2).
+    const diffSummary = runScriptJson(
+      [
+        'publish',
+        '--lane',
+        'lane-a',
+        '--kind',
+        'contract',
+        '--summary',
+        'API changed v2',
+        '--paths',
+        'src/a.ts,src/b.ts',
+        '--symbols',
+        'Foo,Bar',
+        '--sync-dir',
+        syncDir,
+      ],
+      cwd,
+    );
+    assert.equal(diffSummary.seq, 2);
+    assert.equal(diffSummary.deduplicated, undefined);
+    // Then: a different kind (seq 3), different paths (seq 4), and
+    // different symbols (seq 5), each relative to the previous broadcast.
+    assert.equal(
+      runScriptJson(
+        [
+          'publish',
+          '--lane',
+          'lane-a',
+          '--kind',
+          'interface',
+          '--summary',
+          'API changed v2',
+          '--paths',
+          'src/a.ts,src/b.ts',
+          '--symbols',
+          'Foo,Bar',
+          '--sync-dir',
+          syncDir,
+        ],
+        cwd,
+      ).seq,
+      3,
+    );
+    assert.equal(
+      runScriptJson(
+        [
+          'publish',
+          '--lane',
+          'lane-a',
+          '--kind',
+          'interface',
+          '--summary',
+          'API changed v2',
+          '--paths',
+          'src/c.ts',
+          '--symbols',
+          'Foo,Bar',
+          '--sync-dir',
+          syncDir,
+        ],
+        cwd,
+      ).seq,
+      4,
+    );
+    assert.equal(
+      runScriptJson(
+        [
+          'publish',
+          '--lane',
+          'lane-a',
+          '--kind',
+          'interface',
+          '--summary',
+          'API changed v2',
+          '--paths',
+          'src/c.ts',
+          '--symbols',
+          'Other',
+          '--sync-dir',
+          syncDir,
+        ],
+        cwd,
+      ).seq,
+      5,
+    );
+    const otherLane = runScriptJson(
+      [
+        'publish',
+        '--lane',
+        'lane-b',
+        '--kind',
+        'interface',
+        '--summary',
+        'API changed v2',
+        '--paths',
+        'src/c.ts',
+        '--symbols',
+        'Other',
+        '--sync-dir',
+        syncDir,
+      ],
+      cwd,
+    );
+    assert.equal(otherLane.seq, 6);
+    assert.equal(otherLane.deduplicated, undefined);
+
+    // A later, different lane-a broadcast supersedes the original as
+    // lane-a latest, so repeating the original content publishes anew.
+    assert.equal(
+      runScriptJson(
+        [
+          'publish',
+          '--lane',
+          'lane-a',
+          '--kind',
+          'note',
+          '--summary',
+          'later',
+          '--sync-dir',
+          syncDir,
+        ],
+        cwd,
+      ).seq,
+      7,
+    );
+    const repeatOriginal = publishJson(['--sync-dir', syncDir]);
+    assert.equal(repeatOriginal.seq, 8);
+    assert.equal(repeatOriginal.deduplicated, undefined);
+    assert.notEqual(repeatOriginal.id, first.id);
+
+    const finalStatus = runScriptJson(['status', '--sync-dir', syncDir], cwd);
+    assert.deepEqual(
+      finalStatus.broadcasts.map((broadcast) => broadcast.seq),
+      [1, 2, 3, 4, 5, 6, 7, 8],
     );
   });
 

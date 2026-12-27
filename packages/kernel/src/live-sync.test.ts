@@ -16,6 +16,7 @@ import {
   claimLane,
   getSyncStatus,
   type LaneClaim,
+  type PublishBroadcastOptions,
   pollSync,
   publishBroadcast,
   releaseLane,
@@ -309,6 +310,146 @@ describe('publishBroadcast', () => {
 
     const lines = readFileSync(path.join(dir, 'events.ndjson'), 'utf8').trim().split('\n');
     expect(lines).toHaveLength(2);
+  });
+
+  it('deduplicates a consecutive retry from the same lane after normalization', () => {
+    const dir = makeSyncDir();
+    const first = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'contract',
+      summary: '  API changed  ',
+      paths: ['./src\\a.ts', 'src//a.ts/', 'src/./b.ts'],
+      symbols: [' Foo ', 'Foo', 'Bar'],
+      now: T0,
+    });
+    expect(first.deduplicated).toBeUndefined();
+    expect(first.seq).toBe(1);
+    expect(first.summary).toBe('API changed');
+    expect(first.paths).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(first.symbols).toEqual(['Foo', 'Bar']);
+
+    // A retry whose raw paths/symbols/summary only differ before
+    // normalization returns the existing broadcast: same id/seq/created_at,
+    // deduplicated:true, and no new ledger entry or sequence consumed.
+    const retry = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'contract',
+      summary: 'API changed',
+      paths: ['src/a.ts', './src/b.ts'],
+      symbols: ['Foo', ' Bar '],
+      now: '2026-01-01T00:05:00.000Z',
+    });
+    expect(retry).toEqual({ ...first, deduplicated: true });
+    expect(retry.created_at).toBe(T0);
+
+    const retryAgain = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'contract',
+      summary: 'API changed',
+      paths: ['src/a.ts', 'src/b.ts'],
+      symbols: ['Foo', 'Bar'],
+      now: '2026-01-01T00:06:00.000Z',
+    });
+    expect(retryAgain).toEqual({ ...first, deduplicated: true });
+    expect(readFileSync(path.join(dir, 'events.ndjson'), 'utf8').trim().split('\n')).toHaveLength(
+      1,
+    );
+    expect(getSyncStatus(dir, { now: T0 }).broadcasts).toEqual([first]);
+
+    // The deduped retries consumed no sequence number.
+    const next = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'contract',
+      summary: 'second change',
+      paths: ['src/a.ts', 'src/b.ts'],
+      symbols: ['Foo', 'Bar'],
+      now: '2026-01-01T00:07:00.000Z',
+    });
+    expect(next.seq).toBe(2);
+    expect(next.deduplicated).toBeUndefined();
+  });
+
+  it('deduplicates against the publishing lane latest broadcast even when another lane intervened', () => {
+    const dir = makeSyncDir();
+    const first = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'note',
+      summary: 'a announcement',
+      paths: ['src/a.ts'],
+      symbols: ['A'],
+      now: T0,
+    });
+    publishBroadcast(dir, {
+      lane: 'lane-b',
+      kind: 'note',
+      summary: 'b announcement',
+      now: T0,
+    });
+
+    const retry = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'note',
+      summary: 'a announcement',
+      paths: ['./src/a.ts'],
+      symbols: [' A '],
+      now: '2026-01-01T00:05:00.000Z',
+    });
+    expect(retry).toEqual({ ...first, deduplicated: true });
+    expect(getSyncStatus(dir, { now: T0 }).broadcasts.map((b) => b.seq)).toEqual([1, 2]);
+  });
+
+  it('does not deduplicate nonduplicates or a repeat that is no longer the lane latest', () => {
+    const dir = makeSyncDir();
+    const base: PublishBroadcastOptions = {
+      lane: 'lane-a',
+      kind: 'note',
+      summary: 'base',
+      paths: ['src/a.ts'],
+      symbols: ['A'],
+      now: T0,
+    };
+    const first = publishBroadcast(dir, base);
+    expect(first.seq).toBe(1);
+
+    // Same content from a different lane is not a retry by this lane.
+    const otherLane = publishBroadcast(dir, { ...base, lane: 'lane-b' });
+    expect(otherLane.seq).toBe(2);
+    expect(otherLane.deduplicated).toBeUndefined();
+
+    // Differing in any one of kind, summary, paths, or symbols is new.
+    const diffKind = publishBroadcast(dir, { ...base, kind: 'hotspot' });
+    expect(diffKind.seq).toBe(3);
+    expect(diffKind.deduplicated).toBeUndefined();
+    const diffSummary = publishBroadcast(dir, { ...base, kind: 'hotspot', summary: 'other' });
+    expect(diffSummary.seq).toBe(4);
+    expect(diffSummary.deduplicated).toBeUndefined();
+    const diffPaths = publishBroadcast(dir, {
+      ...base,
+      kind: 'hotspot',
+      summary: 'other',
+      paths: ['src/b.ts'],
+    });
+    expect(diffPaths.seq).toBe(5);
+    expect(diffPaths.deduplicated).toBeUndefined();
+    const diffSymbols = publishBroadcast(dir, {
+      ...base,
+      kind: 'hotspot',
+      summary: 'other',
+      paths: ['src/b.ts'],
+      symbols: ['B'],
+    });
+    expect(diffSymbols.seq).toBe(6);
+    expect(diffSymbols.deduplicated).toBeUndefined();
+
+    // Repeating the original `base` broadcast is no longer a consecutive
+    // retry for lane-a (its latest is now diffSymbols), so it gets a new seq.
+    const repeat = publishBroadcast(dir, base);
+    expect(repeat.seq).toBe(7);
+    expect(repeat.deduplicated).toBeUndefined();
+    expect(repeat.id).not.toBe(first.id);
+    expect(getSyncStatus(dir, { now: T0 }).broadcasts.map((b) => b.seq)).toEqual([
+      1, 2, 3, 4, 5, 6, 7,
+    ]);
   });
 
   it('validates kind and summary', () => {
