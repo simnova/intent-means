@@ -259,51 +259,98 @@ function isBinary(buffer) {
 }
 
 // Style-independent projections of a conflicted text: `oursView` is the
-// outside-conflict lines plus the ours-section lines, in file order, and
-// `theirsView` is the outside lines plus the theirs-section lines (marker
-// and base lines are skipped in both). Git writes the working file in its
-// default "merge" conflict style, which moves lines common to both sides
+// outside-conflict lines plus the ours-section lines, in file order,
+// `theirsView` is the outside lines plus the theirs-section lines, and
+// `baseView` is the outside lines plus the base-section lines (marker
+// lines are skipped in all three). Git writes the working file in its
+// configured conflict style, which may move lines common to both sides
 // outside the markers, while the script regenerates the text from the index
 // stages with `git merge-file --diff3`, which keeps those lines inside both
-// sections. Moving a common line across a marker leaves both views
-// unchanged, whereas a manual edit outside the markers or in either side
-// changes at least one view, so the working file is unmodified only when
-// both views are equal to the freshly merged text's views.
+// sections. Moving a common line across a marker leaves the ours/theirs
+// views unchanged, whereas a manual edit outside the markers or in either
+// side changes at least one view. `baseView` is only meaningful when the
+// working file has a base section: a two-way working file has nowhere for
+// base lines to appear, while a zealous diff3 working file moves common
+// lines outside the markers and into `baseView`, so the caller retries
+// those against a `--zdiff3` regeneration. Markers must match exactly for
+// their state and one trailing `\r` is stripped first (so CRLF files
+// compare equal to LF regenerations); any other line, including a broken
+// marker, is ordinary content, and ending mid-conflict is invalid (null).
+const OURS_MARKER = /^<{7}(?: .*)?$/;
+const BASE_MARKER = /^\|{7}(?: .*)?$/;
+const SEPARATOR_MARKER = /^={7}$/;
+const THEIRS_MARKER = /^>{7}(?: .*)?$/;
+
 function conflictViews(text) {
   const oursView = [];
   const theirsView = [];
+  const baseView = [];
+  let hasBase = false;
   let state = 'outside';
-  for (const line of text.split('\n')) {
-    if (line.startsWith('<<<<<<<') && state === 'outside') {
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (state === 'outside' && OURS_MARKER.test(line)) {
       state = 'ours';
       continue;
     }
-    if (state === 'ours' && line.startsWith('|||||||')) {
+    if (state === 'ours' && BASE_MARKER.test(line)) {
       state = 'base';
+      hasBase = true;
       continue;
     }
-    if ((state === 'ours' || state === 'base') && line.startsWith('=======')) {
+    if ((state === 'ours' || state === 'base') && SEPARATOR_MARKER.test(line)) {
       state = 'theirs';
       continue;
     }
-    if (state === 'theirs' && line.startsWith('>>>>>>>')) {
+    if (state === 'theirs' && THEIRS_MARKER.test(line)) {
       state = 'outside';
       continue;
     }
     if (state === 'outside') {
       oursView.push(line);
       theirsView.push(line);
+      baseView.push(line);
     } else if (state === 'ours') {
       oursView.push(line);
+    } else if (state === 'base') {
+      baseView.push(line);
     } else if (state === 'theirs') {
       theirsView.push(line);
     }
   }
-  return { oursView, theirsView };
+  if (state !== 'outside') {
+    return null;
+  }
+  return { oursView, theirsView, baseView, hasBase };
 }
 
 function sameConflictViews(left, right) {
-  return JSON.stringify(conflictViews(left)) === JSON.stringify(conflictViews(right));
+  const leftViews = conflictViews(left);
+  const rightViews = conflictViews(right);
+  if (leftViews === null || rightViews === null) {
+    return false;
+  }
+  if (JSON.stringify(leftViews.oursView) !== JSON.stringify(rightViews.oursView)) {
+    return false;
+  }
+  if (JSON.stringify(leftViews.theirsView) !== JSON.stringify(rightViews.theirsView)) {
+    return false;
+  }
+  if (
+    leftViews.hasBase &&
+    JSON.stringify(leftViews.baseView) !== JSON.stringify(rightViews.baseView)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function runMergeFile(tempDir, styleFlag) {
+  return spawnSync('git', ['merge-file', '-p', styleFlag, 'ours', 'base', 'theirs'], {
+    cwd: tempDir,
+    maxBuffer: MAX_BUFFER,
+    env: childEnv,
+  });
 }
 
 function existingAncestorPath(targetPath) {
@@ -490,11 +537,7 @@ function runResolve(repo, options, kernel) {
       writeFileSync(path.join(tempDir, 'base'), baseBuffer);
       writeFileSync(path.join(tempDir, 'theirs'), theirsBuffer);
 
-      const merged = spawnSync('git', ['merge-file', '-p', '--diff3', 'ours', 'base', 'theirs'], {
-        cwd: tempDir,
-        maxBuffer: MAX_BUFFER,
-        env: childEnv,
-      });
+      const merged = runMergeFile(tempDir, '--diff3');
       if (merged.error) {
         throw merged.error;
       }
@@ -508,7 +551,26 @@ function runResolve(repo, options, kernel) {
         mergedText = merged.stdout.toString('utf8');
       }
 
-      if (workingText !== null && !sameConflictViews(workingText, mergedText)) {
+      let workingMatches = workingText === null || sameConflictViews(workingText, mergedText);
+      if (workingText !== null && !workingMatches) {
+        // A zdiff3 working file's baseView holds the common lines git moved
+        // outside its markers, so retry against the zealous regeneration;
+        // the --diff3 text above remains what the combiner sees.
+        const workingViews = conflictViews(workingText);
+        if (workingViews?.hasBase) {
+          const zdiff3 = runMergeFile(tempDir, '--zdiff3');
+          if (
+            !zdiff3.error &&
+            zdiff3.status !== 255 &&
+            zdiff3.stdout !== undefined &&
+            zdiff3.stdout !== null
+          ) {
+            workingMatches = sameConflictViews(workingText, zdiff3.stdout.toString('utf8'));
+          }
+        }
+      }
+
+      if (workingText !== null && !workingMatches) {
         // The working file no longer matches what the index stages merge to:
         // someone edited it by hand. Refuse to overwrite those edits.
         detail.skipped = true;

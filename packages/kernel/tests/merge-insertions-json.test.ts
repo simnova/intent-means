@@ -495,6 +495,52 @@ describe('unsafe JSON sections stay unresolved', () => {
     });
   });
 
+  it('refuses array items that differ only in object key order', () => {
+    const reordered = diff3Text({
+      before: ['{', '  "list": ['],
+      ours: ['    {"x": 1, "y": 2},'],
+      theirs: ['    {"y": 2, "x": 1},'],
+      after: ['  ]', '}'],
+    });
+    const reorderedResult = combineJsonDiff3Insertions(reordered, { filePath: 'data.json' });
+    expectRefused(reorderedResult, reordered);
+    expect(reorderedResult.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: [],
+    });
+
+    const nested = diff3Text({
+      before: ['{', '  "list": ['],
+      ours: ['    {"x": {"a": 1, "b": 2}},'],
+      theirs: ['    {"x": {"b": 2, "a": 1}},'],
+      after: ['  ]', '}'],
+    });
+    const nestedResult = combineJsonDiff3Insertions(nested, { filePath: 'data.json' });
+    expectRefused(nestedResult, nested);
+    expect(nestedResult.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: [],
+    });
+  });
+
+  it('keeps array items whose element order differs', () => {
+    const content = diff3Text({
+      before: ['{', '  "list": ['],
+      ours: ['    [1, 2],'],
+      theirs: ['    [2, 1],'],
+      after: ['    9', '  ]', '}'],
+    });
+    const result = combineJsonDiff3Insertions(content, {
+      filePath: 'data.json',
+      order: 'ours-first',
+    });
+    expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'independent-insertions' });
+    expect(result.content).toContain('[1, 2]');
+    expect(result.content).toContain('[2, 1]');
+  });
+
   it('refuses fragments of different kinds', () => {
     const content = diff3Text({
       before: ['{', '  "a": 1,'],

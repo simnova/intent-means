@@ -84,6 +84,21 @@ function isAppendSide(side: string[], base: string[]): boolean {
   return side[base.length - 1] === withTrailingComma(lastBaseLine);
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  }
+  if (typeof value === 'object' && value !== null) {
+    const entries = Object.entries(value).sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0,
+    );
+    return `{${entries
+      .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
 function parseWrapped(text: string): unknown {
   try {
     return JSON.parse(text);
@@ -295,8 +310,8 @@ function decideSection(
       return unresolved('conflicting-names', conflictingNames);
     }
   } else if (oursFragment.kind === 'array' && theirsFragment.kind === 'array') {
-    const oursItems = new Set(oursFragment.items.map((item) => JSON.stringify(item)));
-    if (theirsFragment.items.some((item) => oursItems.has(JSON.stringify(item)))) {
+    const oursItems = new Set(oursFragment.items.map((item) => canonicalJson(item)));
+    if (theirsFragment.items.some((item) => oursItems.has(canonicalJson(item)))) {
       return unresolved('duplicate-declaration');
     }
   } else {

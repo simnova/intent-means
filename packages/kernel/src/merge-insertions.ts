@@ -25,6 +25,11 @@ import {
   parseDiff3Conflicts,
 } from './merge-insertions-diff3.js';
 import {
+  extractExportedVariableNames,
+  isRegexStart,
+  skipRegex,
+} from './merge-insertions-exports.js';
+import {
   analyzeGoSide,
   goConflictingNames,
   goHasCaseOrderHazard,
@@ -340,6 +345,12 @@ function stripCommentsPreservingStrings(text: string): string {
       continue;
     }
 
+    if (ch === '/' && next !== '/' && next !== '*' && isRegexStart(result, result.length)) {
+      const end = skipRegex(text, index);
+      result += text.slice(index, end);
+      index = end;
+      continue;
+    }
     if (ch === '/' && next === '/') {
       contexts.push('lineComment');
       result += ' ';
@@ -468,7 +479,11 @@ function addExportListNames(inner: string, names: Set<string>): void {
   }
 }
 
-function extractExportedNames(lines: string[]): Set<string> {
+function extractExportedNames(lines: string[]): {
+  names: Set<string>;
+  ambiguous: boolean;
+  hasExport: boolean;
+} {
   const names = new Set<string>();
   const text = stripCommentsPreservingStrings(lines.join('\n'));
   const listPattern = /\bexport(?:\s+type)?\s*\{([\s\S]*?)\}/g;
@@ -483,12 +498,17 @@ function extractExportedNames(lines: string[]): Set<string> {
       names.add(exportedName);
     }
   }
+  // A bare `export * from` re-exports an unknown symbol set; the '*'
+  // sentinel collides with another bare wildcard on the other side.
+  if (/\bexport(?:\s+type)?\s*\*\s*from\b/.test(text)) {
+    names.add('*');
+  }
   // An exported declaration also exports its declared name, so it collides
   // with a re-export of that name from the other side. (`export default`
   // exports only `default`, even when the declaration itself is named.)
   // Identical exported declarations on both sides are still reported by
   // the declared-name scan first, as duplicate declarations.
-  const lineExport = `(?:^|\\n)[ \\t]*export`;
+  const lineExport = `(?:^|[\\n;}])[ \\t]*export`;
   const declarationPatterns = [
     new RegExp(
       `${lineExport}(?:\\s+declare|\\s+async)*\\s+function\\s*\\*?\\s*(${IDENTIFIER})`,
@@ -500,20 +520,21 @@ function extractExportedNames(lines: string[]): Set<string> {
       `${lineExport}\\s+(?:declare\\s+)?(?:interface|type|enum|namespace)\\s+(${IDENTIFIER})`,
       'g',
     ),
-    new RegExp(
-      `${lineExport}(?:\\s+declare)*\\s+(?:const|let|var)\\s+(?!enum\\s)(${IDENTIFIER})`,
-      'g',
-    ),
   ];
   for (const pattern of declarationPatterns) {
     for (const match of text.matchAll(pattern)) {
       addName(names, match[1]);
     }
   }
-  if (/(?:^|\n)[ \t]*export\s+default\b/.test(text)) {
+  const variableNames = extractExportedVariableNames(text);
+  for (const name of variableNames.names) {
+    names.add(name);
+  }
+  const ambiguous = variableNames.ambiguous;
+  if (/(?:^|[\n;}])[ \t]*export\s+default\b/.test(text)) {
     names.add('default');
   }
-  return names;
+  return { names, ambiguous, hasExport: /\bexport\b/.test(text) };
 }
 
 function extractDeclaredNames(lines: string[]): Set<string> {
@@ -845,13 +866,24 @@ function decideSection(
     // cannot. Checking this before the duplicate-line scan also gives
     // barrel collisions their specific reason when the colliding export
     // line happens to be identical on both sides.
-    const oursExportedNames = extractExportedNames(section.ours);
-    const theirsExportedNames = extractExportedNames(section.theirs);
-    const conflictingExportedNames = [...theirsExportedNames]
-      .filter((name) => oursExportedNames.has(name))
+    const oursExported = extractExportedNames(section.ours);
+    const theirsExported = extractExportedNames(section.theirs);
+    const conflictingExportedNames = [...theirsExported.names]
+      .filter((name) => oursExported.names.has(name))
       .sort();
     if (conflictingExportedNames.length > 0) {
       return unresolved('conflicting-names', conflictingExportedNames);
+    }
+    let ambiguousNames: string[] | null = null;
+    if (oursExported.ambiguous && theirsExported.ambiguous) {
+      ambiguousNames = [...new Set([...oursExported.names, ...theirsExported.names])].sort();
+    } else if (oursExported.ambiguous && theirsExported.hasExport) {
+      ambiguousNames = [...theirsExported.names].sort();
+    } else if (theirsExported.ambiguous && oursExported.hasExport) {
+      ambiguousNames = [...oursExported.names].sort();
+    }
+    if (ambiguousNames !== null) {
+      return unresolved('conflicting-names', ambiguousNames);
     }
     if (duplicateLineIntersection(section.ours, section.theirs)) {
       return unresolved('duplicate-declaration');

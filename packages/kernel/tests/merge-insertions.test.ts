@@ -1167,6 +1167,222 @@ describe('barrel export collisions', () => {
       reason: 'independent-insertions',
     });
   });
+
+  it('fails closed when both sides bare-wildcard re-export', () => {
+    const pairs: { ours: string; theirs: string }[] = [
+      { ours: "export * from './a.js';", theirs: "export * from './b.js';" },
+      { ours: "export type * from './a.js';", theirs: "export type * from './b.js';" },
+      { ours: "export type * from './a.js';", theirs: "export * from './b.js';" },
+    ];
+    for (const pair of pairs) {
+      const content = diff3Text({ ours: [pair.ours], theirs: [pair.theirs] });
+      const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'conflicting-names',
+        conflictingNames: ['*'],
+      });
+      expect(result.content).toBe(content);
+    }
+  });
+
+  it('keeps disjoint namespace wildcard re-exports together', () => {
+    const content = diff3Text({
+      ours: ["export * as a from './a.js';"],
+      theirs: ["export * as b from './b.js';"],
+    });
+
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+    });
+    expect(result.content).toContain("export * as a from './a.js';");
+    expect(result.content).toContain("export * as b from './b.js';");
+  });
+});
+
+describe('exported variable declarations', () => {
+  function expectExportRefused(ours: string[], theirs: string[], conflictingNames: string[]): void {
+    const content = diff3Text({ ours, theirs });
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'conflicting-names',
+      conflictingNames,
+    });
+    expect(result.content).toBe(content);
+  }
+
+  function expectExportResolved(ours: string[], theirs: string[]): void {
+    const content = diff3Text({ ours, theirs });
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/barrel.ts',
+      order: 'ours-first',
+    });
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+      conflictingNames: [],
+    });
+    expect(result.content).toContain(ours[0] ?? '');
+    expect(result.content).toContain(theirs[0] ?? '');
+  }
+
+  it('fails closed on later declarators and semicolon-packed exports', () => {
+    expectExportRefused(['export const a = 1, b = 2;'], ["export { b } from './b.js';"], ['b']);
+    expectExportRefused(
+      ['export const a = 1; export const b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused(
+      ['export const a = 1; export function b() {}'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused(
+      ['export const a = 1,', '  b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+  });
+
+  it('fails closed on destructured exported bindings', () => {
+    expectExportRefused(
+      ['export const { foo } = obj;'],
+      ["export { foo } from './b.js';"],
+      ['foo'],
+    );
+    expectExportRefused(
+      ['export const { foo: bar } = obj;'],
+      ["export { bar } from './b.js';"],
+      ['bar'],
+    );
+    expectExportRefused(
+      ['export const { a: { b } } = obj;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused(
+      ['export const { foo = 1 } = obj;'],
+      ["export { foo } from './b.js';"],
+      ['foo'],
+    );
+    expectExportRefused(
+      ['export const { foo, ...rest } = obj;'],
+      ["export { rest } from './b.js';"],
+      ['rest'],
+    );
+    expectExportRefused(
+      ['export const { "k": foo, [key]: bar } = obj;'],
+      ["export { foo } from './b.js';"],
+      ['foo'],
+    );
+    expectExportRefused(
+      ['export const [x, , y = 2, ...rest] = arr;'],
+      ["export { y } from './b.js';"],
+      ['y'],
+    );
+    expectExportRefused(
+      ['export const [x, , y = 2, ...rest] = arr;'],
+      ["export { rest } from './b.js';"],
+      ['rest'],
+    );
+    expectExportRefused(
+      ['export const [{ alpha }, beta] = arr;'],
+      ["export { alpha } from './b.js';"],
+      ['alpha'],
+    );
+  });
+
+  it('fails closed on a colliding declarator after commas in literals and calls', () => {
+    const templateLine = 'export const a = `x, b = 1 $' + '{fn(1, 2)}`, b = 2;';
+    expectExportRefused(
+      ['export const a = "x, b = 1", b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused([templateLine], ["export { b } from './b.js';"], ['b']);
+    expectExportRefused(
+      ['export const a = /x, b = 1/, b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused(
+      ['export const a = fn(x, 1), b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+  });
+
+  it('fails closed when the first declarator target cannot be parsed', () => {
+    expectExportRefused(['export const \\u0061bc = 1;'], ["export { b } from './b.js';"], ['b']);
+  });
+
+  it('keeps disjoint exported variables together', () => {
+    expectExportResolved(['export const a = 1, b = 2;'], ["export { c } from './c.js';"]);
+    expectExportResolved(['export const { foo: bar } = obj;'], ["export { foo } from './b.js';"]);
+    expectExportResolved(
+      ['export const m: Map<string, Foo> = new Map<string, Foo>();'],
+      ["export type { Foo } from './b.js';"],
+    );
+    expectExportResolved(['export const a = fn(x, b);'], ["export { b } from './b.js';"]);
+    expectExportResolved(['export const a = /^https?:\\/\\//;'], ["export { b } from './b.js';"]);
+  });
+
+  it('fails closed on declarators after regex literals and divisions', () => {
+    expectExportRefused(
+      ['export const a = /^https?:\\/\\//, b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused(
+      ['export const a = /^https?:\\/\\//; export const b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused(
+      ['export const a = x! / 2, b = 1 / 3;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused(
+      ['export const a = x / 2, b = 1 / 3;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+  });
+
+  it('does not resolve an unterminated regex after an arrow function', () => {
+    const content = diff3Text({
+      ours: ['export const a = () => /"/, b = 2;'],
+      theirs: ["export { b } from './b.js';"],
+    });
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+    expect(result.sections[0]?.resolved).toBe(false);
+    expect(result.content).toBe(content);
+  });
+
+  it('fails closed on unicode or escaped exported declarator names', () => {
+    const cases: { ours: string; theirs: string }[] = [
+      { ours: 'export const a = 1, \\u0062 = 2;', theirs: "export { b } from './b.js';" },
+      { ours: 'export const a = 1, café = 2;', theirs: "export { café } from './b.js';" },
+      { ours: 'export const é = 1;', theirs: "export { é } from './b.js';" },
+      { ours: 'export const { café } = obj;', theirs: "export { café } from './b.js';" },
+      { ours: 'export const a = 1, [\\u0062] = arr;', theirs: "export { b } from './b.js';" },
+    ];
+    for (const testCase of cases) {
+      const content = diff3Text({ ours: [testCase.ours], theirs: [testCase.theirs] });
+      const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+      expect(result.sections[0]?.resolved).toBe(false);
+      expect(result.content).toBe(content);
+    }
+  });
 });
 
 describe('Go supported paths and side analysis', () => {
