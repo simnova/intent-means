@@ -63,6 +63,9 @@ export interface LaneFileSnapshot {
   files: { path: string; content: string }[];
 }
 
+/** Hard cap on cross-lane drift warnings returned by one detection run. */
+export const MAX_DRIFT_WARNINGS = 100;
+
 // ---------------------------------------------------------------------------
 // Small shared helpers
 // ---------------------------------------------------------------------------
@@ -263,6 +266,91 @@ function parseSimpleString(text: string, index: number): StringRead {
   return { value, end: i, interpolated };
 }
 
+const REGEX_ALLOWED_AFTER_KEYWORDS = new Set([
+  'return',
+  'typeof',
+  'case',
+  'delete',
+  'void',
+  'in',
+  'of',
+  'instanceof',
+  'new',
+  'yield',
+  'await',
+  'else',
+  'do',
+]);
+
+/**
+ * Heuristic for whether a `/` at `index` can start a regex literal, based on
+ * the previous significant token: regexes cannot follow a value (identifier,
+ * number, string, `)`, `]`, `}`), but can follow operators and keywords such
+ * as `return`. This distinguishes division (`a / b`) from a regex literal
+ * (`= /re/g`) without a full parser, in linear time.
+ */
+function regexCanStartAt(text: string, index: number): boolean {
+  let i = index - 1;
+  while (i >= 0 && isWhitespace(text[i] ?? '')) {
+    i -= 1;
+  }
+  if (i < 0) {
+    return true;
+  }
+  const prev = text[i] ?? '';
+  if (isIdentifierPart(prev)) {
+    let start = i;
+    while (start > 0 && isIdentifierPart(text[start - 1] ?? '')) {
+      start -= 1;
+    }
+    return REGEX_ALLOWED_AFTER_KEYWORDS.has(text.slice(start, i + 1));
+  }
+  if (prev === ')' || prev === ']' || prev === '}' || isQuote(prev)) {
+    return false;
+  }
+  if ((prev === '+' || prev === '-') && text[i - 1] === prev) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Returns the index just after the regex literal starting at `index`
+ * (including flags), or null when no regex literal starts there. A newline
+ * or end of input before the closing `/` means this was division, not a
+ * regex, so null lets callers treat the `/` as an ordinary character.
+ */
+function readRegexLiteralEnd(text: string, index: number): number | null {
+  if (text[index] !== '/' || !regexCanStartAt(text, index)) {
+    return null;
+  }
+  let i = index + 1;
+  let inClass = false;
+  while (i < text.length) {
+    const ch = text[i] ?? '';
+    if (ch === '\n') {
+      return null;
+    }
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+    } else if (ch === ']') {
+      inClass = false;
+    } else if (ch === '/' && !inClass) {
+      i += 1;
+      while (i < text.length && isIdentifierPart(text[i] ?? '')) {
+        i += 1;
+      }
+      return i;
+    }
+    i += 1;
+  }
+  return null;
+}
+
 /** Skips from an opening bracket at `index` to just after its matching close. */
 function skipBalanced(text: string, index: number, open: string, close: string): number {
   let depth = 0;
@@ -275,6 +363,11 @@ function skipBalanced(text: string, index: number, open: string, close: string):
     }
     if (ch === '/' && text[i + 1] === '*') {
       i = skipBlockCommentEnd(text, i);
+      continue;
+    }
+    const regexEnd = readRegexLiteralEnd(text, i);
+    if (regexEnd !== null) {
+      i = regexEnd;
       continue;
     }
     if (isQuote(ch)) {
@@ -329,6 +422,11 @@ function parseArrayStrings(text: string, index: number): ArrayRead {
       i = skipBlockCommentEnd(text, i);
       continue;
     }
+    const regexEnd = readRegexLiteralEnd(text, i);
+    if (regexEnd !== null) {
+      i = regexEnd;
+      continue;
+    }
     if (isQuote(ch)) {
       const parsed = parseSimpleString(text, i);
       if (bracketDepth === 1 && parenDepth === 0 && braceDepth === 0 && !parsed.interpolated) {
@@ -375,6 +473,11 @@ function skipInitializer(text: string, index: number): number {
       i = skipBlockCommentEnd(text, i);
       continue;
     }
+    const regexEnd = readRegexLiteralEnd(text, i);
+    if (regexEnd !== null) {
+      i = regexEnd;
+      continue;
+    }
     if (isQuote(ch)) {
       i = parseSimpleString(text, i).end;
       continue;
@@ -410,6 +513,11 @@ function skipTypeAnnotation(text: string, index: number): number {
     }
     if (ch === '/' && text[i + 1] === '*') {
       i = skipBlockCommentEnd(text, i);
+      continue;
+    }
+    const regexEnd = readRegexLiteralEnd(text, i);
+    if (regexEnd !== null) {
+      i = regexEnd;
       continue;
     }
     if (isQuote(ch)) {
@@ -728,6 +836,11 @@ function extractTsJsVocabularies(file: string, content: string): ExtractedVocabu
     }
     if (ch === '/' && content[i + 1] === '*') {
       i = skipBlockCommentEnd(content, i);
+      continue;
+    }
+    const regexEnd = readRegexLiteralEnd(content, i);
+    if (regexEnd !== null) {
+      i = regexEnd;
       continue;
     }
     if (isQuote(ch)) {
@@ -1068,6 +1181,82 @@ function extractJsonTagValues(blockText: string): string[] {
   return values;
 }
 
+/**
+ * Parses one named struct type starting at `index` (a type name), recording
+ * its json tags. Returns the index scanning should continue from: just after
+ * the struct body on success, or just after the name when the named type is
+ * not a struct (so grouped declarations can move on to the next entry).
+ */
+function parseGoNamedStruct(
+  file: string,
+  content: string,
+  index: number,
+  out: ExtractedVocabulary[],
+): number {
+  const nameStart = skipWhitespaceAndComments(content, index);
+  const nameId = readIdentifier(content, nameStart);
+  if (!nameId) {
+    return Math.min(index + 1, content.length);
+  }
+  let structStart = skipWhitespaceAndComments(content, nameId.end);
+  if (content[structStart] === '[') {
+    // Generic type parameters: `Name[T any] struct { ... }`.
+    structStart = skipWhitespaceAndComments(content, skipBalanced(content, structStart, '[', ']'));
+  }
+  const structId = readIdentifier(content, structStart);
+  if (structId?.name !== 'struct') {
+    return nameId.end;
+  }
+  const braceStart = skipWhitespaceAndComments(content, structId.end);
+  if (content[braceStart] !== '{') {
+    return structId.end;
+  }
+  const blockEnd = skipBalanced(content, braceStart, '{', '}');
+  const values = dedupe(extractJsonTagValues(content.slice(braceStart, blockEnd)));
+  if (values.length > 0) {
+    out.push({ file, symbol: nameId.name, kind: 'json_tags', values });
+  }
+  return blockEnd;
+}
+
+/** Consumes a grouped `type ( ... )` declaration starting just after `(`. */
+function parseGoTypeGroup(
+  file: string,
+  content: string,
+  index: number,
+  out: ExtractedVocabulary[],
+): number {
+  let i = index;
+  for (;;) {
+    i = skipWhitespaceAndComments(content, i);
+    while (content[i] === ';') {
+      i = skipWhitespaceAndComments(content, i + 1);
+    }
+    if (i >= content.length) {
+      return i;
+    }
+    if (content[i] === ')') {
+      return i + 1;
+    }
+    const ch = content[i] ?? '';
+    if (ch === '"' || ch === '`') {
+      const parsed = parseGoString(content, i);
+      i = parsed ? parsed.end : i + 1;
+      continue;
+    }
+    if (ch === "'") {
+      i = skipGoRune(content, i);
+      continue;
+    }
+    if (isIdentifierStart(ch)) {
+      const next = parseGoNamedStruct(file, content, i, out);
+      i = next > i ? next : i + 1;
+      continue;
+    }
+    i += 1;
+  }
+}
+
 function extractGoStructVocabularies(
   file: string,
   content: string,
@@ -1103,35 +1292,13 @@ function extractGoStructVocabularies(
       if (id.name !== 'type') {
         continue;
       }
-      const nameStart = skipWhitespaceAndComments(content, i);
-      const nameId = readIdentifier(content, nameStart);
-      if (!nameId) {
+      const afterType = skipWhitespaceAndComments(content, i);
+      if (content[afterType] === '(') {
+        // Grouped declaration: `type ( A struct { ... } B struct { ... } )`.
+        i = parseGoTypeGroup(file, content, afterType + 1, out);
         continue;
       }
-      let structStart = skipWhitespaceAndComments(content, nameId.end);
-      if (content[structStart] === '[') {
-        // Generic type parameters: `type Name[T any] struct { ... }`.
-        structStart = skipWhitespaceAndComments(
-          content,
-          skipBalanced(content, structStart, '[', ']'),
-        );
-      }
-      const structId = readIdentifier(content, structStart);
-      if (structId?.name !== 'struct') {
-        i = nameId.end;
-        continue;
-      }
-      const braceStart = skipWhitespaceAndComments(content, structId.end);
-      if (content[braceStart] !== '{') {
-        i = structId.end;
-        continue;
-      }
-      const blockEnd = skipBalanced(content, braceStart, '{', '}');
-      const values = dedupe(extractJsonTagValues(content.slice(braceStart, blockEnd)));
-      if (values.length > 0) {
-        out.push({ file, symbol: nameId.name, kind: 'json_tags', values });
-      }
-      i = blockEnd;
+      i = parseGoNamedStruct(file, content, afterType, out);
       continue;
     }
     i += 1;
@@ -1232,8 +1399,18 @@ function extractPythonVocabularies(file: string, content: string): ExtractedVoca
   const out: ExtractedVocabulary[] = [];
   let i = 0;
   while (i < content.length) {
-    const atLineStart = i === 0 || content[i - 1] === '\n';
     const first = content[i] ?? '';
+    // Skip comments and strings (including triple-quoted docstrings) so a
+    // fake `UPPER = [...]` inside them is never extracted as a vocabulary.
+    if (first === '#') {
+      i = skipLineCommentEnd(content, i);
+      continue;
+    }
+    if (first === "'" || first === '"') {
+      i = parsePythonString(content, i).end;
+      continue;
+    }
+    const atLineStart = i === 0 || content[i - 1] === '\n';
     if (atLineStart && first >= 'A' && first <= 'Z') {
       const id = readIdentifier(content, i);
       if (id && isUpperCaseName(id.name)) {
@@ -1521,33 +1698,97 @@ function compareWarningsForDrift(a: SemanticMismatchWarning, b: SemanticMismatch
   return 0;
 }
 
+interface DriftCandidatePair {
+  first: number;
+  second: number;
+}
+
+/** Inverted index from an effective value to the entries containing it. */
+function buildEffectiveValueIndex(entries: readonly DriftEntry[]): Map<string, number[]> {
+  const index = new Map<string, number[]>();
+  for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+    const entry = entries[entryIndex];
+    if (!entry) {
+      continue;
+    }
+    for (const value of new Set(entry.effectiveValues)) {
+      const hits = index.get(value);
+      if (hits) {
+        hits.push(entryIndex);
+      } else {
+        index.set(value, [entryIndex]);
+      }
+    }
+  }
+  return index;
+}
+
+/**
+ * Cross-lane pairs sharing at least two effective values with the entry at
+ * `entryIndex`, found through the inverted index instead of scanning every
+ * other entry. Pairs sharing fewer than two values can never warn
+ * (`buildDriftWarning` requires at least two matched values), so they are
+ * never compared.
+ */
+function candidatePairsFor(
+  entryIndex: number,
+  entries: readonly DriftEntry[],
+  index: Map<string, number[]>,
+): DriftCandidatePair[] {
+  const first = entries[entryIndex];
+  if (!first) {
+    return [];
+  }
+  const sharedCounts = new Map<number, number>();
+  for (const value of new Set(first.effectiveValues)) {
+    for (const otherIndex of index.get(value) ?? []) {
+      const other = entries[otherIndex];
+      if (otherIndex <= entryIndex || !other || other.lane === first.lane) {
+        continue;
+      }
+      sharedCounts.set(otherIndex, (sharedCounts.get(otherIndex) ?? 0) + 1);
+    }
+  }
+  return [...sharedCounts.entries()]
+    .filter(([, count]) => count >= 2)
+    .sort(([a], [b]) => a - b)
+    .map(([second]) => ({ first: entryIndex, second }));
+}
+
+function collectDriftCandidatePairs(entries: readonly DriftEntry[]): DriftCandidatePair[] {
+  const index = buildEffectiveValueIndex(entries);
+  const pairs: DriftCandidatePair[] = [];
+  for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+    pairs.push(...candidatePairsFor(entryIndex, entries, index));
+  }
+  return pairs;
+}
+
 export function detectCrossLaneVocabularyDrift(
   lanes: readonly LaneFileSnapshot[],
 ): SemanticMismatchWarning[] {
   const entries = buildDriftEntries(lanes);
   const warnings: SemanticMismatchWarning[] = [];
   const seenPairs = new Set<string>();
-  for (let i = 0; i < entries.length; i += 1) {
-    for (let j = i + 1; j < entries.length; j += 1) {
-      const first = entries[i];
-      const second = entries[j];
-      if (!first || !second || first.lane === second.lane) {
-        continue;
-      }
-      const pairKeys = sortedStrings([entryKey(first), entryKey(second)]);
-      const pairKey = pairKeys.join('\n---\n');
-      if (seenPairs.has(pairKey)) {
-        continue;
-      }
-      seenPairs.add(pairKey);
-      const warning = buildDriftWarning(first, second);
-      if (warning) {
-        warnings.push(warning);
-      }
+  for (const pair of collectDriftCandidatePairs(entries)) {
+    const first = entries[pair.first];
+    const second = entries[pair.second];
+    if (!first || !second) {
+      continue;
+    }
+    const pairKeys = sortedStrings([entryKey(first), entryKey(second)]);
+    const pairKey = pairKeys.join('\n---\n');
+    if (seenPairs.has(pairKey)) {
+      continue;
+    }
+    seenPairs.add(pairKey);
+    const warning = buildDriftWarning(first, second);
+    if (warning) {
+      warnings.push(warning);
     }
   }
   warnings.sort(compareWarningsForDrift);
-  return warnings;
+  return warnings.slice(0, MAX_DRIFT_WARNINGS);
 }
 
 function buildDriftWarning(first: DriftEntry, second: DriftEntry): SemanticMismatchWarning | null {

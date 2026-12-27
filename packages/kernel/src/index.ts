@@ -98,6 +98,7 @@ export {
   evaluateSemanticContracts,
   extractVocabularies,
   type LaneFileSnapshot,
+  MAX_DRIFT_WARNINGS,
   type SemanticContract,
   type SemanticMismatchMode,
   type SemanticMismatchWarning,

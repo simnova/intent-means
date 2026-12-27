@@ -40,6 +40,10 @@ const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
 // cut off; 1000 ms leaves headroom for a loaded machine to finish honest
 // patterns over large output.
 const CUSTOM_PATTERN_TIMEOUT_MS = 1000;
+// The fail-fast semantic error joins warning summaries into one message;
+// cap how many are joined so a runaway drift report cannot flood it. All
+// warnings are still written to stderr and the report.
+const MAX_SEMANTIC_ERROR_SUMMARIES = 10;
 const DEFAULT_LOCK_TIMEOUT_MS = 1800000;
 const DEFAULT_MIN_TEST_COUNT = 1;
 // An ownerless/corrupt lock (crash between mkdir and owner.json) or an
@@ -1616,7 +1620,16 @@ async function getRefChangedFiles(ctx, sha) {
   if (!ctx.report.baseSha) {
     return [];
   }
-  const result = await runGit(ctx, ['diff', '--name-only', '-z', ctx.report.baseSha, sha, '--']);
+  // Three-dot diff from the merge-base: only the ref's own changes count,
+  // so target-side changes since the branch point are never misattributed
+  // to the ref.
+  const result = await runGit(ctx, [
+    'diff',
+    '--name-only',
+    '-z',
+    `${ctx.report.baseSha}...${sha}`,
+    '--',
+  ]);
   checkSignal();
   if (result.code !== 0) {
     throw new IntegrationError(
@@ -1652,18 +1665,20 @@ async function readRefFileContent(ctx, sha, relPath) {
 }
 
 // Batch mode reads the merged worktree. Per-branch mode cannot merge every
-// ref before committing, so it builds the same merged view up front from
-// `git show` (last ref wins per path) and reads contract files from that
-// preloaded map through the synchronous reader evaluateSemanticContracts
-// expects, falling back to the pre-merge worktree for untouched files.
+// ref before committing, so each lane's snapshot is read from that ref's own
+// tree via `git show`, while declared contracts are still evaluated against
+// a merged view built up front from the same refs (last ref wins per path)
+// and read through the synchronous reader evaluateSemanticContracts expects,
+// falling back to the pre-merge worktree for untouched files. Refs that are
+// already merged into the target never become lanes.
 async function buildSemanticInputs(ctx, source) {
   const perRef = [];
   for (const refResolution of ctx.report.refs) {
-    if (!refResolution.sha) {
+    if (!refResolution.sha || refResolution.status === 'already-merged') {
       continue;
     }
     const changed = await getRefChangedFiles(ctx, refResolution.sha);
-    perRef.push({ ref: refResolution.ref, changed });
+    perRef.push({ ref: refResolution.ref, sha: refResolution.sha, changed });
   }
   if (source === 'worktree') {
     const lanes = perRef.map((entry) => ({
@@ -1675,19 +1690,19 @@ async function buildSemanticInputs(ctx, source) {
     }));
     return { lanes, readContractFile: (relPath) => readWorktreeFile(ctx, relPath) };
   }
-  const winningShaByPath = new Map();
-  for (const refResolution of ctx.report.refs) {
-    if (!refResolution.sha) {
-      continue;
+  const contentByRefPath = new Map();
+  const readOwnContent = async (sha, relPath) => {
+    const key = `${sha}\n${relPath}`;
+    if (!contentByRefPath.has(key)) {
+      contentByRefPath.set(key, await readRefFileContent(ctx, sha, relPath));
     }
-    const entry = perRef.find((candidate) => candidate.ref === refResolution.ref);
-    for (const relPath of entry?.changed ?? []) {
-      winningShaByPath.set(relPath, refResolution.sha);
-    }
-  }
+    return contentByRefPath.get(key);
+  };
   const mergedContentByPath = new Map();
-  for (const [relPath, sha] of winningShaByPath) {
-    mergedContentByPath.set(relPath, await readRefFileContent(ctx, sha, relPath));
+  for (const entry of perRef) {
+    for (const relPath of entry.changed) {
+      mergedContentByPath.set(relPath, await readOwnContent(entry.sha, relPath));
+    }
   }
   for (const contract of ctx.manifest?.semantic_contracts ?? []) {
     for (const relPath of [contract.left_file, contract.right_file]) {
@@ -1696,13 +1711,17 @@ async function buildSemanticInputs(ctx, source) {
       }
     }
   }
-  const lanes = perRef.map((entry) => ({
-    lane: entry.ref,
-    files: entry.changed.flatMap((relPath) => {
-      const content = mergedContentByPath.get(relPath) ?? null;
-      return content === null ? [] : [{ path: relPath, content }];
-    }),
-  }));
+  const lanes = [];
+  for (const entry of perRef) {
+    const files = [];
+    for (const relPath of entry.changed) {
+      const content = await readOwnContent(entry.sha, relPath);
+      if (content !== null) {
+        files.push({ path: relPath, content });
+      }
+    }
+    lanes.push({ lane: entry.ref, files });
+  }
   return {
     lanes,
     readContractFile: (relPath) =>
@@ -1710,6 +1729,13 @@ async function buildSemanticInputs(ctx, source) {
         ? mergedContentByPath.get(relPath)
         : readWorktreeFile(ctx, relPath),
   };
+}
+
+function cappedSemanticSummaries(warnings) {
+  const shown = warnings.slice(0, MAX_SEMANTIC_ERROR_SUMMARIES);
+  const joined = shown.map((warning) => warning.summary).join('; ');
+  const extra = warnings.length - shown.length;
+  return extra > 0 ? `${joined}; ... and ${extra} more` : joined;
 }
 
 // Zero-config drift plus declared manifest contracts, run right after all
@@ -1783,9 +1809,7 @@ async function checkSemanticMismatch(ctx, source) {
     throw new IntegrationError(
       'semantic-check',
       1,
-      `Semantic check failed (--fail-on-semantic-mismatch): ${warnings
-        .map((warning) => warning.summary)
-        .join('; ')}`,
+      `Semantic check failed (--fail-on-semantic-mismatch): ${cappedSemanticSummaries(warnings)}`,
       withRemaining(ctx, hint),
     );
   }

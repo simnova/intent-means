@@ -7,6 +7,7 @@ import {
   extractVocabularies,
   type IntegrationReport,
   loadRepoManifestFromJson,
+  MAX_DRIFT_WARNINGS,
   parseRepoManifest,
   type SemanticContract,
   summarizeIntegrationReport,
@@ -14,12 +15,14 @@ import {
 } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  advanceMain,
   assertRun,
   cleanupTmpRoots,
   countLines,
   createBranch,
   createFixture,
   type Fixture,
+  gitText,
   headSha,
   nodeCommand,
   parseReport,
@@ -167,6 +170,22 @@ describe('extractVocabularies: TypeScript/JavaScript', () => {
     ].join('\n');
     const vocabs = extractVocabularies('src/fake.mjs', content);
     expect(vocabs.map((vocab) => vocab.symbol)).toEqual(['REAL']);
+  });
+
+  it('skips regex literals so a quote inside one does not swallow later vocabularies', () => {
+    const content = [
+      'const QUOTE_RE = /"/;',
+      'const FLAGS_RE = /foo\\/bar"/g;',
+      'const WORD_RE = /foo/bar/g;',
+      'const quotient = left / right;',
+      'export const REAL = ["one", "two", "three", "four"];',
+      'export const AFTER = ["alpha", "beta", "gamma"];',
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('src/regex.ts', content);
+    expect(vocabs.map((vocab) => vocab.symbol)).toEqual(['REAL', 'AFTER']);
+    expect(vocabBySymbol(vocabs, 'REAL')?.values).toEqual(['one', 'two', 'three', 'four']);
+    expect(vocabBySymbol(vocabs, 'AFTER')?.values).toEqual(['alpha', 'beta', 'gamma']);
   });
 
   it('extracts alias maps with array values (flattened, de-duplicated)', () => {
@@ -338,6 +357,39 @@ describe('extractVocabularies: Go', () => {
       values: ['wifi', 'bluetooth', 'mapped_name'],
     });
   });
+
+  it('extracts struct json tags from grouped type declarations', () => {
+    const content = [
+      'package config',
+      '',
+      'type (',
+      '\tAdapterConfig struct {',
+      '\t\tWifi string `json:"wifi"`',
+      '\t\tBluetooth string `json:"bluetooth,omitempty"`',
+      '\t}',
+      '\tOtherConfig[T any] struct {',
+      '\t\tGamma string `json:"gamma"`',
+      '\t\tDelta string `json:"delta"`',
+      '\t}',
+      '\tIgnored string',
+      ')',
+      '',
+      'type Single struct {',
+      '\tEpsilon string `json:"epsilon"`',
+      '}',
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('config.go', content);
+    expect(vocabBySymbol(vocabs, 'AdapterConfig')).toEqual({
+      file: 'config.go',
+      symbol: 'AdapterConfig',
+      kind: 'json_tags',
+      values: ['wifi', 'bluetooth'],
+    });
+    expect(vocabBySymbol(vocabs, 'OtherConfig')?.values).toEqual(['gamma', 'delta']);
+    expect(vocabBySymbol(vocabs, 'Ignored')).toBeUndefined();
+    expect(vocabBySymbol(vocabs, 'Single')?.values).toEqual(['epsilon']);
+  });
 });
 
 describe('extractVocabularies: Python', () => {
@@ -364,6 +416,27 @@ describe('extractVocabularies: Python', () => {
     });
     expect(vocabBySymbol(vocabs, 'lowercase')).toBeUndefined();
     expect(vocabBySymbol(vocabs, 'INNER')).toBeUndefined();
+  });
+
+  it('ignores fake UPPER_CASE lists inside triple-quoted docstrings', () => {
+    const content = [
+      '"""Example module.',
+      '',
+      'FAKE = ["fake-one", "fake-two", "fake-three", "fake-four"]',
+      '"""',
+      'REAL = ["one", "two", "three", "four"]',
+      "'''",
+      "ALSO_FAKE = ['x', 'y', 'z', 'w']",
+      "'''",
+      "SECOND = ['alpha', 'beta', 'gamma']",
+      '# COMMENTED = ["no", "no", "no", "no"]',
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('vocab.py', content);
+    expect(vocabs.map((vocab) => vocab.symbol)).toEqual(['REAL', 'SECOND']);
+    expect(vocabBySymbol(vocabs, 'FAKE')).toBeUndefined();
+    expect(vocabBySymbol(vocabs, 'ALSO_FAKE')).toBeUndefined();
+    expect(vocabBySymbol(vocabs, 'REAL')?.values).toEqual(['one', 'two', 'three', 'four']);
   });
 });
 
@@ -543,6 +616,29 @@ describe('detectCrossLaneVocabularyDrift', () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]?.matched).toEqual(['bluetooth', 'wifi']);
     expect(warnings[0]?.missingInLeft).toEqual(['dsl', 'fiber', 'satellite']);
+  });
+
+  it('caps drift warnings at MAX_DRIFT_WARNINGS for highly overlapping lanes', () => {
+    const shared = ['s0', 's1', 's2', 's3', 's4', 's5'];
+    const laneContent = (prefix: string): string =>
+      Array.from({ length: 20 }, (_unused, index) =>
+        tsStringList(`${prefix}_${index}`, [
+          ...shared,
+          `${prefix.toLowerCase()}_${index}_a`,
+          `${prefix.toLowerCase()}_${index}_b`,
+          `${prefix.toLowerCase()}_${index}_c`,
+          `${prefix.toLowerCase()}_${index}_d`,
+        ]),
+      ).join('');
+    // Every left/right pair overlaps on the six shared values (6/10 covered
+    // on each side), so uncapped detection would report 20x20 = 400 warnings.
+    const warnings = detectCrossLaneVocabularyDrift([
+      { lane: 'a', files: [{ path: 'src/left.ts', content: laneContent('LEFT') }] },
+      { lane: 'b', files: [{ path: 'src/right.ts', content: laneContent('RIGHT') }] },
+    ]);
+    expect(MAX_DRIFT_WARNINGS).toBe(100);
+    expect(warnings.length).toBeLessThanOrEqual(MAX_DRIFT_WARNINGS);
+    expect(warnings).toHaveLength(MAX_DRIFT_WARNINGS);
   });
 
   it('does not falsely treat a 4-category-to-50-item grouping map as a companion alias map', () => {
@@ -1049,6 +1145,96 @@ describe('integrate-parallel CLI: semantic mismatch', () => {
     expect(headSha(fixture.repo)).toBe(beforeSha);
     expect(countLines(fixture.prepareLog)).toBe(prepareLinesBefore);
     expect(existsSync(marker)).toBe(false);
+    expect(statusPorcelain(fixture.repo)).toBe('');
+  }, 30000);
+
+  it('excludes already-merged refs from the semantic drift lanes', async () => {
+    const fixture = await createFixture();
+    createBranch(fixture, 'semantic-runtime', {
+      'src/channels.ts': runtimeAdapterSource(),
+    });
+    createBranch(fixture, 'semantic-content', {
+      'src/targets.ts': contentTargetsSource(),
+    });
+    // Merge the runtime branch into the target, then advance the target with
+    // a new partial-overlap CHANNELS list. The already-merged runtime ref
+    // must not become a lane: its target-side file change is not its own,
+    // and a lane built from it would drift against the content targets.
+    gitText(fixture.repo, [
+      'merge',
+      '--no-ff',
+      '-m',
+      'merge runtime into main',
+      'semantic-runtime',
+    ]);
+    advanceMain(fixture, {
+      'src/channels.ts': tsStringList('CHANNELS', [
+        'wifi',
+        'bt',
+        'lan',
+        'cellular',
+        'lorawan',
+        'extra_a',
+        'extra_b',
+        'extra_c',
+      ]),
+    });
+    const beforeSha = headSha(fixture.repo);
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      'semantic-runtime,semantic-content',
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--test-cmd',
+      testPassCommand(fixture),
+      '--fail-on-semantic-mismatch',
+      '--json',
+    ]);
+    assertRun(result, 0);
+    const report = parseReport(result.stdout);
+    expect(report.status).toBe('success');
+    expect(report.semantic_warnings).toEqual([]);
+    expect(report.refs.find((ref) => ref.ref === 'semantic-runtime')?.status).toBe(
+      'already-merged',
+    );
+    expect(headSha(fixture.repo)).not.toBe(beforeSha);
+    expect(statusPorcelain(fixture.repo)).toBe('');
+  }, 30000);
+
+  it('per-branch virtual lanes use each ref own content for the same path', async () => {
+    const fixture = await createFixture();
+    createBranch(fixture, 'vocab-left', {
+      'src/vocab.ts': tsStringList('LEFT', ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8']),
+    });
+    createBranch(fixture, 'vocab-right', {
+      'src/vocab.ts': tsStringList('RIGHT', ['a1', 'a2', 'a3', 'a4', 'x1', 'x2', 'x3', 'x4']),
+    });
+    const beforeSha = headSha(fixture.repo);
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      'vocab-left,vocab-right',
+      '--mode',
+      'per-branch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--test-cmd',
+      testPassCommand(fixture),
+      '--fail-on-semantic-mismatch',
+      '--json',
+    ]);
+    assertRun(result, 1);
+    const report = parseReport(result.stdout);
+    expect(report.stage).toBe('semantic-check');
+    expect(report.semantic_warnings).toHaveLength(1);
+    expect(report.semantic_warnings?.[0]?.matched).toEqual(['a1', 'a2', 'a3', 'a4']);
+    expect(report.semantic_warnings?.[0]?.missingInLeft).toEqual(['x1', 'x2', 'x3', 'x4']);
+    expect(headSha(fixture.repo)).toBe(beforeSha);
     expect(statusPorcelain(fixture.repo)).toBe('');
   }, 30000);
 
