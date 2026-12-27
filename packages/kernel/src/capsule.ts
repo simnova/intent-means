@@ -25,7 +25,15 @@ import { IntentMeansError } from './errors.js';
 import { anyPathMatches, filterRepoPrefixes, prefixesOverlap, type RepoPath } from './paths.js';
 import { rankByRelevance } from './relevance.js';
 import { rfc8785Sha256 } from './rfc8785.js';
-import type { DecisionRecord, HardConstraint, IntentSnapshot, Outcome } from './types.js';
+import {
+  type DecisionRecord,
+  ENVIRONMENT_TIERS,
+  type EvidenceByEnvironment,
+  type HardConstraint,
+  type IntentSnapshot,
+  type Outcome,
+  type WorkflowMode,
+} from './types.js';
 
 export type CapsuleRequest = {
   github_repo_id?: number;
@@ -57,9 +65,11 @@ type CapsuleRepoHealth = {
   repo_full_name: string;
   default_branch: string;
   enforcement_status: string;
+  workflow_mode?: WorkflowMode;
   default_branch_protection: {
     status: 'protected' | 'unprotected' | 'unknown';
     checked_at: string | null;
+    degraded?: boolean;
   };
   default_branch_ci: {
     status: 'green' | 'red' | 'unknown';
@@ -109,6 +119,7 @@ type Capsule = {
   active_work?: ActiveWorkEntry[];
   active_work_omitted?: number;
   active_work_context_only_count?: number;
+  evidence_by_environment?: EvidenceByEnvironment;
   session?: SessionBlock;
   session_ref?: Record<string, unknown>;
   deferred?: string[];
@@ -146,6 +157,7 @@ type CapsuleBody = {
   active_work?: ActiveWorkEntry[];
   active_work_omitted?: number;
   active_work_context_only_count?: number;
+  evidence_by_environment?: EvidenceByEnvironment;
   session?: SessionBlock;
   session_ref?: Record<string, unknown>;
   deferred?: string[];
@@ -262,6 +274,30 @@ function approxTokensOf(value: unknown): number {
   return Math.ceil(JSON.stringify(value).length / 4);
 }
 
+function normalizeEvidenceByEnvironment(
+  input: EvidenceByEnvironment | undefined,
+): EvidenceByEnvironment | undefined {
+  if (!input) {
+    return undefined;
+  }
+  const count = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+  const normalized: EvidenceByEnvironment = {};
+  for (const tier of ENVIRONMENT_TIERS) {
+    const entry = input[tier];
+    if (!entry) {
+      continue;
+    }
+    normalized[tier] = {
+      pass: count(entry.pass),
+      fail: count(entry.fail),
+      partial: count(entry.partial),
+      info: count(entry.info),
+    };
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
 const CAPSULE_KEY_ORDER = [
   'intent_version',
   'truncated',
@@ -292,6 +328,7 @@ const CAPSULE_KEY_ORDER = [
   'active_work',
   'active_work_omitted',
   'active_work_context_only_count',
+  'evidence_by_environment',
   'session',
   'session_ref',
   'deferred',
@@ -335,6 +372,7 @@ export function buildCapsule(args: {
   repos?: CapsuleRepoHealth[];
   boundedContexts?: BoundedContext[];
   glossaryTerms?: GlossaryTerm[];
+  evidenceEnvironments?: EvidenceByEnvironment;
   operatingMeans?: OperatingMeansEntry[];
   now?: string;
 }): Capsule {
@@ -348,6 +386,7 @@ export function buildCapsule(args: {
   const nowIso = request.now ?? args.now;
   const includeSession = request.include_session === true;
   const operatingMeans = normalizeOperatingMeans(args.operatingMeans ?? [], nowIso);
+  const evidenceByEnvironment = normalizeEvidenceByEnvironment(args.evidenceEnvironments);
   const sessionBlock = buildSessionBlock({
     intentVersion: intent.version,
     purpose: intent.purpose,
@@ -1097,6 +1136,7 @@ export function buildCapsule(args: {
           'repo_full_name',
           'default_branch',
           'enforcement_status',
+          'workflow_mode',
         ]) {
           if (repo[key] !== undefined) {
             row[key] = repo[key];
@@ -1257,6 +1297,12 @@ export function buildCapsule(args: {
       ) {
         markTrimmed('decisions.question');
       }
+      // Reserved while the additive stage has not placed the field; when
+      // it places it, this entry disappears, and when it drops it, the
+      // entry stays so the omission is reported (and sized for).
+      if (evidenceByEnvironment && !body.evidence_by_environment) {
+        markTrimmed('evidence_by_environment');
+      }
     };
 
     computeBudgetTrimmed();
@@ -1361,6 +1407,7 @@ export function buildCapsule(args: {
     relatedContextKeys: relatedContexts,
     relatedTop,
     noConstraintMatched: rankedConstraints.length === 0,
+    evidenceByEnvironment,
     sessionTaskMode,
     includeSession,
     sessionEtag: sessionBlock.etag,

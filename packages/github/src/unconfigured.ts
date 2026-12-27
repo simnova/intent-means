@@ -129,4 +129,8 @@ export class UnconfiguredGithubClient implements GithubClient, PathTreeLookup {
   async getCommitParents(): Promise<string[]> {
     unconfigured();
   }
+
+  async compareCommits(): Promise<{ files: PullRequestFile[]; truncated: boolean }> {
+    unconfigured();
+  }
 }

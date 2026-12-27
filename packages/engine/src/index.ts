@@ -6,6 +6,12 @@ export {
   OPENCLINXR_SEED_KEY,
   OPENCLINXR_SEED_VERSION,
 } from './openclinxr-model.js';
+export {
+  OPENCLOUDXR_PROJECT_ID,
+  OPENCLOUDXR_SEED_KEY,
+  OPENCLOUDXR_SEED_VERSION,
+  seedOpenCloudXrModel,
+} from './opencloudxr-model.js';
 export { reconcileOnce, runEnforcementAudit } from './reconcile.js';
 export { createRuntime, type Runtime } from './runtime.js';
 export {

@@ -46,9 +46,11 @@ export interface PhaseTimings {
  * What `count` actually counts. `file-count` evidence (the `spine-files`
  * tier and `vitest-files`) counts test *files* reported by a runner wrapper,
  * not individual tests; it is labelled as such so reports and the zero-test
- * guard never present it as a literal test count.
+ * guard never present it as a literal test count. `package-count` evidence
+ * (`go-test-packages`) likewise counts Go *packages* with an `ok` summary
+ * line, not individual tests.
  */
-export type TestCountEvidence = 'test-count' | 'file-count' | 'none';
+export type TestCountEvidence = 'test-count' | 'file-count' | 'package-count' | 'none';
 
 export interface TestCountResult {
   detected: boolean;
@@ -749,6 +751,14 @@ function classifyTestLevelLine(rawLine: string): LineTierMatch | null {
   if (line === '') {
     return null;
   }
+  // A source-location log prefix (`foo_test.go:10: --- PASS: fake ...`, as
+  // printed by `t.Log` under `go test -v`) is not a turbo prefix, even
+  // though stripTurboPrefix would strip it: letting it through would turn
+  // quoted log text into a summary line and over-count. Turbo prefixes
+  // are `pkg:task` with a non-numeric task segment, so they never match.
+  if (line !== rawLine.trim() && /^\S+:\d+:/.test(rawLine.trim())) {
+    return null;
+  }
   const nodeMatch = NODE_TEST_LINE_PATTERN.exec(line);
   if (nodeMatch) {
     return { label: 'node-test', count: parseCountToken(nodeMatch[2]), evidence: 'test-count' };
@@ -760,6 +770,12 @@ function classifyTestLevelLine(rawLine: string): LineTierMatch | null {
   const pytestCount = parsePytestSummaryCount(line);
   if (pytestCount !== null) {
     return { label: 'pytest', count: pytestCount, evidence: 'test-count' };
+  }
+  // `go test -v` prints one `--- PASS: <name> (<secs>s)` line per passing
+  // test (subtests are indented and count too, as with `-json`); trimming
+  // first is what lets the anchored pattern match indented subtests.
+  if (/^--- PASS: \S+ \(\d+(?:\.\d+)?s\)$/.test(line)) {
+    return { label: 'go-test-verbose', count: 1, evidence: 'test-count' };
   }
   return null;
 }
@@ -777,6 +793,178 @@ function classifyFileLevelLine(rawLine: string): LineTierMatch | null {
     }
   }
   return null;
+}
+
+interface GoTestEvent {
+  passingTest: boolean;
+}
+
+// `go test -json` emits one JSON event per line. Try the raw trimmed line
+// first, then the text starting at the first '{' (everything before it is a
+// turbo prefix): applying stripTurboPrefix to the JSON itself would eat
+// into the `{"Time":"2026-...:`field and corrupt the line. Only lines
+// starting with '{' are parsed and malformed JSON is ignored. An event is
+// an object with a string Action and a string Package or Test; it passes a
+// test only when Action is 'pass' and Test is a non-empty string
+// (subtests have their own pass events). Callers must drop event lines
+// from every later built-in step: their Output text can contain misleading
+// strings like "Tests  5 passed" or "--- PASS:".
+function parseGoTestEvent(line: string): GoTestEvent | null {
+  if (!line.includes('{')) {
+    return null;
+  }
+  const trimmed = line.trim();
+  const candidates: string[] = [];
+  if (trimmed.startsWith('{')) {
+    candidates.push(trimmed);
+  }
+  const braceIndex = line.indexOf('{');
+  if (braceIndex > 0) {
+    const afterPrefix = line.slice(braceIndex).trim();
+    if (afterPrefix !== trimmed) {
+      candidates.push(afterPrefix);
+    }
+  }
+  for (const candidate of candidates) {
+    if (!candidate.startsWith('{')) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      continue;
+    }
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.Action !== 'string') {
+      continue;
+    }
+    if (typeof record.Package !== 'string' && typeof record.Test !== 'string') {
+      continue;
+    }
+    return {
+      passingTest:
+        record.Action === 'pass' && typeof record.Test === 'string' && record.Test !== '',
+    };
+  }
+  return null;
+}
+
+// `go test` default output prints one `ok <pkg> <secs>` (or `(cached)`)
+// summary line per package. A matching line that
+// also says "[no tests to run]" is detected with count 0 for that package,
+// so the guard still fires when no package actually ran a test. Lines
+// like "?   pkg [no test files]" and FAIL summaries never match.
+function parseGoTestPackages(lines: readonly string[]): TestCountResult | null {
+  let found = false;
+  let count = 0;
+  for (const rawLine of lines) {
+    const line = stripTurboPrefix(rawLine).trim();
+    if (!/^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/.test(line)) {
+      continue;
+    }
+    found = true;
+    if (!line.includes('[no tests to run]')) {
+      count += 1;
+    }
+  }
+  if (!found) {
+    return null;
+  }
+  return { detected: true, count, matchedPattern: 'go-test-packages', evidence: 'package-count' };
+}
+
+function nodeTestDotCandidate(line: string): string | null {
+  // No leading indentation in the unprefixed line: an indented line is
+  // rejected outright, while a turbo-prefixed line starts with its prefix.
+  if (line === '' || /\s/.test(line.charAt(0))) {
+    return null;
+  }
+  const stripped = stripTurboPrefix(line);
+  return /^[.X]+$/.test(stripped) ? stripped : null;
+}
+
+/**
+ * `node --test --test-reporter=dot` prints one '.' per pass and 'X' per
+ * fail with no spaces, wraps after max(columns, 20) characters, and ends
+ * with a newline (real output for 25 tests at minimum width is 20 dots,
+ * newline, 5 dots, newline). Exact rule:
+ * - Candidate line: after ANSI removal (done by normalizeOutput) and turbo
+ *   prefix removal, the whole line is only [.X]+ (no spaces or other text,
+ *   no leading indentation in the unprefixed line).
+ * - A run is zero or more consecutive candidate lines of one equal width
+ *   W >= 20, then optionally one shorter candidate line that ends the run.
+ *   A candidate line of different, larger width starts a new run.
+ * - A run counts only when it has at least 4 characters in total and at
+ *   least one '.', so "...", "..", "." and "XXXX" never match. The count
+ *   is the number of '.' characters. Runs sum.
+ * Consequence: a dot-only suite with fewer than 4 tests is undetected and
+ * the guard fails closed; use another reporter or a custom pattern.
+ * (pytest -q dot lines like "....  [100%]" are not candidates and have a
+ * summary line anyway.)
+ */
+function countNodeTestDot(lines: readonly string[]): number | null {
+  let total = 0;
+  let found = false;
+  let inRun = false;
+  let runWidth: number | null = null;
+  let runChars = 0;
+  let runDots = 0;
+  const flushRun = (): void => {
+    if (inRun && runChars >= 4 && runDots > 0) {
+      found = true;
+      total += runDots;
+    }
+    inRun = false;
+    runWidth = null;
+    runChars = 0;
+    runDots = 0;
+  };
+  const addToRun = (candidate: string): void => {
+    inRun = true;
+    runChars += candidate.length;
+    for (const ch of candidate) {
+      if (ch === '.') {
+        runDots += 1;
+      }
+    }
+  };
+  for (const line of lines) {
+    const candidate = nodeTestDotCandidate(line);
+    if (candidate === null) {
+      flushRun();
+      continue;
+    }
+    const width = candidate.length;
+    if (!inRun) {
+      if (width >= 20) {
+        runWidth = width;
+        addToRun(candidate);
+      } else {
+        // Zero full-width lines plus the one shorter line that ends a run.
+        addToRun(candidate);
+        flushRun();
+      }
+      continue;
+    }
+    const currentWidth = runWidth ?? 0;
+    if (width === currentWidth) {
+      addToRun(candidate);
+    } else if (width < currentWidth) {
+      addToRun(candidate);
+      flushRun();
+    } else {
+      // A different, larger width starts a new run.
+      flushRun();
+      runWidth = width;
+      addToRun(candidate);
+    }
+  }
+  flushRun();
+  return found ? total : null;
 }
 
 // Actual `pnpm spine` output (OpenClinXR): the runner prints only
@@ -870,13 +1058,63 @@ export function parseExecutedTestCount(
 
   const lines = text.split('\n');
 
-  const testLevel = scanLinesForTier(lines, classifyTestLevelLine);
-  if (testLevel.detected) {
-    return withTimedOutPatterns(testLevel);
+  // Test-level tier, scanned in line order so the first label wins and
+  // evidence sums across runners in polyglot output. `go test -json`
+  // event lines are consumed here (one count per passing test event) and
+  // removed from `filteredLines`, so every later built-in step sees only
+  // the remaining text and cannot be misled by an event's Output field.
+  let hasGoTestEvent = false;
+  const filteredLines: string[] = [];
+  let testLabel: string | null = null;
+  let testEvidence: TestCountEvidence = 'none';
+  let testCount = 0;
+  for (const line of lines) {
+    const goEvent = parseGoTestEvent(line);
+    if (goEvent !== null) {
+      hasGoTestEvent = true;
+      if (goEvent.passingTest) {
+        if (testLabel === null) {
+          testLabel = 'go-test-json';
+          testEvidence = 'test-count';
+        }
+        testCount += 1;
+      }
+      continue;
+    }
+    filteredLines.push(line);
+    const match = classifyTestLevelLine(line);
+    if (match !== null) {
+      if (testLabel === null) {
+        testLabel = match.label;
+        testEvidence = match.evidence;
+      }
+      testCount += match.count;
+    }
+  }
+  if (testLabel !== null) {
+    return withTimedOutPatterns({
+      detected: true,
+      count: testCount,
+      matchedPattern: testLabel,
+      evidence: testEvidence,
+    });
+  }
+  const filteredText = filteredLines.join('\n');
+
+  // Node dot-reporter output has no summary line; it runs only when there
+  // is no test-level evidence and comes before the file-level tier.
+  const dotCount = countNodeTestDot(filteredLines);
+  if (dotCount !== null) {
+    return withTimedOutPatterns({
+      detected: true,
+      count: dotCount,
+      matchedPattern: 'node-test-dot',
+      evidence: 'test-count',
+    });
   }
 
-  const fileLevel = scanLinesForTier(lines, classifyFileLevelLine);
-  const spineCount = countSpineFiles(text);
+  const fileLevel = scanLinesForTier(filteredLines, classifyFileLevelLine);
+  const spineCount = countSpineFiles(filteredText);
   if (fileLevel.detected || spineCount !== null) {
     // Disjoint file-count evidence (vitest `Test Files` lines and spine
     // per-check file counters) sums; the spine label wins when present so
@@ -889,7 +1127,35 @@ export function parseExecutedTestCount(
     });
   }
 
-  if (hasZeroTestMarker(lines)) {
+  // `go test` default summaries: reached only when no test-level, dot or
+  // file-level evidence was detected above, and checked before the
+  // zero-test markers so a `[no tests to run]` package is package-count
+  // evidence with count 0 rather than a generic marker hit.
+  const goPackages = parseGoTestPackages(filteredLines);
+  if (goPackages !== null) {
+    return withTimedOutPatterns(goPackages);
+  }
+
+  if (hasGoTestEvent) {
+    // Go events ran but no test passed and no other runner left test-level,
+    // dot, file-level or package evidence in the non-event lines: detected
+    // with count 0 so the zero-test guard fires, not undetected. This is
+    // deliberately after the dot/file/package tiers above: a zero from
+    // `go test -json` contributes nothing, so it must not mask executed
+    // tests reported by another runner (e.g. node dot output) in the same
+    // polyglot output. Event Output text stays filtered out above, so it
+    // cannot manufacture that lower-tier evidence. Checked before the
+    // zero markers and generic tier so a go-json zero still wins over
+    // prose leftovers.
+    return withTimedOutPatterns({
+      detected: true,
+      count: 0,
+      matchedPattern: 'go-test-json',
+      evidence: 'test-count',
+    });
+  }
+
+  if (hasZeroTestMarker(filteredLines)) {
     return withTimedOutPatterns({
       detected: true,
       count: 0,
@@ -898,7 +1164,7 @@ export function parseExecutedTestCount(
     });
   }
 
-  const genericCount = countGenericPassed(text);
+  const genericCount = countGenericPassed(filteredText);
   if (genericCount !== null) {
     return withTimedOutPatterns({
       detected: true,
@@ -984,7 +1250,12 @@ function formatTestsLine(tests: IntegrationReport['tests']): string {
   const detection = tests.detected ? 'detected' : 'not detected';
   const pattern = tests.matchedPattern ?? 'none';
   const evidence = tests.evidence ?? 'test-count';
-  const unit = evidence === 'file-count' ? 'file(s) counted (file-count evidence)' : 'executed';
+  const unit =
+    evidence === 'file-count'
+      ? 'file(s) counted (file-count evidence)'
+      : evidence === 'package-count'
+        ? 'package(s) counted (package-count evidence)'
+        : 'executed';
   return `Tests: ${tests.count} ${unit} (${detection}); evidence: ${evidence}; exit code: ${tests.exitCode}; minTestCount: ${tests.minTestCount}; pattern: ${pattern}; command: ${tests.command}`;
 }
 

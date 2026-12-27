@@ -34,6 +34,8 @@
 | `Decision` (5 states) | `open` → `awaiting_real_surface` → `certified` \| `revisit_flagged` → `open` (reopen) \| `retired`. `mark_provisional` sets `provisional_contender_id` (adds `UNVERIFIED_REAL_SURFACE` capsule badge only; never waives proof on `default_branch`). |
 | `BranchScope` | Open while `closed_at IS NULL`; closed on non-fork `pull_request.closed` (iff no other open in-repo PR uses the branch), `delete` branch webhook, or `release_branch_scope` (when no open PR exists). Reopened on `pull_request.reopened` if no other open scope holds that branch. |
 
+Evidence `environment_tier` (`offline_ci` | `local_gpu` | `headset_live`) is descriptive only: omitted is stored and returned as `NULL`, never inferred, and it certifies nothing — it never satisfies, relaxes or blocks any gate, constraint, role check, or `requires_review_surface` requirement, and never changes `tier` or `review_surface`.
+
 ---
 
 ## 2. Architecture, GitHub App Contract & M0→M1 Cutover
@@ -42,7 +44,7 @@
 - **Zero-repo-files:** Zero IntentMeans files are committed inside any managed repository.
 - **Authenticated bootstrap & repo registration:** `create_project` / `intentmeans init` requires authenticated GitHub OAuth (or device flow) + operator secret (if hosted), binding `owner_github_user_id` to the verified GitHub user, and atomically provisions project, validated profile, first owner principal, 90-day token, and static `intentmeans.skill.md` (zero secrets). `register_repo` verifies admin rights using the owner's GitHub OAuth token and verifies `installation_id` owns `github_repo_id`, deriving `repo_full_name` and `default_branch` from GitHub (same-project re-registration is idempotent; archived repos can be re-registered via partial unique index). Webhooks `repository.renamed`, `repository.transferred`, and `repository.edited` refresh repo metadata.
 - **Durable leased reconciliation loop & post-CAS check posting:** Webhook ingress verifies `X-Hub-Signature-256`. Unregistered repos log to `unregistered_deliveries` and return `202`. Registered repos run ONE atomic tx: insert `webhook_deliveries` + upsert `pr_evaluations(..., scope_status=NULL, proof_status=NULL, needs_eval=true, eval_generation=eval_generation+1, next_run_at=now())` (draft PRs are evaluated normally) → return `202` → kick best-effort async pass. Workers claim rows in a short tx (`UPDATE ... SET lease_owner=$id, leased_until=now()+interval '2m' WHERE needs_eval=true AND next_run_at<=now() AND (leased_until IS NULL OR leased_until<now()) FOR UPDATE SKIP LOCKED`), run GitHub APIs (PR files endpoint, 3,000-file cap → `GITHUB_CAP_EXCEEDED`) outside the DB tx, CAS-update DB (`WHERE eval_generation=$gen AND lease_owner=$id`), and ONLY AFTER CAS succeeds post/update `check_run_id` (on CAS failure, keep `needs_eval=true`). Exponential backoff: `30s * 2^attempts` capped at 15m; after `attempts >= 5`, log `dead_letter` event and alert owner. On API failure: `notify_only` posts `success` (`GITHUB_UNAVAILABLE`); `enforced`/`unprotected` posts `action_required` and retries.
-- **Direct-push classification:** On `push` to `default_branch`: (a) enqueue all open PRs targeting `default_branch` for re-evaluation; (b) classify by checking the push tip `after` SHA (or merge-commit parents) against merged PRs' `merge_commit_sha` (handles merge-commit, squash-merge, and rebase-and-merge cleanly; retries once after 10s to avoid PR-close webhook race); unassociated direct pushes log `direct_push_fault` and alert owner.
+- **Direct-push classification:** On `push` to `default_branch`: (a) enqueue all open PRs targeting `default_branch` for re-evaluation; (b) classify by checking the push tip `after` SHA (or merge-commit parents) against merged PRs' `merge_commit_sha` (handles merge-commit, squash-merge, and rebase-and-merge cleanly; retries once after 10s to avoid PR-close webhook race); unassociated direct pushes log `direct_push_fault` and alert owner. For a repo in `trunk_direct` workflow mode, direct pushes to the default branch are expected instead: no merged-PR classification, retry, or `direct_push_fault`; the push is evaluated against active HardConstraints (from trustworthy payload commits, a GitHub compare, or commit files) and logged as `trunk_push_evaluated`, failing closed (`hard_constraint_touched: true`) when evaluation is incomplete and a blocking constraint watches the repo.
 - **M0 → M1 cutover (`set_enforcement_status`):** Owner calls `set_enforcement_status({ enforcement_status: 'enforced' })`, which runs the GitHub API branch-protection audit across ALL non-archived `project_repos` in the project: verifies `default_branch` pins required check `IntentMeans / Scope Gate` to IntentMeans's exact `app_id`, requires branches to be up to date, enforces for administrators (no bypass), and blocks force-pushes/deletions/direct pushes. Only when all repos pass does it flip `enforcement_status = 'enforced'` (and enqueue open PRs in the same tx). If any subsequent scheduled audit fails, IntentMeans flips that repo to `unprotected` (continuing to post full `failure`/`success` conclusions — never degrading to `notify_only`), logs `enforcement_changed`, and alerts owner; owner recovers via `set_enforcement_status` once fixed.
 
 ---
@@ -134,10 +136,11 @@ Reconciliation triggers (all set `needs_eval = true, eval_generation = eval_gene
 ```sql
 -- 14 compact Postgres tables (Neon prod; PGLite local dev/CI only). Composite (project_id, id) PKs enforce tenant isolation.
 CREATE TABLE projects (
-  id             TEXT PRIMARY KEY,
-  name           TEXT NOT NULL,
-  intent_version INTEGER NOT NULL DEFAULT 0,   -- atomic CAS counter
-  profile        JSONB NOT NULL                -- validated Domain Profile
+  id                  TEXT PRIMARY KEY,
+  name                TEXT NOT NULL,
+  intent_version      INTEGER NOT NULL DEFAULT 0,   -- atomic CAS counter
+  profile             JSONB NOT NULL,               -- validated Domain Profile
+  related_project_ids JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 CREATE TABLE project_repos (
   id                 TEXT PRIMARY KEY,
@@ -147,6 +150,7 @@ CREATE TABLE project_repos (
   repo_full_name     TEXT NOT NULL,            -- derived from GitHub API; refreshed on repository.renamed/transferred
   default_branch     TEXT NOT NULL,            -- derived from GitHub API; refreshed on repository.edited
   enforcement_status TEXT NOT NULL DEFAULT 'notify_only' CHECK (enforcement_status IN ('notify_only','enforced','unprotected')),
+  workflow_mode      TEXT NOT NULL DEFAULT 'pr_gated' CHECK (workflow_mode IN ('pr_gated','trunk_direct')),
   archived_at        TIMESTAMPTZ,
   UNIQUE (project_id, github_repo_id)
 );
@@ -254,6 +258,7 @@ CREATE TABLE evidence (
   target_type       TEXT NOT NULL CHECK (target_type IN ('outcome','constraint','decision','contender')),
   target_id         TEXT NOT NULL,             -- '<decision_id>:opt-N' for contenders
   tier              TEXT NOT NULL CHECK (tier IN ('agent_harness','real_surface_verdict')),
+  environment_tier  TEXT CHECK (environment_tier IN ('offline_ci','local_gpu','headset_live')),
   kind              TEXT NOT NULL,
   uri               TEXT NOT NULL,
   content_sha256    TEXT,                      -- optional artifact digest of external URI
@@ -333,7 +338,7 @@ CREATE TABLE unregistered_deliveries (
 CREATE TABLE events (
   id           BIGSERIAL PRIMARY KEY,
   project_id   TEXT NOT NULL REFERENCES projects(id),
-  kind         TEXT NOT NULL,                  -- pr_evaluated|merge_group_evaluated|scope_claimed|scope_released|principal_frozen|principal_unfrozen|evidence_recorded|decision_changed|exception_changed|intent_updated|profile_updated|enforcement_changed|direct_push_fault|unattributed_fault|dead_letter|note
+  kind         TEXT NOT NULL,                  -- pr_evaluated|merge_group_evaluated|scope_claimed|scope_released|principal_frozen|principal_unfrozen|evidence_recorded|decision_changed|exception_changed|intent_updated|profile_updated|enforcement_changed|workflow_mode_changed|direct_push_fault|trunk_push_evaluated|unattributed_fault|dead_letter|note
   ref_id       TEXT,
   principal_id TEXT,
   payload      JSONB NOT NULL DEFAULT '{}',
@@ -371,7 +376,7 @@ Every operation is exposed 1:1 as an MCP tool (`intentmeans_<name>`) and an HTTP
 | :--- | :--- | :--- |
 | `create_project` / `init` (M0) | GitHub OAuth (+ operator) | `{ name, profile }` → `{ project_id, owner_principal_id, token, skill_md }` (binds `owner_github_user_id` from verified OAuth) |
 | `upsert_profile` (M0) | `owner` | `{ profile }` → `{ profile }` (validates budgets & surfaces) |
-| `register_repo` / `unregister_repo` (M0) | `owner` | `register_repo({ github_repo_id, installation_id })` verifies owner OAuth admin + installation, derives name/branch. `unregister_repo({ github_repo_id })` sets `archived_at` (`409` while open scopes/PRs exist) |
+| `register_repo` / `unregister_repo` (M0) | `owner` | `register_repo({ github_repo_id, installation_id, workflow_mode? })` verifies owner OAuth admin + installation, derives name/branch; `workflow_mode` is `pr_gated` (default, preserved on re-register when omitted, reset on re-activation) or `trunk_direct` (requires `notify_only`, refuses `enforced`). `unregister_repo({ github_repo_id })` sets `archived_at` (`409` while open scopes/PRs exist) |
 | `set_enforcement_status` (M0/M1) | `owner` | `{ enforcement_status: 'notify_only'\|'enforced', github_repo_id? }` → audits all non-archived project repos before flipping to `enforced`, enqueues open PRs |
 | `create_principal` / `revoke_principal` / `issue_token` / `revoke_token` (M0) | `owner` | `{ role, github_user_id, closer_scope? }` → `{ principal_id, token?, expires_at? }` (`revoke_principal` enqueues open PRs) |
 | `upsert_intent` (M0) | `owner` | `{ expected_intent_version, purpose, end_state, outcomes[], constraints[], forbidden[], unlocked[] }` → `{ intent_version, definition_hashes }` |

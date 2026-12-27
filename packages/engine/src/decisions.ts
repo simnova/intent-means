@@ -4,6 +4,8 @@ import {
   type DecisionRecord,
   decisionCertifiedPrefixes,
   defaultWinnerId,
+  ENVIRONMENT_TIERS,
+  type EnvironmentTier,
   findContender,
   IntentMeansError,
   mintContenderIds,
@@ -531,6 +533,16 @@ export async function selectWinner(
   // worn requirement; a web-reviewed verdict must also be stated
   // explicitly.
   const reviewSurface: string | null = requestedReviewSurface ?? null;
+  // Descriptive only: validated and stored on the evidence row (and in
+  // the verdict when given), but never consulted by any gate below.
+  const requestedEnvironmentTier = optionalString(body, 'environment_tier');
+  if (
+    requestedEnvironmentTier !== undefined &&
+    !(ENVIRONMENT_TIERS as readonly string[]).includes(requestedEnvironmentTier)
+  ) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'environment_tier is invalid');
+  }
+  const environmentTier: string | null = requestedEnvironmentTier ?? null;
   const decision = await loadDecision(runtime.db, principal.projectId, decisionId);
   if (decision.status !== 'awaiting_real_surface') {
     throw new IntentMeansError('VALIDATION_ERROR', 'select_winner requires awaiting_real_surface');
@@ -699,6 +711,7 @@ export async function selectWinner(
       ...(reviewSurface
         ? { review_surface: reviewSurface as 'web_reviewed' | 'headset_worn' }
         : {}),
+      ...(environmentTier ? { environment_tier: environmentTier as EnvironmentTier } : {}),
     };
     const evidenceId = await insertDecisionEvidence(runtime, principal, {
       decision,
@@ -711,6 +724,7 @@ export async function selectWinner(
       uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
       result: 'pass',
       reviewSurface,
+      environmentTier,
     });
     const updated = await casDecision(
       runtime.db,
@@ -739,6 +753,7 @@ export async function selectWinner(
     uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
     result: evidenceResult,
     reviewSurface,
+    environmentTier,
   });
 
   if (result === 'tweak') {
@@ -773,6 +788,7 @@ export async function selectWinner(
       ...(reviewSurface
         ? { review_surface: reviewSurface as 'web_reviewed' | 'headset_worn' }
         : {}),
+      ...(environmentTier ? { environment_tier: environmentTier as EnvironmentTier } : {}),
     },
   });
   await afterDecisionChange(runtime, principal, updated);
@@ -793,12 +809,13 @@ async function insertDecisionEvidence(
     uri: string;
     result: string;
     reviewSurface?: string | null;
+    environmentTier?: string | null;
   },
 ): Promise<string> {
   const evidenceId = randomId('ev');
   await runtime.db.query(
-    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, metrics, result, actor_id, review_surface)
-     VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,'real_surface_verdict',$8,$9,'{}'::jsonb,$10,$11,$12)`,
+    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, metrics, result, actor_id, review_surface, environment_tier)
+     VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,'real_surface_verdict',$8,$9,'{}'::jsonb,$10,$11,$12,$13)`,
     [
       principal.projectId,
       evidenceId,
@@ -812,6 +829,7 @@ async function insertDecisionEvidence(
       args.result,
       principal.principalId,
       args.reviewSurface ?? null,
+      args.environmentTier ?? null,
     ],
   );
   return evidenceId;

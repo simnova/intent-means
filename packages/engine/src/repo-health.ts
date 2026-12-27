@@ -1,5 +1,6 @@
 import type { SqlClient } from '@intentmeans/db';
 import type { DefaultBranchProtection, GithubClient } from '@intentmeans/github';
+import type { WorkflowMode } from '@intentmeans/kernel';
 import { asIsoOrNull, asJson, asNumber, asString, asStringOrNull } from './json.js';
 
 type CiHealthStatus = 'green' | 'red' | 'unknown';
@@ -14,9 +15,11 @@ export type RepoHealth = {
   repo_full_name: string;
   default_branch: string;
   enforcement_status: string;
+  workflow_mode: WorkflowMode;
   default_branch_protection: {
     status: 'protected' | 'unprotected' | 'unknown';
     checked_at: string | null;
+    degraded: boolean;
   };
   default_branch_ci: {
     status: CiHealthStatus;
@@ -34,14 +37,21 @@ const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 function repoHealthFromRow(row: Record<string, unknown>): RepoHealth {
   const protection = asString(row.default_branch_protection ?? 'unknown');
   const ciStatus = asString(row.ci_health_status ?? 'unknown');
+  const workflowMode: WorkflowMode =
+    asString(row.workflow_mode ?? 'pr_gated') === 'trunk_direct' ? 'trunk_direct' : 'pr_gated';
+  const protectionStatus =
+    protection === 'protected' || protection === 'unprotected' ? protection : 'unknown';
   return {
     github_repo_id: asNumber(row.github_repo_id),
     repo_full_name: asString(row.repo_full_name),
     default_branch: asString(row.default_branch),
     enforcement_status: asString(row.enforcement_status),
+    workflow_mode: workflowMode,
     default_branch_protection: {
-      status: protection === 'protected' || protection === 'unprotected' ? protection : 'unknown',
+      status: protectionStatus,
       checked_at: asIsoOrNull(row.default_branch_protection_checked_at),
+      // In trunk_direct an unprotected default branch is expected, not degraded.
+      degraded: protectionStatus === 'unprotected' && workflowMode === 'pr_gated',
     },
     default_branch_ci: {
       status: ciStatus === 'green' || ciStatus === 'red' ? ciStatus : 'unknown',

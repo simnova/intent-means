@@ -100,6 +100,12 @@ export interface GithubClient extends PathTreeLookup {
     body: string,
   ): Promise<void>;
   getCommitParents(installationId: number, repoFullName: string, sha: string): Promise<string[]>;
+  compareCommits(
+    installationId: number,
+    repoFullName: string,
+    base: string,
+    head: string,
+  ): Promise<{ files: PullRequestFile[]; truncated: boolean }>;
 }
 
 function base64url(input: Buffer | string): string {
@@ -824,5 +830,37 @@ export class LiveGithubClient implements GithubClient {
     }
     const body = (await response.json()) as { parents?: Array<{ sha: string }> };
     return (body.parents ?? []).map((parent) => parent.sha);
+  }
+
+  async compareCommits(
+    installationId: number,
+    repoFullName: string,
+    base: string,
+    head: string,
+  ): Promise<{ files: PullRequestFile[]; truncated: boolean }> {
+    const token = await this.installationToken(installationId);
+    const response = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`,
+      token,
+    );
+    if (!response.ok) {
+      throw new Error(`GitHub compare failed: ${response.status}`);
+    }
+    const body = (await response.json()) as {
+      files?: Array<{
+        filename: string;
+        status: PullRequestFile['status'];
+        previous_filename?: string;
+        sha?: string;
+      }>;
+    };
+    const files = (body.files ?? []).map((file) => ({
+      filename: file.filename,
+      status: file.status,
+      ...(file.previous_filename ? { previous_filename: file.previous_filename } : {}),
+      ...(file.sha ? { sha: file.sha } : {}),
+    }));
+    // GitHub returns at most 300 compare files, only on page 1.
+    return { files, truncated: files.length >= 300 };
   }
 }

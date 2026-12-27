@@ -3,6 +3,9 @@ import {
   buildCapsule,
   type CapsuleRequest,
   DEFAULT_PROFILE,
+  ENVIRONMENT_TIERS,
+  type EnvironmentTier,
+  type EvidenceByEnvironment,
   filesFingerprintSha256,
   filterRepoPrefixes,
   hashToken,
@@ -20,6 +23,7 @@ import {
   randomToken,
   safeEqual,
   validateProfile,
+  type WorkflowMode,
 } from '@intentmeans/kernel';
 import {
   type AuthPrincipal,
@@ -344,6 +348,9 @@ async function registerRepo(
   const githubRepoId = requireRepoId(body, 'github_repo_id');
   const installationId = requireNumber(body, 'installation_id');
   const oauth = requireString(body, 'github_oauth_token');
+  const requestedWorkflowMode = optionalEnum(body, 'workflow_mode', ['pr_gated', 'trunk_direct']) as
+    | WorkflowMode
+    | undefined;
   const user = await runtime.github.getAuthenticatedUser(oauth);
   if (principal.githubUserId === null || user.id !== principal.githubUserId) {
     throw new IntentMeansError('FORBIDDEN_ROLE', 'OAuth user must match owner principal');
@@ -364,12 +371,34 @@ async function registerRepo(
   );
   if (existing[0] && asIsoOrNull(existing[0].archived_at) === null) {
     const oldDefaultBranch = asString(existing[0].default_branch);
+    const currentWorkflowMode: WorkflowMode =
+      asString(existing[0].workflow_mode ?? 'pr_gated') === 'trunk_direct'
+        ? 'trunk_direct'
+        : 'pr_gated';
+    const nextWorkflowMode: WorkflowMode = requestedWorkflowMode ?? currentWorkflowMode;
+    if (
+      nextWorkflowMode === 'trunk_direct' &&
+      requestedWorkflowMode === 'trunk_direct' &&
+      asString(existing[0].enforcement_status) !== 'notify_only'
+    ) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'Cannot move repo to trunk_direct while enforcement_status is not notify_only; set_enforcement_status to notify_only first',
+      );
+    }
     await runtime.db.transaction(async (tx) => {
       await tx.query(
         `UPDATE project_repos
-         SET installation_id = $3, repo_full_name = $4, default_branch = $5
+         SET installation_id = $3, repo_full_name = $4, default_branch = $5, workflow_mode = $6
          WHERE project_id = $1 AND github_repo_id = $2`,
-        [principal.projectId, githubRepoId, installationId, repo.full_name, repo.default_branch],
+        [
+          principal.projectId,
+          githubRepoId,
+          installationId,
+          repo.full_name,
+          repo.default_branch,
+          nextWorkflowMode,
+        ],
       );
       if (oldDefaultBranch !== repo.default_branch) {
         await tx.query(
@@ -386,12 +415,21 @@ async function registerRepo(
       [principal.projectId, githubRepoId],
     );
     await refreshDefaultBranchProtection(runtime.db, runtime.github, refreshed[0]!);
+    if (nextWorkflowMode !== currentWorkflowMode) {
+      await recordEvent(runtime.db, {
+        projectId: principal.projectId,
+        kind: 'workflow_mode_changed',
+        principalId: principal.principalId,
+        payload: { github_repo_id: githubRepoId, from: currentWorkflowMode, to: nextWorkflowMode },
+      });
+    }
     const health = (await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId))[0];
     return {
       github_repo_id: githubRepoId,
       repo_full_name: repo.full_name,
       default_branch: repo.default_branch,
       enforcement_status: asString(existing[0].enforcement_status),
+      workflow_mode: health?.workflow_mode ?? nextWorkflowMode,
       default_branch_protection: health?.default_branch_protection,
       default_branch_ci: health?.default_branch_ci,
     };
@@ -406,12 +444,20 @@ async function registerRepo(
       'Repository is registered to another project',
     );
   }
+  const attachWorkflowMode: WorkflowMode = requestedWorkflowMode ?? 'pr_gated';
   if (existing[0]) {
     await runtime.db.query(
       `UPDATE project_repos
-       SET archived_at = NULL, installation_id = $3, repo_full_name = $4, default_branch = $5, enforcement_status = 'notify_only'
+       SET archived_at = NULL, installation_id = $3, repo_full_name = $4, default_branch = $5, enforcement_status = 'notify_only', workflow_mode = $6
        WHERE project_id = $1 AND github_repo_id = $2`,
-      [principal.projectId, githubRepoId, installationId, repo.full_name, repo.default_branch],
+      [
+        principal.projectId,
+        githubRepoId,
+        installationId,
+        repo.full_name,
+        repo.default_branch,
+        attachWorkflowMode,
+      ],
     );
     // Re-home evaluation rows to this project and reset check/exception state.
     await runtime.db.query(
@@ -437,8 +483,8 @@ async function registerRepo(
     );
   } else {
     await runtime.db.query(
-      `INSERT INTO project_repos (id, project_id, github_repo_id, installation_id, repo_full_name, default_branch)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
+      `INSERT INTO project_repos (id, project_id, github_repo_id, installation_id, repo_full_name, default_branch, workflow_mode)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [
         randomId('repo'),
         principal.projectId,
@@ -446,6 +492,7 @@ async function registerRepo(
         installationId,
         repo.full_name,
         repo.default_branch,
+        attachWorkflowMode,
       ],
     );
   }
@@ -479,6 +526,7 @@ async function registerRepo(
     repo_full_name: repo.full_name,
     default_branch: repo.default_branch,
     enforcement_status: 'notify_only',
+    workflow_mode: health?.workflow_mode ?? attachWorkflowMode,
     default_branch_protection: health?.default_branch_protection,
     default_branch_ci: health?.default_branch_ci,
   };
@@ -562,6 +610,18 @@ async function setEnforcementStatus(
     throw new IntentMeansError('NOT_FOUND', 'Unknown repo');
   }
   if (status === 'enforced') {
+    const trunkDirect = repos.filter(
+      (repo) => asString(repo.workflow_mode ?? 'pr_gated') === 'trunk_direct',
+    );
+    if (trunkDirect.length > 0) {
+      const names = trunkDirect
+        .map((repo) => `${asString(repo.repo_full_name)} (${asNumber(repo.github_repo_id)})`)
+        .join(', ');
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `Cannot set enforcement_status to enforced for trunk_direct repositories: ${names}. Enforcement relies on PR protection; change workflow_mode to pr_gated or keep notify_only.`,
+      );
+    }
     const unprotected: string[] = [];
     for (const repo of repos) {
       const protection = await refreshDefaultBranchProtection(runtime.db, runtime.github, repo);
@@ -912,26 +972,44 @@ async function getIntentContext(
     }
     githubRepoId = asNumber(repos[0].github_repo_id);
   }
-  const [exceptions, scopes, decisions, repoHealth, boundedContexts, glossaryTerms] =
-    await Promise.all([
-      runtime.db.query(
-        `SELECT id, github_repo_id, scope_type, scope_value, expires_at
+  const [
+    exceptions,
+    scopes,
+    decisions,
+    repoHealth,
+    boundedContexts,
+    glossaryTerms,
+    evidenceEnvironmentRows,
+  ] = await Promise.all([
+    runtime.db.query(
+      `SELECT id, github_repo_id, scope_type, scope_value, expires_at
          FROM exceptions
          WHERE project_id = $1 AND revoked_at IS NULL AND expires_at > now()
          ORDER BY expires_at ASC`,
-        [principal.projectId],
-      ),
-      runtime.db.query(
-        `SELECT github_repo_id, branch, holder_id, outcome_id, paths, advisory_paths,
+      [principal.projectId],
+    ),
+    runtime.db.query(
+      `SELECT github_repo_id, branch, holder_id, outcome_id, paths, advisory_paths,
                 external_ref, claimed_at, expires_at, base_sha, host
          FROM branch_scopes WHERE project_id = $1 AND closed_at IS NULL`,
-        [principal.projectId],
-      ),
-      runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [principal.projectId]),
-      loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId),
-      loadBoundedContexts(runtime.db, principal.projectId),
-      loadGlossaryTerms(runtime.db, principal.projectId),
-    ]);
+      [principal.projectId],
+    ),
+    runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [principal.projectId]),
+    loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId),
+    loadBoundedContexts(runtime.db, principal.projectId),
+    loadGlossaryTerms(runtime.db, principal.projectId),
+    runtime.db.query(
+      `SELECT environment_tier,
+                COUNT(*) FILTER (WHERE result = 'pass')::int AS pass,
+                COUNT(*) FILTER (WHERE result = 'fail')::int AS fail,
+                COUNT(*) FILTER (WHERE result = 'partial')::int AS partial,
+                COUNT(*) FILTER (WHERE result = 'info')::int AS info
+         FROM evidence
+         WHERE project_id = $1 AND environment_tier IS NOT NULL
+         GROUP BY environment_tier`,
+      [principal.projectId],
+    ),
+  ]);
   const request: CapsuleRequest = {};
   if (githubRepoId !== undefined) request.github_repo_id = githubRepoId;
   if (typeof body.repo_full_name === 'string') request.repo_full_name = body.repo_full_name;
@@ -967,6 +1045,19 @@ async function getIntentContext(
   const nowIso = new Date().toISOString();
   request.now = nowIso;
   const operatingMeans = await loadOperatingMeans(runtime.db, principal.projectId, nowIso);
+  const evidenceEnvironments: EvidenceByEnvironment = {};
+  for (const row of evidenceEnvironmentRows) {
+    const tier = asString(row.environment_tier);
+    if (!(ENVIRONMENT_TIERS as readonly string[]).includes(tier)) {
+      continue;
+    }
+    evidenceEnvironments[tier as EnvironmentTier] = {
+      pass: asNumber(row.pass ?? 0),
+      fail: asNumber(row.fail ?? 0),
+      partial: asNumber(row.partial ?? 0),
+      info: asNumber(row.info ?? 0),
+    };
+  }
   const capsule = buildCapsule({
     request,
     intent,
@@ -994,6 +1085,7 @@ async function getIntentContext(
     repos: repoHealth,
     boundedContexts,
     glossaryTerms,
+    evidenceEnvironments,
     operatingMeans,
     now: nowIso,
   });
@@ -1492,6 +1584,10 @@ export async function recordEvidence(
   // pre-011 NULL rows keep their prior meaning (see review-surface.ts).
   const reviewSurface: string | null =
     requestedReviewSurface ?? (tier === 'real_surface_verdict' ? null : 'automated');
+  // Descriptive only: stored exactly as given (NULL when omitted, never
+  // inferred) and never read by any gate, tier or role check below.
+  const requestedEnvironmentTier = optionalEnum(body, 'environment_tier', ENVIRONMENT_TIERS);
+  const environmentTier: string | null = requestedEnvironmentTier ?? null;
   const summary = optionalString(body, 'summary') ?? null;
 
   const project = await loadProject(runtime.db, principal.projectId);
@@ -1677,8 +1773,8 @@ export async function recordEvidence(
 
   const evidenceId = randomId('ev');
   const inserted = await runtime.db.query(
-    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id, summary, review_surface)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17)
+    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id, summary, review_surface, environment_tier)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18)
      RETURNING seq`,
     [
       principal.projectId,
@@ -1698,6 +1794,7 @@ export async function recordEvidence(
       principal.principalId,
       summary,
       reviewSurface,
+      environmentTier,
     ],
   );
   await recordEvent(runtime.db, {
@@ -1715,6 +1812,7 @@ export async function recordEvidence(
     watch_tree_sha: watchTreeSha,
     summary: summary ?? null,
     review_surface: reviewSurface,
+    environment_tier: environmentTier,
   };
 }
 
@@ -1739,6 +1837,7 @@ async function listEvidence(
     'headset_worn',
     'automated',
   ]);
+  const environmentTier = optionalEnum(body, 'environment_tier', ENVIRONMENT_TIERS);
   const targetId = optionalString(body, 'target_id');
   const kind = optionalString(body, 'kind');
   const clauses: string[] = ['project_id = $1'];
@@ -1750,6 +1849,7 @@ async function listEvidence(
     ['kind', kind],
     ['result', result],
     ['review_surface', reviewSurface],
+    ['environment_tier', environmentTier],
   ];
   for (const [column, value] of filters) {
     if (value !== undefined) {
@@ -1764,7 +1864,7 @@ async function listEvidence(
   );
   const total = asNumber(totalRows[0]?.total ?? 0);
   const rows = await runtime.db.query(
-    `SELECT id, seq, target_type, target_id, tier, kind, uri, result, summary, actor_id, github_repo_id, head_sha, definition_sha256, watch_tree_sha, review_surface, at
+    `SELECT id, seq, target_type, target_id, tier, kind, uri, result, summary, actor_id, github_repo_id, head_sha, definition_sha256, watch_tree_sha, review_surface, environment_tier, at
      FROM evidence WHERE ${where} ORDER BY seq DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
     [...params, limit, offset],
   );
@@ -1781,6 +1881,7 @@ async function listEvidence(
     result: asString(row.result),
     summary: asStringOrNull(row.summary),
     review_surface: asStringOrNull(row.review_surface),
+    environment_tier: asStringOrNull(row.environment_tier),
     principal_id: asStringOrNull(row.actor_id),
     github_repo_id: asNumberOrNull(row.github_repo_id),
     head_sha: asStringOrNull(row.head_sha),

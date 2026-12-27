@@ -53,6 +53,7 @@ export {
 } from './parallel-integrate.js';
 export { type PathTreeLookup, pathTreeSha } from './path-tree-sha.js';
 export {
+  anyPathMatches,
   filterRepoPrefixes,
   normalizePrefix,
   pathCoveredByPrefixes,
@@ -80,9 +81,14 @@ export {
   type DecisionTrigger,
   type DecisionVerdict,
   type DomainProfile,
+  ENVIRONMENT_TIERS,
+  type EnvironmentTier,
+  type EvidenceByEnvironment,
+  type EvidenceEnvironmentCounts,
   type HardConstraint,
   type IntentSnapshot,
   type Outcome,
   type PrincipalRole,
   type ReviewSurface,
+  type WorkflowMode,
 } from './types.js';

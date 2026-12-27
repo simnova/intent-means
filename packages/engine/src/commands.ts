@@ -195,6 +195,7 @@ export async function handleIssueComment(
         rationale: command.note,
         assumptions: [],
         review_surface: command.reviewSurface,
+        environment_tier: command.environmentTier,
       });
       return;
     }
@@ -241,6 +242,7 @@ export async function handleIssueComment(
       result: command.result === 'tweak' ? 'partial' : command.result,
       tier: 'real_surface_verdict',
       review_surface: command.reviewSurface,
+      environment_tier: command.environmentTier,
     });
   } catch (error) {
     const message =
