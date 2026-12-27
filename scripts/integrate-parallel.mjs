@@ -1348,6 +1348,7 @@ async function waitForLock(ctx, lock, deadline) {
     );
   }
   const state = { recoveryDone: false };
+  let waitingNoticeEmitted = false;
   while (true) {
     checkSignal();
     if (tryTakeLock(ctx, lock)) {
@@ -1358,6 +1359,10 @@ async function waitForLock(ctx, lock, deadline) {
     }
     if (performance.now() >= deadline) {
       return;
+    }
+    if (!waitingNoticeEmitted) {
+      waitingNoticeEmitted = true;
+      process.stderr.write(`Waiting for test lock at ${lockPath}...\n`);
     }
     await sleep(Math.min(200, Math.max(0, deadline - performance.now())));
     checkSignal();
