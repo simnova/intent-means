@@ -1434,7 +1434,12 @@ function requireTestOutcome(ctx, result, parsed) {
   }
   if (!parsed.detected || parsed.count < ctx.config.minTestCount) {
     setStage(ctx, 'zero-test-guard');
-    const unit = parsed.evidence === 'file-count' ? 'file(s)' : 'test(s)';
+    const unit =
+      parsed.evidence === 'file-count'
+        ? 'file(s)'
+        : parsed.evidence === 'package-count'
+          ? 'package(s)'
+          : 'test(s)';
     const reason = parsed.detected
       ? `Only ${parsed.count} ${unit} counted (evidence: ${parsed.evidence ?? 'test-count'}), below the minimum ${ctx.config.minTestCount}`
       : 'Could not detect any executed tests in the full test output';

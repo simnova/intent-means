@@ -15,7 +15,9 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   get_intent_context:
     'Return the Intent Capsule for the authenticated project, including Bounded Contexts, Ubiquitous Language, additive totals, constraint coverage, glossary_aliases for terms trimmed to alias-only, labelled related constraints/contexts, active_work from peer branch claims, and (with include_session) the full session block with provisional operating means.',
   get_repo_status:
-    'Return default-branch protection and advisory CI health for registered repositories.',
+    'Return workflow_mode, default-branch protection (including degraded, true only when an unprotected branch is unexpected for a pr_gated repo), and advisory CI health for registered repositories.',
+  register_repo:
+    'Register or update a repository (owner GitHub admin only). Optional workflow_mode is pr_gated (default) or trunk_direct; moving an active repo to trunk_direct requires enforcement_status notify_only first.',
   claim_branch_scope:
     'Claim or update a durable branch scope. Optional advisory_paths (coordination-only, may fall outside the outcome watch paths), expires_at, base_sha and host are stored and returned to peers as shared_paths overlaps.',
   release_branch_scope: 'Release a branch scope when no open in-repo PR remains.',

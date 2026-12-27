@@ -1256,7 +1256,7 @@ export async function reconcileOnce(runtime: Runtime, leaseOwner: string): Promi
 
 export async function runEnforcementAudit(runtime: Runtime): Promise<void> {
   const repos = await runtime.db.query(
-    `SELECT * FROM project_repos WHERE archived_at IS NULL AND enforcement_status IN ('enforced', 'unprotected') ORDER BY github_repo_id ASC`,
+    `SELECT * FROM project_repos WHERE archived_at IS NULL AND enforcement_status IN ('enforced', 'unprotected') AND workflow_mode <> 'trunk_direct' ORDER BY github_repo_id ASC`,
   );
   const appId = Number(runtime.config.githubAppId ?? '0');
   for (const repo of repos) {

@@ -1,6 +1,7 @@
 import type { RepoPath } from './paths.js';
 
 export type EnforcementStatus = 'notify_only' | 'enforced' | 'unprotected';
+export type WorkflowMode = 'pr_gated' | 'trunk_direct';
 export type PrincipalRole = 'owner' | 'worker' | 'delegated_closer';
 type OutcomeStatus = 'active' | 'achieved' | 'retired';
 type ConstraintStatus = 'active' | 'retired';

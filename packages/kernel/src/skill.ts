@@ -29,7 +29,7 @@ Call \`POST /api/mcp\` with \`Authorization: Bearer <worker-token>\`.
 - Capsule \`constraint_coverage.matched_paths: 0\` means no constraint watch path is linked to the requested paths; it does not mean the change is unconstrained.
 - When a capsule is trimmed, matched-context glossary terms that do not fit as full entries appear in \`glossary_aliases\` (canonical term to its forbidden aliases). Terms in \`ubiquitous_language\` always carry their complete definition; check both fields before using a term.
 - Capsule \`repos[].default_branch_ci\` is advisory default-branch CI health and never merge-gating.
-- Capsule \`repos[].default_branch_protection\` shows whether the default branch blocks direct pushes.
+- Capsule \`repos[].default_branch_protection\` shows whether the default branch blocks direct pushes. \`repos[].workflow_mode\` is \`pr_gated\` or \`trunk_direct\`; \`degraded\` is true only when an unprotected default branch is unexpected for a \`pr_gated\` repo.
 - \`provisional_contender_id\` is a badge only and never waives proof on the default branch.
 - On a first query, pass \`include_session: true\`: the \`session\` block carries purpose, end_state, forbidden and unlocked in full plus provisional operating means, and is never trimmed. Later plain queries may carry an etag-only \`session_ref\` when it fits.
 - \`related_constraints\` appear only when no constraint matched: labelled \`same_bounded_context\` with \`path_matched: false\`, nearby rules, not matches. They never change totals, coverage or gates.

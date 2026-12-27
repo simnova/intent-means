@@ -17,6 +17,7 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   objects = new Map<string, { oid: string; typename: string } | null>();
   files = new Map<string, PullRequestFile[]>();
   commitFiles = new Map<string, PullRequestFile[]>();
+  compares = new Map<string, PullRequestFile[]>();
   refs = new Map<string, string>();
   pulls = new Map<string, PullRequestHead>();
   comments: Array<{ repo: string; issue: number; body: string }> = [];
@@ -44,6 +45,7 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   failAuditBranchProtection = false;
   failInspectDefaultBranchProtection = false;
   failResolveRef = false;
+  failCompareCommits = false;
   nextCheckRunId = 1000;
 
   setDefaultBranchProtection(status: ProtectionStatus, reasons: string[] = []): void {
@@ -267,5 +269,21 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
     sha: string,
   ): Promise<string[]> {
     return this.parents.get(`${repoFullName}:${sha}`) ?? [];
+  }
+
+  async compareCommits(
+    _installationId: number,
+    repoFullName: string,
+    base: string,
+    head: string,
+  ): Promise<{ files: PullRequestFile[]; truncated: boolean }> {
+    if (this.failCompareCommits) {
+      throw new Error('github unavailable');
+    }
+    const files = this.compares.get(`${repoFullName}:${base}...${head}`);
+    if (!files) {
+      throw new Error('github compare missing');
+    }
+    return { files: [...files], truncated: files.length >= 300 };
   }
 }

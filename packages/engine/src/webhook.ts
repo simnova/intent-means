@@ -5,6 +5,7 @@ import { asNumber, asString } from './json.js';
 
 import { applyDefaultBranchCiEvent } from './repo-health.js';
 import type { Runtime } from './runtime.js';
+import { evaluateTrunkPush } from './trunk-push.js';
 
 type Json = Record<string, unknown>;
 
@@ -225,6 +226,10 @@ async function handlePush(
   );
   const after = typeof payload.after === 'string' ? payload.after : '';
   if (!after || /^0{40}$/.test(after) || /^0{64}$/.test(after)) {
+    return;
+  }
+  if (asString(repo.workflow_mode ?? 'pr_gated') === 'trunk_direct') {
+    await evaluateTrunkPush(runtime, repo, payload);
     return;
   }
   const classify = async (): Promise<boolean> => {

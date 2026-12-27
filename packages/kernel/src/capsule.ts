@@ -25,7 +25,13 @@ import { IntentMeansError } from './errors.js';
 import { anyPathMatches, filterRepoPrefixes, prefixesOverlap, type RepoPath } from './paths.js';
 import { rankByRelevance } from './relevance.js';
 import { rfc8785Sha256 } from './rfc8785.js';
-import type { DecisionRecord, HardConstraint, IntentSnapshot, Outcome } from './types.js';
+import type {
+  DecisionRecord,
+  HardConstraint,
+  IntentSnapshot,
+  Outcome,
+  WorkflowMode,
+} from './types.js';
 
 export type CapsuleRequest = {
   github_repo_id?: number;
@@ -57,9 +63,11 @@ type CapsuleRepoHealth = {
   repo_full_name: string;
   default_branch: string;
   enforcement_status: string;
+  workflow_mode?: WorkflowMode;
   default_branch_protection: {
     status: 'protected' | 'unprotected' | 'unknown';
     checked_at: string | null;
+    degraded?: boolean;
   };
   default_branch_ci: {
     status: 'green' | 'red' | 'unknown';
@@ -1097,6 +1105,7 @@ export function buildCapsule(args: {
           'repo_full_name',
           'default_branch',
           'enforcement_status',
+          'workflow_mode',
         ]) {
           if (repo[key] !== undefined) {
             row[key] = repo[key];

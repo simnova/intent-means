@@ -12,6 +12,8 @@ M1 ships blocking Scope Gate enforcement on the default branch, `STOP_BUDGET` fr
 
 M1.1 adds a hard default-branch protection prerequisite before `enforced` mode, plus advisory default-branch CI health tracking. CI health never gates merges.
 
+Each registered repo also has a `workflow_mode`: `pr_gated` (the default) expects pull requests and flags unprotected default branches as `degraded`, while `trunk_direct` expects direct pushes to the default branch, is only allowed with `notify_only` enforcement, and logs each default-branch push as a `trunk_push_evaluated` event against active HardConstraints (fail-closed when the changed paths cannot be fully determined) instead of a `direct_push_fault`. Repo health and Intent Capsules report `workflow_mode` alongside the true default-branch protection status.
+
 Bounded Contexts and Ubiquitous Language are first-class Intent-layer primitives. Owners upsert them over HTTP/MCP; `get_intent_context` returns path-prioritized `bounded_contexts` and `ubiquitous_language`. Local PGLite dogfood seeds OpenClinXR from the versioned `openclinxr-model-v4` charter (19 Outcomes, 27 Hard Constraints, 10 Bounded Contexts, 36 glossary terms, 5 agent personas, 5 open Decisions) and the IntentMeans self-model (`simnova/intent-means`) with UX Hard Constraints, six Bounded Contexts, and the canonical glossary.
 
 ## Workspace layout
