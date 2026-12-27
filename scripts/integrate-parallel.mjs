@@ -40,6 +40,10 @@ const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
 // cut off; 1000 ms leaves headroom for a loaded machine to finish honest
 // patterns over large output.
 const CUSTOM_PATTERN_TIMEOUT_MS = 1000;
+// The fail-fast semantic error joins warning summaries into one message;
+// cap how many are joined so a runaway drift report cannot flood it. All
+// warnings are still written to stderr and the report.
+const MAX_SEMANTIC_ERROR_SUMMARIES = 10;
 const DEFAULT_LOCK_TIMEOUT_MS = 1800000;
 const DEFAULT_MIN_TEST_COUNT = 1;
 // An ownerless/corrupt lock (crash between mkdir and owner.json) or an
@@ -112,6 +116,10 @@ Options:
   --config <path>         Integration config JSON (default: <repo>/.intentmeans/integrate.json if present).
   --manifest <path>       Repo manifest JSON (default: <repo>/intentmeans.json if present).
   --strict-co-change      Fail when a manifest co-change pair is touched on only one side.
+  --fail-on-semantic-mismatch
+                          Fail fast (before prepare/commit/tests) when semantic
+                          mismatch warnings are found.
+  --no-semantic-check     Skip the semantic mismatch check.
   --refs <a,b,c>          Comma-separated refs to integrate.
   --mode <mode>          batch or per-branch (default: batch).
   --prepare <cmd>         Prepare command to run before committing (repeatable).
@@ -225,33 +233,56 @@ async function loadManifestModule() {
   return null;
 }
 
-async function loadKernel() {
+async function loadSemanticModule() {
   try {
-    const kernel = await import('@intentmeans/kernel');
+    const semanticModule = await import(
+      new URL('../packages/kernel/src/semantic-mismatch.ts', import.meta.url).href
+    );
+    if (
+      typeof semanticModule.detectCrossLaneVocabularyDrift === 'function' &&
+      typeof semanticModule.evaluateSemanticContracts === 'function' &&
+      typeof semanticModule.extractVocabularies === 'function'
+    ) {
+      return semanticModule;
+    }
+  } catch {
+    // Semantic support is unavailable; the semantic check reports that cleanly.
+  }
+  return null;
+}
+
+async function loadKernel() {
+  let kernel = null;
+  try {
+    const distKernel = await import('@intentmeans/kernel');
     // A stale dist has a 2-parameter parseExecutedTestCount and would
     // silently ignore the vm matcher argument; only the 3-parameter
     // signature actually enforces the custom-pattern timeout.
     if (
-      typeof kernel.validateIntegrationConfig === 'function' &&
-      kernel.parseExecutedTestCount?.length >= 3
+      typeof distKernel.validateIntegrationConfig === 'function' &&
+      distKernel.parseExecutedTestCount?.length >= 3
     ) {
-      if (
-        typeof kernel.loadRepoManifestFromJson === 'function' &&
-        typeof kernel.computeCoChangeWarnings === 'function'
-      ) {
-        return kernel;
-      }
-      const manifestModule = await loadManifestModule();
-      return manifestModule ? { ...kernel, ...manifestModule } : kernel;
+      kernel = distKernel;
     }
   } catch {
     // Not built yet: Node can load the import-free source directly.
   }
-  const parallelIntegrate = await import(
-    new URL('../packages/kernel/src/parallel-integrate.ts', import.meta.url).href
-  );
+  if (!kernel) {
+    kernel = await import(
+      new URL('../packages/kernel/src/parallel-integrate.ts', import.meta.url).href
+    );
+  }
+  // Overlay the fresh source modules when they are loadable so a stale dist
+  // cannot hide manifest (semantic_contracts) or semantic-check support.
   const manifestModule = await loadManifestModule();
-  return manifestModule ? { ...parallelIntegrate, ...manifestModule } : parallelIntegrate;
+  if (manifestModule) {
+    kernel = { ...kernel, ...manifestModule };
+  }
+  const semanticModule = await loadSemanticModule();
+  if (semanticModule) {
+    kernel = { ...kernel, ...semanticModule };
+  }
+  return kernel;
 }
 
 function parseNumberOption(flag, value) {
@@ -299,11 +330,26 @@ const BOOLEAN_OPTIONS = new Map([
   ['--json', 'json'],
   ['--dry-run', 'dryRun'],
   ['--strict-co-change', 'strictCoChange'],
+  ['--fail-on-semantic-mismatch', 'failOnSemanticMismatch'],
+  ['--no-semantic-check', 'noSemanticCheck'],
 ]);
 
 function assignEqualsOption(options, arg) {
   const eq = arg.indexOf('=');
   const flag = arg.slice(0, eq);
+  const booleanKey = BOOLEAN_OPTIONS.get(flag);
+  if (booleanKey) {
+    const rawValue = arg.slice(eq + 1);
+    if (rawValue === 'true' || rawValue === '1') {
+      options[booleanKey] = true;
+      return;
+    }
+    if (rawValue === 'false' || rawValue === '0') {
+      options[booleanKey] = false;
+      return;
+    }
+    throw new UsageError(`Invalid boolean value for ${flag}: ${rawValue}`);
+  }
   if (!VALUE_OPTIONS.has(flag)) {
     throw new UsageError(`Unknown option: ${arg}`);
   }
@@ -326,6 +372,8 @@ function parseArgs(rawArgv) {
     json: false,
     dryRun: false,
     strictCoChange: false,
+    failOnSemanticMismatch: false,
+    noSemanticCheck: false,
     help: false,
   };
   const positionals = [];
@@ -544,6 +592,8 @@ function stateHint(ctx) {
     lock: 'Commits already made stay on the branch; fix and re-run',
     'full-test': 'Commits already made stay on the branch; fix and re-run',
     'zero-test-guard': 'Commits already made stay on the branch; fix and re-run',
+    'semantic-check':
+      'Check `git status` for staged merged changes; fix the semantic mismatch and commit manually',
     merge: 'Check `git status` for the staged or conflicted merge',
   };
   return withRemaining(
@@ -1042,6 +1092,10 @@ async function runBatch(ctx) {
   // staging; committing the staged tree on top of it would silently revert
   // that commit, so re-check HEAD now that it is back on the branch.
   await verifyHeadUnchanged(ctx, 'merge');
+
+  // All refs are merged (and any insertions combined) into the worktree and
+  // index at this point, but nothing is prepared or committed yet.
+  await checkSemanticMismatch(ctx, 'worktree');
 
   const diffResult = await runGit(ctx, ['diff', '--cached', '--quiet']);
   checkSignal();
@@ -1562,6 +1616,205 @@ async function checkCoChangePairs(ctx, options) {
   }
 }
 
+async function getRefChangedFiles(ctx, sha) {
+  if (!ctx.report.baseSha) {
+    return [];
+  }
+  // Three-dot diff from the merge-base: only the ref's own changes count,
+  // so target-side changes since the branch point are never misattributed
+  // to the ref.
+  const result = await runGit(ctx, [
+    'diff',
+    '--name-only',
+    '-z',
+    `${ctx.report.baseSha}...${sha}`,
+    '--',
+  ]);
+  checkSignal();
+  if (result.code !== 0) {
+    throw new IntegrationError(
+      'semantic-check',
+      1,
+      `Failed to compute changed files for ref ${sha} for the semantic check${resultDetail(result)}`,
+      withRemaining(ctx, 'Check `git status` manually'),
+    );
+  }
+  return result.stdout.split('\0').filter((part) => part !== '');
+}
+
+function readWorktreeFile(ctx, relPath) {
+  if (typeof relPath !== 'string' || relPath === '' || path.isAbsolute(relPath)) {
+    return null;
+  }
+  if (relPath.split('/').includes('..')) {
+    return null;
+  }
+  try {
+    return readFileSync(path.resolve(ctx.root, relPath), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function readRefFileContent(ctx, sha, relPath) {
+  const result = await runGit(ctx, ['show', `${sha}:${relPath}`]);
+  if (result.code !== 0) {
+    return null;
+  }
+  return result.stdout;
+}
+
+// Batch mode reads the merged worktree. Per-branch mode cannot merge every
+// ref before committing, so each lane's snapshot is read from that ref's own
+// tree via `git show`, while declared contracts are still evaluated against
+// a merged view built up front from the same refs (last ref wins per path)
+// and read through the synchronous reader evaluateSemanticContracts expects,
+// falling back to the pre-merge worktree for untouched files. Refs that are
+// already merged into the target never become lanes.
+async function buildSemanticInputs(ctx, source) {
+  const perRef = [];
+  for (const refResolution of ctx.report.refs) {
+    if (!refResolution.sha || refResolution.status === 'already-merged') {
+      continue;
+    }
+    const changed = await getRefChangedFiles(ctx, refResolution.sha);
+    perRef.push({ ref: refResolution.ref, sha: refResolution.sha, changed });
+  }
+  if (source === 'worktree') {
+    const lanes = perRef.map((entry) => ({
+      lane: entry.ref,
+      files: entry.changed.flatMap((relPath) => {
+        const content = readWorktreeFile(ctx, relPath);
+        return content === null ? [] : [{ path: relPath, content }];
+      }),
+    }));
+    return { lanes, readContractFile: (relPath) => readWorktreeFile(ctx, relPath) };
+  }
+  const contentByRefPath = new Map();
+  const readOwnContent = async (sha, relPath) => {
+    const key = `${sha}\n${relPath}`;
+    if (!contentByRefPath.has(key)) {
+      contentByRefPath.set(key, await readRefFileContent(ctx, sha, relPath));
+    }
+    return contentByRefPath.get(key);
+  };
+  const mergedContentByPath = new Map();
+  for (const entry of perRef) {
+    for (const relPath of entry.changed) {
+      mergedContentByPath.set(relPath, await readOwnContent(entry.sha, relPath));
+    }
+  }
+  for (const contract of ctx.manifest?.semantic_contracts ?? []) {
+    for (const relPath of [contract.left_file, contract.right_file]) {
+      if (!mergedContentByPath.has(relPath)) {
+        mergedContentByPath.set(relPath, readWorktreeFile(ctx, relPath));
+      }
+    }
+  }
+  const lanes = [];
+  for (const entry of perRef) {
+    const files = [];
+    for (const relPath of entry.changed) {
+      const content = await readOwnContent(entry.sha, relPath);
+      if (content !== null) {
+        files.push({ path: relPath, content });
+      }
+    }
+    lanes.push({ lane: entry.ref, files });
+  }
+  return {
+    lanes,
+    readContractFile: (relPath) =>
+      mergedContentByPath.has(relPath)
+        ? mergedContentByPath.get(relPath)
+        : readWorktreeFile(ctx, relPath),
+  };
+}
+
+function cappedSemanticSummaries(warnings) {
+  const shown = warnings.slice(0, MAX_SEMANTIC_ERROR_SUMMARIES);
+  const joined = shown.map((warning) => warning.summary).join('; ');
+  const extra = warnings.length - shown.length;
+  return extra > 0 ? `${joined}; ... and ${extra} more` : joined;
+}
+
+// Zero-config drift plus declared manifest contracts, run right after all
+// refs are merged (batch) or before any per-branch merge (per-branch), and
+// always before prepare/commit/tests. Warnings are additive unless
+// --fail-on-semantic-mismatch was passed, in which case the run aborts
+// through the usual IntegrationError path: the report is written with
+// stage "semantic-check" and merged changes stay staged for manual repair
+// (no destructive cleanup, matching prepare/commit failures).
+async function checkSemanticMismatch(ctx, source) {
+  if (ctx.noSemanticCheck) {
+    return;
+  }
+  const contracts = ctx.manifest?.semantic_contracts;
+  const hasContracts = Array.isArray(contracts) && contracts.length > 0;
+  if (
+    typeof ctx.kernel.detectCrossLaneVocabularyDrift !== 'function' ||
+    typeof ctx.kernel.evaluateSemanticContracts !== 'function'
+  ) {
+    if (ctx.failOnSemanticMismatch || hasContracts) {
+      throw new IntegrationError(
+        'semantic-check',
+        1,
+        'Semantic check unavailable: loaded kernel does not export detectCrossLaneVocabularyDrift/evaluateSemanticContracts',
+        withRemaining(
+          ctx,
+          'Rebuild @intentmeans/kernel or run from a worktree that contains packages/kernel/src/semantic-mismatch.ts',
+        ),
+      );
+    }
+    process.stderr.write(
+      'Warning: semantic check unavailable (kernel does not export detectCrossLaneVocabularyDrift); skipping.\n',
+    );
+    ctx.report.semantic_warnings = [];
+    return;
+  }
+  let inputs;
+  let warnings;
+  try {
+    inputs = await buildSemanticInputs(ctx, source);
+    const drift = ctx.kernel.detectCrossLaneVocabularyDrift(inputs.lanes) ?? [];
+    const contractWarnings = hasContracts
+      ? (ctx.kernel.evaluateSemanticContracts(contracts, inputs.readContractFile) ?? [])
+      : [];
+    warnings = [...drift, ...contractWarnings];
+  } catch (error) {
+    if (error instanceof IntegrationError || error instanceof SignalInterrupt) {
+      throw error;
+    }
+    throw new IntegrationError(
+      'semantic-check',
+      1,
+      `Semantic check failed: ${errorMessage(error)}`,
+      withRemaining(ctx, 'Check `git status` manually'),
+    );
+  }
+  ctx.report.semantic_warnings = warnings;
+  if (warnings.length === 0) {
+    return;
+  }
+  setStage(ctx, 'semantic-check');
+  for (const warning of warnings) {
+    process.stderr.write(`Warning: semantic mismatch: ${warning.summary}\n`);
+  }
+  persistSnapshot(ctx);
+  if (ctx.failOnSemanticMismatch) {
+    const hint =
+      source === 'worktree'
+        ? 'Merged changes remain staged; fix the semantic mismatch (update the missing counterpart side(s)) and commit manually, or re-run; no commit was made'
+        : 'No refs were merged; fix the semantic mismatch (update the missing counterpart side(s)) and re-run';
+    throw new IntegrationError(
+      'semantic-check',
+      1,
+      `Semantic check failed (--fail-on-semantic-mismatch): ${cappedSemanticSummaries(warnings)}`,
+      withRemaining(ctx, hint),
+    );
+  }
+}
+
 async function runFullTest(ctx) {
   if (!ctx.config.fullTestCommand) {
     process.stderr.write('No full test command configured; skipping full tests.\n');
@@ -1992,6 +2245,11 @@ async function executeIntegration(ctx, options) {
       return 0;
     }
     if (ctx.config.mode === 'per-branch') {
+      // Per-branch mode commits each ref as it merges, so cross-lane drift
+      // can only be known before the first commit: build the merged view
+      // from the refs up front (batch mode checks the real merged worktree
+      // inside runBatch instead).
+      await checkSemanticMismatch(ctx, 'virtual');
       await runPerBranch(ctx);
     } else {
       await runBatch(ctx);
@@ -2134,6 +2392,8 @@ function createContext(options, kernel, startedAt, startedPerf) {
     cwd: process.cwd(),
     explicitReport: options.reportPath !== undefined,
     dryRun: options.dryRun,
+    failOnSemanticMismatch: options.failOnSemanticMismatch ?? false,
+    noSemanticCheck: options.noSemanticCheck ?? false,
     rawRefs: [],
     currentStage: 'config',
     testLock: null,

@@ -83,8 +83,8 @@ export {
   type RepoManifestCoChangePair,
   type RepoManifestIntegration,
   type RepoManifestTest,
+  validateRepoManifest,
 } from './repo-manifest.js';
-
 export {
   constraintSatisfied,
   evaluateMergeGroupGate,
@@ -92,6 +92,17 @@ export {
   filesFingerprintSha256,
   reviewSurfaceSatisfies,
 } from './scope-gate.js';
+export {
+  detectCrossLaneVocabularyDrift,
+  type ExtractedVocabulary,
+  evaluateSemanticContracts,
+  extractVocabularies,
+  type LaneFileSnapshot,
+  MAX_DRIFT_WARNINGS,
+  type SemanticContract,
+  type SemanticMismatchMode,
+  type SemanticMismatchWarning,
+} from './semantic-mismatch.js';
 export { INTENTMEANS_SKILL_MD } from './skill.js';
 export {
   type ChangedFile,

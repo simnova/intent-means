@@ -7,6 +7,7 @@
  */
 
 import type { ManifestCoChangeWarning } from './co-change.js';
+import type { SemanticMismatchWarning } from './semantic-mismatch.js';
 
 export type IntegrationMode = 'batch' | 'per-branch';
 export type IntegrationOrder = 'auto' | 'ours-first' | 'theirs-first';
@@ -105,6 +106,7 @@ export type IntegrationStage =
   | 'full-test'
   | 'zero-test-guard'
   | 'co-change-check'
+  | 'semantic-check'
   | 'done';
 
 export interface IntegrationReport {
@@ -131,6 +133,12 @@ export interface IntegrationReport {
    * Empty when every declared pair was touched on both sides (or neither).
    */
   co_change_warnings?: ManifestCoChangeWarning[];
+  /**
+   * Additive: present when the semantic check ran (omitted only with
+   * `--no-semantic-check`). Empty when no drift or contract violation
+   * was found.
+   */
+  semantic_warnings?: SemanticMismatchWarning[];
   error: string | null;
   recoveryHint: string | null;
   startedAt: string;
@@ -1470,6 +1478,15 @@ export function summarizeIntegrationReport(report: IntegrationReport): string {
     } else {
       for (const warning of report.co_change_warnings) {
         lines.push(`Co-change warning: ${warning.message}`);
+      }
+    }
+  }
+  if (report.semantic_warnings) {
+    if (report.semantic_warnings.length === 0) {
+      lines.push('Semantic warnings: none');
+    } else {
+      for (const warning of report.semantic_warnings) {
+        lines.push(`Semantic warning: ${warning.summary}`);
       }
     }
   }
