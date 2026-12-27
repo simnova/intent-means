@@ -20,6 +20,7 @@ import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -123,6 +124,7 @@ Options:
   --refs <a,b,c>          Comma-separated refs to integrate.
   --mode <mode>          batch or per-branch (default: batch).
   --prepare <cmd>         Prepare command to run before committing (repeatable).
+  --parallel-prepare      Run prepare commands concurrently (default: serial).
   --test-cmd <cmd>        Full test command to run after committing.
   --lock-path <path>      Lock directory path for the full test phase.
   --lock-timeout-ms <ms>  How long to wait for the lock (default: 1800000).
@@ -165,19 +167,22 @@ function buildStrippedEnv() {
 }
 
 const childEnv = buildStrippedEnv();
-let activeChild = null;
+// A set, not a single child: parallel prepare spawns several interruptible
+// children at once and a signal must reach all of them.
+const activeChildren = new Set();
 let activeKillTimer = null;
 let interruptedSignal = null;
 
 function killActiveChild(signal) {
-  const child = activeChild;
-  if (!child || typeof child.pid !== 'number') {
-    return;
-  }
-  try {
-    process.kill(-child.pid, signal);
-  } catch {
-    // The process may already have exited.
+  for (const child of [...activeChildren]) {
+    if (typeof child.pid !== 'number') {
+      continue;
+    }
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // The process may already have exited.
+    }
   }
 }
 
@@ -186,7 +191,7 @@ function handleSignal(signal) {
     interruptedSignal = signal;
   }
   killActiveChild(signal);
-  if (activeChild && !activeKillTimer) {
+  if (activeChildren.size > 0 && !activeKillTimer) {
     activeKillTimer = setTimeout(() => {
       activeKillTimer = null;
       killActiveChild('SIGKILL');
@@ -332,6 +337,7 @@ const BOOLEAN_OPTIONS = new Map([
   ['--strict-co-change', 'strictCoChange'],
   ['--fail-on-semantic-mismatch', 'failOnSemanticMismatch'],
   ['--no-semantic-check', 'noSemanticCheck'],
+  ['--parallel-prepare', 'prepareParallel'],
 ]);
 
 function assignEqualsOption(options, arg) {
@@ -374,6 +380,9 @@ function parseArgs(rawArgv) {
     strictCoChange: false,
     failOnSemanticMismatch: false,
     noSemanticCheck: false,
+    // prepareParallel stays undefined until the flag is given so an unset
+    // flag cannot override manifest/config values (see mergeConfigOptions).
+    prepareParallel: undefined,
     help: false,
   };
   const positionals = [];
@@ -436,12 +445,13 @@ function wireChildOutput(child, state, forward) {
 }
 
 function clearActiveChild(child) {
-  if (activeChild !== child) {
+  if (!activeChildren.delete(child)) {
     return;
   }
-  activeChild = null;
-  clearTimeout(activeKillTimer);
-  activeKillTimer = null;
+  if (activeChildren.size === 0) {
+    clearTimeout(activeKillTimer);
+    activeKillTimer = null;
+  }
 }
 
 // Only interruptible children (prepare, test, commit) are signalled. Short git
@@ -475,7 +485,7 @@ function runCommand({
       return;
     }
     if (interruptible) {
-      activeChild = child;
+      activeChildren.add(child);
     }
     const state = { output: '', stdout: '', spawnError: null };
     wireChildOutput(child, state, forward);
@@ -849,25 +859,47 @@ async function runPrepare(ctx) {
   const commands = ctx.config.prepareCommands ?? [];
   setStage(ctx, 'prepare');
   persistSnapshot(ctx);
-  for (const command of commands) {
+  const failPrepare = async (command, result) => {
+    try {
+      await unstageReportIfStaged(ctx);
+    } catch {
+      // A failed unstage must not mask the prepare error below.
+    }
+    throw new IntegrationError(
+      'prepare',
+      1,
+      `Prepare command failed (exit ${result.code}): ${command}${resultDetail(result)}`,
+      withRemaining(
+        ctx,
+        'Fix the prepare command; merged changes remain staged and no commit was made',
+      ),
+    );
+  };
+  if (ctx.config.prepareParallel && commands.length > 1) {
+    // Opt-in concurrency for independent prepare commands. Every command
+    // still runs to completion (Promise.all) and the first failure in
+    // command order is reported; locks, unstage and clean-tree
+    // verification below are unchanged.
     checkSignal();
-    const result = await runShell(ctx, command, 'prepareMs');
+    const results = await Promise.all(
+      commands.map(async (command) => ({
+        command,
+        result: await runShell(ctx, command, 'prepareMs'),
+      })),
+    );
     checkSignal();
-    if (result.code !== 0) {
-      try {
-        await unstageReportIfStaged(ctx);
-      } catch {
-        // A failed unstage must not mask the prepare error below.
+    const failed = results.find(({ result }) => result.code !== 0);
+    if (failed) {
+      await failPrepare(failed.command, failed.result);
+    }
+  } else {
+    for (const command of commands) {
+      checkSignal();
+      const result = await runShell(ctx, command, 'prepareMs');
+      checkSignal();
+      if (result.code !== 0) {
+        await failPrepare(command, result);
       }
-      throw new IntegrationError(
-        'prepare',
-        1,
-        `Prepare command failed (exit ${result.code}): ${command}${resultDetail(result)}`,
-        withRemaining(
-          ctx,
-          'Fix the prepare command; merged changes remain staged and no commit was made',
-        ),
-      );
     }
   }
   await unstageReportIfStaged(ctx);
@@ -1230,6 +1262,75 @@ function ownerlessLockBaseMs(lockPath) {
   return ownerMtime === null ? dirMtime : Math.max(dirMtime, ownerMtime);
 }
 
+// The only entries writeLockOwner ever creates inside a lock directory:
+// owner.json, installed by renaming owner.json.tmp-<pid> over it (and the
+// lock.json spelling used by older/other holders). Stale-lock recovery may
+// only remove a directory containing nothing else: an arbitrary directory
+// passed via --lock-path must never be recursively deleted.
+const RECOGNIZED_LOCK_FILES = new Set(['owner.json', 'lock.json']);
+const RECOGNIZED_LOCK_TMP_PREFIXES = ['owner.json.tmp-', 'lock.json.tmp-'];
+
+function isRecognizedLockEntry(entry) {
+  return (
+    entry.isFile() &&
+    (RECOGNIZED_LOCK_FILES.has(entry.name) ||
+      RECOGNIZED_LOCK_TMP_PREFIXES.some((prefix) => entry.name.startsWith(prefix)))
+  );
+}
+
+function isEmptyDirectory(targetPath) {
+  try {
+    return (
+      statSync(targetPath).isDirectory() &&
+      readdirSync(targetPath, { withFileTypes: true }).length === 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Refuse (throw) rather than remove when the lock path is not a genuinely
+// empty-or-recognized-metadata IntentMeans lock directory.
+function assertRecognizedLockContents(ctx, lock) {
+  const lockPath = lock.path;
+  let stats;
+  try {
+    stats = statSync(lockPath);
+  } catch {
+    return;
+  }
+  if (!stats.isDirectory()) {
+    throw lockError(
+      ctx,
+      lock,
+      `Refusing to recover lock at ${lockPath}: lock path contains unrecognized files (it is not a directory); it is not a recognized IntentMeans lock directory`,
+      `Leave ${lockPath} in place, inspect it manually, and remove it yourself only if it is certainly an abandoned IntentMeans lock`,
+    );
+  }
+  let entries;
+  try {
+    entries = readdirSync(lockPath, { withFileTypes: true });
+  } catch (error) {
+    throw lockError(
+      ctx,
+      lock,
+      `Refusing to recover lock at ${lockPath}: could not inspect lock path contents: ${errorMessage(error)}`,
+      `Leave ${lockPath} in place, inspect it manually, then re-run`,
+    );
+  }
+  const unrecognized = entries
+    .filter((entry) => !isRecognizedLockEntry(entry))
+    .map((entry) => entry.name);
+  if (unrecognized.length > 0) {
+    throw lockError(
+      ctx,
+      lock,
+      `Refusing to recover lock at ${lockPath}: lock path contains unrecognized files (${unrecognized.join(', ')}); it is not a recognized IntentMeans lock directory`,
+      `Leave ${lockPath} in place, inspect those files manually, and remove the lock directory yourself only if it is certainly an abandoned IntentMeans lock`,
+    );
+  }
+}
+
 // True when the lock holds no usable owner record (missing/corrupt/invalid
 // owner.json, or the lock path is a plain file) and that state is older than
 // the grace period. A live holder always installs a valid owner.json within
@@ -1272,6 +1373,11 @@ function tryTakeRecoverMutex(ctx, lock, recoverPath) {
   if (orphanMtime === null || Date.now() - orphanMtime <= LOCK_RECOVERY_GRACE_MS) {
     return false;
   }
+  // Recovery mutexes we create are always empty directories; never
+  // recursively remove a non-empty `.recover` path we did not create.
+  if (!isEmptyDirectory(recoverPath)) {
+    return false;
+  }
   removeQuietly(recoverPath);
   try {
     mkdirSync(recoverPath);
@@ -1305,6 +1411,7 @@ function tryRecoverStaleLock(ctx, lock, staleOwner) {
     } else if (!isRecoverableOwnerlessLock(lockPath)) {
       return false;
     }
+    assertRecognizedLockContents(ctx, lock);
     rmSync(lockPath, { recursive: true, force: true });
     return true;
   } finally {
@@ -1992,6 +2099,9 @@ function manifestConfigDefaults(manifest) {
   if (manifest.integration?.commit_prefix !== undefined) {
     defaults.commitMessagePrefix = manifest.integration.commit_prefix;
   }
+  if (manifest.integration?.prepare_parallel !== undefined) {
+    defaults.prepareParallel = manifest.integration.prepare_parallel;
+  }
   return defaults;
 }
 
@@ -2006,6 +2116,11 @@ function mergeConfigOptions(fileConfig, options) {
       continue;
     }
     merged[key] = Array.isArray(value) ? [...value] : value;
+  }
+  // Boolean CLI flags are not in VALUE_OPTIONS; prepareParallel only
+  // overrides file/manifest values when the flag was actually given.
+  if (typeof options.prepareParallel === 'boolean') {
+    merged.prepareParallel = options.prepareParallel;
   }
   return merged;
 }
@@ -2050,6 +2165,7 @@ function loadConfig(ctx, options) {
     refs: merged.refs.map((value) => value.trim()),
     mode: merged.mode ?? 'batch',
     prepareCommands: Array.isArray(merged.prepareCommands) ? [...merged.prepareCommands] : [],
+    prepareParallel: merged.prepareParallel ?? false,
     fullTestCommand: merged.fullTestCommand,
     lockPath: path.resolve(ctx.root, merged.lockPath ?? defaultLockPath),
     lockTimeoutMs: merged.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,

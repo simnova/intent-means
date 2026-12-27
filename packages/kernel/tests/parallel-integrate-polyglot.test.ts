@@ -268,6 +268,27 @@ describe('go test -v (go-test-verbose)', () => {
     );
   });
 
+  it('ignores source-location lines at the file and package tiers too', () => {
+    // Quoted `Test Files` text in a log line must not become file-count
+    // evidence; the real zero-test marker wins instead.
+    expect(parseExecutedTestCount('no tests found\nfoo_test.go:10: Test Files 99 passed')).toEqual(
+      expect.objectContaining({
+        detected: true,
+        count: 0,
+        matchedPattern: 'no-tests',
+        evidence: 'test-count',
+      }),
+    );
+    expect(parseExecutedTestCount('foo_test.go:10: ok example.com/fake 0.2s')).toEqual(UNDETECTED);
+    // Real evidence around a quoted line still counts, without the fake.
+    expect(
+      parseExecutedTestCount('Test Files  2 passed (2)\nfoo_test.go:10: Test Files 99 passed'),
+    ).toEqual(expect.objectContaining({ detected: true, count: 2, evidence: 'file-count' }));
+    expect(
+      parseExecutedTestCount('ok example.com/real 0.2s\nfoo_test.go:10: ok example.com/fake 0.2s'),
+    ).toEqual(expect.objectContaining({ detected: true, count: 1, evidence: 'package-count' }));
+  });
+
   it('wins over the ok package summary that follows it', () => {
     const output = '--- PASS: TestA (0.00s)\n--- PASS: TestB (0.00s)\nok pkg 0.1s';
     expect(parseExecutedTestCount(output)).toEqual(

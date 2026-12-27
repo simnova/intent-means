@@ -16,6 +16,7 @@ export interface ParallelIntegrationConfig {
   refs: string[];
   mode: IntegrationMode;
   prepareCommands?: string[];
+  prepareParallel?: boolean;
   fullTestCommand?: string;
   lockPath?: string;
   lockTimeoutMs?: number;
@@ -156,6 +157,7 @@ const ALLOWED_CONFIG_KEYS = new Set([
   'mode',
   'order',
   'prepareCommands',
+  'prepareParallel',
   'refs',
   'reportPath',
   'testCountPatterns',
@@ -569,6 +571,9 @@ export function validateIntegrationConfig(config: unknown): string[] {
   validateOptionalStringField(config.fullTestCommand, 'fullTestCommand', errors);
   validateOptionalStringField(config.commitMessagePrefix, 'commitMessagePrefix', errors, true);
   validatePrepareCommands(config.prepareCommands, errors);
+  if (config.prepareParallel !== undefined && typeof config.prepareParallel !== 'boolean') {
+    errors.push('prepareParallel must be a boolean');
+  }
   validateTestCountPatterns(config.testCountPatterns, errors);
 
   const fullTestCommand: unknown = config.fullTestCommand;
@@ -788,17 +793,23 @@ function parsePytestSummaryCount(line: string): number | null {
   return parsePytestBody(body);
 }
 
+// A source-location log prefix (`foo_test.go:10: --- PASS: fake ...`, as
+// printed by `t.Log` under `go test -v`) is not a turbo prefix, even
+// though stripTurboPrefix would strip it: letting it through would turn
+// quoted log text into a summary line and over-count. Turbo prefixes
+// are `pkg:task` with a non-numeric task segment, so they never match.
+// Applied at every tier (test, file, package) so quoted `Test Files ...`
+// or `ok <pkg> ...` text cannot manufacture evidence either.
+function isSourceLocationLine(rawLine: string): boolean {
+  return stripTurboPrefix(rawLine).trim() !== rawLine.trim() && /^\S+:\d+:/.test(rawLine.trim());
+}
+
 function classifyTestLevelLine(rawLine: string): LineTierMatch | null {
   const line = stripTurboPrefix(rawLine).trim();
   if (line === '') {
     return null;
   }
-  // A source-location log prefix (`foo_test.go:10: --- PASS: fake ...`, as
-  // printed by `t.Log` under `go test -v`) is not a turbo prefix, even
-  // though stripTurboPrefix would strip it: letting it through would turn
-  // quoted log text into a summary line and over-count. Turbo prefixes
-  // are `pkg:task` with a non-numeric task segment, so they never match.
-  if (line !== rawLine.trim() && /^\S+:\d+:/.test(rawLine.trim())) {
+  if (isSourceLocationLine(rawLine)) {
     return null;
   }
   const nodeMatch = NODE_TEST_LINE_PATTERN.exec(line);
@@ -824,7 +835,7 @@ function classifyTestLevelLine(rawLine: string): LineTierMatch | null {
 
 function classifyFileLevelLine(rawLine: string): LineTierMatch | null {
   const line = stripTurboPrefix(rawLine).trim();
-  if (line === '') {
+  if (line === '' || isSourceLocationLine(rawLine)) {
     return null;
   }
   const testFilesMatch = /\bTest Files(\s*:|\s+)\s*(.*?)\s*$/i.exec(line);
@@ -908,6 +919,9 @@ function parseGoTestPackages(
   let firstIndex = -1;
   for (let index = 0; index < lines.length; index += 1) {
     const rawLine = lines[index] ?? '';
+    if (isSourceLocationLine(rawLine)) {
+      continue;
+    }
     const line = stripTurboPrefix(rawLine).trim();
     if (!/^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/.test(line)) {
       continue;
@@ -1163,6 +1177,12 @@ export function parseExecutedTestCount(
       if (goEvent.passingTest) {
         addTestEntry('go-test-json', 'test-count', 1, lineIndex);
       }
+      continue;
+    }
+    // Drop source-location/quoted lines before every later tier (file,
+    // package, spine, dot, generic) so quoted summary text in a log line
+    // cannot manufacture evidence at any tier, not just the test tier.
+    if (isSourceLocationLine(line)) {
       continue;
     }
     filteredLines.push(line);

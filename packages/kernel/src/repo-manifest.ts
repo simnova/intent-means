@@ -34,6 +34,7 @@ export type RepoManifestCoChangePair = CoChangePair;
 export interface RepoManifestIntegration {
   commit_prefix?: string;
   merge_languages?: string[];
+  prepare_parallel?: boolean;
 }
 
 export interface RepoManifest {
@@ -63,7 +64,7 @@ const TOP_LEVEL_KEYS = new Set([
   'integration',
 ]);
 const TEST_KEYS = new Set(['command', 'parser', 'environment_tier', 'min_test_count']);
-const INTEGRATION_KEYS = new Set(['commit_prefix', 'merge_languages']);
+const INTEGRATION_KEYS = new Set(['commit_prefix', 'merge_languages', 'prepare_parallel']);
 const CO_CHANGE_PAIR_KEYS = new Set([
   'id',
   'label',
@@ -361,9 +362,20 @@ function parseIntegrationSection(
       errors,
     );
   }
+  let prepareParallel: boolean | undefined;
+  if (value.prepare_parallel !== undefined) {
+    if (typeof value.prepare_parallel !== 'boolean') {
+      errors.push('manifest.integration.prepare_parallel must be a boolean');
+    } else {
+      prepareParallel = value.prepare_parallel;
+    }
+  }
   const integration: RepoManifestIntegration = {};
   if (commitPrefix !== undefined) {
     integration.commit_prefix = commitPrefix;
+  }
+  if (prepareParallel !== undefined) {
+    integration.prepare_parallel = prepareParallel;
   }
   if (mergeLanguages !== undefined) {
     integration.merge_languages = mergeLanguages;

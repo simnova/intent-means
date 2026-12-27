@@ -231,6 +231,15 @@ function lexGo(text: string): LexResult {
       push('number', value);
       continue;
     }
+    // Go lexes `++`/`--` as single postfix operators, and automatic
+    // semicolon insertion terminates the statement after them: `count++`
+    // followed by a newline is a complete statement, not a binary `+`
+    // continuation. Spaced `+ +` stays two tokens (binary plus unary).
+    if ((ch === '+' || ch === '-') && next === ch) {
+      push('punct', ch + ch);
+      index += 2;
+      continue;
+    }
     push('punct', ch);
     index += 1;
   }
@@ -376,6 +385,9 @@ function isEntryStart(tokens: GoToken[], index: number): boolean {
   if (!token.newlineBefore) {
     return false;
   }
+  // Postfix `++`/`--` terminate the statement (semicolon insertion), so
+  // they are deliberately absent from the binary-continuation list below:
+  // the next line starts a new entry.
   if (
     previous.kind === 'punct' &&
     [
@@ -734,7 +746,13 @@ function canEndExpression(token: GoToken | undefined): boolean {
   if (token.kind !== 'punct') {
     return true;
   }
-  return token.value === ')' || token.value === ']' || token.value === '}';
+  return (
+    token.value === ')' ||
+    token.value === ']' ||
+    token.value === '}' ||
+    token.value === '++' ||
+    token.value === '--'
+  );
 }
 
 function scanKeyExpression(tokens: GoToken[], start: number): GoToken[] | null {

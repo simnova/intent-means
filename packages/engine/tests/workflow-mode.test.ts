@@ -410,6 +410,70 @@ describe('workflow_mode with PGLite', () => {
     expect(events[1]?.matched_constraint_ids).toEqual(['C-1']);
   });
 
+  it('treats a pathless blocking constraint as always touched on a trunk push', async () => {
+    await registerRepo({ workflow_mode: 'trunk_direct' });
+    await replaceIntentConstraints([
+      {
+        id: 'C-GLOBAL',
+        invariant: 'Global owner review',
+        watch_paths: [],
+        surface: 'owner_review',
+        blocks_merge: true,
+        status: 'active',
+      },
+      {
+        id: 'C-NOTE',
+        invariant: 'Global note',
+        watch_paths: [],
+        surface: 'owner_review',
+        blocks_merge: false,
+        status: 'active',
+      },
+    ]);
+    await deliverPush({
+      commits: [{ added: [], modified: ['README.md'], removed: [] }],
+    });
+    const events = await loadTrunkEvents();
+    expect(events[0]?.matched_constraint_ids).toEqual(['C-GLOBAL', 'C-NOTE']);
+    expect(events[0]?.hard_constraint_touched).toBe(true);
+    expect(events[0]?.evaluation_complete).toBe(true);
+  });
+
+  it('does not treat a constraint scoped only to another repo as pathless', async () => {
+    await registerRepo({ workflow_mode: 'trunk_direct' });
+    await replaceIntentConstraints([
+      {
+        id: 'C-OTHER',
+        invariant: 'Other repo rule',
+        watch_paths: [{ github_repo_id: 999, prefix: 'packages/other/' }],
+        surface: 'owner_review',
+        blocks_merge: true,
+        status: 'active',
+      },
+    ]);
+    await deliverPush({
+      commits: [{ added: [], modified: ['README.md'], removed: [] }],
+    });
+    let events = await loadTrunkEvents();
+    expect(events[0]?.matched_constraint_ids).toEqual([]);
+    expect(events[0]?.hard_constraint_touched).toBe(false);
+
+    // Incomplete evaluation must not fail closed for this repo either:
+    // the blocking constraint watches only the other repo.
+    github.failCompareCommits = true;
+    await deliverPush(
+      {
+        after: '4444444444444444444444444444444444444444',
+        commits: undefined,
+      },
+      'd-other-incomplete',
+    );
+    events = await loadTrunkEvents();
+    expect(events[1]?.matched_constraint_ids).toEqual([]);
+    expect(events[1]?.hard_constraint_touched).toBe(false);
+    expect(events[1]?.evaluation_complete).toBe(false);
+  });
+
   it('matches a blocks_merge false constraint without hard touch', async () => {
     await registerRepo({ workflow_mode: 'trunk_direct' });
     await deliverPush({
@@ -625,6 +689,32 @@ describe('workflow_mode with PGLite', () => {
     expect(faults).toHaveLength(1);
     expect(faults[0]?.ref_id).toBe(AFTER);
   });
+
+  async function replaceIntentConstraints(constraints: Record<string, unknown>[]) {
+    const result = await handleHttpTool(
+      runtime,
+      'upsert_intent',
+      {
+        expected_intent_version: 1,
+        purpose: 'Ship auth',
+        end_state: 'Users sign in',
+        outcomes: [
+          {
+            id: 'O-1',
+            observable: 'Users can sign in',
+            proof: 'Login works',
+            watch_paths: [{ github_repo_id: 11, prefix: 'packages/auth/' }],
+            status: 'active',
+          },
+        ],
+        constraints,
+        forbidden: [],
+        unlocked: [],
+      },
+      auth(ownerToken),
+    );
+    expect(result.status).toBe(200);
+  }
 
   async function registerRepo(extra: Record<string, unknown> = {}) {
     const { github_repo_id: repoId = 11, ...rest } = extra;

@@ -56,7 +56,11 @@ describe('parseRepoManifest: valid manifests', () => {
           rationale: 'Generated code must be regenerated whenever the schema changes',
         },
       ],
-      integration: { commit_prefix: 'feat(core):', merge_languages: ['go'] },
+      integration: {
+        commit_prefix: 'feat(core):',
+        merge_languages: ['go'],
+        prepare_parallel: true,
+      },
     });
     expect(manifest.workflow_mode).toBe('pr_gated');
     expect(manifest.test).toEqual({
@@ -65,7 +69,11 @@ describe('parseRepoManifest: valid manifests', () => {
       environment_tier: 'offline_ci',
       min_test_count: 42,
     });
-    expect(manifest.integration).toEqual({ commit_prefix: 'feat(core):', merge_languages: ['go'] });
+    expect(manifest.integration).toEqual({
+      commit_prefix: 'feat(core):',
+      merge_languages: ['go'],
+      prepare_parallel: true,
+    });
     expect(manifest.co_change_pairs?.[0]?.parity_test_paths).toEqual([
       'internal/pb/parity_test.go',
     ]);

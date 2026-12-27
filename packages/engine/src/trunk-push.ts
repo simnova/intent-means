@@ -189,10 +189,16 @@ export async function evaluateTrunkPush(
       continue;
     }
     const prefixes = filterRepoPrefixes(constraint.watch_paths, githubRepoId);
-    if (constraint.blocks_merge && prefixes.length > 0) {
+    // Empty watch_paths is a globally scoped constraint (cf.
+    // scope-gate.ts touchedConstraintsFor): it is always touched on a
+    // trunk push in this repo. A constraint whose watch_paths are all
+    // scoped to another repo also yields no prefixes here, but it is
+    // not global and must not match or fail closed for this repo.
+    const pathless = constraint.watch_paths.length === 0;
+    if (constraint.blocks_merge && (pathless || prefixes.length > 0)) {
       watchesTrunkRepoBlocksMerge = true;
     }
-    if (anyPathMatches(changedPaths, prefixes)) {
+    if (pathless || anyPathMatches(changedPaths, prefixes)) {
       matched.push(constraint);
     }
   }

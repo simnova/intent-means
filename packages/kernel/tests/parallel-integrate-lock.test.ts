@@ -271,6 +271,42 @@ describe('integrate-parallel CLI: lock and signals', () => {
     expect(existsSync(lockPath)).toBe(false);
   }, 30000);
 
+  it('stale-lock recovery refuses to delete a non-lock directory with unrelated files', async () => {
+    const fixture = await createFixture();
+    const { names } = createOneBranch(fixture);
+    const victimPath = path.join(fixture.outside, 'victim.lock');
+    mkdirSync(path.join(victimPath, 'keep'), { recursive: true });
+    writeTextFile(path.join(victimPath, 'important.txt'), 'do not delete\n');
+    writeTextFile(path.join(victimPath, 'keep', 'data.txt'), 'precious\n');
+    backdate(path.join(victimPath, 'keep', 'data.txt'));
+    backdate(path.join(victimPath, 'keep'));
+    backdate(victimPath);
+    const result = await runIntegrate(fixture.repo, [
+      '--repo',
+      fixture.repo,
+      '--refs',
+      names.join(','),
+      '--mode',
+      'batch',
+      '--prepare',
+      regenerateCommand(fixture),
+      '--test-cmd',
+      lockedTestCommand(fixture),
+      '--lock-path',
+      victimPath,
+      '--lock-timeout-ms',
+      '5000',
+      '--json',
+    ]);
+    assertRun(result, 1);
+    const report = parseReport(result.stdout);
+    expect(report.stage).toBe('lock');
+    expect(report.error ?? '').toContain('unrecognized');
+    expect(report.error ?? '').toContain(victimPath);
+    expect(readFileSync(path.join(victimPath, 'important.txt'), 'utf8')).toBe('do not delete\n');
+    expect(readFileSync(path.join(victimPath, 'keep', 'data.txt'), 'utf8')).toBe('precious\n');
+  }, 30000);
+
   it('orphaned .recover mutex past the grace period no longer blocks stale recovery', async () => {
     const fixture = await createFixture();
     const { names } = createOneBranch(fixture);

@@ -1304,6 +1304,41 @@ describe('Go duplicate fragment statements and case order hazards', () => {
     expect(result.content).toBe(content);
   });
 
+  it('detects a declaration after postfix ++/-- (statement terminators, not continuations)', () => {
+    for (const increment of ['count++', 'count--']) {
+      expect(
+        goConflictingNames(
+          analyzeGoSide([increment, 'result := compute()']),
+          analyzeGoSide(['result := other()']),
+        ),
+      ).toEqual(['result']);
+    }
+    // A spaced binary `+` at end of line is still a continuation, so the
+    // following line is not a new entry and declares nothing.
+    expect(
+      goConflictingNames(
+        analyzeGoSide(['count = count +', 'result := compute()']),
+        analyzeGoSide(['result := other()']),
+      ),
+    ).toEqual([]);
+  });
+
+  it('fails closed when a declaration after postfix ++ collides across sides', () => {
+    const content = diff3Text({
+      ours: ['count++', 'result := compute()'],
+      theirs: ['result := other()'],
+    });
+
+    const result = combineDiff3Insertions(content, { filePath: 'a.go' });
+
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['result'],
+    });
+    expect(result.content).toBe(content);
+  });
+
   it('does not resolve a loose statement against a leading case clause', () => {
     const cases: { ours: string[]; theirs: string[] }[] = [
       { ours: ['x++'], theirs: ['case 3:', '\ty()'] },
