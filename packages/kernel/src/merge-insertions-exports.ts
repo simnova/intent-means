@@ -57,11 +57,77 @@ function previousNonWhitespace(text: string, index: number): string | undefined 
   return cursor >= 0 ? text[cursor] : undefined;
 }
 
-export function isRegexStart(text: string, index: number): boolean {
-  let cursor = index - 1;
+const OPERAND_EXPECTING_KEYWORDS = new Set([
+  'await',
+  'case',
+  'delete',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'return',
+  'throw',
+  'typeof',
+  'void',
+  'yield',
+]);
+
+function previousNonWhitespaceIndex(text: string, end: number): number {
+  let cursor = end - 1;
   while (cursor >= 0 && /\s/.test(text[cursor] ?? '')) {
     cursor -= 1;
   }
+  return cursor;
+}
+
+function isOperandEndBefore(text: string, tokenStart: number): boolean {
+  let cursor = previousNonWhitespaceIndex(text, tokenStart);
+  while (cursor >= 0 && text[cursor] === '!') {
+    cursor = previousNonWhitespaceIndex(text, cursor);
+  }
+  if (cursor < 0) {
+    return false;
+  }
+  const ch = text[cursor] ?? '';
+  return /[A-Za-z0-9_$)\]}'"`]/.test(ch) || ch.charCodeAt(0) > 127;
+}
+
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0;
+  let cursor = index - 1;
+  while (cursor >= 0 && text[cursor] === '\\') {
+    backslashes += 1;
+    cursor -= 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function isRegexClosingSlash(text: string, slashIndex: number): boolean {
+  let inClass = false;
+  let cursor = slashIndex - 1;
+  while (cursor >= 0) {
+    const ch = text[cursor] ?? '';
+    if (ch === '\n') {
+      return false;
+    }
+    if (!isEscapedAt(text, cursor)) {
+      if (inClass) {
+        if (ch === '[') {
+          inClass = false;
+        }
+      } else if (ch === ']') {
+        inClass = true;
+      } else if (ch === '/') {
+        return isRegexStart(text, cursor);
+      }
+    }
+    cursor -= 1;
+  }
+  return false;
+}
+
+export function isRegexStart(text: string, index: number): boolean {
+  const cursor = previousNonWhitespaceIndex(text, index);
   if (cursor < 0) {
     return true;
   }
@@ -70,11 +136,52 @@ export function isRegexStart(text: string, index: number): boolean {
     const before = cursor > 0 ? (text[cursor - 1] ?? '') : '';
     return !(/[A-Za-z0-9_$)\]]/.test(before) || before.charCodeAt(0) > 127);
   }
-  if (previous === '>') {
-    const before = cursor > 0 ? (text[cursor - 1] ?? '') : '';
-    return before === '=';
+  if (previous === '.') {
+    return cursor >= 2 && text[cursor - 1] === '.' && text[cursor - 2] === '.';
   }
-  return '=([{,:;!&|?'.includes(previous);
+  if (previous === '+' || previous === '-') {
+    if (cursor > 0 && text[cursor - 1] === previous) {
+      return !isOperandEndBefore(text, cursor - 1);
+    }
+    return true;
+  }
+  if (previous === '/') {
+    if (cursor === index - 1) {
+      return false;
+    }
+    return !isRegexClosingSlash(text, cursor);
+  }
+  if (
+    previous === '<' &&
+    cursor === index - 1 &&
+    /^<\/(?:[A-Za-z][A-Za-z0-9_$.-]*\s*>|>)/.test(text.slice(cursor))
+  ) {
+    return false;
+  }
+  if ('=([{,:;?&|%^*~<>'.includes(previous)) {
+    return true;
+  }
+  let wordStart = cursor;
+  while (wordStart >= 0 && /[A-Za-z0-9_$]/.test(text[wordStart] ?? '')) {
+    wordStart -= 1;
+  }
+  wordStart += 1;
+  const word = text.slice(wordStart, cursor + 1);
+  if (!OPERAND_EXPECTING_KEYWORDS.has(word)) {
+    return false;
+  }
+  if (wordStart === 0) {
+    return true;
+  }
+  const beforeWord = text[wordStart - 1] ?? '';
+  if (beforeWord === '.') {
+    return wordStart >= 3 && text[wordStart - 2] === '.' && text[wordStart - 3] === '.';
+  }
+  return !(
+    /[A-Za-z0-9_$]/.test(beforeWord) ||
+    beforeWord === '\\' ||
+    beforeWord.charCodeAt(0) > 127
+  );
 }
 
 function isBackslashOrNonAscii(text: string, index: number): boolean {

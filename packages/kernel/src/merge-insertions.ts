@@ -877,10 +877,16 @@ function decideSection(
     let ambiguousNames: string[] | null = null;
     if (oursExported.ambiguous && theirsExported.ambiguous) {
       ambiguousNames = [...new Set([...oursExported.names, ...theirsExported.names])].sort();
-    } else if (oursExported.ambiguous && theirsExported.hasExport) {
-      ambiguousNames = [...theirsExported.names].sort();
-    } else if (theirsExported.ambiguous && oursExported.hasExport) {
-      ambiguousNames = [...oursExported.names].sort();
+    } else if (oursExported.ambiguous) {
+      const otherNames = new Set([...theirsExported.names, ...theirsNames]);
+      if (theirsExported.hasExport || otherNames.size > 0) {
+        ambiguousNames = [...otherNames].sort();
+      }
+    } else if (theirsExported.ambiguous) {
+      const otherNames = new Set([...oursExported.names, ...oursNames]);
+      if (oursExported.hasExport || otherNames.size > 0) {
+        ambiguousNames = [...otherNames].sort();
+      }
     }
     if (ambiguousNames !== null) {
       return unresolved('conflicting-names', ambiguousNames);

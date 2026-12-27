@@ -1358,6 +1358,19 @@ describe('exported variable declarations', () => {
     );
   });
 
+  it('fails closed on declarators after regexes following operators and keywords', () => {
+    expectExportRefused(
+      ['export const a = "" + /\\/\\//, b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+    expectExportRefused(
+      ['export const a = typeof /\\/\\//, b = 2;'],
+      ["export { b } from './b.js';"],
+      ['b'],
+    );
+  });
+
   it('does not resolve an unterminated regex after an arrow function', () => {
     const content = diff3Text({
       ours: ['export const a = () => /"/, b = 2;'],
@@ -1382,6 +1395,10 @@ describe('exported variable declarations', () => {
       expect(result.sections[0]?.resolved).toBe(false);
       expect(result.content).toBe(content);
     }
+  });
+
+  it('fails closed when an ambiguous exported name faces a declared name', () => {
+    expectExportRefused(['export const \\u0062 = 1;'], ['const b = 2;'], ['b']);
   });
 });
 
