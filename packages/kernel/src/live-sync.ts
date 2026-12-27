@@ -33,6 +33,14 @@ export interface SyncBroadcast {
   paths: string[];
   symbols: string[];
   created_at: string;
+  /**
+   * Only present (true) on the value returned by publishBroadcast when the
+   * call is a consecutive duplicate retry of that lane's latest broadcast
+   * and the existing broadcast is returned without appending a new sequence.
+   * Never persisted in the ledger, so broadcasts read back from the ledger
+   * (poll/status and all fresh publishes) do not carry this field.
+   */
+  deduplicated?: boolean;
 }
 
 export interface PathOverlap {
@@ -600,6 +608,10 @@ function writeCursor(dirs: SyncDirs, lane: string, cursor: number): void {
   });
 }
 
+function isSameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((entry, index) => entry === b[index]);
+}
+
 function pathsOverlap(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
@@ -929,6 +941,26 @@ export function publishBroadcast(syncDir: string, opts: PublishBroadcastOptions)
   return withPublishLock(dirs, () => {
     ensureDir(dirs.root);
     const events = readEvents(dirs);
+    // Consecutive duplicate retry for this lane: if this lane's latest
+    // broadcast already has exactly the same kind, summary, and normalized
+    // paths/symbols (both sides are normalized above and when read back),
+    // return that broadcast instead of appending a new sequence. Checking
+    // inside the publish lock keeps concurrent retries from both appending.
+    let latestFromLane: SyncBroadcast | undefined;
+    for (const event of events) {
+      if (event.lane === lane) {
+        latestFromLane = event;
+      }
+    }
+    if (
+      latestFromLane !== undefined &&
+      latestFromLane.kind === kind &&
+      latestFromLane.summary === summary &&
+      isSameStringList(latestFromLane.paths, paths) &&
+      isSameStringList(latestFromLane.symbols, symbols)
+    ) {
+      return { ...latestFromLane, deduplicated: true };
+    }
     let maxSeq = 0;
     const ids = new Set<string>();
     for (const event of events) {
