@@ -13,7 +13,7 @@ The kernel implementation is `packages/kernel/src/machine-coordinator.ts`
 (slot pools, quiesce, status/capacity); worktree cleanup lives in
 `packages/kernel/src/worktree-cleanup.ts`. The CLI is
 `scripts/machine-coord.mjs` (`machine:run`, `machine:quiesce`,
-`machine:status`, `machine:cleanup`, `machine:snippet`).
+`machine:status`, `machine:cleanup`, `machine:protect`, `machine:snippet`).
 
 Lock-root resolution, in order:
 
@@ -123,13 +123,20 @@ node scripts/machine-coord.mjs status --lock-root /path/to/locks --json
 node scripts/machine-coord.mjs cleanup --root ~/worktrees --lock-root /path/to/locks --json
 node scripts/machine-coord.mjs cleanup --root ~/worktrees --apply
 
+# Persistent protected worktrees (default ~/.intentmeans/protected-worktrees.json,
+# or --protected-file / $INTENTMEANS_PROTECTED_WORKTREES_FILE). Cleanup always
+# merges this list and fails safe (exits non-zero, removes nothing) if it is corrupt.
+node scripts/machine-coord.mjs protect add ~/worktrees/long-lived-server
+node scripts/machine-coord.mjs protect list --json
+node scripts/machine-coord.mjs protect remove ~/worktrees/long-lived-server
+
 # Integration snippets for agent instruction files (print-only).
 node scripts/machine-coord.mjs snippet
 node scripts/machine-coord.mjs snippet --agent codex
 ```
 
 Equivalent pnpm scripts: `machine:run`, `machine:quiesce`,
-`machine:status`, `machine:cleanup`, `machine:snippet` (append flags after
+`machine:status`, `machine:cleanup`, `machine:protect`, `machine:snippet` (append flags after
 `--`, e.g. `pnpm machine:status -- --lock-root …`; for `run`/`quiesce` the
 command itself follows the CLI's `--`).
 
@@ -143,9 +150,11 @@ status or capacity output.
 
 ```ts
 import {
+  addPersistentProtectedPaths,
   cleanupManagedWorktrees,
   readMachineCapacitySnapshot,
   readMachineCoordinatorStatus,
+  removePersistentProtectedPaths,
   runCommandWithMachineSlot,
   withMachineSlot,
   withQuiesce,
@@ -182,6 +191,12 @@ const report = await cleanupManagedWorktrees({
   ...locks,
   dryRun: true, // default; set false (or pass --apply) to remove
 });
+
+// Persistent protected paths are loaded and merged automatically by
+// scan/cleanup (default ~/.intentmeans/protected-worktrees.json, overridable
+// via INTENTMEANS_PROTECTED_WORKTREES_FILE or protectedPathsFile):
+addPersistentProtectedPaths(['/path/to/long-lived-worktree']);
+removePersistentProtectedPaths(['/path/to/long-lived-worktree']);
 ```
 
 ## Occasional LAN capacity reporting
@@ -216,11 +231,72 @@ probing of other machines.
 classified before anything happens:
 
 - `skip-main` — the main working copy (`.git` is a directory).
-- `skip-protected` — matches a `--protect` path (overlap either way).
-- `skip-active` — a live slot or quiesce holder's cwd is inside it.
+- `skip-protected` — matches a `--protect` path or a persistent protected
+  path (below; overlap either way).
+- `skip-active` — a live slot or quiesce holder's cwd is inside it, or a
+  live process was detected in it (below).
 - `skip-recent` — modified within `--min-age-hours` (default 24).
-- `skip-uncertain` — not a linked worktree, unreadable git state, or a
-  symlink escaping the managed root.
+- `skip-uncertain` — not a linked worktree, unreadable git state, a
+  symlink escaping the managed root, or a failed live-process inspection
+  (below: cleanup fails safe rather than guessing).
+
+### Live-process detection (fail-safe)
+
+A compute-slot lock is not the only sign a worktree is in use: a
+long-lived server started from inside a worktree (even with a relative
+script path) may hold no slot at all. Before classifying anything,
+cleanup therefore probes live processes once
+(`detectLiveProcessWorktreeUsage`, on by default — `checkLiveProcesses:
+false` disables it, and `liveProcessProbe` can inject a custom probe for
+tests):
+
+- process working directories: `lsof -nP -d cwd -Fn` on macOS (and other
+  non-Linux POSIX), or `/proc/<pid>/cwd` + `/proc/<pid>/exe` on Linux;
+- process command lines: `ps -eww -o pid=,args=` (verified identical on
+  macOS as `pid=,command=`).
+
+The probing process itself (and its probe children) are excluded, other
+live processes — servers, shells — are not. A candidate is `skip-active`
+when any other live process's cwd is the worktree or inside it
+(`Live process active in worktree (pid …: cwd)`), or when its command
+line/executable references the worktree path with a proper path boundary
+(`/foo/bar` does not match `/foo/bar2`)
+(`Live process executing from worktree (pid …)`).
+
+This probe is **fail-safe**: if either the cwd probe or the `ps` probe
+cannot run (binary missing, failing exit with no output, or an injected
+probe reporting `{ ok: false, error }`), no candidate is classified
+`removable-clean` or `removable-after-backup`. Candidates that are not
+already `skip-main`/`skip-protected` (or otherwise uncertain) become
+`skip-uncertain` with a "Live process inspection failed … cleanup failed
+safe" reason, and a warning is added to the report.
+
+### Persistent protected paths
+
+Important worktrees (long-lived servers, research checkouts) can be
+protected once instead of passing `--protect` on every run. The default
+file is `~/.intentmeans/protected-worktrees.json`, overridable with
+`$INTENTMEANS_PROTECTED_WORKTREES_FILE`, the kernel `protectedPathsFile`
+option, or the CLI `--protected-file <path>` flag (on both `cleanup` and
+`protect`). The file is `{ "version": 1, "paths": [...] }` with resolved,
+deduplicated absolute paths, written atomically (temp file + rename):
+
+```bash
+node scripts/machine-coord.mjs protect add ~/worktrees/long-lived-server
+node scripts/machine-coord.mjs protect list [--protected-file <path>] [--json]
+node scripts/machine-coord.mjs protect remove <path> [--protected-file <path>] [--json]
+```
+
+Kernel equivalents: `resolveProtectedWorktreesFile`,
+`readPersistentProtectedPaths`, `addPersistentProtectedPaths`, and
+`removePersistentProtectedPaths`. A missing file simply means no
+persistent protections. A file that exists but is unreadable or has
+invalid JSON/schema is **an error, never silently ignored**:
+`readPersistentProtectedPaths` and friends throw, and
+`scanManagedWorktrees`/`cleanupManagedWorktrees` throw before
+classifying or removing anything, so the CLI exits non-zero and deletes
+nothing.
+
 - `removable-clean` — linked worktree, clean, head covered by a
   remote/main/master ref, no preserved assets.
 - `removable-after-backup` — has unpushed commits, uncommitted/staged

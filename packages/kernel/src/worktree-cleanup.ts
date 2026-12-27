@@ -8,7 +8,9 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -140,9 +142,91 @@ export interface WorktreeBackupInfo {
   worktreePath: string;
 }
 
+export interface LiveProcessInfo {
+  pid: number;
+  cwd?: string;
+  exe?: string;
+  commandLine?: string;
+  args?: string;
+  command?: string;
+}
+
+export interface LiveProcessProbeResultObject {
+  ok: boolean;
+  error?: string;
+  processes?: LiveProcessInfo[];
+  excludePids?: number[];
+}
+
+export type LiveProcessProbeResult = LiveProcessProbeResultObject | LiveProcessInfo[];
+
+export interface LiveProcessMatch {
+  pid: number;
+  candidate: string;
+  candidatePath?: string;
+  kind: 'cwd' | 'command' | 'exe';
+  cwd?: string;
+  exe?: string;
+  commandLine?: string;
+  reason: string;
+}
+
+export interface DetectLiveProcessWorktreeUsageOptions {
+  candidatePath?: string;
+  candidatePaths?: string[];
+  candidate?: string;
+  candidates?: string[];
+  paths?: string[];
+  worktrees?: string[];
+  checkLiveProcesses?: boolean;
+  liveProcessProbe?: LiveProcessProbe;
+  excludePids?: number[];
+  platform?: string;
+  procRoot?: string;
+  lsofPath?: string;
+  psPath?: string;
+}
+
+export type LiveProcessProbe = (
+  options?: DetectLiveProcessWorktreeUsageOptions,
+) => LiveProcessProbeResult;
+
+export interface LiveProcessUsageResult {
+  ok: boolean;
+  error?: string;
+  processes: LiveProcessInfo[];
+  matches: LiveProcessMatch[];
+  excludePids: number[];
+}
+
+export interface PersistentProtectedPathsOptions {
+  protectedPathsFile?: string;
+  protectedFile?: string;
+  protectedWorktreesFile?: string;
+  file?: string;
+  env?: NodeJS.ProcessEnv;
+  homedir?: string;
+  homeDir?: string;
+}
+
+export interface PersistentProtectedPathsResult {
+  file: string;
+  exists: boolean;
+  paths: string[];
+}
+
 export interface ScanManagedWorktreesOptions {
   managedRoots: string[];
   protectedPaths?: string[];
+  protectedPathsFile?: string;
+  protectedFile?: string;
+  checkLiveProcesses?: boolean;
+  liveProcessProbe?: LiveProcessProbe;
+  liveProcessExcludePids?: number[];
+  platform?: string;
+  procRoot?: string;
+  lsofPath?: string;
+  psPath?: string;
   activeCwds?: string[];
   activePaths?: string[];
   minAgeHours?: number;
@@ -177,6 +261,7 @@ export interface WorktreeCleanupReport {
   dryRun: boolean;
   scannedAt: string;
   managedRoots: string[];
+  warnings: string[];
   results: WorktreeCleanupEntry[];
   entries: WorktreeCleanupEntry[];
   worktrees: WorktreeCleanupEntry[];
@@ -190,6 +275,10 @@ interface ResolvedCleanupContext {
   options: ScanManagedWorktreesOptions & CleanupManagedWorktreesOptions;
   managedRoots: string[];
   protectedRealPaths: string[];
+  liveProcesses: LiveProcessInfo[];
+  liveProcessOk: boolean;
+  liveProcessError?: string;
+  liveProcessExcludePids: Set<number>;
   activeCwds: string[];
   minAgeHours: number;
   preserveExtensions: Set<string>;
@@ -279,6 +368,594 @@ function pathsOverlap(a: string, b: string): boolean {
   return isPathInsideDirectory(a, b) || isPathInsideDirectory(b, a);
 }
 
+function homeDirForOptions(
+  options?: PersistentProtectedPathsOptions | ScanManagedWorktreesOptions | string,
+): string {
+  if (typeof options === 'object' && options !== null) {
+    if (options.homedir) {
+      return path.resolve(options.homedir);
+    }
+    if (options.homeDir) {
+      return path.resolve(options.homeDir);
+    }
+    const envHome = options.env?.HOME?.trim();
+    if (envHome) {
+      return path.resolve(envHome);
+    }
+  }
+  return osHomedir();
+}
+
+function expandHomePath(input: string, home: string): string {
+  if (input === '~') {
+    return home;
+  }
+  if (input.startsWith('~/') || input.startsWith('~\\')) {
+    return path.join(home, input.slice(2));
+  }
+  return input;
+}
+
+export function resolveProtectedWorktreesFile(
+  options?: PersistentProtectedPathsOptions | string,
+): string {
+  const home = homeDirForOptions(options);
+  if (typeof options === 'string') {
+    const trimmed = options.trim();
+    if (trimmed) {
+      return path.resolve(expandHomePath(trimmed, home));
+    }
+  }
+  const explicit =
+    typeof options === 'object' && options !== null
+      ? (options.protectedPathsFile ??
+        options.protectedFile ??
+        options.protectedWorktreesFile ??
+        options.file)
+      : undefined;
+  if (explicit?.trim()) {
+    return path.resolve(expandHomePath(explicit.trim(), home));
+  }
+  const env =
+    (typeof options === 'object' && options !== null ? options.env : undefined) ?? process.env;
+  const envFile = env.INTENTMEANS_PROTECTED_WORKTREES_FILE?.trim();
+  if (envFile) {
+    return path.resolve(expandHomePath(envFile, home));
+  }
+  return path.join(home, '.intentmeans', 'protected-worktrees.json');
+}
+
+function normalizeProtectedPath(
+  input: string,
+  options?: PersistentProtectedPathsOptions | string,
+): string {
+  const home = homeDirForOptions(options);
+  return canonicalPath(path.resolve(expandHomePath(input.trim(), home)));
+}
+
+function corruptProtectedError(file: string, detail: string): Error {
+  return new Error(`Invalid or corrupt persistent protected worktrees file at ${file}: ${detail}`);
+}
+
+export function readPersistentProtectedPaths(
+  options?: PersistentProtectedPathsOptions | string,
+): PersistentProtectedPathsResult {
+  const file = resolveProtectedWorktreesFile(options);
+  if (!existsSync(file)) {
+    return { file, exists: false, paths: [] };
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (error) {
+    throw corruptProtectedError(
+      file,
+      `unable to read file (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw corruptProtectedError(
+      file,
+      `invalid JSON (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw corruptProtectedError(file, 'expected an object with version 1 and a paths array');
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.version !== 1) {
+    throw corruptProtectedError(file, 'expected version 1');
+  }
+  if (!Array.isArray(record.paths)) {
+    throw corruptProtectedError(file, 'expected paths to be an array of strings');
+  }
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of record.paths) {
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      throw corruptProtectedError(file, 'expected paths to be an array of strings');
+    }
+    const normalized = normalizeProtectedPath(entry, options);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      paths.push(normalized);
+    }
+  }
+  return { file, exists: true, paths };
+}
+
+function writePersistentProtectedPaths(file: string, paths: string[]): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify({ version: 1, paths }, null, 2)}\n`, 'utf8');
+    renameSync(tmp, file);
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Best-effort cleanup of the temporary file.
+    }
+    throw error;
+  }
+}
+
+export function addPersistentProtectedPaths(
+  paths: string[] | string,
+  options?: PersistentProtectedPathsOptions | string,
+): PersistentProtectedPathsResult {
+  const entries = Array.isArray(paths) ? paths : typeof paths === 'string' ? [paths] : null;
+  if (entries === null) {
+    throw new Error('Protected paths must be an array of strings');
+  }
+  const current = readPersistentProtectedPaths(options);
+  const merged = [...current.paths];
+  for (const entry of entries) {
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      throw new Error(`Invalid protected path: ${String(entry)}`);
+    }
+    const normalized = normalizeProtectedPath(entry, options);
+    if (!merged.includes(normalized)) {
+      merged.push(normalized);
+    }
+  }
+  writePersistentProtectedPaths(current.file, merged);
+  return { file: current.file, exists: true, paths: merged };
+}
+
+export function removePersistentProtectedPaths(
+  paths: string[] | string,
+  options?: PersistentProtectedPathsOptions | string,
+): PersistentProtectedPathsResult {
+  const entries = Array.isArray(paths) ? paths : typeof paths === 'string' ? [paths] : null;
+  if (entries === null) {
+    throw new Error('Protected paths must be an array of strings');
+  }
+  const current = readPersistentProtectedPaths(options);
+  if (!current.exists) {
+    return current;
+  }
+  const toRemove = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      throw new Error(`Invalid protected path: ${String(entry)}`);
+    }
+    toRemove.add(normalizeProtectedPath(entry, options));
+  }
+  const remaining = current.paths.filter((entry) => !toRemove.has(entry));
+  writePersistentProtectedPaths(current.file, remaining);
+  return { file: current.file, exists: true, paths: remaining };
+}
+
+interface NormalizedLiveProbe {
+  ok: boolean;
+  error?: string;
+  processes: LiveProcessInfo[];
+  excludePids: number[];
+}
+
+function normalizeLiveProcessInfo(raw: unknown): LiveProcessInfo | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  const pid =
+    typeof record.pid === 'number'
+      ? record.pid
+      : typeof record.pid === 'string'
+        ? Number.parseInt(record.pid, 10)
+        : Number.NaN;
+  if (!Number.isFinite(pid)) {
+    return null;
+  }
+  const pickString = (...keys: string[]): string | undefined => {
+    for (const key of keys) {
+      const value = record[key];
+      if (typeof value === 'string' && value !== '') {
+        return value;
+      }
+    }
+    return undefined;
+  };
+  const info: LiveProcessInfo = { pid };
+  const cwd = pickString('cwd');
+  if (cwd) {
+    info.cwd = cwd;
+  }
+  const exe = pickString('exe', 'executable', 'executablePath');
+  if (exe) {
+    info.exe = exe;
+  }
+  const commandLine = pickString('commandLine', 'args', 'command', 'cmdline');
+  if (commandLine) {
+    info.commandLine = commandLine;
+    info.args = commandLine;
+  }
+  return info;
+}
+
+function normalizeLiveProbeResult(raw: unknown): NormalizedLiveProbe {
+  if (Array.isArray(raw)) {
+    const processes = raw
+      .map((entry) => normalizeLiveProcessInfo(entry))
+      .filter((entry): entry is LiveProcessInfo => entry !== null);
+    return { ok: true, processes, excludePids: [] };
+  }
+  if (typeof raw === 'object' && raw !== null) {
+    const record = raw as Record<string, unknown>;
+    const rawProcesses = Array.isArray(record.processes) ? record.processes : [];
+    const processes = rawProcesses
+      .map((entry) => normalizeLiveProcessInfo(entry))
+      .filter((entry): entry is LiveProcessInfo => entry !== null);
+    const excludePids = Array.isArray(record.excludePids)
+      ? record.excludePids.filter((value): value is number => typeof value === 'number')
+      : [];
+    if (record.ok === false) {
+      return {
+        ok: false,
+        error:
+          typeof record.error === 'string' && record.error.trim()
+            ? record.error
+            : 'live process probe failed',
+        processes,
+        excludePids,
+      };
+    }
+    if (record.ok === true || Array.isArray(record.processes)) {
+      return {
+        ok: true,
+        ...(typeof record.error === 'string' && record.error ? { error: record.error } : {}),
+        processes,
+        excludePids,
+      };
+    }
+    if (typeof record.error === 'string' && record.error) {
+      return { ok: false, error: record.error, processes, excludePids };
+    }
+  }
+  return {
+    ok: false,
+    error: 'live process probe returned an unexpected result',
+    processes: [],
+    excludePids: [],
+  };
+}
+
+function defaultLiveProcessProbe(
+  options?: DetectLiveProcessWorktreeUsageOptions,
+): LiveProcessProbeResultObject {
+  const exclude = new Set<number>([process.pid]);
+  const byPid = new Map<number, LiveProcessInfo>();
+  const errors: string[] = [];
+  const ensure = (pid: number): LiveProcessInfo => {
+    const existing = byPid.get(pid);
+    if (existing) {
+      return existing;
+    }
+    const created: LiveProcessInfo = { pid };
+    byPid.set(pid, created);
+    return created;
+  };
+  const platform = options?.platform ?? process.platform;
+  if (platform === 'linux') {
+    const procRoot = options?.procRoot ?? '/proc';
+    try {
+      const entries = readdirSync(procRoot);
+      for (const entry of entries) {
+        if (!/^\d+$/.test(entry)) {
+          continue;
+        }
+        const pid = Number.parseInt(entry, 10);
+        if (exclude.has(pid)) {
+          continue;
+        }
+        let cwd: string | undefined;
+        try {
+          cwd = readlinkSync(path.join(procRoot, entry, 'cwd'));
+        } catch {
+          cwd = undefined;
+        }
+        let exe: string | undefined;
+        try {
+          exe = readlinkSync(path.join(procRoot, entry, 'exe'));
+        } catch {
+          exe = undefined;
+        }
+        if (cwd || exe) {
+          const info = ensure(pid);
+          if (cwd) {
+            info.cwd = cwd;
+          }
+          if (exe) {
+            info.exe = exe;
+          }
+        }
+      }
+    } catch (error) {
+      errors.push(
+        `cwd probe (/proc) failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  } else {
+    const lsofPath = options?.lsofPath ?? 'lsof';
+    const result = spawnSync(lsofPath, ['-nP', '-d', 'cwd', '-Fn'], {
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 15_000,
+    });
+    if (typeof result.pid === 'number') {
+      exclude.add(result.pid);
+    }
+    const stdout = typeof result.stdout === 'string' ? result.stdout : '';
+    if (result.error) {
+      errors.push(`cwd probe (lsof) failed: ${result.error.message}`);
+    } else if ((result.status ?? -1) !== 0 && stdout.trim() === '') {
+      errors.push(`cwd probe (lsof) failed with exit code ${result.status ?? 'unknown'}`);
+    } else {
+      let currentPid: number | null = null;
+      let currentIsCwd = false;
+      for (const line of stdout.split(/\r?\n/)) {
+        if (line.startsWith('p') && /^\d+$/.test(line.slice(1))) {
+          currentPid = Number.parseInt(line.slice(1), 10);
+          currentIsCwd = false;
+        } else if (line.startsWith('f')) {
+          currentIsCwd = line.slice(1) === 'cwd';
+        } else if (line.startsWith('n') && currentPid !== null && currentIsCwd) {
+          const cwd = line.slice(1);
+          if (cwd && !exclude.has(currentPid)) {
+            ensure(currentPid).cwd = cwd;
+          }
+          currentIsCwd = false;
+        }
+      }
+    }
+  }
+
+  const psPath = options?.psPath ?? 'ps';
+  const psResult = spawnSync(psPath, ['-eww', '-o', 'pid=,args='], {
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+    timeout: 15_000,
+  });
+  if (typeof psResult.pid === 'number') {
+    exclude.add(psResult.pid);
+  }
+  const psStdout = typeof psResult.stdout === 'string' ? psResult.stdout : '';
+  if (psResult.error) {
+    errors.push(`command probe (ps) failed: ${psResult.error.message}`);
+  } else if ((psResult.status ?? -1) !== 0 && psStdout.trim() === '') {
+    errors.push(`command probe (ps) failed with exit code ${psResult.status ?? 'unknown'}`);
+  } else {
+    for (const line of psStdout.split(/\r?\n/)) {
+      const match = line.trimStart().match(/^(\d+)\s+(.*)$/);
+      if (!match) {
+        continue;
+      }
+      const pid = Number.parseInt(match[1] ?? '', 10);
+      if (!Number.isFinite(pid) || exclude.has(pid)) {
+        continue;
+      }
+      const commandLine = (match[2] ?? '').trim();
+      if (commandLine) {
+        const info = ensure(pid);
+        info.commandLine = commandLine;
+        info.args = commandLine;
+      }
+    }
+  }
+
+  const processes = [...byPid.values()].filter((entry) => !exclude.has(entry.pid));
+  return {
+    ok: errors.length === 0,
+    ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
+    processes,
+    excludePids: [...exclude],
+  };
+}
+
+function candidateVariants(candidateReal: string, candidatePath?: string): string[] {
+  const variants = new Set<string>();
+  const add = (value?: string): void => {
+    if (value) {
+      variants.add(path.resolve(value));
+    }
+  };
+  add(candidateReal);
+  add(candidatePath);
+  if (candidatePath) {
+    add(canonicalPath(candidatePath));
+  }
+  if (process.platform === 'darwin') {
+    for (const variant of [...variants]) {
+      if (variant.startsWith('/private/')) {
+        variants.add(variant.slice('/private'.length));
+      } else if (variant.startsWith('/')) {
+        variants.add(`/private${variant}`);
+      }
+    }
+  }
+  return [...variants];
+}
+
+function textReferencesCandidate(text: string, candidateReal: string, variants: string[]): boolean {
+  const beforeOk = (char: string | undefined): boolean =>
+    char === undefined || /[\s"'`=:;,([{]/.test(char);
+  const afterOk = (char: string | undefined): boolean =>
+    char === undefined || char === '/' || /[\s"'`=:;,)\]}]/.test(char);
+  for (const variant of variants) {
+    let index = text.indexOf(variant);
+    while (index !== -1) {
+      const before = index === 0 ? undefined : text[index - 1];
+      const after = text[index + variant.length];
+      if (beforeOk(before) && afterOk(after)) {
+        return true;
+      }
+      index = text.indexOf(variant, index + 1);
+    }
+  }
+  for (const tokenRaw of text.split(/[\s"'`]+/)) {
+    for (const piece of tokenRaw.split('=')) {
+      const cleaned = piece.replace(/^[([{]+/, '').replace(/[)\]}.,;:]+$/, '');
+      if (!cleaned || !path.isAbsolute(cleaned)) {
+        continue;
+      }
+      const canonical = canonicalPath(cleaned);
+      if (
+        canonical === candidateReal ||
+        isPathInsideDirectory(canonical, candidateReal) ||
+        variants.some(
+          (variant) => canonical === variant || isPathInsideDirectory(canonical, variant),
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findLiveMatchesForCandidate(
+  processes: LiveProcessInfo[],
+  exclude: Set<number>,
+  candidateReal: string,
+  candidatePath?: string,
+): LiveProcessMatch[] {
+  const variants = candidateVariants(candidateReal, candidatePath);
+  const canonicalReal = canonicalPath(candidateReal);
+  const matches: LiveProcessMatch[] = [];
+  for (const proc of processes) {
+    if (exclude.has(proc.pid) || proc.pid === process.pid) {
+      continue;
+    }
+    if (proc.cwd) {
+      const rawCwd = proc.cwd;
+      const canonicalCwd = canonicalPath(rawCwd);
+      const cwdInside =
+        isPathInsideDirectory(canonicalCwd, canonicalReal) ||
+        variants.some(
+          (variant) =>
+            isPathInsideDirectory(canonicalCwd, variant) ||
+            isPathInsideDirectory(rawCwd, variant) ||
+            isPathInsideDirectory(canonicalCwd, canonicalPath(variant)),
+        );
+      if (cwdInside) {
+        matches.push({
+          pid: proc.pid,
+          candidate: candidateReal,
+          ...(candidatePath ? { candidatePath } : {}),
+          kind: 'cwd',
+          cwd: proc.cwd,
+          ...((proc.commandLine ?? proc.args ?? proc.command)
+            ? { commandLine: proc.commandLine ?? proc.args ?? proc.command }
+            : {}),
+          reason: `Live process active in worktree (pid ${proc.pid}: cwd)`,
+        });
+        continue;
+      }
+    }
+    const exeText = proc.exe;
+    if (exeText && textReferencesCandidate(exeText, canonicalReal, variants)) {
+      matches.push({
+        pid: proc.pid,
+        candidate: candidateReal,
+        ...(candidatePath ? { candidatePath } : {}),
+        kind: 'exe',
+        exe: exeText,
+        reason: `Live process executing from worktree (pid ${proc.pid})`,
+      });
+      continue;
+    }
+    const commandText = proc.commandLine ?? proc.args ?? proc.command;
+    if (commandText && textReferencesCandidate(commandText, canonicalReal, variants)) {
+      matches.push({
+        pid: proc.pid,
+        candidate: candidateReal,
+        ...(candidatePath ? { candidatePath } : {}),
+        kind: 'command',
+        ...(proc.cwd ? { cwd: proc.cwd } : {}),
+        commandLine: commandText,
+        reason: `Live process executing from worktree (pid ${proc.pid})`,
+      });
+    }
+  }
+  return matches;
+}
+
+export function detectLiveProcessWorktreeUsage(
+  options: DetectLiveProcessWorktreeUsageOptions = {},
+): LiveProcessUsageResult {
+  const exclude = new Set<number>([process.pid, ...(options.excludePids ?? [])]);
+  if (options.checkLiveProcesses === false) {
+    return { ok: true, processes: [], matches: [], excludePids: [...exclude] };
+  }
+  let normalized: NormalizedLiveProbe;
+  try {
+    const probe = options.liveProcessProbe ?? defaultLiveProcessProbe;
+    normalized = normalizeLiveProbeResult(probe(options));
+  } catch (error) {
+    normalized = {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      processes: [],
+      excludePids: [],
+    };
+  }
+  for (const pid of normalized.excludePids) {
+    exclude.add(pid);
+  }
+  const candidateList = [
+    ...(options.candidatePath ? [options.candidatePath] : []),
+    ...(options.candidate ? [options.candidate] : []),
+    ...(options.candidatePaths ?? []),
+    ...(options.candidates ?? []),
+    ...(options.paths ?? []),
+    ...(options.worktrees ?? []),
+  ];
+  const matches: LiveProcessMatch[] = [];
+  const seenCandidates = new Set<string>();
+  for (const candidate of candidateList) {
+    const resolved = path.resolve(candidate);
+    if (seenCandidates.has(resolved)) {
+      continue;
+    }
+    seenCandidates.add(resolved);
+    const canonicalCandidate = canonicalPath(resolved);
+    matches.push(
+      ...findLiveMatchesForCandidate(normalized.processes, exclude, canonicalCandidate, resolved),
+    );
+  }
+  return {
+    ok: normalized.ok,
+    ...(normalized.error ? { error: normalized.error } : {}),
+    processes: normalized.processes,
+    matches,
+    excludePids: [...exclude],
+  };
+}
+
 function toSlashes(input: string): string {
   return input.split(path.sep).join('/');
 }
@@ -356,7 +1033,14 @@ function resolveContext(
   options: ScanManagedWorktreesOptions & CleanupManagedWorktreesOptions,
 ): ResolvedCleanupContext {
   const managedRoots = (options.managedRoots ?? []).map((root) => path.resolve(root));
-  const protectedRealPaths = (options.protectedPaths ?? []).map((entry) => canonicalPath(entry));
+  // Throws on a corrupt persistent protected-paths file: fail safe by
+  // never proceeding to classify (let alone remove) anything.
+  const persistent = readPersistentProtectedPaths(options);
+  const protectedRealPaths = [
+    ...new Set(
+      [...(options.protectedPaths ?? []), ...persistent.paths].map((entry) => canonicalPath(entry)),
+    ),
+  ];
   const preserveExtensions = new Set<string>(NON_REGENERABLE_EXTENSIONS);
   for (const ext of [
     ...(options.preserveExtensions ?? []),
@@ -372,6 +1056,9 @@ function resolveContext(
     options,
     managedRoots,
     protectedRealPaths,
+    liveProcesses: [],
+    liveProcessOk: true,
+    liveProcessExcludePids: new Set<number>([process.pid]),
     activeCwds: collectActiveCwds(options),
     minAgeHours: options.minAgeHours ?? DEFAULT_MIN_AGE_HOURS,
     preserveExtensions,
@@ -1015,7 +1702,15 @@ function inspectCandidate(
 
   const lastModifiedMs = stats.lastModifiedMs || ctx.nowMs;
   const ageHours = Math.max(0, (ctx.nowMs - lastModifiedMs) / 3_600_000);
-  const active = !candidate.symlinkEscapes && isActiveCandidate(candidate.realPath, ctx);
+  const slotActive = !candidate.symlinkEscapes && isActiveCandidate(candidate.realPath, ctx);
+  const liveMatches = findLiveMatchesForCandidate(
+    ctx.liveProcesses,
+    ctx.liveProcessExcludePids,
+    candidate.realPath,
+    candidate.entryPath,
+  );
+  const liveActive = !candidate.symlinkEscapes && liveMatches.length > 0;
+  const active = slotActive || liveActive;
   const preservedAssets = git.ok ? stats.preservedAssets : [];
   const nonRegenerableBytes = stats.allNonRegenerableBytes;
   const preservedBytes = git.ok ? preservedBytesFor(stats, candidate.realPath) : 0;
@@ -1039,6 +1734,21 @@ function inspectCandidate(
     if (existsAsDirectory && git.ok && !git.isLinkedWorktree) {
       reasons.push('not-a-linked-worktree');
     }
+  } else if (liveActive) {
+    classification = 'skip-active';
+    reasons.push('live-process');
+    for (const match of liveMatches) {
+      reasons.push(match.reason);
+    }
+    if (slotActive) {
+      reasons.push('active-cwd');
+    }
+  } else if (!ctx.liveProcessOk) {
+    classification = 'skip-uncertain';
+    reasons.push('live-process-inspection-failed');
+    reasons.push(
+      `Live process inspection failed (${ctx.liveProcessError ?? 'unknown error'}); cleanup failed safe`,
+    );
   } else if (active) {
     classification = 'skip-active';
     reasons.push('active-cwd');
@@ -1117,6 +1827,21 @@ function inspectAllCandidates(
     }
   }
   candidates.sort((a, b) => a.entryPath.localeCompare(b.entryPath));
+  if (candidates.length > 0 && options.checkLiveProcesses !== false) {
+    const usage = detectLiveProcessWorktreeUsage({
+      liveProcessProbe: options.liveProcessProbe,
+      excludePids: options.liveProcessExcludePids,
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.procRoot ? { procRoot: options.procRoot } : {}),
+      ...(options.lsofPath ? { lsofPath: options.lsofPath } : {}),
+      ...(options.psPath ? { psPath: options.psPath } : {}),
+      candidates: candidates.map((candidate) => candidate.realPath),
+    });
+    ctx.liveProcesses = usage.processes;
+    ctx.liveProcessOk = usage.ok;
+    ctx.liveProcessError = usage.error;
+    ctx.liveProcessExcludePids = new Set(usage.excludePids);
+  }
   const entries = candidates.map((candidate) => inspectCandidate(candidate, ctx));
   return { ctx, entries };
 }
@@ -1142,6 +1867,11 @@ function buildReport(
     dryRun,
     scannedAt: new Date(ctx.nowMs).toISOString(),
     managedRoots: [...ctx.managedRoots],
+    warnings: ctx.liveProcessOk
+      ? []
+      : [
+          `Live process inspection failed (${ctx.liveProcessError ?? 'unknown error'}); cleanup failed safe`,
+        ],
     results: entries,
     entries,
     worktrees: entries,
