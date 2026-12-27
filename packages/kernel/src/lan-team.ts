@@ -585,6 +585,46 @@ function clampPairingTtlSeconds(body: Record<string, unknown>): number {
   return Math.min(MAX_PAIRING_TTL_SECONDS, Math.max(MIN_PAIRING_TTL_SECONDS, Math.round(seconds)));
 }
 
+const UPDATE_KIND_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const RESERVED_UPDATE_KIND_PREFIXES = ['intent_', 'claim_', 'task_', 'project_', 'node_'] as const;
+const SAFE_PLATFORM_ARCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+
+function assertSafePlatformArchToken(value: string | undefined, field: string): void {
+  if (value !== undefined && !SAFE_PLATFORM_ARCH_PATTERN.test(value)) {
+    throw new HttpError(400, {
+      error: 'VALIDATION_ERROR',
+      message: `${field} must be a short token (letters, digits, '.', '_' or '-' up to 32 characters)`,
+    });
+  }
+}
+
+function rawStringFieldValues(record: Record<string, unknown>, keys: readonly string[]): string[] {
+  const values: string[] = [];
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string') {
+      values.push(value);
+    }
+  }
+  return values;
+}
+
+function assertValidClientUpdateKind(candidate: string): void {
+  if (!UPDATE_KIND_PATTERN.test(candidate)) {
+    throw new HttpError(400, {
+      error: 'BAD_REQUEST',
+      message: 'kind is invalid',
+    });
+  }
+  const normalized = candidate.replace(/-/g, '_');
+  if (RESERVED_UPDATE_KIND_PREFIXES.some((prefix) => normalized.startsWith(prefix))) {
+    throw new HttpError(400, {
+      error: 'BAD_REQUEST',
+      message: 'kind uses a reserved prefix',
+    });
+  }
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const text = JSON.stringify(payload);
   res.writeHead(status, {
@@ -740,6 +780,9 @@ export class LanTeamServer {
     }
     if (existsSync(this.eventsPath())) {
       this.chmodQuiet(this.eventsPath(), 0o600);
+    }
+    if (existsSync(this.ownerTokenPath)) {
+      this.chmodQuiet(this.ownerTokenPath, 0o600);
     }
 
     const loaded = this.loadState();
@@ -973,6 +1016,7 @@ export class LanTeamServer {
       try {
         const existing = readFileSync(this.ownerTokenPath, 'utf8').trim();
         if (existing !== '') {
+          this.chmodQuiet(this.ownerTokenPath, 0o600);
           this.state.ownerTokenHash = hashToken(existing);
           return true;
         }
@@ -1060,10 +1104,10 @@ export class LanTeamServer {
   private persistState(): void {
     // Serialize first, before touching the filesystem or mutating anything
     // on disk: a non-serializable (poisoned) state fails here without
-    // leaving a partial temp file behind. Callers that mutate this.state
-    // roll back to their pre-request snapshot if this write fails (see
-    // handle()), so a failed persist never leaves corrupted in-memory
-    // state behind.
+    // leaving a partial temp file behind. Mutations run inside the
+    // synchronous commitMutation() block, which rolls back to its own
+    // snapshot if this write fails, so a failed persist never leaves
+    // corrupted in-memory state behind.
     const serialized = `${JSON.stringify(this.state, null, 2)}\n`;
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     const target = this.statePath();
@@ -1093,6 +1137,35 @@ export class LanTeamServer {
         rmSync(tmpPath, { force: true });
       } catch {
         // Best-effort temp cleanup.
+      }
+      throw error;
+    }
+  }
+
+  private commitMutation<T>(mutation: () => T): T {
+    // Synchronous-only commit: snapshot, mutate, and persist with no
+    // `await` in between, so no other request can interleave. A failure
+    // rolls back only this block's snapshot — never a stale request-wide
+    // snapshot over commits made by concurrent requests while this
+    // request's body was still in flight.
+    let snapshot: string | undefined;
+    try {
+      snapshot = JSON.stringify(this.state);
+    } catch {
+      snapshot = undefined;
+    }
+    try {
+      const result = mutation();
+      this.persistState();
+      return result;
+    } catch (error) {
+      if (snapshot !== undefined) {
+        try {
+          this.state = JSON.parse(snapshot) as PersistedState;
+        } catch {
+          // The snapshot was serialized from live state, so this cannot
+          // fail in practice; keep the original error as the response.
+        }
       }
       throw error;
     }
@@ -1399,34 +1472,12 @@ export class LanTeamServer {
         res.end();
         return;
       }
-      // Snapshot durable state before a mutating request so that any
-      // failure (in particular a failed persistState() write or a
-      // validation error raised after a partial mutation) rolls
-      // this.state back instead of leaving poisoned in-memory state
-      // that a later successful write would silently make durable.
-      const snapshot =
-        method === 'GET' || method === 'HEAD'
-          ? undefined
-          : ((): string | undefined => {
-              try {
-                return JSON.stringify(this.state);
-              } catch {
-                return undefined;
-              }
-            })();
-      try {
-        await this.route(ctx);
-      } catch (routeError) {
-        if (snapshot !== undefined) {
-          try {
-            this.state = JSON.parse(snapshot) as PersistedState;
-          } catch {
-            // The snapshot was serialized from live state, so this cannot
-            // fail in practice; keep the route error as the response.
-          }
-        }
-        throw routeError;
-      }
+      // No request-wide snapshot here: handlers read and validate the
+      // body first, re-verify auth, and only then mutate inside the
+      // synchronous commitMutation() block (which snapshots and rolls
+      // back only its own block). A request whose body is still in
+      // flight therefore can never roll back commits made meanwhile.
+      await this.route(ctx);
     } catch (error) {
       if (error instanceof HttpError) {
         sendJson(res, error.status, error.payload);
@@ -1647,38 +1698,46 @@ export class LanTeamServer {
   }
 
   private async handlePairCreate(ctx: RequestContext): Promise<void> {
-    this.requireOwner(ctx, 'Owner role required to create pairing codes');
     const body = bodyRecord(await this.readBody(ctx));
     const ttlSeconds = clampPairingTtlSeconds(body);
-    const pairingId = `pair_${randomHex(12)}`;
-    const code = randomHex(12);
-    const expiresAtMs = this.nowMs() + ttlSeconds * 1000;
-    const record: PairingRecord = {
-      pairingId,
-      codeHash: hashToken(code),
-      role: 'agent-worker',
-      createdAt: this.nowIso(),
-      expiresAt: new Date(expiresAtMs).toISOString(),
-      expiresAtMs,
-      usedAt: null,
-    };
-    this.state.pairings.push(record);
-    this.persistState();
+    const created = this.commitMutation(() => {
+      this.requireOwner(ctx, 'Owner role required to create pairing codes');
+      const pairingId = `pair_${randomHex(12)}`;
+      const code = randomHex(12);
+      const expiresAtMs = this.nowMs() + ttlSeconds * 1000;
+      const record: PairingRecord = {
+        pairingId,
+        codeHash: hashToken(code),
+        role: 'agent-worker',
+        createdAt: this.nowIso(),
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        expiresAtMs,
+        usedAt: null,
+      };
+      this.state.pairings.push(record);
+      return {
+        pairingId,
+        code,
+        expiresAt: record.expiresAt,
+        expiresAtMs,
+        createdAt: record.createdAt,
+      };
+    });
     try {
       this.appendNdjson({
         type: 'pairing_created',
-        pairingId,
-        expiresAt: record.expiresAt,
-        at: record.createdAt,
+        pairingId: created.pairingId,
+        expiresAt: created.expiresAt,
+        at: created.createdAt,
       });
     } catch {
       // Audit log is best-effort relative to durable state.
     }
     sendJson(ctx.res, 201, {
-      pairingId,
-      code,
-      expiresAt: record.expiresAt,
-      expiresAtMs,
+      pairingId: created.pairingId,
+      code: created.code,
+      expiresAt: created.expiresAt,
+      expiresAtMs: created.expiresAtMs,
       role: 'agent-worker',
     } satisfies LanPairCreateResult & { expiresAtMs: number });
   }
@@ -1709,12 +1768,18 @@ export class LanTeamServer {
     }
     const agentsInput =
       body.agents ?? body.report ?? body.discovery ?? body.agentReport ?? body.agentDiscovery ?? [];
+    const platform =
+      stringField(body, ['platform']) ??
+      (isRecord(agentsInput) ? stringField(agentsInput, ['platform']) : undefined);
+    const arch =
+      stringField(body, ['arch']) ??
+      (isRecord(agentsInput) ? stringField(agentsInput, ['arch']) : undefined);
     try {
       assertNoSecretsInReport(agentsInput);
       if (body.report !== undefined && body.agents !== undefined) {
         assertNoSecretsInReport(body.report);
       }
-      // nodeName and the top-level hostname are stored on the node, so
+      // nodeName, hostname, platform, and arch are stored on the node, so
       // scan them explicitly even when the agents payload is clean.
       assertNoSecretsInReport({
         nodeName: stringField(body, ['nodeName', 'name']) ?? '',
@@ -1722,6 +1787,8 @@ export class LanTeamServer {
           stringField(body, ['hostname']) ??
           (isRecord(agentsInput) ? stringField(agentsInput, ['hostname']) : undefined) ??
           '',
+        platform: platform ?? '',
+        arch: arch ?? '',
       });
     } catch {
       throw new HttpError(400, {
@@ -1729,101 +1796,101 @@ export class LanTeamServer {
         message: 'Pairing payload contains a forbidden secret pattern',
       });
     }
-    const presentedHash = hashToken(code);
-    const pairing = this.state.pairings.find((entry) => safeEqual(presentedHash, entry.codeHash));
-    if (pairing === undefined) {
-      throw new HttpError(401, {
-        error: 'INVALID_PAIRING_CODE',
-        message: 'Pairing code is invalid',
-      });
-    }
-    if (pairing.usedAt !== null) {
-      throw new HttpError(410, {
-        error: 'PAIRING_CODE_USED',
-        message: 'Pairing code has already been used',
-      });
-    }
-    if (pairing.expiresAtMs <= this.nowMs()) {
-      throw new HttpError(410, {
-        error: 'PAIRING_CODE_EXPIRED',
-        message: 'Pairing code has expired',
-      });
-    }
-    // Consume the code in the same synchronous step as node creation so a
-    // code can never be redeemed twice.
-    pairing.usedAt = this.nowIso();
-    const nodeId = `node_${randomHex(12)}`;
-    const token = `im_lan_${randomHex(32)}`;
-    const now = this.nowIso();
-    const hostname =
-      stringField(body, ['hostname']) ??
-      (isRecord(agentsInput) ? stringField(agentsInput, ['hostname']) : undefined) ??
-      '';
-    const node: InternalNode = {
-      nodeId,
-      nodeName: stringField(body, ['nodeName', 'name']) ?? 'unknown-node',
-      hostname,
-      platform:
-        stringField(body, ['platform']) ??
-        (isRecord(agentsInput) ? stringField(agentsInput, ['platform']) : undefined) ??
-        '',
-      arch:
-        stringField(body, ['arch']) ??
-        (isRecord(agentsInput) ? stringField(agentsInput, ['arch']) : undefined) ??
-        '',
-      agents: extractAgentList(agentsInput),
-      role: 'agent-worker',
-      tokenHash: hashToken(token),
-      createdAt: now,
-      lastSeenAt: now,
-      revoked: false,
-    };
-    this.state.nodes.push(node);
-    this.persistState();
+    assertSafePlatformArchToken(platform, 'platform');
+    assertSafePlatformArchToken(arch, 'arch');
+    const result = this.commitMutation(() => {
+      const presentedHash = hashToken(code);
+      const pairing = this.state.pairings.find((entry) => safeEqual(presentedHash, entry.codeHash));
+      if (pairing === undefined) {
+        throw new HttpError(401, {
+          error: 'INVALID_PAIRING_CODE',
+          message: 'Pairing code is invalid',
+        });
+      }
+      if (pairing.usedAt !== null) {
+        throw new HttpError(410, {
+          error: 'PAIRING_CODE_USED',
+          message: 'Pairing code has already been used',
+        });
+      }
+      if (pairing.expiresAtMs <= this.nowMs()) {
+        throw new HttpError(410, {
+          error: 'PAIRING_CODE_EXPIRED',
+          message: 'Pairing code has expired',
+        });
+      }
+      // Consume the code in the same synchronous step as node creation so a
+      // code can never be redeemed twice.
+      pairing.usedAt = this.nowIso();
+      const nodeId = `node_${randomHex(12)}`;
+      const token = `im_lan_${randomHex(32)}`;
+      const now = this.nowIso();
+      const hostname =
+        stringField(body, ['hostname']) ??
+        (isRecord(agentsInput) ? stringField(agentsInput, ['hostname']) : undefined) ??
+        '';
+      const node: InternalNode = {
+        nodeId,
+        nodeName: stringField(body, ['nodeName', 'name']) ?? 'unknown-node',
+        hostname,
+        platform: platform ?? '',
+        arch: arch ?? '',
+        agents: extractAgentList(agentsInput),
+        role: 'agent-worker',
+        tokenHash: hashToken(token),
+        createdAt: now,
+        lastSeenAt: now,
+        revoked: false,
+      };
+      this.state.nodes.push(node);
+      const payload: LanPairExchangeResult = {
+        nodeId,
+        token,
+        role: 'agent-worker',
+        projects: this.state.projects.map((project) => this.publicProject(project)),
+        credentials: { nodeId, token, role: 'agent-worker' },
+        node: this.publicNode(node),
+      };
+      return { payload, nodeId, now };
+    });
     try {
-      this.appendNdjson({ type: 'node_joined', nodeId, at: now });
+      this.appendNdjson({ type: 'node_joined', nodeId: result.nodeId, at: result.now });
     } catch {
       // Audit log is best-effort relative to durable state.
     }
-    const payload: LanPairExchangeResult = {
-      nodeId,
-      token,
-      role: 'agent-worker',
-      projects: this.state.projects.map((project) => this.publicProject(project)),
-      credentials: { nodeId, token, role: 'agent-worker' },
-      node: this.publicNode(node),
-    };
-    sendJson(ctx.res, 201, payload);
+    sendJson(ctx.res, 201, result.payload);
   }
 
   private async handleCreateProject(ctx: RequestContext): Promise<void> {
-    const principal = this.requireOwner(ctx, 'Owner role required to create projects');
     const body = bodyRecord(await this.readBody(ctx));
-    const rawId =
-      stringField(body, ['id', 'projectId', 'slug']) ?? stringField(body, ['name', 'title']);
-    const id = projectIdFromInput(rawId);
-    if (id === null) {
-      throw new HttpError(400, {
-        error: 'VALIDATION_ERROR',
-        message: 'Project id or name is required',
-      });
-    }
-    if (this.findProject(id) !== undefined) {
-      throw new HttpError(409, {
-        error: 'PROJECT_EXISTS',
-        message: `Project "${id}" already exists`,
-        project: this.publicProject(this.requireProject(id)),
-      });
-    }
-    const name = stringField(body, ['name', 'title']) ?? id;
-    const project = this.newProject(id, name);
-    this.state.projects.push(project);
-    this.appendProjectEvent(project, 'project_created', { name }, principal);
-    this.persistState();
-    sendJson(ctx.res, 201, {
-      ...this.publicProject(project),
-      project: this.publicProject(project),
+    const result = this.commitMutation(() => {
+      const principal = this.requireOwner(ctx, 'Owner role required to create projects');
+      const rawId =
+        stringField(body, ['id', 'projectId', 'slug']) ?? stringField(body, ['name', 'title']);
+      const id = projectIdFromInput(rawId);
+      if (id === null) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'Project id or name is required',
+        });
+      }
+      if (this.findProject(id) !== undefined) {
+        throw new HttpError(409, {
+          error: 'PROJECT_EXISTS',
+          message: `Project "${id}" already exists`,
+          project: this.publicProject(this.requireProject(id)),
+        });
+      }
+      const name = stringField(body, ['name', 'title']) ?? id;
+      const project = this.newProject(id, name);
+      this.state.projects.push(project);
+      this.appendProjectEvent(project, 'project_created', { name }, principal);
+      return {
+        ...this.publicProject(project),
+        project: this.publicProject(project),
+      };
     });
+    sendJson(ctx.res, 201, result);
   }
 
   private intentContent(body: Record<string, unknown>): string | null {
@@ -1840,7 +1907,6 @@ export class LanTeamServer {
   }
 
   private async handleUpsertIntent(ctx: RequestContext, projectId: string): Promise<void> {
-    const principal = this.requireOwner(ctx, 'Intent changes require human owner approval');
     const rawBody = bodyRecord(await this.readBody(ctx));
     const body: Record<string, unknown> = isRecord(rawBody.intent)
       ? { ...rawBody.intent, ...rawBody }
@@ -1848,48 +1914,50 @@ export class LanTeamServer {
     if (isRecord(body.intent)) {
       delete body.intent;
     }
-    const project = this.requireProject(projectId);
-    const existing = project.intent;
-    const currentVersion = existing?.version ?? 0;
-    const expected = numberField(body, ['expectedVersion']);
-    if (expected !== undefined && expected !== currentVersion) {
-      throw new HttpError(409, {
-        error: 'VERSION_CONFLICT',
-        message: `Stale expectedVersion ${expected}; current version is ${currentVersion}`,
-        currentVersion,
-        current: existing,
-      });
-    }
-    const now = this.nowIso();
-    const status =
-      stringField(body, ['status']) ??
-      (body.action === 'approve' || body.approve === true ? 'approved' : 'active');
-    const intent: LanIntentRecord = {
-      ...(cloneJson(body) as Record<string, unknown>),
-      id: stringField(body, ['id']) ?? existing?.id ?? `intent_${randomHex(12)}`,
-      projectId,
-      version: currentVersion + 1,
-      title: stringField(body, ['title', 'name']) ?? existing?.title ?? null,
-      content: this.intentContent(body) ?? existing?.content ?? null,
-      status,
-      updatedBy: principal.nodeId,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
-    delete intent.expectedVersion;
-    project.intent = intent;
-    this.appendProjectEvent(
-      project,
-      'intent_updated',
-      { intentId: intent.id, version: intent.version, status: intent.status },
-      principal,
-    );
-    this.persistState();
-    sendJson(ctx.res, existing === null ? 201 : 200, { ...intent, intent, projectId });
+    const result = this.commitMutation(() => {
+      const principal = this.requireOwner(ctx, 'Intent changes require human owner approval');
+      const project = this.requireProject(projectId);
+      const existing = project.intent;
+      const currentVersion = existing?.version ?? 0;
+      const expected = numberField(body, ['expectedVersion']);
+      if (expected !== undefined && expected !== currentVersion) {
+        throw new HttpError(409, {
+          error: 'VERSION_CONFLICT',
+          message: `Stale expectedVersion ${expected}; current version is ${currentVersion}`,
+          currentVersion,
+          current: existing,
+        });
+      }
+      const now = this.nowIso();
+      const status =
+        stringField(body, ['status']) ??
+        (body.action === 'approve' || body.approve === true ? 'approved' : 'active');
+      const intent: LanIntentRecord = {
+        ...(cloneJson(body) as Record<string, unknown>),
+        id: stringField(body, ['id']) ?? existing?.id ?? `intent_${randomHex(12)}`,
+        projectId,
+        version: currentVersion + 1,
+        title: stringField(body, ['title', 'name']) ?? existing?.title ?? null,
+        content: this.intentContent(body) ?? existing?.content ?? null,
+        status,
+        updatedBy: principal.nodeId,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      delete intent.expectedVersion;
+      project.intent = intent;
+      this.appendProjectEvent(
+        project,
+        'intent_updated',
+        { intentId: intent.id, version: intent.version, status: intent.status },
+        principal,
+      );
+      return { status: existing === null ? 201 : 200, payload: { ...intent, intent, projectId } };
+    });
+    sendJson(ctx.res, result.status, result.payload);
   }
 
   private async handleCreateProposal(ctx: RequestContext, projectId: string): Promise<void> {
-    const principal = this.requireAuth(ctx);
     const rawBody = bodyRecord(await this.readBody(ctx));
     const body: Record<string, unknown> = isRecord(rawBody.intent)
       ? { ...rawBody.intent, ...rawBody }
@@ -1897,36 +1965,39 @@ export class LanTeamServer {
     if (isRecord(body.intent)) {
       delete body.intent;
     }
-    const project = this.requireProject(projectId);
-    const now = this.nowIso();
-    const rationale = stringField(body, ['rationale']) ?? null;
-    // Strict allowlist: the id is always minted here and every other
-    // client-supplied field (approvedBy, a forged status/proposedBy,
-    // arbitrary extras) is ignored so a worker cannot forge the human
-    // approval gate by smuggling fields into the stored proposal.
-    const proposal: LanIntentProposal = {
-      id: `proposal_${randomHex(12)}`,
-      projectId,
-      status: 'pending_human_approval',
-      proposedBy: principal.nodeId,
-      nodeId: principal.nodeId,
-      agentId: stringField(body, ['agentId', 'agent']) ?? null,
-      title: stringField(body, ['title', 'name']) ?? null,
-      content: this.intentContent(body) ?? rationale,
-      rationale,
-      version: 1,
-      createdAt: now,
-      updatedAt: now,
-    };
-    project.proposals.push(proposal);
-    this.appendProjectEvent(
-      project,
-      'intent_proposal_created',
-      { proposalId: proposal.id, agentId: proposal.agentId },
-      principal,
-    );
-    this.persistState();
-    sendJson(ctx.res, 201, { ...proposal, proposal, projectId });
+    const result = this.commitMutation(() => {
+      const principal = this.requireAuth(ctx);
+      const project = this.requireProject(projectId);
+      const now = this.nowIso();
+      const rationale = stringField(body, ['rationale']) ?? null;
+      // Strict allowlist: the id is always minted here and every other
+      // client-supplied field (approvedBy, a forged status/proposedBy,
+      // arbitrary extras) is ignored so a worker cannot forge the human
+      // approval gate by smuggling fields into the stored proposal.
+      const proposal: LanIntentProposal = {
+        id: `proposal_${randomHex(12)}`,
+        projectId,
+        status: 'pending_human_approval',
+        proposedBy: principal.nodeId,
+        nodeId: principal.nodeId,
+        agentId: stringField(body, ['agentId', 'agent']) ?? null,
+        title: stringField(body, ['title', 'name']) ?? null,
+        content: this.intentContent(body) ?? rationale,
+        rationale,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      project.proposals.push(proposal);
+      this.appendProjectEvent(
+        project,
+        'intent_proposal_created',
+        { proposalId: proposal.id, agentId: proposal.agentId },
+        principal,
+      );
+      return { ...proposal, proposal, projectId };
+    });
+    sendJson(ctx.res, 201, result);
   }
 
   private claimFilesFromBody(body: Record<string, unknown>): string[] {
@@ -1955,47 +2026,49 @@ export class LanTeamServer {
   }
 
   private async handleCreateClaim(ctx: RequestContext, projectId: string): Promise<void> {
-    const principal = this.requireAuth(ctx);
     const body = bodyRecord(await this.readBody(ctx));
-    const project = this.requireProject(projectId);
-    const files = this.claimFilesFromBody(body);
-    const agentId = stringField(body, ['agentId', 'agent']) ?? principal.nodeId;
-    const conflicts = this.claimConflicts(project, files, agentId, principal.nodeId);
-    if (conflicts.length > 0) {
-      throw new HttpError(409, {
-        error: 'CLAIM_CONFLICT',
-        message: 'One or more requested files are already claimed by another node or agent',
-        conflicts,
-      });
-    }
-    const ttlMs = this.claimTtlFromBody(body);
-    const now = this.nowIso();
-    const claim: LanClaimRecord = {
-      id: `claim_${randomHex(12)}`,
-      claimId: '',
-      projectId,
-      nodeId: principal.nodeId,
-      agentId,
-      worktree: stringField(body, ['worktree']) ?? '',
-      branch: stringField(body, ['branch']) ?? '',
-      files,
-      status: 'active',
-      version: 1,
-      ttlMs,
-      createdAt: now,
-      updatedAt: now,
-      expiresAt: new Date(this.nowMs() + ttlMs).toISOString(),
-    };
-    claim.claimId = claim.id;
-    project.claims.push(claim);
-    this.appendProjectEvent(
-      project,
-      'claim_created',
-      { claimId: claim.id, agentId, branch: claim.branch, files },
-      principal,
-    );
-    this.persistState();
-    sendJson(ctx.res, 201, { ...claim, claim, projectId });
+    const result = this.commitMutation(() => {
+      const principal = this.requireAuth(ctx);
+      const project = this.requireProject(projectId);
+      const files = this.claimFilesFromBody(body);
+      const agentId = stringField(body, ['agentId', 'agent']) ?? principal.nodeId;
+      const conflicts = this.claimConflicts(project, files, agentId, principal.nodeId);
+      if (conflicts.length > 0) {
+        throw new HttpError(409, {
+          error: 'CLAIM_CONFLICT',
+          message: 'One or more requested files are already claimed by another node or agent',
+          conflicts,
+        });
+      }
+      const ttlMs = this.claimTtlFromBody(body);
+      const now = this.nowIso();
+      const claim: LanClaimRecord = {
+        id: `claim_${randomHex(12)}`,
+        claimId: '',
+        projectId,
+        nodeId: principal.nodeId,
+        agentId,
+        worktree: stringField(body, ['worktree']) ?? '',
+        branch: stringField(body, ['branch']) ?? '',
+        files,
+        status: 'active',
+        version: 1,
+        ttlMs,
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: new Date(this.nowMs() + ttlMs).toISOString(),
+      };
+      claim.claimId = claim.id;
+      project.claims.push(claim);
+      this.appendProjectEvent(
+        project,
+        'claim_created',
+        { claimId: claim.id, agentId, branch: claim.branch, files },
+        principal,
+      );
+      return { ...claim, claim, projectId };
+    });
+    sendJson(ctx.res, 201, result);
   }
 
   private findClaim(project: InternalProject, claimId: string): LanClaimRecord {
@@ -2011,59 +2084,67 @@ export class LanTeamServer {
     projectId: string,
     claimId: string,
   ): Promise<void> {
-    const principal = this.requireAuth(ctx);
     const body = bodyRecord(await this.readBody(ctx));
-    const project = this.requireProject(projectId);
-    const claim = this.findClaim(project, claimId);
-    this.enforceClaimOwnership(claim, principal);
-    if (claim.status === 'released') {
-      throw new HttpError(409, {
-        error: 'CLAIM_RELEASED',
-        message: 'Cannot patch a released claim',
-      });
-    }
-    this.expectVersion(ctx, body, claim.version, claim);
-    const nextFiles =
-      body.files !== undefined || body.paths !== undefined || body.path !== undefined
-        ? this.claimFilesFromBody(body)
-        : claim.files;
-    const nextAgentId = stringField(body, ['agentId', 'agent']) ?? claim.agentId;
-    // Recheck overlap on every patch (not only when files change): an
-    // agent-only change can move this claim into another holder's files.
-    const conflicts = this.claimConflicts(project, nextFiles, nextAgentId, claim.nodeId, claim.id);
-    if (conflicts.length > 0) {
-      throw new HttpError(409, {
-        error: 'CLAIM_CONFLICT',
-        message: 'One or more requested files are already claimed by another node or agent',
-        conflicts,
-      });
-    }
-    const branch = stringField(body, ['branch']);
-    if (branch !== undefined) {
-      claim.branch = branch;
-    }
-    const worktree = stringField(body, ['worktree']);
-    if (worktree !== undefined) {
-      claim.worktree = worktree;
-    }
-    claim.agentId = nextAgentId;
-    claim.files = nextFiles;
-    const ttl = numberField(body, ['ttlMs', 'expiresInMs']);
-    if (ttl !== undefined) {
-      const ttlMs = this.claimTtlFromBody(body);
-      claim.ttlMs = ttlMs;
-      claim.expiresAt = new Date(this.nowMs() + ttlMs).toISOString();
-    }
-    claim.version += 1;
-    claim.updatedAt = this.nowIso();
-    this.appendProjectEvent(
-      project,
-      'claim_updated',
-      { claimId: claim.id, version: claim.version, files: claim.files, branch: claim.branch },
-      principal,
-    );
-    this.persistState();
-    sendJson(ctx.res, 200, { ...claim, claim, projectId });
+    const result = this.commitMutation(() => {
+      const principal = this.requireAuth(ctx);
+      const project = this.requireProject(projectId);
+      const claim = this.findClaim(project, claimId);
+      this.enforceClaimOwnership(claim, principal);
+      if (claim.status === 'released') {
+        throw new HttpError(409, {
+          error: 'CLAIM_RELEASED',
+          message: 'Cannot patch a released claim',
+        });
+      }
+      this.expectVersion(ctx, body, claim.version, claim);
+      const nextFiles =
+        body.files !== undefined || body.paths !== undefined || body.path !== undefined
+          ? this.claimFilesFromBody(body)
+          : claim.files;
+      const nextAgentId = stringField(body, ['agentId', 'agent']) ?? claim.agentId;
+      // Recheck overlap on every patch (not only when files change): an
+      // agent-only change can move this claim into another holder's files.
+      const conflicts = this.claimConflicts(
+        project,
+        nextFiles,
+        nextAgentId,
+        claim.nodeId,
+        claim.id,
+      );
+      if (conflicts.length > 0) {
+        throw new HttpError(409, {
+          error: 'CLAIM_CONFLICT',
+          message: 'One or more requested files are already claimed by another node or agent',
+          conflicts,
+        });
+      }
+      const branch = stringField(body, ['branch']);
+      if (branch !== undefined) {
+        claim.branch = branch;
+      }
+      const worktree = stringField(body, ['worktree']);
+      if (worktree !== undefined) {
+        claim.worktree = worktree;
+      }
+      claim.agentId = nextAgentId;
+      claim.files = nextFiles;
+      const ttl = numberField(body, ['ttlMs', 'expiresInMs']);
+      if (ttl !== undefined) {
+        const ttlMs = this.claimTtlFromBody(body);
+        claim.ttlMs = ttlMs;
+        claim.expiresAt = new Date(this.nowMs() + ttlMs).toISOString();
+      }
+      claim.version += 1;
+      claim.updatedAt = this.nowIso();
+      this.appendProjectEvent(
+        project,
+        'claim_updated',
+        { claimId: claim.id, version: claim.version, files: claim.files, branch: claim.branch },
+        principal,
+      );
+      return { ...claim, claim, projectId };
+    });
+    sendJson(ctx.res, 200, result);
   }
 
   private async handleDeleteClaim(
@@ -2071,73 +2152,77 @@ export class LanTeamServer {
     projectId: string,
     claimId: string,
   ): Promise<void> {
-    const principal = this.requireAuth(ctx);
     const body = bodyRecord(await this.readBody(ctx));
-    const project = this.requireProject(projectId);
-    const claim = this.findClaim(project, claimId);
-    this.enforceClaimOwnership(claim, principal);
-    this.expectVersion(ctx, body, claim.version, claim);
-    claim.status = 'released';
-    claim.releasedAt = this.nowIso();
-    claim.version += 1;
-    claim.updatedAt = claim.releasedAt;
-    this.appendProjectEvent(
-      project,
-      'claim_released',
-      { claimId: claim.id, version: claim.version },
-      principal,
-    );
-    this.persistState();
-    sendJson(ctx.res, 200, { ok: true, claim, projectId });
+    const result = this.commitMutation(() => {
+      const principal = this.requireAuth(ctx);
+      const project = this.requireProject(projectId);
+      const claim = this.findClaim(project, claimId);
+      this.enforceClaimOwnership(claim, principal);
+      this.expectVersion(ctx, body, claim.version, claim);
+      claim.status = 'released';
+      claim.releasedAt = this.nowIso();
+      claim.version += 1;
+      claim.updatedAt = claim.releasedAt;
+      this.appendProjectEvent(
+        project,
+        'claim_released',
+        { claimId: claim.id, version: claim.version },
+        principal,
+      );
+      return { ok: true, claim, projectId };
+    });
+    sendJson(ctx.res, 200, result);
   }
 
   private async handleCreateTask(ctx: RequestContext, projectId: string): Promise<void> {
-    const principal = this.requireAuth(ctx);
     const body = bodyRecord(await this.readBody(ctx));
-    const project = this.requireProject(projectId);
-    const title =
-      stringField(body, ['title', 'name', 'summary']) ?? stringField(body, ['description']);
-    if (title === undefined) {
-      throw new HttpError(400, {
-        error: 'VALIDATION_ERROR',
-        message: 'Task title is required',
-      });
-    }
-    const preferredRaw = stringField(body, ['preferredAgent']);
-    if (preferredRaw !== undefined && !CODING_AGENT_IDS.has(preferredRaw)) {
-      throw new HttpError(400, {
-        error: 'VALIDATION_ERROR',
-        message: 'preferredAgent must be one of claude, codex, grok, opencode',
-      });
-    }
-    const now = this.nowIso();
-    const taskId = `task_${randomHex(12)}`;
-    const task: LanTaskRecord = {
-      ...(cloneJson(body) as Record<string, unknown>),
-      id: taskId,
-      taskId,
-      projectId,
-      title,
-      description: stringField(body, ['description']) ?? null,
-      status: stringField(body, ['status']) ?? 'pending',
-      preferredAgent: (preferredRaw as CodingAgentId | undefined) ?? null,
-      assignedAgent: stringField(body, ['assignedAgent', 'agentId', 'agent']) ?? null,
-      assignedNodeId: stringField(body, ['assignedNodeId']) ?? null,
-      resultSummary: stringField(body, ['resultSummary']) ?? null,
-      version: 1,
-      createdBy: principal.nodeId,
-      createdAt: now,
-      updatedAt: now,
-    };
-    project.tasks.push(task);
-    this.appendProjectEvent(
-      project,
-      'task_created',
-      { taskId, title, status: task.status },
-      principal,
-    );
-    this.persistState();
-    sendJson(ctx.res, 201, { ...task, task, projectId });
+    const result = this.commitMutation(() => {
+      const principal = this.requireAuth(ctx);
+      const project = this.requireProject(projectId);
+      const title =
+        stringField(body, ['title', 'name', 'summary']) ?? stringField(body, ['description']);
+      if (title === undefined) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'Task title is required',
+        });
+      }
+      const preferredRaw = stringField(body, ['preferredAgent']);
+      if (preferredRaw !== undefined && !CODING_AGENT_IDS.has(preferredRaw)) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'preferredAgent must be one of claude, codex, grok, opencode',
+        });
+      }
+      const now = this.nowIso();
+      const taskId = `task_${randomHex(12)}`;
+      const task: LanTaskRecord = {
+        ...(cloneJson(body) as Record<string, unknown>),
+        id: taskId,
+        taskId,
+        projectId,
+        title,
+        description: stringField(body, ['description']) ?? null,
+        status: stringField(body, ['status']) ?? 'pending',
+        preferredAgent: (preferredRaw as CodingAgentId | undefined) ?? null,
+        assignedAgent: stringField(body, ['assignedAgent', 'agentId', 'agent']) ?? null,
+        assignedNodeId: stringField(body, ['assignedNodeId']) ?? null,
+        resultSummary: stringField(body, ['resultSummary']) ?? null,
+        version: 1,
+        createdBy: principal.nodeId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      project.tasks.push(task);
+      this.appendProjectEvent(
+        project,
+        'task_created',
+        { taskId, title, status: task.status },
+        principal,
+      );
+      return { ...task, task, projectId };
+    });
+    sendJson(ctx.res, 201, result);
   }
 
   private async handlePatchTask(
@@ -2145,76 +2230,76 @@ export class LanTeamServer {
     projectId: string,
     taskId: string,
   ): Promise<void> {
-    const principal = this.requireAuth(ctx);
     const body = bodyRecord(await this.readBody(ctx));
-    const project = this.requireProject(projectId);
-    const task = project.tasks.find((entry) => entry.id === taskId);
-    if (task === undefined) {
-      throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
-    }
-    this.expectVersion(ctx, body, task.version, task);
-    const status = stringField(body, ['status']);
-    if (status !== undefined) {
-      task.status = status;
-    }
-    const title = stringField(body, ['title', 'name']);
-    if (title !== undefined) {
-      task.title = title;
-    }
-    const description = stringField(body, ['description']);
-    if (description !== undefined) {
-      task.description = description;
-    }
-    if ('assignedNodeId' in body) {
-      task.assignedNodeId =
-        body.assignedNodeId === null
-          ? null
-          : (stringField(body, ['assignedNodeId']) ?? task.assignedNodeId);
-    }
-    const assignedAgent = stringField(body, ['assignedAgent', 'agentId', 'agent']);
-    if (assignedAgent !== undefined) {
-      task.assignedAgent = assignedAgent;
-    }
-    if ('resultSummary' in body) {
-      task.resultSummary =
-        body.resultSummary === null
-          ? null
-          : (stringField(body, ['resultSummary']) ?? task.resultSummary);
-    }
-    if ('preferredAgent' in body) {
-      const preferred = body.preferredAgent;
-      if (preferred === null) {
-        task.preferredAgent = null;
-      } else if (typeof preferred === 'string' && CODING_AGENT_IDS.has(preferred)) {
-        task.preferredAgent = preferred as CodingAgentId;
-      } else {
-        throw new HttpError(400, {
-          error: 'VALIDATION_ERROR',
-          message: 'preferredAgent must be one of claude, codex, grok, opencode',
-        });
+    const result = this.commitMutation(() => {
+      const principal = this.requireAuth(ctx);
+      const project = this.requireProject(projectId);
+      const task = project.tasks.find((entry) => entry.id === taskId);
+      if (task === undefined) {
+        throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
       }
-    }
-    task.version += 1;
-    task.updatedAt = this.nowIso();
-    this.appendProjectEvent(
-      project,
-      'task_updated',
-      { taskId, version: task.version, status: task.status },
-      principal,
-    );
-    this.persistState();
-    sendJson(ctx.res, 200, { ...task, task, projectId });
+      this.expectVersion(ctx, body, task.version, task);
+      const status = stringField(body, ['status']);
+      if (status !== undefined) {
+        task.status = status;
+      }
+      const title = stringField(body, ['title', 'name']);
+      if (title !== undefined) {
+        task.title = title;
+      }
+      const description = stringField(body, ['description']);
+      if (description !== undefined) {
+        task.description = description;
+      }
+      if ('assignedNodeId' in body) {
+        task.assignedNodeId =
+          body.assignedNodeId === null
+            ? null
+            : (stringField(body, ['assignedNodeId']) ?? task.assignedNodeId);
+      }
+      const assignedAgent = stringField(body, ['assignedAgent', 'agentId', 'agent']);
+      if (assignedAgent !== undefined) {
+        task.assignedAgent = assignedAgent;
+      }
+      if ('resultSummary' in body) {
+        task.resultSummary =
+          body.resultSummary === null
+            ? null
+            : (stringField(body, ['resultSummary']) ?? task.resultSummary);
+      }
+      if ('preferredAgent' in body) {
+        const preferred = body.preferredAgent;
+        if (preferred === null) {
+          task.preferredAgent = null;
+        } else if (typeof preferred === 'string' && CODING_AGENT_IDS.has(preferred)) {
+          task.preferredAgent = preferred as CodingAgentId;
+        } else {
+          throw new HttpError(400, {
+            error: 'VALIDATION_ERROR',
+            message: 'preferredAgent must be one of claude, codex, grok, opencode',
+          });
+        }
+      }
+      task.version += 1;
+      task.updatedAt = this.nowIso();
+      this.appendProjectEvent(
+        project,
+        'task_updated',
+        { taskId, version: task.version, status: task.status },
+        principal,
+      );
+      return { ...task, task, projectId };
+    });
+    sendJson(ctx.res, 200, result);
   }
 
   private async handlePublishUpdate(ctx: RequestContext, projectId: string): Promise<void> {
-    const principal = this.requireAuth(ctx);
     const parsed = await this.readBody(ctx);
     const body: Record<string, unknown> = isRecord(parsed)
       ? parsed
       : typeof parsed === 'string' && parsed.trim() !== ''
         ? { summary: parsed }
         : {};
-    const project = this.requireProject(projectId);
     const payloadRecord: Record<string, unknown> = isRecord(body.payload)
       ? body.payload
       : isRecord(body.data)
@@ -2236,47 +2321,42 @@ export class LanTeamServer {
       stringField(body, ['kind', 'type']) ??
       stringField(payloadRecord, ['kind', 'type']) ??
       'update';
-    // Workers must not spoof server/owner event kinds (intent_updated,
-    // claim_created, ...) through the free-form updates endpoint.
-    const reservedKindPrefixes = ['intent_', 'claim_', 'task_', 'project_', 'node_'];
-    const suppliedKinds = [
-      stringField(body, ['kind', 'type']),
-      stringField(payloadRecord, ['kind', 'type']),
-      kind,
-    ];
-    if (
-      suppliedKinds.some(
-        (candidate) =>
-          candidate !== undefined &&
-          reservedKindPrefixes.some((prefix) => candidate.toLowerCase().startsWith(prefix)),
-      )
-    ) {
-      throw new HttpError(400, {
-        error: 'BAD_REQUEST',
-        message: 'kind uses a reserved prefix',
-      });
-    }
-    const eventPayload: Record<string, unknown> = {
-      ...cloneJson(payloadRecord),
-      summary,
-      kind,
-      paths,
-      symbols,
-    };
-    const event = this.appendProjectEvent(project, 'update', eventPayload, principal);
-    this.persistState();
-    sendJson(ctx.res, 201, { ok: true, update: event, event, seq: event.seq, projectId });
+    const result = this.commitMutation(() => {
+      const principal = this.requireAuth(ctx);
+      const project = this.requireProject(projectId);
+      // Workers must not spoof server/owner event kinds (intent_updated,
+      // claim_created, ...) through the free-form updates endpoint. Every
+      // client-supplied kind/type string — at the top level or nested in
+      // payload/data — must match the strict kind pattern and, after
+      // normalizing '-' to '_', must not start with a reserved prefix.
+      // This rejects newline/space/control/zero-width smuggling and a
+      // forged `type` such as { kind: "note", type: "intent_updated" }.
+      const suppliedKinds = [
+        ...rawStringFieldValues(body, ['kind', 'type']),
+        ...(payloadRecord !== body ? rawStringFieldValues(payloadRecord, ['kind', 'type']) : []),
+      ];
+      for (const candidate of suppliedKinds) {
+        assertValidClientUpdateKind(candidate);
+      }
+      assertValidClientUpdateKind(kind);
+      const eventPayload: Record<string, unknown> = {
+        ...cloneJson(payloadRecord),
+        summary,
+        kind,
+        paths,
+        symbols,
+      };
+      // Never store a client-supplied `type`: the server-stamped event
+      // type is authoritative and a smuggled payload.type must not be
+      // able to masquerade as one in stored/poll output.
+      delete eventPayload.type;
+      const event = this.appendProjectEvent(project, 'update', eventPayload, principal);
+      return { ok: true, update: event, event, seq: event.seq, projectId };
+    });
+    sendJson(ctx.res, 201, result);
   }
 
   private async handleHeartbeat(ctx: RequestContext, nodeId: string | undefined): Promise<void> {
-    const principal = this.requireAuth(ctx);
-    const targetNodeId = nodeId ?? principal.nodeId;
-    if (principal.role !== 'owner' && principal.nodeId !== targetNodeId) {
-      throw new HttpError(403, {
-        error: 'FORBIDDEN',
-        message: 'A node may only heartbeat as itself',
-      });
-    }
     const body = bodyRecord(await this.readBody(ctx));
     const agentsInput =
       body.agents ??
@@ -2285,52 +2365,74 @@ export class LanTeamServer {
       body.agentReport ??
       body.agentDiscovery ??
       body;
-    try {
-      assertNoSecretsInReport(agentsInput);
-      assertNoSecretsInReport({
-        nodeName: stringField(body, ['nodeName', 'name']) ?? '',
-        hostname: stringField(body, ['hostname']) ?? '',
-      });
-    } catch {
-      throw new HttpError(400, {
-        error: 'SECRET_DETECTED',
-        message: 'Heartbeat payload contains a forbidden secret pattern',
-      });
-    }
+    const platform =
+      stringField(body, ['platform']) ??
+      (isRecord(agentsInput) ? stringField(agentsInput, ['platform']) : undefined);
+    const arch =
+      stringField(body, ['arch']) ??
+      (isRecord(agentsInput) ? stringField(agentsInput, ['arch']) : undefined);
     const extracted = extractAgentList(agentsInput);
-    let publicNode: TeamNode | undefined;
-    if (targetNodeId !== 'owner') {
-      const node = this.state.nodes.find((entry) => entry.nodeId === targetNodeId);
-      if (node === undefined) {
-        throw new HttpError(404, { error: 'NODE_NOT_FOUND', message: 'Node was not found' });
+    const result = this.commitMutation((): LanHeartbeatResult => {
+      const principal = this.requireAuth(ctx);
+      const targetNodeId = nodeId ?? principal.nodeId;
+      if (principal.role !== 'owner' && principal.nodeId !== targetNodeId) {
+        throw new HttpError(403, {
+          error: 'FORBIDDEN',
+          message: 'A node may only heartbeat as itself',
+        });
       }
-      if (extracted.length > 0 || 'agents' in body || 'report' in body) {
-        node.agents = extracted;
+      try {
+        assertNoSecretsInReport(agentsInput);
+        assertNoSecretsInReport({
+          nodeName: stringField(body, ['nodeName', 'name']) ?? '',
+          hostname: stringField(body, ['hostname']) ?? '',
+          platform: platform ?? '',
+          arch: arch ?? '',
+        });
+      } catch {
+        throw new HttpError(400, {
+          error: 'SECRET_DETECTED',
+          message: 'Heartbeat payload contains a forbidden secret pattern',
+        });
       }
-      node.lastSeenAt = this.nowIso();
-      publicNode = this.publicNode(node);
-    }
-    this.persistState();
-    const result: LanHeartbeatResult = {
-      ok: true,
-      serverTime: this.nowIso(),
-      latestSeqByProject: this.latestSeqByProject(),
-      ...(publicNode !== undefined ? { node: publicNode } : {}),
-    };
+      assertSafePlatformArchToken(platform, 'platform');
+      assertSafePlatformArchToken(arch, 'arch');
+      let publicNode: TeamNode | undefined;
+      if (targetNodeId !== 'owner') {
+        const node = this.state.nodes.find((entry) => entry.nodeId === targetNodeId);
+        if (node === undefined) {
+          throw new HttpError(404, { error: 'NODE_NOT_FOUND', message: 'Node was not found' });
+        }
+        if (extracted.length > 0 || 'agents' in body || 'report' in body) {
+          node.agents = extracted;
+        }
+        node.lastSeenAt = this.nowIso();
+        publicNode = this.publicNode(node);
+      }
+      return {
+        ok: true,
+        serverTime: this.nowIso(),
+        latestSeqByProject: this.latestSeqByProject(),
+        ...(publicNode !== undefined ? { node: publicNode } : {}),
+      };
+    });
     sendJson(ctx.res, 200, result);
   }
 
   private async handleRevokeNode(ctx: RequestContext, nodeId: string): Promise<void> {
-    this.requireOwner(ctx, 'Owner role required to revoke nodes');
-    // Drain an optional body so keep-alive connections stay consistent.
+    // Drain an optional body first so keep-alive connections stay
+    // consistent, then re-verify owner auth before mutating.
     await this.readBody(ctx).catch(() => undefined);
-    const node = this.state.nodes.find((entry) => entry.nodeId === nodeId);
-    if (node === undefined) {
-      throw new HttpError(404, { error: 'NODE_NOT_FOUND', message: 'Node was not found' });
-    }
-    node.revoked = true;
-    this.persistState();
-    sendJson(ctx.res, 200, { ok: true, node: this.publicNode(node) });
+    const result = this.commitMutation(() => {
+      this.requireOwner(ctx, 'Owner role required to revoke nodes');
+      const node = this.state.nodes.find((entry) => entry.nodeId === nodeId);
+      if (node === undefined) {
+        throw new HttpError(404, { error: 'NODE_NOT_FOUND', message: 'Node was not found' });
+      }
+      node.revoked = true;
+      return { ok: true, node: this.publicNode(node) };
+    });
+    sendJson(ctx.res, 200, result);
   }
 }
 

@@ -75,15 +75,16 @@ export function assertNoSecretsInReport(report: unknown): void {
     // circular/object value into "[object Object]" and skip the scan.
     throw new Error('Report contains a forbidden secret pattern: unserializable report');
   }
-  // Also scan nodeName and the top-level hostname explicitly: pairing and
-  // heartbeat payloads may carry them outside the agents array that a
-  // caller passes here, and they must not smuggle a token past the scan.
+  // Also scan nodeName, the top-level hostname, platform, and arch
+  // explicitly: pairing and heartbeat payloads may carry them outside the
+  // agents array that a caller passes here, and they must not smuggle a
+  // token past the scan.
   const extraFields: string[] = [];
   const collectIdentityFields = (value: unknown): void => {
     if (!isPlainRecord(value)) {
       return;
     }
-    for (const key of ['nodeName', 'hostname']) {
+    for (const key of ['nodeName', 'hostname', 'platform', 'arch']) {
       const field = value[key];
       if (typeof field === 'string' && field !== '') {
         extraFields.push(field);

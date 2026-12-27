@@ -302,6 +302,68 @@ function parsePositiveInteger(name, raw) {
   return Number(raw);
 }
 
+// Strip ANSI escape sequences and replace terminal control characters
+// (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted server-supplied
+// strings (node/agent names, event kind/summary, ...) cannot forge extra
+// terminal lines or smuggle escape sequences into human-readable output.
+function sanitizeTerminal(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  const text = String(value);
+  let result = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x1b) {
+      // Skip an ANSI escape sequence: CSI (ESC [ ... final byte), OSC
+      // (ESC ] ... BEL or ESC \), or a short ESC sequence of intermediate
+      // bytes (0x20-0x2f) followed by one final printable byte.
+      const next = text[index + 1];
+      if (next === '[') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner >= 0x40 && inner <= 0x7e) {
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next === ']') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
+            if (inner === 0x1b) {
+              index += 1;
+            }
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next !== undefined) {
+        let cursor = index + 1;
+        while (cursor < text.length) {
+          const inner = text.charCodeAt(cursor);
+          if (inner >= 0x20 && inner <= 0x2f) {
+            cursor += 1;
+            continue;
+          }
+          if (inner >= 0x30 && inner <= 0x7e) {
+            cursor += 1;
+          }
+          break;
+        }
+        index = cursor - 1;
+      }
+      continue;
+    }
+    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
+  }
+  return result;
+}
+
 function formatError(error) {
   if (error !== null && typeof error === 'object') {
     const status = typeof error.status === 'number' ? error.status : undefined;
@@ -309,32 +371,35 @@ function formatError(error) {
     const bodyMessage =
       body !== undefined && typeof body.message === 'string' ? body.message : undefined;
     const message = bodyMessage ?? (error instanceof Error ? error.message : String(error));
-    return status !== undefined ? `${message} (status ${status})` : message;
+    return sanitizeTerminal(status !== undefined ? `${message} (status ${status})` : message);
   }
-  return String(error);
+  return sanitizeTerminal(error);
 }
 
 function agentLine(agent) {
   const parts = [
-    `displayName=${agent.displayName ?? agent.id}`,
+    `displayName=${sanitizeTerminal(agent.displayName ?? agent.id)}`,
     `installed=${agent.installed ? 'yes' : 'no'}`,
     `signedIn=${agent.signedIn ? 'yes' : 'no'}`,
-    `authSource=${agent.authSource ?? 'none'}`,
+    `authSource=${sanitizeTerminal(agent.authSource ?? 'none')}`,
     `canDelegate=${agent.canDelegate ? 'yes' : 'no'}`,
   ];
   if (typeof agent.version === 'string' && agent.version !== '') {
-    parts.push(`version=${agent.version}`);
+    parts.push(`version=${sanitizeTerminal(agent.version)}`);
   }
   if (typeof agent.binaryPath === 'string' && agent.binaryPath !== '') {
-    parts.push(`binary=${agent.binaryPath}`);
+    parts.push(`binary=${sanitizeTerminal(agent.binaryPath)}`);
   }
-  return `  ${agent.id}: ${parts.join(' ')}`;
+  return `  ${sanitizeTerminal(agent.id)}: ${parts.join(' ')}`;
 }
 
 function printAgentsHuman(report) {
-  const where = [report.hostname, report.platform, report.arch].filter(Boolean).join('/');
+  const where = [report.hostname, report.platform, report.arch]
+    .filter(Boolean)
+    .map((part) => sanitizeTerminal(part))
+    .join('/');
   console.log(
-    `Detected coding agents${where === '' ? '' : ` on ${where}`} at ${report.detectedAt}:`,
+    `Detected coding agents${where === '' ? '' : ` on ${where}`} at ${sanitizeTerminal(report.detectedAt)}:`,
   );
   const agents = Array.isArray(report.agents) ? report.agents : [];
   if (agents.length === 0) {
@@ -372,7 +437,8 @@ function printNodesHuman(nodes) {
   }
   for (const node of nodes) {
     console.log(
-      `  ${node.nodeName ?? node.name ?? 'unknown-node'} (${node.nodeId ?? node.id}) role=${node.role}`,
+      `  ${sanitizeTerminal(node.nodeName ?? node.name ?? 'unknown-node')} ` +
+        `(${sanitizeTerminal(node.nodeId ?? node.id)}) role=${sanitizeTerminal(node.role)}`,
     );
     const agents = Array.isArray(node.agents) ? node.agents : [];
     if (agents.length === 0) {
@@ -380,7 +446,7 @@ function printNodesHuman(nodes) {
     } else {
       for (const agent of agents) {
         console.log(
-          `    ${agent.id}: ${agent.displayName ?? agent.id} ` +
+          `    ${sanitizeTerminal(agent.id)}: ${sanitizeTerminal(agent.displayName ?? agent.id)} ` +
             `(installed=${agent.installed ? 'yes' : 'no'}, signedIn=${agent.signedIn ? 'yes' : 'no'})`,
         );
       }
@@ -415,7 +481,7 @@ async function main() {
     if (asJson) {
       console.log(JSON.stringify(result, null, 2));
     } else {
-      console.log(`Heartbeat ok at ${result.serverTime ?? ''}`.trimEnd());
+      console.log(`Heartbeat ok at ${sanitizeTerminal(result.serverTime ?? '')}`.trimEnd());
       if (result.node !== undefined) {
         printAgentsHuman({ ...report, agents: result.node.agents ?? report.agents });
       } else {
@@ -446,7 +512,7 @@ async function main() {
       } else {
         for (const project of projects) {
           console.log(
-            `  ${project.id} (${project.name}) latestSeq=${project.latestSeq ?? project.seq ?? 0}`,
+            `  ${sanitizeTerminal(project.id)} (${sanitizeTerminal(project.name)}) latestSeq=${sanitizeTerminal(project.latestSeq ?? project.seq ?? 0)}`,
           );
         }
       }
@@ -478,12 +544,14 @@ async function main() {
     if (asJson) {
       console.log(JSON.stringify({ ...claim, claim }, null, 2));
     } else {
-      console.log(`Claimed files on ${project} branch ${branch}:`);
-      console.log(`  claim: ${claim.id}`);
-      console.log(`  agent: ${claim.agentId ?? agentId ?? ''}`.trimEnd());
-      console.log(`  files: ${claim.files.join(', ')}`);
-      console.log(`  version: ${claim.version}`);
-      console.log(`  expires: ${claim.expiresAt}`);
+      console.log(
+        `Claimed files on ${sanitizeTerminal(project)} branch ${sanitizeTerminal(branch)}:`,
+      );
+      console.log(`  claim: ${sanitizeTerminal(claim.id)}`);
+      console.log(`  agent: ${sanitizeTerminal(claim.agentId ?? agentId ?? '')}`.trimEnd());
+      console.log(`  files: ${claim.files.map((file) => sanitizeTerminal(file)).join(', ')}`);
+      console.log(`  version: ${sanitizeTerminal(claim.version)}`);
+      console.log(`  expires: ${sanitizeTerminal(claim.expiresAt)}`);
     }
     return;
   }
@@ -497,7 +565,7 @@ async function main() {
       console.log(JSON.stringify({ ...claim, claim }, null, 2));
     } else {
       console.log(
-        `Released claim ${claim.id} on ${project} (status ${claim.status}, version ${claim.version})`,
+        `Released claim ${sanitizeTerminal(claim.id)} on ${sanitizeTerminal(project)} (status ${sanitizeTerminal(claim.status)}, version ${sanitizeTerminal(claim.version)})`,
       );
     }
     return;
@@ -519,7 +587,9 @@ async function main() {
     if (asJson) {
       console.log(JSON.stringify({ ...event, event, update: event }, null, 2));
     } else {
-      console.log(`Published #${event.seq} [${kind}] on ${project}: ${event.summary ?? summary}`);
+      console.log(
+        `Published #${sanitizeTerminal(event.seq)} [${sanitizeTerminal(kind)}] on ${sanitizeTerminal(project)}: ${sanitizeTerminal(event.summary ?? summary)}`,
+      );
     }
     return;
   }
@@ -536,21 +606,22 @@ async function main() {
       console.log(JSON.stringify(result, null, 2));
     } else {
       console.log(
-        `Project ${project}: ${result.events.length} event(s) since ${result.sinceSeq}, latestSeq=${result.latestSeq}`,
+        `Project ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(result.sinceSeq)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
       );
       if (result.events.length === 0) {
         console.log('  (none)');
       } else {
         for (const event of result.events) {
-          const label = event.kind ?? event.type ?? 'update';
-          // Always show the server-stamped type, author role, and node
-          // alongside kind/summary so a worker cannot disguise the origin
-          // of an event in human-readable poll output.
-          const typeLabel = event.type ?? 'unknown';
-          const roleLabel = event.role ?? 'unknown';
-          const nodeLabel = event.nodeId ?? 'unknown';
+          const kindLabel = sanitizeTerminal(event.kind ?? event.type ?? 'update');
+          // Trusted server-stamped fields come FIRST (seq, type, role,
+          // nodeId) and every interpolated string is sanitized, so a
+          // worker-controlled kind/summary cannot forge a new terminal
+          // line or disguise the origin of an event in poll output.
+          const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
+          const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
+          const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
           console.log(
-            `  #${event.seq} [${label}] type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} ${event.summary ?? ''}`.trimEnd(),
+            `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} [kind=${kindLabel}] ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
           );
         }
       }
@@ -572,7 +643,7 @@ async function main() {
       console.log(JSON.stringify({ ...proposal, proposal }, null, 2));
     } else {
       console.log(
-        `Proposal ${proposal.id} on ${project} is ${proposal.status}: ${proposal.title ?? title}`,
+        `Proposal ${sanitizeTerminal(proposal.id)} on ${sanitizeTerminal(project)} is ${sanitizeTerminal(proposal.status)}: ${sanitizeTerminal(proposal.title ?? title)}`,
       );
     }
     return;
@@ -585,7 +656,7 @@ try {
   await main();
 } catch (error) {
   if (error instanceof UsageError) {
-    console.error(`Error: ${error.message}`);
+    console.error(`Error: ${sanitizeTerminal(error.message)}`);
     console.error(USAGE);
     process.exitCode = 2;
   } else {

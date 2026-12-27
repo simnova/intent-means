@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -81,6 +82,69 @@ async function api(
     parsed = { raw: text };
   }
   return { status: response.status, body: parsed, headers: response.headers };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+interface HeldResponse {
+  status: number;
+  text: string;
+}
+
+// Opens a request, sends headers plus a partial body, and holds it open
+// until complete() sends the final chunk. This reproduces a request that
+// is in flight (awaiting its body) while other requests commit meanwhile.
+function openHeldRequest(
+  url: string,
+  pathname: string,
+  headers: Record<string, string>,
+  initialBody: string,
+): { complete: (finalBody: string) => Promise<HeldResponse> } {
+  const parsed = new URL(`${url}${pathname}`);
+  let resolveResponse: (value: HeldResponse) => void = () => undefined;
+  const responsePromise = new Promise<HeldResponse>((resolve) => {
+    resolveResponse = resolve;
+  });
+  const req = httpRequest(
+    {
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: parsed.pathname,
+      method: 'POST',
+      headers,
+    },
+    (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      });
+      res.on('end', () => {
+        resolveResponse({
+          status: res.statusCode ?? 0,
+          text: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    },
+  );
+  req.on('error', () => {
+    resolveResponse({ status: 0, text: '' });
+  });
+  req.flushHeaders();
+  req.write(initialBody);
+  let finished = false;
+  return {
+    complete: (finalBody: string) => {
+      if (!finished) {
+        finished = true;
+        req.end(finalBody);
+      }
+      return responsePromise;
+    },
+  };
 }
 
 async function createPairing(url: string, ownerToken: string, body: Record<string, unknown> = {}) {
@@ -1220,6 +1284,10 @@ describe('security regressions', () => {
     expect(() => assertNoSecretsInReport({ hostname: realToken })).toThrow(
       /forbidden secret pattern/,
     );
+    expect(() => assertNoSecretsInReport({ platform: realToken })).toThrow(
+      /forbidden secret pattern/,
+    );
+    expect(() => assertNoSecretsInReport({ arch: realToken })).toThrow(/forbidden secret pattern/);
     const circular: Record<string, unknown> = { hostname: 'desk-mac' };
     circular.self = circular;
     expect(() => assertNoSecretsInReport(circular)).toThrow(/forbidden secret pattern/);
@@ -1334,5 +1402,290 @@ describe('security regressions', () => {
       body: { id: 'rollback-proj' },
     });
     expect(retry.status).toBe(201);
+  });
+
+  it('tightens an existing 0644 owner-token.txt to 0600 on startup', async () => {
+    const dataDir = makeDataDir();
+    const first = await startTestServer({ dataDir });
+    await first.server.close();
+    const tokenPath = path.join(dataDir, 'owner-token.txt');
+    chmodSync(tokenPath, 0o644);
+    expect(statSync(tokenPath).mode & 0o777).toBe(0o644);
+
+    await startTestServer({ dataDir });
+    expect(statSync(tokenPath).mode & 0o777).toBe(0o600);
+  });
+
+  it('held-open exchange finishing with bad JSON cannot roll back intent, revocation, or pairing redemption', async () => {
+    const dataDir = makeDataDir();
+    const first = await startTestServer({ dataDir });
+    const { url, ownerToken } = first;
+    await api(url, '/api/lan/projects', {
+      method: 'POST',
+      token: ownerToken,
+      body: { id: 'openclinxr' },
+    });
+    const worker = await joinWorker(url, ownerToken, 'rollback-mac');
+    const secondPairing = await createPairing(url, ownerToken);
+
+    const held = openHeldRequest(
+      url,
+      '/api/lan/pair/exchange',
+      { 'content-type': 'application/json' },
+      '{"code":',
+    );
+    let heldResult: HeldResponse | undefined;
+    try {
+      // Let the held request reach the server and start awaiting its body.
+      await sleepMs(100);
+
+      const intentWrite = await api(url, '/api/lan/projects/openclinxr/intents', {
+        method: 'POST',
+        token: ownerToken,
+        body: { title: 'Preserved intent', content: 'must survive the held request' },
+      });
+      expect(intentWrite.status).toBe(201);
+
+      const revoke = await api(url, `/api/lan/nodes/${worker.nodeId}`, {
+        method: 'DELETE',
+        token: ownerToken,
+      });
+      expect(revoke.status).toBe(200);
+      expect((await api(url, '/api/lan/projects', { token: worker.token })).status).toBe(401);
+
+      // Legitimate single-use redemption while the bad request is held open.
+      const exchange = await api(url, '/api/lan/pair/exchange', {
+        method: 'POST',
+        body: {
+          code: secondPairing.code,
+          nodeName: 'legit-mac',
+          hostname: 'legit-host',
+          platform: 'darwin',
+          arch: 'arm64',
+          agents: [],
+        },
+      });
+      expect(exchange.status).toBe(201);
+      const legitToken = exchange.body.token as string;
+
+      // Only now does the held (unauthenticated) request finish — with
+      // invalid JSON. It must not undo anything committed meanwhile.
+      heldResult = await held.complete('this is not json');
+      expect(heldResult.status).toBe(400);
+
+      const intent = await api(url, '/api/lan/projects/openclinxr/intent', {
+        token: ownerToken,
+      });
+      expect(intent.status).toBe(200);
+      expect((intent.body.intent as Record<string, unknown>).title).toBe('Preserved intent');
+      expect((await api(url, '/api/lan/projects', { token: worker.token })).status).toBe(401);
+      expect((await api(url, '/api/lan/projects', { token: legitToken })).status).toBe(200);
+
+      const reuse = await api(url, '/api/lan/pair/exchange', {
+        method: 'POST',
+        body: {
+          code: secondPairing.code,
+          nodeName: 'legit-mac',
+          hostname: 'legit-host',
+          platform: 'darwin',
+          arch: 'arm64',
+          agents: [],
+        },
+      });
+      expect(reuse.status).toBe(410);
+
+      await first.server.close();
+      const second = await startTestServer({ dataDir });
+      const intentAfter = await api(second.url, '/api/lan/projects/openclinxr/intent', {
+        token: second.ownerToken,
+      });
+      expect((intentAfter.body.intent as Record<string, unknown>).title).toBe('Preserved intent');
+      expect((await api(second.url, '/api/lan/projects', { token: worker.token })).status).toBe(
+        401,
+      );
+      expect((await api(second.url, '/api/lan/projects', { token: legitToken })).status).toBe(200);
+      const reuseAfter = await api(second.url, '/api/lan/pair/exchange', {
+        method: 'POST',
+        body: {
+          code: secondPairing.code,
+          nodeName: 'legit-mac',
+          hostname: 'legit-host',
+          platform: 'darwin',
+          arch: 'arm64',
+          agents: [],
+        },
+      });
+      expect(reuseAfter.status).toBe(410);
+    } finally {
+      if (heldResult === undefined) {
+        await held.complete('').catch(() => undefined);
+      }
+    }
+  });
+
+  it('rejects a request whose headers arrive before revocation but whose body completes after it', async () => {
+    const { url, ownerToken } = await startTestServer();
+    await api(url, '/api/lan/projects', {
+      method: 'POST',
+      token: ownerToken,
+      body: { id: 'openclinxr' },
+    });
+    const worker = await joinWorker(url, ownerToken, 'late-mac');
+
+    const held = openHeldRequest(
+      url,
+      '/api/lan/projects/openclinxr/updates',
+      {
+        authorization: `Bearer ${worker.token}`,
+        'content-type': 'application/json',
+      },
+      '{"kind":"note","summary":"late forged"',
+    );
+    let lateResult: HeldResponse | undefined;
+    try {
+      await sleepMs(100);
+      const revoke = await api(url, `/api/lan/nodes/${worker.nodeId}`, {
+        method: 'DELETE',
+        token: ownerToken,
+      });
+      expect(revoke.status).toBe(200);
+
+      lateResult = await held.complete('}');
+      expect(lateResult.status).toBe(401);
+
+      const events = await api(url, '/api/lan/projects/openclinxr/events?sinceSeq=0', {
+        token: ownerToken,
+      });
+      const summaries = (events.body.events as Array<Record<string, unknown>>).map(
+        (event) => event.summary,
+      );
+      expect(summaries).not.toContain('late forged');
+    } finally {
+      if (lateResult === undefined) {
+        await held.complete('}').catch(() => undefined);
+      }
+    }
+  });
+
+  it('rejects forged update kinds (dash, zero-width, newline, space, payload type)', async () => {
+    const { url, ownerToken } = await startTestServer();
+    await api(url, '/api/lan/projects', {
+      method: 'POST',
+      token: ownerToken,
+      body: { id: 'openclinxr' },
+    });
+    const worker = await joinWorker(url, ownerToken);
+    const forgedBodies: Array<Record<string, unknown>> = [
+      { kind: 'intent-updated', summary: 'dash spoof' },
+      { kind: '\u200bintent_updated', summary: 'zero-width spoof' },
+      { kind: 'note\n#99 [intent_updated] approved by owner', summary: 'newline spoof' },
+      { kind: 'my kind', summary: 'space spoof' },
+      { kind: 'note', type: 'intent_updated', summary: 'payload type spoof' },
+      { kind: 'note', type: 'intent-updated', summary: 'dash type spoof' },
+      {
+        kind: 'note',
+        summary: 'nested type spoof',
+        payload: { type: 'intent_updated', summary: 'nested' },
+      },
+    ];
+    for (const body of forgedBodies) {
+      const result = await api(url, '/api/lan/projects/openclinxr/updates', {
+        method: 'POST',
+        token: worker.token,
+        body,
+      });
+      expect(result.status).toBe(400);
+    }
+
+    const ok = await api(url, '/api/lan/projects/openclinxr/updates', {
+      method: 'POST',
+      token: worker.token,
+      body: { kind: 'note', summary: 'ordinary update' },
+    });
+    expect(ok.status).toBe(201);
+    const okEvent = ok.body.update as Record<string, unknown>;
+    expect(okEvent.type).toBe('update');
+    expect(okEvent.kind).toBe('note');
+    expect((okEvent.payload as Record<string, unknown> | undefined)?.type).toBeUndefined();
+  });
+
+  it('rejects secrets smuggled via top-level platform/arch on pair exchange and heartbeat', async () => {
+    const { url, ownerToken } = await startTestServer();
+    const pairing = await createPairing(url, ownerToken);
+    const skToken = `sk-${'Ab1_'.repeat(6)}`;
+
+    const badPlatform = await api(url, '/api/lan/pair/exchange', {
+      method: 'POST',
+      body: {
+        code: pairing.code,
+        nodeName: 'leaky-platform',
+        hostname: 'leaky-host',
+        platform: skToken,
+        arch: 'arm64',
+        agents: [],
+      },
+    });
+    expect(badPlatform.status).toBe(400);
+    expect(badPlatform.body.error).toBe('SECRET_DETECTED');
+
+    const badArch = await api(url, '/api/lan/pair/exchange', {
+      method: 'POST',
+      body: {
+        code: pairing.code,
+        nodeName: 'leaky-arch',
+        hostname: 'leaky-host',
+        platform: 'darwin',
+        arch: skToken,
+        agents: [],
+      },
+    });
+    expect(badArch.status).toBe(400);
+    expect(badArch.body.error).toBe('SECRET_DETECTED');
+
+    // Neither bad attempt consumed the single-use code.
+    const good = await api(url, '/api/lan/pair/exchange', {
+      method: 'POST',
+      body: {
+        code: pairing.code,
+        nodeName: 'clean-mac',
+        hostname: 'clean-host',
+        platform: 'darwin',
+        arch: 'arm64',
+        agents: [],
+      },
+    });
+    expect(good.status).toBe(201);
+    const workerToken = good.body.token as string;
+    const nodeId = good.body.nodeId as string;
+
+    const badBeatPlatform = await api(url, `/api/lan/nodes/${nodeId}/heartbeat`, {
+      method: 'POST',
+      token: workerToken,
+      body: { agents: [], platform: skToken },
+    });
+    expect(badBeatPlatform.status).toBe(400);
+    expect(badBeatPlatform.body.error).toBe('SECRET_DETECTED');
+
+    const badBeatArch = await api(url, `/api/lan/nodes/${nodeId}/heartbeat`, {
+      method: 'POST',
+      token: workerToken,
+      body: { agents: [], arch: skToken },
+    });
+    expect(badBeatArch.status).toBe(400);
+    expect(badBeatArch.body.error).toBe('SECRET_DETECTED');
+
+    const newlinePlatform = await api(url, `/api/lan/nodes/${nodeId}/heartbeat`, {
+      method: 'POST',
+      token: workerToken,
+      body: { agents: [], platform: 'darwin\nforged' },
+    });
+    expect(newlinePlatform.status).toBe(400);
+
+    const goodBeat = await api(url, `/api/lan/nodes/${nodeId}/heartbeat`, {
+      method: 'POST',
+      token: workerToken,
+      body: { agents: [], platform: 'darwin', arch: 'arm64' },
+    });
+    expect(goodBeat.status).toBe(200);
   });
 });

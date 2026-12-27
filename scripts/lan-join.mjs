@@ -17,7 +17,9 @@ const USAGE = `Usage:
       [--config <path>] [--json]
 
 Options:
-  --server <url>     LAN coordinator URL, e.g. http://192.168.1.10:4310 (required).
+  --server <url>     LAN coordinator URL, e.g. http://127.0.0.1:4310 via an SSH
+                     tunnel (required). Non-loopback http:// URLs warn that
+                     pairing codes/tokens travel in cleartext.
   --code <CODE>      Short-lived pairing code from the coordinator (required).
   --name <nodeName>  Node name advertised to the coordinator (default: hostname).
   --config <path>    Config file to write (default ~/.intentmeans/lan-node.json).
@@ -122,6 +124,68 @@ function defaultConfigPath() {
   return path.join(homedir(), '.intentmeans', 'lan-node.json');
 }
 
+// Strip ANSI escape sequences and replace terminal control characters
+// (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted strings (node
+// names, server URLs, ...) cannot forge extra terminal lines or smuggle
+// escape sequences into human-readable output.
+function sanitizeTerminal(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  const text = String(value);
+  let result = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x1b) {
+      // Skip an ANSI escape sequence: CSI (ESC [ ... final byte), OSC
+      // (ESC ] ... BEL or ESC \), or a short ESC sequence of intermediate
+      // bytes (0x20-0x2f) followed by one final printable byte.
+      const next = text[index + 1];
+      if (next === '[') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner >= 0x40 && inner <= 0x7e) {
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next === ']') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
+            if (inner === 0x1b) {
+              index += 1;
+            }
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next !== undefined) {
+        let cursor = index + 1;
+        while (cursor < text.length) {
+          const inner = text.charCodeAt(cursor);
+          if (inner >= 0x20 && inner <= 0x2f) {
+            cursor += 1;
+            continue;
+          }
+          if (inner >= 0x30 && inner <= 0x7e) {
+            cursor += 1;
+          }
+          break;
+        }
+        index = cursor - 1;
+      }
+      continue;
+    }
+    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
+  }
+  return result;
+}
+
 function formatError(error) {
   if (error !== null && typeof error === 'object') {
     const status = typeof error.status === 'number' ? error.status : undefined;
@@ -129,9 +193,41 @@ function formatError(error) {
     const bodyMessage =
       body !== undefined && typeof body.message === 'string' ? body.message : undefined;
     const message = bodyMessage ?? (error instanceof Error ? error.message : String(error));
-    return status !== undefined ? `${message} (status ${status})` : message;
+    return sanitizeTerminal(status !== undefined ? `${message} (status ${status})` : message);
   }
-  return String(error);
+  return sanitizeTerminal(error);
+}
+
+function isLoopbackHttpServerUrl(serverUrl) {
+  try {
+    const parsed = new URL(serverUrl);
+    if (parsed.protocol !== 'http:') {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function warnIfNonLoopbackHttp(serverUrl) {
+  let protocol;
+  try {
+    protocol = new URL(serverUrl).protocol;
+  } catch {
+    return;
+  }
+  if (protocol !== 'http:' || isLoopbackHttpServerUrl(serverUrl)) {
+    return;
+  }
+  console.error(
+    `Warning: joining non-loopback HTTP server ${sanitizeTerminal(serverUrl)} — ` +
+      'the pairing code and the issued node token will travel in cleartext over HTTP on the LAN until TLS is added. ' +
+      'Prefer a loopback URL through an SSH tunnel: ' +
+      'ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4310:127.0.0.1:4310 <m1-host>, ' +
+      'then join http://127.0.0.1:4310 (see docs/lan-team-setup.md).',
+  );
 }
 
 async function main() {
@@ -142,6 +238,7 @@ async function main() {
   }
   const kernel = await loadKernel();
   const serverUrl = requireValue(values, 'server').trim().replace(/\/+$/g, '');
+  warnIfNonLoopbackHttp(serverUrl);
   const code = requireValue(values, 'code').trim();
   const configPath =
     values.config !== undefined && values.config.trim() !== ''
@@ -221,17 +318,17 @@ async function main() {
     console.log(JSON.stringify(publicResult, null, 2));
     return;
   }
-  console.log(`Joined LAN team server ${serverUrl}`);
-  console.log(`Node: ${nodeName} (${nodeId})`);
-  console.log(`Role: ${role}`);
-  console.log(`Config saved to: ${configPath}`);
+  console.log(`Joined LAN team server ${sanitizeTerminal(serverUrl)}`);
+  console.log(`Node: ${sanitizeTerminal(nodeName)} (${sanitizeTerminal(nodeId)})`);
+  console.log(`Role: ${sanitizeTerminal(role)}`);
+  console.log(`Config saved to: ${sanitizeTerminal(configPath)}`);
 }
 
 try {
   await main();
 } catch (error) {
   if (error instanceof UsageError) {
-    console.error(`Error: ${error.message}`);
+    console.error(`Error: ${sanitizeTerminal(error.message)}`);
     console.error(USAGE);
     process.exitCode = 2;
   } else {

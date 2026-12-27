@@ -2,8 +2,10 @@
 /**
  * IntentMeans LAN team coordinator CLI.
  *
- * `serve` starts the durable LAN coordinator (loopback by default, LAN only
- * with --lan / a private --host). `pair create`, `nodes`, and `status` are
+ * `serve` starts the durable LAN coordinator (loopback by default; LAN
+ * binding via --lan / a private --host additionally requires the explicit
+ * --allow-insecure-lan-http opt-in for plaintext HTTP). `pair create`,
+ * `nodes`, and `status` are
  * owner-side helpers that read the owner token from <data-dir>/owner-token.txt
  * created on first boot. The owner token is never printed.
  */
@@ -14,7 +16,8 @@ import path from 'node:path';
 
 const USAGE = `Usage:
   node scripts/lan-server.mjs serve [--host 127.0.0.1] [--lan] [--port 4310]
-      [--data-dir <dir>] [--projects openclinxr,opencloudxr,intent-means]
+      [--allow-insecure-lan-http] [--data-dir <dir>]
+      [--projects openclinxr,opencloudxr,intent-means]
   node scripts/lan-server.mjs pair create [--server http://127.0.0.1:4310]
       [--advertise-url http://<lan-ip>:4310] [--data-dir <dir>] [--ttl 300] [--json]
   node scripts/lan-server.mjs nodes [--server <url>] [--data-dir <dir>] [--json]
@@ -22,7 +25,10 @@ const USAGE = `Usage:
 
 Commands:
   serve        Start the LAN coordinator (default bind 127.0.0.1; --lan binds
-               0.0.0.0 and prints detected LAN IPv4 address(es)).
+               0.0.0.0 and prints detected LAN IPv4 address(es)). Binding
+               non-loopback over plaintext HTTP requires the explicit
+               --allow-insecure-lan-http opt-in (see loopback + SSH tunnel
+               in docs/lan-team-setup.md).
   pair create  Mint a short-lived, single-use pairing code for a new node.
   nodes        List registered team nodes and their advertised coding agents.
   status       Show health, projects, nodes, and active claims.
@@ -30,6 +36,12 @@ Commands:
 Options:
   --host <host>            Bind host (default 127.0.0.1, or 0.0.0.0 with --lan).
   --lan                    Allow LAN binding and print LAN listening URLs.
+                           Requires --allow-insecure-lan-http (cleartext HTTP).
+  --allow-insecure-lan-http
+                           Explicitly accept plaintext HTTP on the LAN:
+                           bearer tokens and pairing codes travel in
+                           cleartext until TLS is added. Prefer loopback
+                           binding plus an SSH tunnel.
   --port <port>            Listen port (default 4310; 0 picks a free port).
   --data-dir <dir>         Durable state directory (default ~/.intentmeans/lan-data).
   --projects <a,b,c>       Projects to seed idempotently on boot.
@@ -63,7 +75,7 @@ const VALUE_ALIASES = new Map([
   ['ttlSeconds', 'ttl'],
   ['expires-in', 'ttl'],
 ]);
-const BOOLEAN_FLAGS = new Set(['lan', 'json', 'help']);
+const BOOLEAN_FLAGS = new Set(['lan', 'allow-insecure-lan-http', 'json', 'help']);
 const COMMAND_VALUES = {
   serve: new Set(['host', 'port', 'data-dir', 'projects']),
   pair: new Set(['server', 'advertise-url', 'data-dir', 'ttl', 'port']),
@@ -292,6 +304,68 @@ function readOwnerToken(dataDir) {
   return token;
 }
 
+// Strip ANSI escape sequences and replace terminal control characters
+// (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted server-supplied
+// strings (node/agent names, host attributes, ...) cannot forge extra
+// terminal lines or smuggle escape sequences into human-readable output.
+function sanitizeTerminal(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  const text = String(value);
+  let result = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x1b) {
+      // Skip an ANSI escape sequence: CSI (ESC [ ... final byte), OSC
+      // (ESC ] ... BEL or ESC \), or a short ESC sequence of intermediate
+      // bytes (0x20-0x2f) followed by one final printable byte.
+      const next = text[index + 1];
+      if (next === '[') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner >= 0x40 && inner <= 0x7e) {
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next === ']') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
+            if (inner === 0x1b) {
+              index += 1;
+            }
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next !== undefined) {
+        let cursor = index + 1;
+        while (cursor < text.length) {
+          const inner = text.charCodeAt(cursor);
+          if (inner >= 0x20 && inner <= 0x2f) {
+            cursor += 1;
+            continue;
+          }
+          if (inner >= 0x30 && inner <= 0x7e) {
+            cursor += 1;
+          }
+          break;
+        }
+        index = cursor - 1;
+      }
+      continue;
+    }
+    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
+  }
+  return result;
+}
+
 function formatError(error) {
   if (error !== null && typeof error === 'object') {
     const record = error;
@@ -300,9 +374,9 @@ function formatError(error) {
     const bodyMessage =
       body !== undefined && typeof body.message === 'string' ? body.message : undefined;
     const message = bodyMessage ?? (error instanceof Error ? error.message : String(error));
-    return status !== undefined ? `${message} (status ${status})` : message;
+    return sanitizeTerminal(status !== undefined ? `${message} (status ${status})` : message);
   }
-  return String(error);
+  return sanitizeTerminal(error);
 }
 
 function formatAgents(agents) {
@@ -319,7 +393,7 @@ function formatAgents(agents) {
         parts.push('can delegate');
       }
       const label = typeof agent.displayName === 'string' ? agent.displayName : agent.id;
-      return `${label} (${agent.id}: ${parts.join(', ')})`;
+      return `${sanitizeTerminal(label)} (${sanitizeTerminal(agent.id)}: ${parts.join(', ')})`;
     })
     .join(', ');
 }
@@ -331,26 +405,49 @@ function printNodesHuman(nodes) {
     return;
   }
   for (const node of nodes) {
-    const where = [node.hostname, node.platform, node.arch].filter(Boolean).join('/');
+    const where = [node.hostname, node.platform, node.arch]
+      .filter(Boolean)
+      .map((part) => sanitizeTerminal(part))
+      .join('/');
     console.log(
-      `  ${node.nodeName ?? node.name ?? 'unknown-node'} (${node.nodeId ?? node.id}) ` +
-        `role=${node.role}${where === '' ? '' : ` host=${where}`}`,
+      `  ${sanitizeTerminal(node.nodeName ?? node.name ?? 'unknown-node')} (${sanitizeTerminal(node.nodeId ?? node.id)}) ` +
+        `role=${sanitizeTerminal(node.role)}${where === '' ? '' : ` host=${where}`}`,
     );
     console.log(`    agents: ${formatAgents(node.agents)}`);
     if (node.lastSeenAt !== undefined) {
-      console.log(`    last seen: ${node.lastSeenAt}`);
+      console.log(`    last seen: ${sanitizeTerminal(node.lastSeenAt)}`);
     }
   }
 }
 
 async function runServe(values, booleans) {
-  const kernel = await loadKernel();
   const port = values.port !== undefined ? parsePortValue(values.port) : 4310;
   const lan = booleans.has('lan');
   const explicitHost =
     typeof values.host === 'string' && values.host.trim() !== '' ? values.host.trim() : undefined;
   const host = explicitHost ?? (lan ? '0.0.0.0' : '127.0.0.1');
   const isLoopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+  const wantsLan = lan || !isLoopback;
+  const allowInsecureLanHttp = booleans.has('allow-insecure-lan-http');
+  // Plain HTTP has no TLS yet: binding beyond loopback would send bearer
+  // tokens and pairing codes in cleartext across the LAN. Fail closed
+  // unless the operator explicitly opts in with --allow-insecure-lan-http.
+  if (wantsLan && !allowInsecureLanHttp) {
+    throw new Error(
+      `Refusing to bind the LAN team server to non-loopback host "${sanitizeTerminal(host)}" over plaintext HTTP without --allow-insecure-lan-http. ` +
+        'Bearer tokens and pairing codes would travel in cleartext on the LAN until TLS is added. ' +
+        'Safer default: bind loopback only (serve --port 4310 without --lan or a non-loopback --host) and join through an SSH tunnel ' +
+        '(ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4310:127.0.0.1:4310 <m1-host>, then join http://127.0.0.1:4310). ' +
+        'Pass --allow-insecure-lan-http explicitly only on an isolated private LAN where cleartext HTTP is acceptable (see docs/lan-team-setup.md).',
+    );
+  }
+  if (allowInsecureLanHttp) {
+    console.error(
+      'Warning: --allow-insecure-lan-http: bearer tokens and pairing codes travel in cleartext HTTP on the LAN until TLS is added. ' +
+        'Use only on an isolated private LAN; prefer loopback binding plus an SSH tunnel (see docs/lan-team-setup.md).',
+    );
+  }
+  const kernel = await loadKernel();
   const allowLan = lan || !isLoopback;
   const dataDir = resolveDataDir(values);
   const projects = parseProjects(values);
@@ -368,10 +465,12 @@ async function runServe(values, booleans) {
     throw new Error(formatError(error));
   }
   const boundPort = server.port;
-  console.log(`IntentMeans LAN team server listening on ${server.url}`);
-  console.log(`Listening URL: ${server.url}`);
-  console.log(`Data dir: ${dataDir}`);
-  console.log(`Projects: ${projects.length > 0 ? projects.join(', ') : '(none)'}`);
+  console.log(`IntentMeans LAN team server listening on ${sanitizeTerminal(server.url)}`);
+  console.log(`Listening URL: ${sanitizeTerminal(server.url)}`);
+  console.log(`Data dir: ${sanitizeTerminal(dataDir)}`);
+  console.log(
+    `Projects: ${projects.length > 0 ? projects.map((project) => sanitizeTerminal(project)).join(', ') : '(none)'}`,
+  );
   const onLan = lan || !isLoopback;
   if (onLan) {
     const lanAddresses = lanIPv4Addresses();
@@ -388,9 +487,9 @@ async function runServe(values, booleans) {
     if (urls.length > 0) {
       console.log('LAN address(es):');
       for (const url of urls) {
-        console.log(`  ${url}`);
+        console.log(`  ${sanitizeTerminal(url)}`);
       }
-      console.log(`LAN listening URL: ${urls[0]}`);
+      console.log(`LAN listening URL: ${sanitizeTerminal(urls[0])}`);
     } else {
       console.log('No LAN IPv4 address detected on this host.');
     }
@@ -476,10 +575,10 @@ async function runPairCreate(values, booleans) {
     );
     return;
   }
-  console.log(`Pairing code: ${code}`);
-  console.log(`Expires at: ${expiresAt}`);
+  console.log(`Pairing code: ${sanitizeTerminal(code)}`);
+  console.log(`Expires at: ${sanitizeTerminal(expiresAt)}`);
   console.log('Ready-to-copy join command:');
-  console.log(joinCommand);
+  console.log(sanitizeTerminal(joinCommand));
 }
 
 async function runNodes(values, booleans) {
@@ -561,14 +660,14 @@ async function runStatus(values, booleans) {
     );
     return;
   }
-  console.log(`Status: ok (${serverUrl})`);
+  console.log(`Status: ok (${sanitizeTerminal(serverUrl)})`);
   console.log(`Projects (${projects.length}):`);
   if (projects.length === 0) {
     console.log('  (none)');
   } else {
     for (const project of projects) {
       console.log(
-        `  ${project.id} (${project.name}) latestSeq=${project.latestSeq ?? project.seq ?? 0}`,
+        `  ${sanitizeTerminal(project.id)} (${sanitizeTerminal(project.name)}) latestSeq=${sanitizeTerminal(project.latestSeq ?? project.seq ?? 0)}`,
       );
     }
   }
@@ -579,8 +678,8 @@ async function runStatus(values, booleans) {
   } else {
     for (const claim of claims) {
       console.log(
-        `  ${claim.id} project=${claim.projectId} agent=${claim.agentId} ` +
-          `branch=${claim.branch ?? ''} files=${(claim.files ?? []).join(', ')}`,
+        `  ${sanitizeTerminal(claim.id)} project=${sanitizeTerminal(claim.projectId)} agent=${sanitizeTerminal(claim.agentId)} ` +
+          `branch=${sanitizeTerminal(claim.branch ?? '')} files=${(claim.files ?? []).map((file) => sanitizeTerminal(file)).join(', ')}`,
       );
     }
   }
@@ -609,7 +708,7 @@ try {
   await main();
 } catch (error) {
   if (error instanceof UsageError) {
-    console.error(`Error: ${error.message}`);
+    console.error(`Error: ${sanitizeTerminal(error.message)}`);
     console.error(USAGE);
     process.exitCode = 2;
   } else {
