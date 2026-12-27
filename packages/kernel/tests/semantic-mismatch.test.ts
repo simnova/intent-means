@@ -227,6 +227,59 @@ describe('extractVocabularies: TypeScript/JavaScript', () => {
     expect(labels?.aliasKeys).toEqual(labels?.values);
   });
 
+  it('extracts object-key label maps wrapped in Object.freeze', () => {
+    const content = [
+      'export const HEALTH_REASON_LABELS = Object.freeze({',
+      '  wifi_congested: "Wi-Fi congested",',
+      '  wifi_disconnected: "Wi-Fi disconnected",',
+      '  bluetooth_paired: "Bluetooth paired",',
+      '  tracker_lost: "Tracker lost",',
+      '});',
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('src/reasons.ts', content);
+    const labels = vocabBySymbol(vocabs, 'HEALTH_REASON_LABELS');
+    expect(labels?.kind).toBe('list');
+    expect(labels?.values).toEqual([
+      'wifi_congested',
+      'wifi_disconnected',
+      'bluetooth_paired',
+      'tracker_lost',
+    ]);
+    expect(labels?.aliasKeys).toEqual(labels?.values);
+  });
+
+  it('extracts Object.freeze-wrapped arrays like plain array literals', () => {
+    const content = [
+      'export const FREEZE_CHANNELS = Object.freeze(["wifi", "bluetooth", "ethernet", "cellular"]);',
+      "export const ANNOTATED: readonly string[] = Object.freeze(['a', 'b', 'c']);",
+      'export const SPACED = Object . freeze ( [ "x", "y" ] );',
+      'export const CONST_FROZEN = Object.freeze(["p", "q"] as const);',
+      'const FIRST = Object.freeze(["one", "two"]), SECOND = ["three", "four"];',
+      'export const FROZEN_ALIASES = Object.freeze({',
+      '  wifi: ["wireless", "wifi"],',
+      '  bluetooth: ["bt"],',
+      '});',
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('src/frozen.ts', content);
+    expect(vocabBySymbol(vocabs, 'FREEZE_CHANNELS')).toMatchObject({
+      kind: 'list',
+      values: ['wifi', 'bluetooth', 'ethernet', 'cellular'],
+    });
+    expect(vocabBySymbol(vocabs, 'ANNOTATED')?.values).toEqual(['a', 'b', 'c']);
+    expect(vocabBySymbol(vocabs, 'SPACED')?.values).toEqual(['x', 'y']);
+    expect(vocabBySymbol(vocabs, 'CONST_FROZEN')?.values).toEqual(['p', 'q']);
+    // The closing paren of the freeze call must not swallow the next declarator.
+    expect(vocabBySymbol(vocabs, 'FIRST')?.values).toEqual(['one', 'two']);
+    expect(vocabBySymbol(vocabs, 'SECOND')?.values).toEqual(['three', 'four']);
+    expect(vocabBySymbol(vocabs, 'FROZEN_ALIASES')).toMatchObject({
+      kind: 'alias_map',
+      values: ['wireless', 'wifi', 'bt'],
+      aliasKeys: ['wifi', 'bluetooth'],
+    });
+  });
+
   it('returns nothing for unsupported files', () => {
     expect(extractVocabularies('README.md', 'export const X = ["a"];')).toEqual([]);
     expect(extractVocabularies('src/empty.ts', '')).toEqual([]);
@@ -491,6 +544,57 @@ describe('detectCrossLaneVocabularyDrift', () => {
     expect(warnings[0]?.matched).toEqual(['bluetooth', 'wifi']);
     expect(warnings[0]?.missingInLeft).toEqual(['dsl', 'fiber', 'satellite']);
   });
+
+  it('does not falsely treat a 4-category-to-50-item grouping map as a companion alias map', () => {
+    // 4 regions grouped onto 50 distinct channels: a grouping/lookup table,
+    // not an alias map for the 4-item region list. Its 50 values exceed the
+    // companion cap Math.max(4 * 4, 32) === 32, so it must not inflate the
+    // region list's effective set from 4 to 54.
+    const regions = ['forehead', 'cheek', 'chin', 'nose'];
+    const channelsByRegion = regions.map((region, regionIndex) => {
+      const channels = Array.from(
+        { length: regionIndex < 2 ? 13 : 12 },
+        (_unused, index) => `channel_${regionIndex}_${index}`,
+      );
+      return { region, channels };
+    });
+    const groupingEntries = channelsByRegion
+      .map(
+        ({ region, channels }) =>
+          `  ${region}: [${channels.map((channel) => `"${channel}"`).join(', ')}],`,
+      )
+      .join('\n');
+    const leftContent =
+      tsStringList('GNM_CLINICAL_FACIAL_REGIONS', regions) +
+      `export const REGION_TO_CHANNELS: Record<string, string[]> = {\n${groupingEntries}\n};\n`;
+    const warnings = detectCrossLaneVocabularyDrift([
+      { lane: 'runtime', files: [{ path: 'src/regions.ts', content: leftContent }] },
+      {
+        lane: 'content',
+        files: [
+          {
+            path: 'src/right-regions.ts',
+            content: tsStringList('RIGHT_REGIONS', ['forehead', 'cheek', 'scalp', 'neck']),
+          },
+        ],
+      },
+    ]);
+    // No warning may attribute the grouping map to the 4-item region list.
+    expect(warnings.every((warning) => warning.left.aliasSymbol !== 'REGION_TO_CHANNELS')).toBe(
+      true,
+    );
+    const regionWarning = warnings.find(
+      (warning) => warning.left.symbol === 'GNM_CLINICAL_FACIAL_REGIONS',
+    );
+    expect(regionWarning).toBeDefined();
+    expect(regionWarning?.left.aliasSymbol).toBeUndefined();
+    expect(regionWarning?.left.count).toBe(4);
+    expect(regionWarning?.matched).toEqual(['cheek', 'forehead']);
+    // Effective set stays the 4 regions: only chin/nose are missing on the
+    // right, not the 50 channels from the grouping map.
+    expect(regionWarning?.missingInRight).toEqual(['chin', 'nose']);
+    expect(regionWarning?.missingInLeft).toEqual(['neck', 'scalp']);
+  });
 });
 
 const CONTRACT_FILES: Record<string, string> = {
@@ -594,6 +698,61 @@ describe('evaluateSemanticContracts', () => {
       contractReader(['alpha']),
     );
     expect(unmapped[0]?.missingInLeft).toEqual(['alpha']);
+  });
+
+  it('pairs a Go const_group with JS Object.freeze object keys', () => {
+    const goContent = [
+      'package reasons',
+      '',
+      'const (',
+      '\tReasonWifiCongested = "wifi_congested"',
+      '\tReasonWifiDisconnected = "wifi_disconnected"',
+      '\tReasonBluetoothPaired = "bluetooth_paired"',
+      '\tReasonTrackerLost = "tracker_lost"',
+      ')',
+      '',
+    ].join('\n');
+    const freezeLabels = (trackerKey: string): string =>
+      [
+        'export const HEALTH_REASON_LABELS = Object.freeze({',
+        '  wifi_congested: "Wi-Fi congested",',
+        '  wifi_disconnected: "Wi-Fi disconnected",',
+        '  bluetooth_paired: "Bluetooth paired",',
+        `  ${trackerKey}: "Tracker lost",`,
+        '});',
+        '',
+      ].join('\n');
+    const contract: SemanticContract = {
+      id: 'reason-parity',
+      mode: 'exact',
+      left_file: 'reasons.go',
+      left_symbol: 'Reason',
+      right_file: 'reasons.ts',
+      right_symbol: 'HEALTH_REASON_LABELS',
+    };
+    const readerFor = (trackerKey: string) => {
+      const files: Record<string, string> = {
+        'reasons.go': goContent,
+        'reasons.ts': freezeLabels(trackerKey),
+      };
+      return (relPath: string) => files[relPath] ?? null;
+    };
+    // Same keys on both sides: the frozen JS object's keys satisfy the
+    // Go const group's values exactly.
+    expect(evaluateSemanticContracts([contract], readerFor('tracker_lost'))).toEqual([]);
+    // A drifted key is a warning (not a not-found error), proving both
+    // vocabularies were actually extracted.
+    const warnings = evaluateSemanticContracts([contract], readerFor('tracker_missing'));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({
+      kind: 'declared_contract',
+      severity: 'warning',
+      matched: ['bluetooth_paired', 'wifi_congested', 'wifi_disconnected'],
+      missingInLeft: ['tracker_missing'],
+      missingInRight: ['tracker_lost'],
+    });
+    expect(warnings[0]?.left.count).toBe(4);
+    expect(warnings[0]?.right.count).toBe(4);
   });
 
   it('missing file and missing symbol are error-severity warnings', () => {

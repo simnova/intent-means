@@ -485,10 +485,61 @@ function readObjectKey(text: string, index: number): { key: string; end: number 
   return null;
 }
 
+interface ObjectFreezeRead {
+  /** Index of the wrapped expression (just after the `(`). */
+  innerIndex: number;
+  /** Index of the outermost freeze call's opening `(`. */
+  parenIndex: number;
+}
+
+/**
+ * Matches an `Object.freeze(...)` wrapper starting at `index` (allowing
+ * whitespace/comments between tokens and nested freezes), returning the
+ * inner expression start. Returns null when there is no such wrapper.
+ */
+function readObjectFreezeCall(text: string, index: number): ObjectFreezeRead | null {
+  let i = index;
+  let firstParen = -1;
+  for (;;) {
+    const obj = readIdentifier(text, i);
+    if (obj?.name !== 'Object') {
+      break;
+    }
+    let j = skipWhitespaceAndComments(text, obj.end);
+    if (text[j] !== '.') {
+      break;
+    }
+    j = skipWhitespaceAndComments(text, j + 1);
+    const fn = readIdentifier(text, j);
+    if (fn?.name !== 'freeze') {
+      break;
+    }
+    j = skipWhitespaceAndComments(text, fn.end);
+    if (text[j] !== '(') {
+      break;
+    }
+    if (firstParen < 0) {
+      firstParen = j;
+    }
+    i = skipWhitespaceAndComments(text, j + 1);
+  }
+  return firstParen >= 0 ? { innerIndex: i, parenIndex: firstParen } : null;
+}
+
+/** Index just after the matching `)` of the freeze call at `parenIndex`. */
+function objectFreezeEnd(text: string, parenIndex: number): number {
+  return skipBalanced(text, parenIndex, '(', ')');
+}
+
 function parseObjectValue(
   text: string,
   index: number,
 ): { values: string[]; valueKind: ObjectEntryKind; end: number } {
+  const freeze = readObjectFreezeCall(text, index);
+  if (freeze) {
+    const inner = parseObjectValue(text, freeze.innerIndex);
+    return { ...inner, end: objectFreezeEnd(text, freeze.parenIndex) };
+  }
   const ch = text[index] ?? '';
   if (isQuote(ch)) {
     const parsed = parseSimpleString(text, index);
@@ -633,21 +684,25 @@ function parseDeclarationList(
       }
       if (text[i] === '=' && text[i + 1] !== '>' && text[i + 1] !== '=') {
         i = skipWhitespaceAndComments(text, i + 1);
-        const valueStart = text[i] ?? '';
+        // Unwrap `Object.freeze(...)` so the wrapped object/array literal is
+        // extracted exactly like a plain literal.
+        const freeze = readObjectFreezeCall(text, i);
+        const valueIndex = freeze ? freeze.innerIndex : i;
+        const valueStart = text[valueIndex] ?? '';
         if (valueStart === '[') {
-          const parsed = parseArrayStrings(text, i);
+          const parsed = parseArrayStrings(text, valueIndex);
           const vocab = vocabularyFromArray(file, id.name, parsed.values);
           if (vocab) {
             out.push(vocab);
           }
-          i = parsed.end;
+          i = freeze ? objectFreezeEnd(text, freeze.parenIndex) : parsed.end;
         } else if (valueStart === '{') {
-          const parsed = parseObjectLiteral(text, i);
+          const parsed = parseObjectLiteral(text, valueIndex);
           const vocab = vocabularyFromObject(file, id.name, parsed.entries);
           if (vocab) {
             out.push(vocab);
           }
-          i = parsed.end;
+          i = freeze ? objectFreezeEnd(text, freeze.parenIndex) : parsed.end;
         } else {
           i = skipInitializer(text, i);
         }
@@ -1326,10 +1381,17 @@ function findCompanionAliasMap(
   if (rawSet.size === 0) {
     return null;
   }
+  // Real alias tables map each value to ~1-4 aliases. A coarse grouping map
+  // (e.g. 4 regions -> 50+ channels) must not be attached as a companion:
+  // it would inflate the effective set far beyond the vocabulary itself.
+  const maxAliasValues = Math.max(vocab.values.length * 4, 32);
   let best: ExtractedVocabulary | null = null;
   let bestRatio = 0;
   for (const candidate of fileVocabs) {
     if (candidate.kind !== 'alias_map' || candidate.symbol === vocab.symbol) {
+      continue;
+    }
+    if (candidate.values.length > maxAliasValues) {
       continue;
     }
     const keys = new Set(candidate.aliasKeys ?? []);
