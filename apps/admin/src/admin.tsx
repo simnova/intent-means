@@ -1,0 +1,687 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import {
+  type AdminInvite,
+  type AdminMember,
+  type AdminProject,
+  type AdminToken,
+  acceptAdminInvite,
+  createProjectInvite,
+  declineAdminInvite,
+  fetchAdminProjects,
+  fetchProjectInvites,
+  fetchProjectMembers,
+  fetchProjectTokens,
+  issueProjectToken,
+  type PendingInvite,
+  revokeProjectInvite,
+  revokeProjectMember,
+  revokeProjectToken,
+  signOut,
+} from './api';
+
+type SessionInfo = {
+  authenticated: boolean;
+  oauth_configured: boolean;
+  user?: { login: string; github_user_id: number };
+};
+
+function StatusLabel({ status }: { status: string }) {
+  return (
+    <span className="status-label" data-status={status}>
+      {status}
+    </span>
+  );
+}
+
+function RoleLabel({ role }: { role: string }) {
+  return <span className="role-label">{role}</span>;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function AdminPage({ session }: { session: SessionInfo | null }) {
+  const navigate = useNavigate();
+  const [projects, setProjects] = useState<AdminProject[]>([]);
+  const [invites, setInvites] = useState<PendingInvite[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!session?.authenticated) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await fetchAdminProjects();
+      setProjects(data.projects);
+      setInvites(data.pending_invites);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [session?.authenticated]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (!session) {
+    return <p className="mono">Loading session…</p>;
+  }
+
+  if (!session.authenticated) {
+    return (
+      <section>
+        <div className="kicker">ADMIN / SIGN IN</div>
+        <h1>Admin access</h1>
+        <div className="card" style={{ maxWidth: 640 }}>
+          <p>Sign in with GitHub to manage projects, members, tokens, and invites.</p>
+          {session.oauth_configured ? (
+            <a
+              className="switch primary"
+              href="/api/auth/github?redirect=%2Fadmin"
+              data-testid="admin-sign-in"
+            >
+              SIGN IN WITH GITHUB
+            </a>
+          ) : (
+            <div className="unsealed" data-testid="admin-oauth-unconfigured">
+              GitHub OAuth is not configured. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET.
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  async function onSignOut() {
+    await signOut();
+    window.location.assign('/admin');
+  }
+
+  async function onAccept(inviteId: string) {
+    try {
+      await acceptAdminInvite(inviteId);
+      await load();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  async function onDecline(inviteId: string) {
+    try {
+      await declineAdminInvite(inviteId);
+      await load();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  return (
+    <section>
+      <div className="kicker">ADMIN / PROJECTS</div>
+      <h1>Project administration</h1>
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="kicker">SIGNED IN</div>
+        <p>
+          <span className="mono" data-testid="admin-user-login">
+            {session.user?.login}
+          </span>{' '}
+          <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
+            (github_user_id {session.user?.github_user_id})
+          </span>
+        </p>
+        <button className="switch" type="button" onClick={onSignOut} data-testid="admin-sign-out">
+          SIGN OUT
+        </button>
+      </div>
+
+      {error ? (
+        <div className="card amber" data-testid="admin-error">
+          {error}
+        </div>
+      ) : null}
+      {loading ? <p className="mono">Loading…</p> : null}
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="kicker">PENDING INVITES FOR ME</div>
+        {invites.length === 0 ? (
+          <p className="mono">No pending invites.</p>
+        ) : (
+          <table className="fi-table">
+            <thead>
+              <tr>
+                <th>Project</th>
+                <th>Role</th>
+                <th>Invited as</th>
+                <th>Expires</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invites.map((inv) => (
+                <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
+                  <td>{inv.project_name}</td>
+                  <td>
+                    <RoleLabel role={inv.role} />
+                  </td>
+                  <td className="mono">{inv.github_login}</td>
+                  <td className="mono">{inv.expires_at}</td>
+                  <td>
+                    <button
+                      className="switch"
+                      type="button"
+                      onClick={() => void onAccept(inv.id)}
+                      data-testid={`accept-invite-${inv.id}`}
+                    >
+                      ACCEPT
+                    </button>{' '}
+                    <button
+                      className="switch"
+                      type="button"
+                      onClick={() => void onDecline(inv.id)}
+                      data-testid={`decline-invite-${inv.id}`}
+                    >
+                      DECLINE
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div className="card">
+        <div className="kicker">MY PROJECTS</div>
+        {projects.length === 0 ? (
+          <p className="mono">No active project memberships.</p>
+        ) : (
+          <ul className="project-list" data-testid="admin-project-list">
+            {projects.map((p) => (
+              <li key={p.project_id}>
+                <Link
+                  to={`/admin/projects/${encodeURIComponent(p.project_id)}`}
+                  className="project-link"
+                  data-testid={`project-link-${p.project_id}`}
+                >
+                  <span className="mono">{p.project_id}</span>
+                  <span>{p.name}</span>
+                  <RoleLabel role={p.role} />
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div style={{ marginTop: 12 }}>
+          <label className="mono" htmlFor="project-switcher">
+            Project switcher
+          </label>
+          <div>
+            <select
+              id="project-switcher"
+              data-testid="project-switcher"
+              className="fi-input"
+              defaultValue=""
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value) navigate(`/admin/projects/${encodeURIComponent(value)}`);
+              }}
+            >
+              <option value="">Select a project…</option>
+              {projects.map((p) => (
+                <option key={p.project_id} value={p.project_id}>
+                  {p.name} ({p.role})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
+  const { projectId = '' } = useParams();
+  const navigate = useNavigate();
+  const [projects, setProjects] = useState<AdminProject[]>([]);
+  const [members, setMembers] = useState<AdminMember[]>([]);
+  const [tokens, setTokens] = useState<AdminToken[]>([]);
+  const [invites, setInvites] = useState<AdminInvite[]>([]);
+  const [viewerRole, setViewerRole] = useState<string>('');
+  const [error, setError] = useState<string | null>(null);
+  const [invitesError, setInvitesError] = useState<string | null>(null);
+  const [tokensError, setTokensError] = useState<string | null>(null);
+  const [issuedToken, setIssuedToken] = useState<{ token: string; warning: string } | null>(null);
+  const [inviteLogin, setInviteLogin] = useState('');
+  const [inviteRole, setInviteRole] = useState('worker');
+  const [issuePrincipalId, setIssuePrincipalId] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!session?.authenticated || !projectId) return;
+    setBusy(true);
+    setError(null);
+    setInvitesError(null);
+    setTokensError(null);
+    try {
+      const [m, p] = await Promise.all([
+        fetchProjectMembers(projectId),
+        fetchAdminProjects().catch(() => ({
+          projects: [] as AdminProject[],
+          pending_invites: [] as PendingInvite[],
+        })),
+      ]);
+      setMembers(m.members);
+      setViewerRole(m.viewer_role);
+      setProjects(p.projects);
+
+      try {
+        const t = await fetchProjectTokens(projectId);
+        setTokens(t.tokens);
+      } catch (e) {
+        // Token inventory is owner-only.
+        setTokens([]);
+        setTokensError(errorMessage(e));
+      }
+
+      try {
+        const inv = await fetchProjectInvites(projectId);
+        setInvites(inv.invites);
+      } catch (e) {
+        // Non-owners get 403; show clear message.
+        setInvites([]);
+        setInvitesError(errorMessage(e));
+      }
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [projectId, session?.authenticated]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (!session?.authenticated) {
+    return (
+      <section>
+        <div className="kicker">ADMIN / PROJECT</div>
+        <h1>Project</h1>
+        <p>Sign in required.</p>
+        <Link className="switch" to="/admin">
+          Back to admin
+        </Link>
+      </section>
+    );
+  }
+
+  const isOwner = viewerRole === 'owner';
+
+  async function onRevokeMember(principalId: string) {
+    setError(null);
+    try {
+      await revokeProjectMember(projectId, principalId);
+      await load();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  async function onIssueToken(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setIssuedToken(null);
+    try {
+      const result = await issueProjectToken(projectId, issuePrincipalId);
+      setIssuedToken({ token: result.token, warning: result.warning });
+      setIssuePrincipalId('');
+      await load();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  async function onRevokeToken(tokenId: string) {
+    setError(null);
+    try {
+      await revokeProjectToken(projectId, tokenId);
+      await load();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  async function onCreateInvite(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      await createProjectInvite(projectId, { github_login: inviteLogin, role: inviteRole });
+      setInviteLogin('');
+      await load();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  async function onRevokeInvite(inviteId: string) {
+    setError(null);
+    try {
+      await revokeProjectInvite(projectId, inviteId);
+      await load();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  async function copyToken() {
+    if (!issuedToken) return;
+    await navigator.clipboard?.writeText(issuedToken.token);
+  }
+
+  return (
+    <section>
+      <div className="kicker">ADMIN / PROJECT / {projectId}</div>
+      <h1>Project {projectId}</h1>
+      <p>
+        <Link className="switch" to="/admin" data-testid="back-to-admin">
+          BACK TO ADMIN
+        </Link>
+      </p>
+      <div style={{ marginTop: 8, marginBottom: 8 }}>
+        <label className="mono" htmlFor="project-switcher-project">
+          Project switcher
+        </label>
+        <div>
+          <select
+            id="project-switcher-project"
+            data-testid="project-switcher"
+            className="fi-input"
+            value={projectId}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (value) navigate(`/admin/projects/${encodeURIComponent(value)}`);
+            }}
+          >
+            <option value="">Select a project…</option>
+            {projects.map((p) => (
+              <option key={p.project_id} value={p.project_id}>
+                {p.name} ({p.role})
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+      {viewerRole ? (
+        <p className="mono">
+          Your role: <RoleLabel role={viewerRole} />
+        </p>
+      ) : null}
+      {!isOwner && viewerRole ? (
+        <div className="card" data-testid="owner-only-message">
+          <div className="kicker">READ ONLY</div>
+          <p>Owner role is required to manage members, tokens, and invites.</p>
+        </div>
+      ) : null}
+      {error ? (
+        <div className="card amber" data-testid="admin-project-error">
+          {error}
+        </div>
+      ) : null}
+      {busy ? <p className="mono">Loading…</p> : null}
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="kicker">MEMBERS</div>
+        <table className="fi-table" data-testid="members-table">
+          <thead>
+            <tr>
+              <th>Principal</th>
+              <th>GitHub login</th>
+              <th>GitHub ID</th>
+              <th>Role</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {members.map((m) => (
+              <tr key={m.principal_id}>
+                <td className="mono">{m.principal_id}</td>
+                <td className="mono">{m.github_login ?? '—'}</td>
+                <td className="mono">{m.github_user_id ?? '—'}</td>
+                <td>
+                  <RoleLabel role={m.role} />
+                </td>
+                <td>
+                  <StatusLabel status={m.status} />
+                </td>
+                <td>
+                  {isOwner && m.status !== 'revoked' ? (
+                    <button
+                      className="switch"
+                      type="button"
+                      onClick={() => void onRevokeMember(m.principal_id)}
+                      data-testid={`revoke-member-${m.principal_id}`}
+                    >
+                      REVOKE
+                    </button>
+                  ) : (
+                    <span className="mono">—</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="kicker">TOKENS</div>
+        {tokensError ? (
+          <p className="mono" data-testid="tokens-owner-only">
+            {tokensError}
+          </p>
+        ) : null}
+        {issuedToken ? (
+          <div className="card amber" data-testid="issued-token-panel" style={{ marginBottom: 12 }}>
+            <div className="kicker">TOKEN ISSUED (SHOWN ONCE)</div>
+            <p className="mono" data-testid="issued-token-value" style={{ wordBreak: 'break-all' }}>
+              {issuedToken.token}
+            </p>
+            <p>
+              <strong>{issuedToken.warning}</strong>
+            </p>
+            <button
+              className="switch"
+              type="button"
+              onClick={() => void copyToken()}
+              data-testid="copy-issued-token"
+            >
+              COPY TOKEN
+            </button>{' '}
+            <button
+              className="switch"
+              type="button"
+              onClick={() => setIssuedToken(null)}
+              data-testid="dismiss-issued-token"
+            >
+              DISMISS
+            </button>
+          </div>
+        ) : null}
+        {isOwner ? (
+          <form onSubmit={(e) => void onIssueToken(e)} style={{ marginBottom: 12 }}>
+            <label className="mono" htmlFor="issue-principal">
+              Issue token for principal
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <select
+                id="issue-principal"
+                className="fi-input"
+                value={issuePrincipalId}
+                onChange={(e) => setIssuePrincipalId(e.target.value)}
+                data-testid="issue-token-principal"
+              >
+                <option value="">Select member…</option>
+                {members
+                  .filter((m) => m.status !== 'revoked')
+                  .map((m) => (
+                    <option key={m.principal_id} value={m.principal_id}>
+                      {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
+                    </option>
+                  ))}
+              </select>
+              <button
+                className="switch primary"
+                type="submit"
+                disabled={!issuePrincipalId}
+                data-testid="issue-token-submit"
+              >
+                ISSUE TOKEN
+              </button>
+            </div>
+          </form>
+        ) : null}
+        {!tokensError ? (
+          <table className="fi-table" data-testid="tokens-table">
+            <thead>
+              <tr>
+                <th>Token</th>
+                <th>Principal</th>
+                <th>Role</th>
+                <th>Expires</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {tokens.map((t) => (
+                <tr key={t.id}>
+                  <td className="mono">{t.id}</td>
+                  <td className="mono">
+                    {t.principal_id} {t.github_login ? `(${t.github_login})` : ''}
+                  </td>
+                  <td>
+                    <RoleLabel role={t.principal_role} />
+                  </td>
+                  <td className="mono">{t.expires_at}</td>
+                  <td>
+                    <StatusLabel status={t.status} />
+                  </td>
+                  <td>
+                    {isOwner && t.status === 'active' ? (
+                      <button
+                        className="switch"
+                        type="button"
+                        onClick={() => void onRevokeToken(t.id)}
+                        data-testid={`revoke-token-${t.id}`}
+                      >
+                        REVOKE
+                      </button>
+                    ) : (
+                      <span className="mono">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : null}
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="kicker">INVITES</div>
+        {invitesError ? (
+          <p className="mono" data-testid="invites-owner-only">
+            {invitesError}
+          </p>
+        ) : null}
+        {isOwner ? (
+          <form onSubmit={(e) => void onCreateInvite(e)} style={{ marginBottom: 12 }}>
+            <label className="mono" htmlFor="invite-login">
+              Invite by GitHub username
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                id="invite-login"
+                className="fi-input"
+                value={inviteLogin}
+                onChange={(e) => setInviteLogin(e.target.value)}
+                placeholder="github-username"
+                data-testid="invite-login"
+              />
+              <select
+                className="fi-input"
+                value={inviteRole}
+                onChange={(e) => setInviteRole(e.target.value)}
+                data-testid="invite-role"
+              >
+                <option value="worker">worker</option>
+                <option value="delegated_closer">delegated_closer</option>
+                <option value="owner">owner</option>
+              </select>
+              <button
+                className="switch primary"
+                type="submit"
+                disabled={!inviteLogin.trim()}
+                data-testid="invite-submit"
+              >
+                CREATE INVITE
+              </button>
+            </div>
+          </form>
+        ) : null}
+        {!invitesError ? (
+          <table className="fi-table" data-testid="invites-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>GitHub login</th>
+                <th>GitHub ID</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Expires</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invites.map((inv) => (
+                <tr key={inv.id}>
+                  <td className="mono">{inv.id}</td>
+                  <td className="mono">{inv.github_login}</td>
+                  <td className="mono">{inv.github_user_id}</td>
+                  <td>
+                    <RoleLabel role={inv.role} />
+                  </td>
+                  <td>
+                    <StatusLabel status={inv.status} />
+                  </td>
+                  <td className="mono">{inv.expires_at}</td>
+                  <td>
+                    {isOwner && inv.status === 'pending' ? (
+                      <button
+                        className="switch"
+                        type="button"
+                        onClick={() => void onRevokeInvite(inv.id)}
+                        data-testid={`revoke-invite-${inv.id}`}
+                      >
+                        REVOKE
+                      </button>
+                    ) : (
+                      <span className="mono">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : null}
+      </div>
+    </section>
+  );
+}

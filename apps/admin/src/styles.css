@@ -376,3 +376,69 @@ summary:focus-visible {
     align-items: flex-start;
   }
 }
+
+/* Admin */
+.fi-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.fi-table th,
+.fi-table td {
+  border-bottom: 1px solid var(--fi-channel);
+  padding: 8px 6px;
+  text-align: left;
+  vertical-align: top;
+}
+.fi-table th {
+  font-family: "PT Mono", monospace;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--fi-graphite);
+}
+.fi-input {
+  border: 1px solid var(--fi-carbon);
+  background: var(--fi-cartridge);
+  color: var(--fi-carbon);
+  padding: 8px 10px;
+  border-radius: var(--fi-radius);
+  min-width: 220px;
+}
+.status-label,
+.role-label {
+  display: inline-block;
+  border: 1px solid var(--fi-carbon);
+  padding: 2px 7px;
+  font-family: "PT Mono", monospace;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  background: var(--fi-titanium);
+}
+.status-label[data-status="revoked"],
+.status-label[data-status="expired"] {
+  border-color: var(--fi-vermilion);
+  color: var(--fi-vermilion);
+  background: var(--fi-vermilion-wash);
+}
+.status-label[data-status="pending"] {
+  border-color: var(--fi-orange-ink);
+  color: var(--fi-orange-ink);
+  background: var(--fi-orange-wash);
+}
+.project-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.project-link {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--fi-channel);
+  text-decoration: none;
+}
+.project-link:hover {
+  text-decoration: underline;
+}

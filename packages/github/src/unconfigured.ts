@@ -34,6 +34,21 @@ export class UnconfiguredGithubClient implements GithubClient, PathTreeLookup {
     return { id: body.id, login: body.login };
   }
 
+  async getUserByLogin(oauthToken: string, login: string): Promise<GithubUser | null> {
+    const response = await githubFetch(
+      `https://api.github.com/users/${encodeURIComponent(login)}`,
+      oauthToken,
+    );
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      throw new Error(`GitHub user lookup failed: ${response.status}`);
+    }
+    const body = (await response.json()) as { id: number; login: string; type?: string };
+    return { id: body.id, login: body.login, type: body.type };
+  }
+
   async getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo> {
     const response = await githubFetch(
       `https://api.github.com/repositories/${githubRepoId}`,

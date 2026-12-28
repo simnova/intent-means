@@ -461,11 +461,14 @@ export async function seedIntentMeansSelfModel(runtime: Runtime): Promise<SelfMo
          VALUES ('repo_intentmeans', $1, $2, $3, 'simnova/intent-means', 'main')`,
         [SELF_MODEL_PROJECT_ID, SELF_MODEL_REPO_ID, SELF_MODEL_INSTALLATION_ID],
       );
+      // Placeholder github_user_id values are negative so they can never match a real
+      // GitHub account. A real owner must be bound by GitHub-username invite or by an
+      // operator update to a verified positive GitHub user id.
       await tx.query(
         `INSERT INTO principals (project_id, id, role, github_user_id, display_name, harness, personality)
          VALUES
-           ($1, $2, 'owner', 11, 'IntentMeans Owner', 'human', 'Project Owner'),
-           ($1, $3, 'worker', 12, 'IntentMeans Engineer', 'human', 'Read-only org engineer')`,
+           ($1, $2, 'owner', -11, 'IntentMeans Owner', 'human', 'Project Owner'),
+           ($1, $3, 'worker', -12, 'IntentMeans Engineer', 'human', 'Read-only org engineer')`,
         [SELF_MODEL_PROJECT_ID, SELF_MODEL_OWNER_ID, SELF_MODEL_ENGINEER_ID],
       );
       await tx.query(

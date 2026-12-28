@@ -12,6 +12,7 @@ import type { DefaultBranchProtection, ProtectionStatus } from './protection.js'
 
 export class FakeGithubClient implements GithubClient, PathTreeLookup {
   users = new Map<string, GithubUser>();
+  usersByLogin = new Map<string, GithubUser>();
   repos = new Map<number, GithubRepo & { adminUsers: Set<number>; installationId: number }>();
   trees = new Map<string, string>();
   objects = new Map<string, { oid: string; typename: string } | null>();
@@ -59,6 +60,7 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
 
   seedUser(token: string, user: GithubUser): void {
     this.users.set(token, user);
+    this.usersByLogin.set(user.login.toLowerCase(), user);
   }
 
   seedRepo(repo: GithubRepo & { adminUsers: number[]; installationId: number }): void {
@@ -87,6 +89,11 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
       throw new Error('invalid oauth token');
     }
     return user;
+  }
+
+  async getUserByLogin(_oauthToken: string, login: string): Promise<GithubUser | null> {
+    const normalized = login.toLowerCase();
+    return this.usersByLogin.get(normalized) ?? null;
   }
 
   async getRepo(_oauthToken: string, githubRepoId: number): Promise<GithubRepo> {

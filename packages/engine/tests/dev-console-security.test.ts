@@ -89,4 +89,23 @@ describe('internal redirects', () => {
     expect(safeInternalRedirect('https://evil.example')).toBe('/');
     expect(safeInternalRedirect('/%2f%2fevil.example')).toBe('/');
   });
+
+  it('rejects control characters that can bypass browser URL normalization', () => {
+    expect(safeInternalRedirect('/\t/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/%09/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/\n/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/%0a/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/\r/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/%0d/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/%00/admin')).toBe('/');
+    expect(safeInternalRedirect('/%7f/admin')).toBe('/');
+    expect(safeInternalRedirect('/\u2028/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/\u2029/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/%E2%80%A8/evil.example')).toBe('/');
+    expect(safeInternalRedirect('/%E2%80%A9/evil.example')).toBe('/');
+    // encoded backslash/control mixed cases still rejected
+    expect(safeInternalRedirect('/%5c%09/evil.example')).toBe('/');
+    // valid path with query/hash preserved
+    expect(safeInternalRedirect('/admin?x=1#y')).toBe('/admin?x=1#y');
+  });
 });

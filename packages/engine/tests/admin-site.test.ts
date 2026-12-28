@@ -1,0 +1,591 @@
+import { createDb } from '@intentmeans/db';
+import {
+  acceptInvite,
+  createInvite,
+  createRuntime,
+  declineInvite,
+  handleHttpTool,
+  issueTokenForPrincipal,
+  listAdminProjects,
+  listInvites,
+  listMembers,
+  listTokens,
+  type Runtime,
+  requireProjectOwner,
+  revokeInvite,
+  revokeMember,
+  revokeToken,
+} from '@intentmeans/engine';
+import { FakeGithubClient } from '@intentmeans/github';
+import { DEFAULT_PROFILE } from '@intentmeans/kernel';
+import { beforeEach, describe, expect, it } from 'vitest';
+
+describe('admin site engine', () => {
+  let runtime: Runtime;
+  let github: FakeGithubClient;
+  let projectId: string;
+  let ownerSession: { githubUserId: number; login: string; oauthToken: string };
+  let workerSession: { githubUserId: number; login: string; oauthToken: string };
+  let outsiderSession: { githubUserId: number; login: string; oauthToken: string };
+
+  beforeEach(async () => {
+    const db = await createDb({ usePglite: true });
+    github = new FakeGithubClient();
+    github.seedUser('oauth-owner', { id: 1, login: 'owner' });
+    github.seedUser('oauth-worker', { id: 2, login: 'worker' });
+    github.seedUser('oauth-outsider', { id: 3, login: 'outsider' });
+    github.seedRepo({
+      id: 11,
+      full_name: 'simnova/demo',
+      default_branch: 'main',
+      archived: false,
+      adminUsers: [1],
+      installationId: 22,
+    });
+    runtime = createRuntime(db, github, {
+      webhookSecret: 'webhook-secret',
+      githubAppId: '99',
+      autoReconcile: false,
+      directPushRetryMs: 0,
+    });
+
+    const created = await handleHttpTool(
+      runtime,
+      'create_project',
+      { name: 'Demo', profile: DEFAULT_PROFILE, github_oauth_token: 'oauth-owner' },
+      new Headers(),
+    );
+    projectId = (created.body as { project_id: string }).project_id;
+
+    ownerSession = { githubUserId: 1, login: 'owner', oauthToken: 'oauth-owner' };
+    workerSession = { githubUserId: 2, login: 'worker', oauthToken: 'oauth-worker' };
+    outsiderSession = { githubUserId: 3, login: 'outsider', oauthToken: 'oauth-outsider' };
+  });
+
+  it('lists projects for active members and pending invites for invitee', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    await createInvite(runtime.db, {
+      projectId: projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+
+    const ownerProjects = await listAdminProjects(runtime.db, ownerSession);
+    expect(ownerProjects.projects[0]).toMatchObject({ project_id: projectId, role: 'owner' });
+    expect(ownerProjects.pending_invites).toHaveLength(0);
+
+    const workerProjects = await listAdminProjects(runtime.db, workerSession);
+    expect(workerProjects.projects).toHaveLength(0);
+    expect(workerProjects.pending_invites[0]).toMatchObject({
+      project_id: projectId,
+      github_login: 'worker',
+      github_user_id: 2,
+      role: 'worker',
+    });
+  });
+
+  it('owner can list/revoke members but cannot revoke last owner', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    await expect(revokeMember(runtime.db, projectId, owner.principalId)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+
+    const invite = await createInvite(runtime.db, {
+      projectId: projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    const accepted = await acceptInvite(runtime.db, workerSession, invite.id);
+    const members = await listMembers(runtime.db, projectId);
+    expect(members.some((m) => m.principal_id === accepted.principal.principal_id)).toBe(true);
+
+    const revoked = await revokeMember(runtime.db, projectId, accepted.principal.principal_id);
+    expect(revoked.status).toBe('revoked');
+  });
+
+  it('token issue returns plaintext once and list never exposes hash/plaintext; revoked token fails bearer auth', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const issued = await issueTokenForPrincipal(runtime.db, projectId, owner.principalId);
+    expect(issued.token).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(issued.token_record).not.toHaveProperty('token_hash');
+    expect(issued.token_record).not.toHaveProperty('token');
+
+    const stored = await runtime.db.query(`SELECT token_hash FROM tokens WHERE id = $1`, [
+      issued.token_record.id,
+    ]);
+    expect(stored[0]?.token_hash).not.toBe(issued.token);
+    expect(String(stored[0]?.token_hash)).toMatch(/^[a-f0-9]{64}$/);
+
+    const listed = await listTokens(runtime.db, projectId);
+    expect(JSON.stringify(listed)).not.toContain(issued.token);
+    expect(JSON.stringify(listed)).not.toContain(String(stored[0]?.token_hash));
+
+    const before = await handleHttpTool(
+      runtime,
+      'get_console_state',
+      {},
+      new Headers({ authorization: `Bearer ${issued.token}` }),
+    );
+    expect(before.status).toBe(200);
+
+    await revokeToken(runtime.db, projectId, issued.token_record.id);
+    const after = await handleHttpTool(
+      runtime,
+      'get_console_state',
+      {},
+      new Headers({ authorization: `Bearer ${issued.token}` }),
+    );
+    expect(after.status).toBe(401);
+    expect(after.body).toMatchObject({ error: 'UNAUTHORIZED' });
+  });
+
+  it('invite by username resolves to id and acceptance is only by invited github_user_id', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    // Seed a different user who later takes over the "worker" login name.
+    github.seedUser('oauth-renamed', { id: 99, login: 'worker' });
+    const invite = await createInvite(runtime.db, {
+      projectId: projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'Worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    // The invite was resolved to id 99 (last seeded with that login) - but we must ensure it binds to id.
+    // Our FakeGithubClient returns first match by scan; to make this deterministic, use a dedicated client.
+    expect(invite.github_user_id).toBe(99);
+    expect(invite.github_login).toBe('worker');
+
+    await expect(acceptInvite(runtime.db, workerSession, invite.id)).rejects.toMatchObject({
+      code: 'FORBIDDEN_ROLE',
+    });
+
+    const renamedSession = { githubUserId: 99, login: 'worker', oauthToken: 'oauth-renamed' };
+    const accepted = await acceptInvite(runtime.db, renamedSession, invite.id);
+    expect(accepted.principal.github_user_id).toBe(99);
+  });
+
+  it('rejects duplicate, expired, revoked invites and decline works for invitee', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const invite = await createInvite(runtime.db, {
+      projectId: projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+
+    await expect(
+      createInvite(runtime.db, {
+        projectId: projectId,
+        invitedBy: owner.principalId,
+        role: 'worker',
+        githubLogin: 'worker',
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    const declined = await declineInvite(runtime.db, workerSession, invite.id);
+    expect(declined.status).toBe('revoked');
+    await expect(acceptInvite(runtime.db, workerSession, invite.id)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+
+    // Expired invite
+    github.seedUser('oauth-late', { id: 5, login: 'late' });
+    const lateInvite = await createInvite(runtime.db, {
+      projectId: projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'late',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    await runtime.db.query(
+      `UPDATE project_invites SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1`,
+      [lateInvite.id],
+    );
+    await expect(
+      acceptInvite(
+        runtime.db,
+        { githubUserId: 5, login: 'late', oauthToken: 'oauth-late' },
+        lateInvite.id,
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+  });
+
+  it('requires owner for owner-only operations and forbids non-member/worker', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    await expect(requireProjectOwner(runtime.db, workerSession, projectId)).rejects.toMatchObject({
+      code: 'FORBIDDEN_ROLE',
+    });
+    await expect(requireProjectOwner(runtime.db, outsiderSession, projectId)).rejects.toMatchObject(
+      {
+        code: 'FORBIDDEN_ROLE',
+      },
+    );
+
+    // Make worker a member, still not owner
+    const invite = await createInvite(runtime.db, {
+      projectId: projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    await acceptInvite(runtime.db, workerSession, invite.id);
+    await expect(requireProjectOwner(runtime.db, workerSession, projectId)).rejects.toMatchObject({
+      code: 'FORBIDDEN_ROLE',
+    });
+  });
+
+  it('revokeMember does not set frozen_at (revocation is not a STOP_BUDGET freeze)', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const invite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    const accepted = await acceptInvite(runtime.db, workerSession, invite.id);
+    const revoked = await revokeMember(runtime.db, projectId, accepted.principal.principal_id);
+    expect(revoked.status).toBe('revoked');
+    expect(revoked.revoked_at).toBeTruthy();
+    expect(revoked.frozen_at).toBeNull();
+    const rows = await runtime.db.query(
+      `SELECT frozen_at, revoked_at FROM principals WHERE project_id = $1 AND id = $2`,
+      [projectId, accepted.principal.principal_id],
+    );
+    expect(rows[0]?.frozen_at).toBeNull();
+    expect(rows[0]?.revoked_at).toBeTruthy();
+  });
+
+  it('revoking one owner succeeds when another active owner remains', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const invite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'owner',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    const accepted = await acceptInvite(runtime.db, workerSession, invite.id);
+    const revoked = await revokeMember(runtime.db, projectId, accepted.principal.principal_id);
+    expect(revoked.status).toBe('revoked');
+    const members = await listMembers(runtime.db, projectId);
+    const owners = members.filter((m) => m.role === 'owner' && m.status === 'active');
+    expect(owners).toHaveLength(1);
+    expect(owners[0]?.principal_id).toBe(owner.principalId);
+  });
+
+  it('acceptInvite is atomic: double accept does not create a second principal', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const invite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    const accepted = await acceptInvite(runtime.db, workerSession, invite.id);
+    expect(accepted.principal.principal_id).toBeTruthy();
+    await expect(acceptInvite(runtime.db, workerSession, invite.id)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+    const rows = await runtime.db.query(
+      `SELECT id FROM principals WHERE project_id = $1 AND github_user_id = $2`,
+      [projectId, workerSession.githubUserId],
+    );
+    expect(rows).toHaveLength(1);
+  });
+
+  it('expired pending invite does not block re-invite for same github user', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const first = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    await runtime.db.query(
+      `UPDATE project_invites SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1`,
+      [first.id],
+    );
+    // Should succeed because expired pending invite is cleaned up.
+    const second = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    expect(second.id).not.toBe(first.id);
+    expect(second.status).toBe('pending');
+
+    // Old invite should no longer occupy the pending slot.
+    const old = await runtime.db.query(`SELECT revoked_at FROM project_invites WHERE id = $1`, [
+      first.id,
+    ]);
+    expect(old[0]?.revoked_at).toBeTruthy();
+  });
+
+  it('rejects inviting a GitHub organization account', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    github.seedUser('oauth-org', { id: 99, login: 'acme-org', type: 'Organization' });
+    await expect(
+      createInvite(runtime.db, {
+        projectId,
+        invitedBy: owner.principalId,
+        role: 'worker',
+        githubLogin: 'acme-org',
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+  });
+
+  it('non-owner member cannot be removed by non-owner (enforced by route/requireProjectOwner)', async () => {
+    // engine revokeMember itself doesn't check actor; route does via requireProjectOwner.
+    // This test documents the route-level requirement by asserting requireProjectOwner blocks worker.
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const invite = await createInvite(runtime.db, {
+      projectId: projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    await acceptInvite(runtime.db, workerSession, invite.id);
+    await expect(requireProjectOwner(runtime.db, workerSession, projectId)).rejects.toMatchObject({
+      code: 'FORBIDDEN_ROLE',
+    });
+  });
+
+  it('cross-project: owner of project A cannot act on project B resources by id', async () => {
+    const ownerA = await requireProjectOwner(runtime.db, ownerSession, projectId);
+
+    // Create project B owned by a different GitHub user.
+    github.seedUser('oauth-other', { id: 99, login: 'other' });
+    const createdB = await handleHttpTool(
+      runtime,
+      'create_project',
+      { name: 'Other', profile: DEFAULT_PROFILE, github_oauth_token: 'oauth-other' },
+      new Headers(),
+    );
+    const projectB = (createdB.body as { project_id: string }).project_id;
+    const otherSession = { githubUserId: 99, login: 'other', oauthToken: 'oauth-other' };
+    const ownerB = await requireProjectOwner(runtime.db, otherSession, projectB);
+
+    // Owner A cannot be resolved as owner of B.
+    await expect(requireProjectOwner(runtime.db, ownerSession, projectB)).rejects.toMatchObject({
+      code: 'FORBIDDEN_ROLE',
+    });
+
+    // Lists are project-scoped; B's owner is not visible in A.
+    const membersA = await listMembers(runtime.db, projectId);
+    expect(membersA.some((m) => m.principal_id === ownerB.principalId)).toBe(false);
+
+    // Cannot act on B's resources by id when scoped to A.
+    await expect(
+      revokeMember(runtime.db, projectId, ownerB.principalId, ownerA.principalId),
+    ).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+
+    // Invite created in B cannot be revoked via A context.
+    const inviteB = await createInvite(runtime.db, {
+      projectId: projectB,
+      invitedBy: ownerB.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: otherSession.oauthToken,
+    });
+    await expect(
+      revokeInvite(runtime.db, projectId, inviteB.id, ownerA.principalId),
+    ).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+
+    // Token issued in B cannot be revoked via A context.
+    const issuedB = await issueTokenForPrincipal(
+      runtime.db,
+      projectB,
+      ownerB.principalId,
+      ownerB.principalId,
+    );
+    await expect(
+      revokeToken(runtime.db, projectId, issuedB.token_record.id, ownerA.principalId),
+    ).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+  });
+
+  it('M2: revoked inviter invalidates pending invites and acceptInvite rejects removed owner', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+
+    // Make a second owner who will create an invite, then be revoked.
+    const inviteOwner = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'owner',
+      githubLogin: 'outsider',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    const acceptedOwner = await acceptInvite(runtime.db, outsiderSession, inviteOwner.id);
+    expect(acceptedOwner.principal.role).toBe('owner');
+
+    // Second owner invites a worker.
+    const workerInvite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: acceptedOwner.principal.principal_id,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: outsiderSession.oauthToken,
+    });
+
+    // Revoke the second owner; their pending invite must be revoked too.
+    await revokeMember(
+      runtime.db,
+      projectId,
+      acceptedOwner.principal.principal_id,
+      owner.principalId,
+    );
+    const invites = await listInvites(runtime.db, projectId);
+    const workerInviteRow = invites.find((i) => i.id === workerInvite.id);
+    expect(workerInviteRow?.status).toBe('revoked');
+
+    // A fresh invite from that now-revoked owner scenario is simulated by inserting a pending row.
+    // acceptInvite must reject when inviter is no longer an active owner.
+    await runtime.db.query(
+      `INSERT INTO project_invites (id, project_id, github_login, github_user_id, role, invited_by, created_at, expires_at)
+       VALUES ('inv_stale_owner', $1, 'worker', 2, 'worker', $2, now(), now() + interval '1 day')`,
+      [projectId, acceptedOwner.principal.principal_id],
+    );
+    await expect(acceptInvite(runtime.db, workerSession, 'inv_stale_owner')).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+  });
+
+  it('M3 + L2: revokeMember closes branch scopes, enqueues PRs, and records audit event', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const invite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    const accepted = await acceptInvite(runtime.db, workerSession, invite.id);
+
+    // Create an open PR evaluation and a branch scope held by the worker.
+    await runtime.db.query(
+      `INSERT INTO project_repos (id, project_id, github_repo_id, installation_id, repo_full_name, default_branch)
+       VALUES ('repo_demo', $1, 11, 22, 'simnova/demo', 'main')
+       ON CONFLICT (id) DO NOTHING`,
+      [projectId],
+    );
+    await runtime.db.query(
+      `INSERT INTO pr_evaluations (
+         project_id, github_repo_id, pr_number, head_repo_id, head_sha, head_branch, base_branch,
+         pr_author_gh_id, last_sender_gh_id, pr_state, needs_eval
+       ) VALUES ($1, 11, 7, 11, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'feat/x', 'main', 2, 2, 'open', false)`,
+      [projectId],
+    );
+    await runtime.db.query(
+      `INSERT INTO branch_scopes (project_id, id, github_repo_id, branch, holder_id, outcome_id, paths)
+       VALUES ($1, 'bs_1', 11, 'feat/x', $2, 'oc-1', '[]'::jsonb)`,
+      [projectId, accepted.principal.principal_id],
+    );
+
+    const revoked = await revokeMember(
+      runtime.db,
+      projectId,
+      accepted.principal.principal_id,
+      owner.principalId,
+    );
+    expect(revoked.status).toBe('revoked');
+
+    const scopes = await runtime.db.query<{ closed_at: string | null }>(
+      `SELECT closed_at FROM branch_scopes WHERE project_id = $1 AND id = 'bs_1'`,
+      [projectId],
+    );
+    expect(scopes[0]?.closed_at).not.toBeNull();
+
+    const prs = await runtime.db.query<{ needs_eval: boolean }>(
+      `SELECT needs_eval FROM pr_evaluations WHERE project_id = $1 AND pr_number = 7`,
+      [projectId],
+    );
+    expect(prs[0]?.needs_eval).toBe(true);
+
+    const events = await runtime.db.query<{
+      kind: string;
+      ref_id: string | null;
+      principal_id: string | null;
+    }>(
+      `SELECT kind, ref_id, principal_id FROM events WHERE project_id = $1 AND kind = 'admin_member_revoked'`,
+      [projectId],
+    );
+    expect(events).toEqual([
+      expect.objectContaining({
+        kind: 'admin_member_revoked',
+        ref_id: accepted.principal.principal_id,
+        principal_id: owner.principalId,
+      }),
+    ]);
+  });
+
+  it('L1: revokeInvite and declineInvite are guarded against double-mutation', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+    const invite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+
+    const revoked = await revokeInvite(runtime.db, projectId, invite.id, owner.principalId);
+    expect(revoked.status).toBe('revoked');
+    await expect(
+      revokeInvite(runtime.db, projectId, invite.id, owner.principalId),
+    ).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+
+    const invite2 = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    const declined = await declineInvite(runtime.db, workerSession, invite2.id);
+    expect(declined.status).toBe('revoked');
+    await expect(declineInvite(runtime.db, workerSession, invite2.id)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+  });
+});

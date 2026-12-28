@@ -57,7 +57,14 @@ export async function deleteUiSession(db: SqlClient, sessionId: string | null): 
 export function readSessionCookie(headers: Headers): string | null {
   const cookie = headers.get('cookie') ?? '';
   const match = cookie.match(/(?:^|;\s*)im_session=([^;]+)/);
-  return match?.[1] ? decodeURIComponent(match[1]) : null;
+  if (!match?.[1]) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
 }
 
 export function sessionCookie(sessionId: string, expiresAt: string, secure: boolean): string {
@@ -86,6 +93,16 @@ export function newOauthState(): string {
   return randomId('oauth');
 }
 
+function hasControlOrLineSeparator(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function safeInternalRedirect(raw: string | null | undefined): string {
   if (typeof raw !== 'string') {
     return '/';
@@ -94,7 +111,7 @@ export function safeInternalRedirect(raw: string | null | undefined): string {
   if (!value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) {
     return '/';
   }
-  if (value.includes('\\') || /[\r\n]/.test(value)) {
+  if (value.includes('\\') || hasControlOrLineSeparator(value)) {
     return '/';
   }
   let decoded = value;
@@ -104,6 +121,7 @@ export function safeInternalRedirect(raw: string | null | undefined): string {
     return '/';
   }
   if (
+    hasControlOrLineSeparator(decoded) ||
     decoded.startsWith('//') ||
     decoded.startsWith('/\\') ||
     decoded.includes('\\') ||
@@ -111,7 +129,16 @@ export function safeInternalRedirect(raw: string | null | undefined): string {
   ) {
     return '/';
   }
-  return value;
+  try {
+    const base = 'http://internal.invalid';
+    const url = new URL(value, base);
+    if (url.origin !== base) {
+      return '/';
+    }
+    return `${url.pathname}${url.search}${url.hash}` || '/';
+  } catch {
+    return '/';
+  }
 }
 
 type OauthCookiePayload = {

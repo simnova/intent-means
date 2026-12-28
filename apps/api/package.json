@@ -45,6 +45,15 @@
     "./routes/ui-console": "./src/app/api/ui/console/route.ts",
     "./routes/auth-github": "./src/app/api/auth/github/route.ts",
     "./routes/auth-github-callback": "./src/app/api/auth/github/callback/route.ts",
+    "./routes/ui-admin-projects": "./src/app/api/ui/admin/projects/route.ts",
+    "./routes/ui-admin-project-members": "./src/app/api/ui/admin/projects/[projectId]/members/route.ts",
+    "./routes/ui-admin-project-member": "./src/app/api/ui/admin/projects/[projectId]/members/[principalId]/route.ts",
+    "./routes/ui-admin-project-tokens": "./src/app/api/ui/admin/projects/[projectId]/tokens/route.ts",
+    "./routes/ui-admin-project-token": "./src/app/api/ui/admin/projects/[projectId]/tokens/[tokenId]/route.ts",
+    "./routes/ui-admin-project-invites": "./src/app/api/ui/admin/projects/[projectId]/invites/route.ts",
+    "./routes/ui-admin-project-invite": "./src/app/api/ui/admin/projects/[projectId]/invites/[inviteId]/route.ts",
+    "./routes/ui-admin-invite-accept": "./src/app/api/ui/admin/invites/[inviteId]/accept/route.ts",
+    "./routes/ui-admin-invite-decline": "./src/app/api/ui/admin/invites/[inviteId]/decline/route.ts",
     "./layout": "./src/app/layout.tsx"
   }
 }
