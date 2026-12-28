@@ -21,6 +21,7 @@
     "lan:join": "node scripts/lan-join.mjs",
     "lan:client": "node scripts/lan-client.mjs",
     "lan:model": "node scripts/lan-model.mjs",
+    "lan:audit": "node scripts/audit-records.mjs",
     "machine:run": "node scripts/machine-coord.mjs run",
     "machine:quiesce": "node scripts/machine-coord.mjs quiesce",
     "machine:status": "node scripts/machine-coord.mjs status",
