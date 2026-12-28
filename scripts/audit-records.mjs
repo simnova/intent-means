@@ -8,24 +8,39 @@
  * in docs/lan-full-model.md and scripts/lan-client.mjs:
  *
  *   GET /api/lan/projects
+ *   GET /api/lan/nodes
  *   GET /api/lan/projects/:p/tasks
  *   GET /api/lan/projects/:p/tasks/:taskId/context
+ *   GET /api/lan/projects/:p/claims
  *   GET /api/lan/projects/:p/model
  *   GET /api/lan/projects/:p/model/means
  *   GET /api/lan/projects/:p/model/evidence
  *
  * Findings:
- *   stale_claimed_tasks              tasks in status "claimed" whose
- *                                    claimedAt (or updatedAt) is older
- *                                    than --stale-hours (default 4)
- *   completed_missing_pr             completed tasks with no PR links in
- *                                    taskContext.links.pullRequests and
- *                                    no GitHub PR URL in resultSummary
- *   unlinked_tasks                   tasks with no outcomeIds linked
+ *   expired_lease_tasks            claimed tasks whose leaseExpiresAt
+ *                                  (lease-backed claim, PR #41) is in the
+ *                                  past: the claim is dead and the task can
+ *                                  be reclaimed, no matter how recently it
+ *                                  was claimed
+ *   legacy_unleased_stale_tasks    claimed tasks with no leaseExpiresAt
+ *                                  (claimed before leases were stored)
+ *                                  whose claimedAt/updatedAt is older than
+ *                                  --stale-hours (default 4)
+ *   expired_claims                 file claims served as active although
+ *                                  their expiresAt is in the past (or
+ *                                  missing/unparseable)
+ *   offline_node_claims            active file claims held by nodes that
+ *                                  are revoked, unknown to the
+ *                                  coordinator, or whose lastSeenAt is
+ *                                  older than --node-stale-hours
+ *   completed_missing_pr           completed tasks with no PR links in
+ *                                  taskContext.links.pullRequests and
+ *                                  no GitHub PR URL in resultSummary
+ *   unlinked_tasks                 tasks with no outcomeIds linked
  *   open_decisions_without_evidence  open/revisit_flagged provisional
- *                                    decisions with zero linked evidence
- *                                    records (decision- or
- *                                    contender-targeted)
+ *                                  decisions with zero linked evidence
+ *                                  records (decision- or
+ *                                  contender-targeted)
  *
  * The analysis core (auditProjectRecords) is a pure function over plain
  * JSON shapes so unit tests run deterministically without a network.
@@ -44,6 +59,7 @@ import { fileURLToPath } from 'node:url';
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_STALE_HOURS = 4;
+export const DEFAULT_NODE_STALE_HOURS = 0.5;
 
 const HOUR_MS = 3_600_000;
 const OPEN_PROVISIONAL_DECISION_STATUSES = new Set(['open', 'revisit_flagged']);
@@ -55,44 +71,62 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const USAGE = `Usage:
   node scripts/audit-records.mjs [options]
 
-Audit task/decision/evidence records on a LAN coordinator using only
-read-only endpoints. Never mutates approved intents or server state.
+Audit task/decision/evidence/claim records on a LAN coordinator using
+only read-only endpoints. Never mutates approved intents or server state.
 
 Findings:
-  stale_claimed_tasks              Tasks in status "claimed" whose
-                                   claimedAt/updatedAt is older than
-                                   --stale-hours (default 4).
-  completed_missing_pr             Completed tasks with no PR links in
-                                   taskContext.links.pullRequests and no
-                                   GitHub PR URL in resultSummary.
-  unlinked_tasks                   Tasks with no outcomeIds linked.
+  expired_lease_tasks            Claimed tasks whose leaseExpiresAt is in
+                                  the past: the claim is dead and the task
+                                  can be reclaimed, regardless of
+                                  claimedAt age.
+  legacy_unleased_stale_tasks    Claimed tasks without a lease (claimed
+                                  before leases were stored) whose
+                                  claimedAt/updatedAt is older than
+                                  --stale-hours (default 4).
+  expired_claims                 File claims served as active although
+                                  their expiresAt is in the past or
+                                  unparseable.
+  offline_node_claims            Active file claims held by nodes that are
+                                  revoked, unknown to the coordinator, or
+                                  whose lastSeenAt is older than
+                                  --node-stale-hours (default 0.5).
+  completed_missing_pr           Completed tasks with no PR links in
+                                  taskContext.links.pullRequests and no
+                                  GitHub PR URL in resultSummary.
+  unlinked_tasks                 Tasks with no outcomeIds linked.
   open_decisions_without_evidence  Open/revisit_flagged provisional
-                                   decisions with zero linked evidence
-                                   records (decision- or
-                                   contender-targeted).
+                                  decisions with zero linked evidence
+                                  records (decision- or
+                                  contender-targeted).
 
 Options:
-  --config <path>     Node config file written by scripts/lan-join.mjs
-                      (default ~/.intentmeans/lan-node.json).
-  --server <url>      Coordinator URL override (default from config).
-  --tls-cert <value>  Pinned TLS certificate: PEM text, a PEM file path,
-                      or compact base64url DER (default: tlsCertPem saved
-                      in the node config by lan-join).
-  --tls-pin <fp>      TLS certificate SHA-256 fingerprint cross-check
-                      (sha256:<64 hex>).
-  --project <id>      Project id to audit, or "all" for every project
-                      (default: all projects).
-  --stale-hours <n>   Stale threshold for claimed tasks, in hours
-                      (default 4; fractions allowed).
-  --json              Print machine-readable JSON instead of the
-                      human-readable summary.
-  -h, --help          Show this help.
+  --config <path>       Node config file written by scripts/lan-join.mjs
+                        (default ~/.intentmeans/lan-node.json).
+  --server <url>        Coordinator URL override (default from config).
+  --tls-cert <value>    Pinned TLS certificate: PEM text, a PEM file path,
+                        or compact base64url DER (default: tlsCertPem saved
+                        in the node config by lan-join).
+  --tls-pin <fp>        TLS certificate SHA-256 fingerprint cross-check
+                        (sha256:<64 hex>).
+  --project <id-or-name>
+                        Project id or name to audit. Repeat the flag or
+                        pass a comma-separated list to audit a subset;
+                        "all" (the default) audits every project.
+  --stale-hours <n>     Stale threshold for legacy unleased claimed tasks,
+                        in hours (default 4; fractions allowed).
+  --node-stale-hours <n>
+                        Hours after a node's last heartbeat before it is
+                        considered offline for claim checks (default
+                        0.5; fractions allowed).
+  --format <fmt>        Output format: text (default), markdown, or json.
+                        Takes precedence over --json.
+  --json                Shorthand for --format json.
+  -h, --help            Show this help.
 
 Exit codes:
   0  audit completed (see "status" in the output)
   1  request/config error
-  2  usage error
-`;
+  2  usage error`;
 
 // ---------------------------------------------------------------------------
 // Small shared helpers (pure; exported where tests use them)
@@ -193,18 +227,36 @@ function normalizeFingerprintSha256(raw) {
  * clock reads when nowMs is provided, no mutation of the inputs.
  *
  * Inputs (plain JSON shapes served by the LAN coordinator):
- *   projectId     LAN project id (string).
- *   tasks         LanTaskRecord[] from GET /projects/:p/tasks.
- *   taskContexts  task-context records from GET /projects/:p/tasks/:id/context,
- *                 either an object keyed by task id or an array of context
- *                 records (each carrying taskId / task.id).
- *   decisions     LanModelDecision[] from GET /projects/:p/model/means.
- *   evidence      LanModelEvidence[] from GET /projects/:p/model/evidence.
- *   nowMs         epoch milliseconds the audit runs at.
- *   staleHours    stale threshold in hours (default 4).
+ *   projectId       LAN project id (string).
+ *   tasks           LanTaskRecord[] from GET /projects/:p/tasks.
+ *   taskContexts    task-context records from GET /projects/:p/tasks/:id/context,
+ *                   either an object keyed by task id or an array of context
+ *                   records (each carrying taskId / task.id).
+ *   decisions       LanModelDecision[] from GET /projects/:p/model/means.
+ *   evidence        LanModelEvidence[] from GET /projects/:p/model/evidence.
+ *   claims          LanClaimRecord[] from GET /projects/:p/claims (active
+ *                   file claims). Omit/undefined to skip claim checks.
+ *   nodes           TeamNode[] from GET /api/lan/nodes (all team nodes,
+ *                   shared across projects). Omit/undefined to skip
+ *                   node-freshness checks (claim expiry checks still run
+ *                   when claims are provided).
+ *   nowMs           epoch milliseconds the audit runs at.
+ *   staleHours      stale threshold in hours for legacy unleased claimed
+ *                   tasks (default 4).
+ *   nodeStaleHours  hours after lastSeenAt before a node counts as
+ *                   offline for claim checks (default 0.5).
  *
- * Returns { projectId, generatedAt, staleHours, counts, findings, status }
- * where status is "healthy" (zero findings) or "needs_attention".
+ * Claimed tasks are classified by lease when the coordinator stored one
+ * (PR #41): a task with leaseExpiresAt is stale exactly when
+ * Date.parse(leaseExpiresAt) <= nowMs ("expired_lease_tasks"), regardless
+ * of claimedAt age. Only claimed tasks with no (parseable) leaseExpiresAt
+ * fall back to claimedAt/updatedAt age ("legacy_unleased_stale_tasks").
+ *
+ * Returns { projectId, generatedAt, staleHours, nodeStaleHours, counts,
+ * claimsChecked, nodesChecked, findings, status } where status is
+ * "healthy" (zero findings) or "needs_attention". findings.staleClaimedTasks
+ * aggregates expiredLeaseTasks + legacyUnleasedStaleTasks for backward
+ * compatibility, and counts.staleClaimedTasks remains the total of both.
  */
 export function auditProjectRecords({
   projectId,
@@ -212,22 +264,37 @@ export function auditProjectRecords({
   taskContexts,
   decisions,
   evidence,
+  claims,
+  nodes,
   nowMs,
   staleHours,
+  nodeStaleHours,
 }) {
   const safeProjectId = typeof projectId === 'string' ? projectId : '';
   const taskList = Array.isArray(tasks) ? tasks.filter(isRecord) : [];
   const decisionList = Array.isArray(decisions) ? decisions.filter(isRecord) : [];
   const evidenceList = Array.isArray(evidence) ? evidence.filter(isRecord) : [];
+  const claimList = Array.isArray(claims) ? claims.filter(isRecord) : [];
+  const nodeList = Array.isArray(nodes) ? nodes.filter(isRecord) : [];
+  const claimsChecked = Array.isArray(claims);
+  const nodesChecked = Array.isArray(nodes);
   const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
   const hours =
     typeof staleHours === 'number' && Number.isFinite(staleHours) && staleHours >= 0
       ? staleHours
       : DEFAULT_STALE_HOURS;
+  const nodeHours =
+    typeof nodeStaleHours === 'number' && Number.isFinite(nodeStaleHours) && nodeStaleHours >= 0
+      ? nodeStaleHours
+      : DEFAULT_NODE_STALE_HOURS;
   const thresholdMs = hours * HOUR_MS;
+  const nodeThresholdMs = nodeHours * HOUR_MS;
   const contexts = contextMapFor(taskContexts);
 
-  const staleClaimedTasks = [];
+  const expiredLeaseTasks = [];
+  const legacyUnleasedStaleTasks = [];
+  const expiredClaims = [];
+  const offlineNodeClaims = [];
   const completedMissingPr = [];
   const unlinkedTasks = [];
   const openDecisionsWithoutEvidence = [];
@@ -247,6 +314,17 @@ export function auditProjectRecords({
     }
   }
 
+  // Index nodes by id once so per-claim holder checks are a lookup.
+  const nodeById = new Map();
+  if (nodesChecked) {
+    for (const node of nodeList) {
+      const id = typeof node.nodeId === 'string' && node.nodeId !== '' ? node.nodeId : '';
+      if (id !== '') {
+        nodeById.set(id, node);
+      }
+    }
+  }
+
   for (const task of taskList) {
     const id = typeof task.id === 'string' ? task.id : '';
     const status = typeof task.status === 'string' ? task.status : '';
@@ -254,9 +332,13 @@ export function auditProjectRecords({
     const links = linksForContext(contexts.get(id));
 
     if (status === 'claimed') {
-      const finding = staleClaimedTaskFinding(task, id, title, now, thresholdMs, hours);
+      const finding = claimedTaskFinding(task, id, title, now, thresholdMs, hours);
       if (finding !== null) {
-        staleClaimedTasks.push(finding);
+        if (finding.kind === 'expired_lease_tasks') {
+          expiredLeaseTasks.push(finding);
+        } else {
+          legacyUnleasedStaleTasks.push(finding);
+        }
       }
     }
 
@@ -292,6 +374,17 @@ export function auditProjectRecords({
     }
   }
 
+  auditClaimRecords({
+    claimList,
+    nodesChecked,
+    nodeById,
+    now,
+    nodeHours,
+    nodeThresholdMs,
+    expiredClaims,
+    offlineNodeClaims,
+  });
+
   for (const decision of decisionList) {
     const status = typeof decision.status === 'string' ? decision.status : '';
     if (!OPEN_PROVISIONAL_DECISION_STATUSES.has(status)) {
@@ -326,14 +419,23 @@ export function auditProjectRecords({
     }
   }
 
+  // Backward-compatible umbrella over both stale-claim kinds, in task
+  // iteration order (expired leases first per task, then legacy).
+  const staleClaimedTasks = [...expiredLeaseTasks, ...legacyUnleasedStaleTasks];
   const findings = {
     staleClaimedTasks,
+    expiredLeaseTasks,
+    legacyUnleasedStaleTasks,
+    expiredClaims,
+    offlineNodeClaims,
     completedMissingPr,
     unlinkedTasks,
     openDecisionsWithoutEvidence,
   };
   const totalFindings =
     staleClaimedTasks.length +
+    expiredClaims.length +
+    offlineNodeClaims.length +
     completedMissingPr.length +
     unlinkedTasks.length +
     openDecisionsWithoutEvidence.length;
@@ -342,6 +444,9 @@ export function auditProjectRecords({
     projectId: safeProjectId,
     generatedAt: new Date(now).toISOString(),
     staleHours: hours,
+    nodeStaleHours: nodeHours,
+    claimsChecked,
+    nodesChecked,
     counts: {
       tasks: taskList.length,
       claimedTasks: taskList.filter((task) => task.status === 'claimed').length,
@@ -354,6 +459,11 @@ export function auditProjectRecords({
       ).length,
       evidence: evidenceList.length,
       staleClaimedTasks: staleClaimedTasks.length,
+      expiredLeaseTasks: expiredLeaseTasks.length,
+      legacyUnleasedStaleTasks: legacyUnleasedStaleTasks.length,
+      claims: claimsChecked ? claimList.length : 0,
+      expiredClaims: expiredClaims.length,
+      offlineNodeClaims: offlineNodeClaims.length,
       completedMissingPr: completedMissingPr.length,
       unlinkedTasks: unlinkedTasks.length,
       openDecisionsWithoutEvidence: openDecisionsWithoutEvidence.length,
@@ -416,8 +526,50 @@ function linksForContext(context) {
   return context;
 }
 
-/** One stale-claimed-task finding, or null when the age cannot be computed. */
-function staleClaimedTaskFinding(task, id, title, now, thresholdMs, hours) {
+/**
+ * One stale-claimed-task finding, or null when the task is not stale.
+ *
+ * Lease-backed claims (PR #41) are classified by the lease alone: a task
+ * with a parseable leaseExpiresAt is stale exactly when
+ * Date.parse(leaseExpiresAt) <= now, no matter how recently it was
+ * claimed (a renewed lease keeps a long-running task healthy, and an
+ * expired lease is dead even when claimedAt is fresh). Only claimed
+ * tasks with no parseable leaseExpiresAt — claimed before leases were
+ * stored — fall back to claimedAt/updatedAt age versus the threshold.
+ */
+function claimedTaskFinding(task, id, title, now, thresholdMs, hours) {
+  const leaseExpiresAtMs = toEpochMs(task.leaseExpiresAt);
+  if (leaseExpiresAtMs !== null) {
+    if (leaseExpiresAtMs > now) {
+      // Active lease: never stale-by-age, however old claimedAt is.
+      return null;
+    }
+    const overdueHours = round2((now - leaseExpiresAtMs) / HOUR_MS);
+    const assignedNodeId = asStringOrNull(task.assignedNodeId);
+    const nodeClause = assignedNodeId !== null ? ` by ${assignedNodeId}` : '';
+    const leaseMs =
+      typeof task.leaseMs === 'number' && Number.isFinite(task.leaseMs) ? task.leaseMs : null;
+    const leaseClause = leaseMs !== null ? `lease ${round2(leaseMs / 60_000)}m, ` : '';
+    return {
+      kind: 'expired_lease_tasks',
+      taskId: id,
+      title,
+      status: 'claimed',
+      assignedNodeId,
+      assignedAgent: asStringOrNull(task.assignedAgent),
+      claimedAt: asStringOrNull(task.claimedAt),
+      updatedAt: asStringOrNull(task.updatedAt),
+      leaseExpiresAt: asStringOrNull(task.leaseExpiresAt),
+      leaseMs,
+      overdueHours,
+      staleHours: hours,
+      detail:
+        `lease expired ${overdueHours}h ago${nodeClause} (${leaseClause}` +
+        `leaseExpiresAt ${asStringOrNull(task.leaseExpiresAt)}); reclaim or release the claim`,
+    };
+  }
+
+  // Legacy fallback for claimed tasks without a usable leaseExpiresAt:
   // claimedAt is authoritative for staleness; fall back to updatedAt when
   // the record predates that field. Without either timestamp the age is
   // unknown, so the task is not reported as stale.
@@ -442,8 +594,12 @@ function staleClaimedTaskFinding(task, id, title, now, thresholdMs, hours) {
   const ageHours = round2(ageMs / HOUR_MS);
   const assignedNodeId = asStringOrNull(task.assignedNodeId);
   const nodeClause = assignedNodeId !== null ? ` by ${assignedNodeId}` : '';
+  // A present-but-unparseable lease is worth surfacing: the record is
+  // corrupt, so its staleness is being judged by age instead.
+  const leaseNote =
+    asStringOrNull(task.leaseExpiresAt) !== null ? ' (leaseExpiresAt unparseable)' : '';
   return {
-    kind: 'stale_claimed_tasks',
+    kind: 'legacy_unleased_stale_tasks',
     taskId: id,
     title,
     status: 'claimed',
@@ -451,11 +607,110 @@ function staleClaimedTaskFinding(task, id, title, now, thresholdMs, hours) {
     assignedAgent: asStringOrNull(task.assignedAgent),
     claimedAt: asStringOrNull(task.claimedAt),
     updatedAt: asStringOrNull(task.updatedAt),
+    leaseExpiresAt: asStringOrNull(task.leaseExpiresAt),
     stalenessField,
     ageHours,
     staleHours: hours,
-    detail: `claimed ${ageHours}h ago${nodeClause} (threshold ${hours}h, from ${stalenessField})`,
+    detail:
+      `claimed ${ageHours}h ago${nodeClause} (threshold ${hours}h, from ${stalenessField})` +
+      leaseNote,
   };
+}
+
+/**
+ * Audit active file claims (GET /projects/:p/claims) against the node list
+ * (GET /api/lan/nodes). Mutates the two finding buckets it is given.
+ *
+ * The coordinator only serves active claims, so an expiresAt in the past
+ * means the record is inconsistent (or clocks disagree) and the claim
+ * should not be honored. Holder checks classify claims whose node is
+ * revoked, unknown, or has not heartbeated within the node-stale window.
+ */
+function auditClaimRecords({
+  claimList,
+  nodesChecked,
+  nodeById,
+  now,
+  nodeHours,
+  nodeThresholdMs,
+  expiredClaims,
+  offlineNodeClaims,
+}) {
+  for (const claim of claimList) {
+    const claimId = asStringOrNull(claim.claimId) ?? asStringOrNull(claim.id);
+    const nodeId = asStringOrNull(claim.nodeId);
+    const expiresAtMs = toEpochMs(claim.expiresAt);
+
+    if (expiresAtMs === null || expiresAtMs <= now) {
+      expiredClaims.push({
+        kind: 'expired_claims',
+        claimId,
+        nodeId,
+        agentId: asStringOrNull(claim.agentId),
+        branch: asStringOrNull(claim.branch),
+        worktree: asStringOrNull(claim.worktree),
+        files: stringArray(claim.files),
+        expiresAt: asStringOrNull(claim.expiresAt),
+        detail:
+          expiresAtMs === null
+            ? 'claim expiresAt missing or unparseable; treat as expired and release it'
+            : `claim expired ${round2((now - expiresAtMs) / HOUR_MS)}h ago but still served as active; release it`,
+      });
+      continue;
+    }
+
+    if (!nodesChecked) {
+      continue;
+    }
+    const base = {
+      claimId,
+      nodeId,
+      agentId: asStringOrNull(claim.agentId),
+      branch: asStringOrNull(claim.branch),
+      worktree: asStringOrNull(claim.worktree),
+      files: stringArray(claim.files),
+      expiresAt: asStringOrNull(claim.expiresAt),
+    };
+    const node = nodeId !== null ? nodeById.get(nodeId) : undefined;
+    if (node === undefined) {
+      offlineNodeClaims.push({
+        ...base,
+        kind: 'offline_node_claims',
+        nodeLastSeenAt: null,
+        detail: `holder node ${nodeId ?? '(unknown)'} not in the coordinator node list (revoked or removed); release the claim`,
+      });
+      continue;
+    }
+    if (node.revoked === true) {
+      offlineNodeClaims.push({
+        ...base,
+        kind: 'offline_node_claims',
+        nodeLastSeenAt: asStringOrNull(node.lastSeenAt),
+        detail: 'holder node is revoked; release the claim',
+      });
+      continue;
+    }
+    const lastSeenMs = toEpochMs(node.lastSeenAt);
+    if (lastSeenMs === null) {
+      offlineNodeClaims.push({
+        ...base,
+        kind: 'offline_node_claims',
+        nodeLastSeenAt: asStringOrNull(node.lastSeenAt),
+        detail:
+          'holder node lastSeenAt missing or unparseable; release the claim or check the node',
+      });
+      continue;
+    }
+    const silentHours = round2((now - lastSeenMs) / HOUR_MS);
+    if (now - lastSeenMs > nodeThresholdMs) {
+      offlineNodeClaims.push({
+        ...base,
+        kind: 'offline_node_claims',
+        nodeLastSeenAt: asStringOrNull(node.lastSeenAt),
+        detail: `holder node last seen ${silentHours}h ago (> ${nodeHours}h threshold); release the claim or revive the node`,
+      });
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -469,12 +724,33 @@ const CLI_VALUE_FLAGS = new Map([
   ['server', 'server'],
   ['tls-cert', 'tlsCert'],
   ['tls-pin', 'tlsPin'],
-  ['project', 'project'],
+  ['format', 'format'],
 ]);
+
+const OUTPUT_FORMATS = new Map([
+  ['text', 'text'],
+  ['markdown', 'markdown'],
+  ['md', 'markdown'],
+  ['json', 'json'],
+]);
+
+function parseHoursFlag(rawName, raw, fallback) {
+  if (raw === undefined) {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new UsageError(`Invalid --${rawName}: expected a non-negative number, got ${raw}`);
+  }
+  return parsed;
+}
 
 /**
  * Parse the CLI argv (pure; throws UsageError). Returns
- * { config, server, tlsCert, tlsPin, project, staleHours, json, help }.
+ * { config, server, tlsCert, tlsPin, projects, staleHours, nodeStaleHours,
+ *   format, json, help } where projects is an array of project ids/names
+ * ([] means all projects), format is "text" | "markdown" | "json", and
+ * json is a backward-compatibility shorthand for format === "json".
  */
 export function parseAuditArgs(argv) {
   const values = {
@@ -482,10 +758,13 @@ export function parseAuditArgs(argv) {
     server: undefined,
     tlsCert: undefined,
     tlsPin: undefined,
-    project: undefined,
+    format: undefined,
   };
+  const projectRefs = [];
+  let sawAllProjects = false;
   let staleHoursRaw;
-  let json = false;
+  let nodeStaleHoursRaw;
+  let jsonRequested = false;
   let help = false;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index] ?? '';
@@ -501,15 +780,49 @@ export function parseAuditArgs(argv) {
     const inline = eq === -1 ? undefined : token.slice(eq + 1);
     if (rawName === 'json') {
       if (inline === undefined || inline === 'true') {
-        json = true;
+        jsonRequested = true;
       } else if (inline === 'false') {
-        json = false;
+        jsonRequested = false;
       } else {
         throw new UsageError(`Option --json does not take a value: ${inline}`);
       }
       continue;
     }
-    if (rawName !== 'stale-hours' && !CLI_VALUE_FLAGS.has(rawName)) {
+    if (rawName === 'project') {
+      // Repeatable: each occurrence takes one id/name or a comma list.
+      let value = inline;
+      if (value === undefined) {
+        const next = argv[index + 1];
+        if (next === undefined || next.startsWith('-')) {
+          throw new UsageError('Missing value for --project');
+        }
+        value = next;
+        index += 1;
+      }
+      if (value.trim() === '') {
+        throw new UsageError('Missing value for --project');
+      }
+      const entries = value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '');
+      if (entries.length === 0) {
+        throw new UsageError('Missing value for --project');
+      }
+      for (const entry of entries) {
+        if (entry.toLowerCase() === 'all') {
+          sawAllProjects = true;
+        } else {
+          projectRefs.push(entry);
+        }
+      }
+      continue;
+    }
+    if (
+      rawName !== 'stale-hours' &&
+      rawName !== 'node-stale-hours' &&
+      !CLI_VALUE_FLAGS.has(rawName)
+    ) {
       throw new UsageError(`Unknown option: --${rawName}`);
     }
     let value = inline;
@@ -526,21 +839,42 @@ export function parseAuditArgs(argv) {
     }
     if (rawName === 'stale-hours') {
       staleHoursRaw = value;
+    } else if (rawName === 'node-stale-hours') {
+      nodeStaleHoursRaw = value;
     } else {
       values[CLI_VALUE_FLAGS.get(rawName)] = value;
     }
   }
-  let staleHours = DEFAULT_STALE_HOURS;
-  if (staleHoursRaw !== undefined) {
-    const parsed = Number(staleHoursRaw);
-    if (!Number.isFinite(parsed) || parsed < 0) {
+  if (sawAllProjects && projectRefs.length > 0) {
+    throw new UsageError('Option --project "all" cannot be combined with other projects');
+  }
+  const projects = sawAllProjects ? [] : projectRefs;
+  const staleHours = parseHoursFlag('stale-hours', staleHoursRaw, DEFAULT_STALE_HOURS);
+  const nodeStaleHours = parseHoursFlag(
+    'node-stale-hours',
+    nodeStaleHoursRaw,
+    DEFAULT_NODE_STALE_HOURS,
+  );
+  // --format wins when given; --json alone selects json.
+  let format = jsonRequested ? 'json' : 'text';
+  if (values.format !== undefined) {
+    const normalized = OUTPUT_FORMATS.get(values.format.trim().toLowerCase());
+    if (normalized === undefined) {
       throw new UsageError(
-        `Invalid --stale-hours: expected a non-negative number, got ${staleHoursRaw}`,
+        `Invalid --format: expected text, markdown, or json, got ${values.format}`,
       );
     }
-    staleHours = parsed;
+    format = normalized;
   }
-  return { ...values, staleHours, json, help };
+  return {
+    ...values,
+    projects,
+    staleHours,
+    nodeStaleHours,
+    format,
+    json: format === 'json',
+    help,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -830,7 +1164,35 @@ async function fetchModelOptional(transport, route) {
   }
 }
 
-async function collectProjectAudit(transport, projectId, { staleHours, nowMs }) {
+/** GET a claims route, treating 404 as "claims not supported here". */
+async function fetchClaimsOptional(transport, projectId) {
+  try {
+    return { available: true, body: await transport.get(projectApiPath(projectId, '/claims')) };
+  } catch (error) {
+    if (error instanceof LanHttpError && error.status === 404) {
+      return { available: false, body: null };
+    }
+    throw error;
+  }
+}
+
+/** GET /api/lan/nodes, treating 404 as "node list not supported here". */
+async function fetchNodesOptional(transport) {
+  try {
+    return { available: true, body: await transport.get('/api/lan/nodes') };
+  } catch (error) {
+    if (error instanceof LanHttpError && error.status === 404) {
+      return { available: false, body: null };
+    }
+    throw error;
+  }
+}
+
+async function collectProjectAudit(
+  transport,
+  projectId,
+  { staleHours, nodeStaleHours, nodes, nowMs },
+) {
   const tasksBody = await transport.get(projectApiPath(projectId, '/tasks'));
   const tasks = isRecord(tasksBody) && Array.isArray(tasksBody.tasks) ? tasksBody.tasks : [];
 
@@ -863,6 +1225,15 @@ async function collectProjectAudit(transport, projectId, { staleHours, nowMs }) 
     }
   });
 
+  // Active file claims (GET /projects/:p/claims). A 404 means this
+  // coordinator predates the claims API — skip claim checks rather
+  // than failing the audit.
+  const claimsResult = await fetchClaimsOptional(transport, projectId);
+  const claims =
+    claimsResult.available && isRecord(claimsResult.body) && Array.isArray(claimsResult.body.claims)
+      ? claimsResult.body.claims
+      : [];
+
   const summary = await fetchModelOptional(transport, projectApiPath(projectId, '/model'));
   const means = summary.configured
     ? await fetchModelOptional(transport, projectApiPath(projectId, '/model/means'))
@@ -887,8 +1258,11 @@ async function collectProjectAudit(transport, projectId, { staleHours, nowMs }) 
     taskContexts,
     decisions,
     evidence,
+    claims: claimsResult.available ? claims : undefined,
+    nodes,
     nowMs,
     staleHours,
+    nodeStaleHours,
   });
   return {
     audit,
@@ -944,23 +1318,33 @@ async function runAudit(parsed) {
     );
 
     let selected = knownProjects;
-    if (parsed.project !== undefined && parsed.project.toLowerCase() !== 'all') {
-      const found = knownProjects.find((project) => project.id === parsed.project);
-      if (found === undefined) {
-        const known = knownProjects.map((project) => project.id);
-        const preview = known.slice(0, 20).join(', ');
-        throw new Error(
-          `Project "${parsed.project}" not found on coordinator ${serverUrl}. ` +
-            `Known projects: ${known.length === 0 ? '(none)' : preview}${known.length > 20 ? ', …' : ''}`,
-        );
-      }
-      selected = [found];
+    if (parsed.projects.length > 0) {
+      selected = selectProjects(knownProjects, parsed.projects, serverUrl);
+    }
+
+    // Team node list (shared across projects) for claim-holder freshness
+    // checks. A 404 means this coordinator predates /api/lan/nodes —
+    // skip those checks rather than failing the audit.
+    let nodes;
+    const nodesResult = await fetchNodesOptional(transport);
+    if (nodesResult.available) {
+      nodes =
+        isRecord(nodesResult.body) && Array.isArray(nodesResult.body.nodes)
+          ? nodesResult.body.nodes
+          : [];
+    } else {
+      nodes = undefined;
+      console.error(
+        'Warning: /api/lan/nodes unavailable on this coordinator; offline-node claim checks skipped',
+      );
     }
 
     const audits = [];
     for (const project of selected) {
       const collected = await collectProjectAudit(transport, project.id, {
         staleHours: parsed.staleHours,
+        nodeStaleHours: parsed.nodeStaleHours,
+        nodes,
         nowMs,
       });
       audits.push({
@@ -974,6 +1358,7 @@ async function runAudit(parsed) {
     return {
       generatedAt: new Date(nowMs).toISOString(),
       staleHours: parsed.staleHours,
+      nodeStaleHours: parsed.nodeStaleHours,
       projectsAudited: audits.length,
       projects: audits,
       totals: {
@@ -981,6 +1366,19 @@ async function runAudit(parsed) {
         healthy: audits.filter((audit) => audit.status === 'healthy').length,
         needsAttention: audits.filter((audit) => audit.status === 'needs_attention').length,
         findings: audits.reduce((sum, audit) => sum + audit.counts.findings, 0),
+        expiredLeaseTasks: audits.reduce((sum, audit) => sum + audit.counts.expiredLeaseTasks, 0),
+        legacyUnleasedStaleTasks: audits.reduce(
+          (sum, audit) => sum + audit.counts.legacyUnleasedStaleTasks,
+          0,
+        ),
+        expiredClaims: audits.reduce((sum, audit) => sum + audit.counts.expiredClaims, 0),
+        offlineNodeClaims: audits.reduce((sum, audit) => sum + audit.counts.offlineNodeClaims, 0),
+        completedMissingPr: audits.reduce((sum, audit) => sum + audit.counts.completedMissingPr, 0),
+        unlinkedTasks: audits.reduce((sum, audit) => sum + audit.counts.unlinkedTasks, 0),
+        openDecisionsWithoutEvidence: audits.reduce(
+          (sum, audit) => sum + audit.counts.openDecisionsWithoutEvidence,
+          0,
+        ),
       },
       status: audits.some((audit) => audit.status === 'needs_attention')
         ? 'needs_attention'
@@ -989,6 +1387,42 @@ async function runAudit(parsed) {
   } finally {
     transport.close();
   }
+}
+
+/**
+ * Resolve --project refs (ids or names, possibly repeated) against the
+ * coordinator's project list. Throws a plain Error (exit code 1) naming
+ * every missing ref and previewing the known projects.
+ */
+function selectProjects(knownProjects, requested, serverUrl) {
+  const selected = [];
+  const seen = new Set();
+  const missing = [];
+  for (const ref of requested) {
+    const found = knownProjects.find(
+      (project) =>
+        project.id === ref ||
+        (typeof project.name === 'string' && project.name !== '' && project.name === ref),
+    );
+    if (found === undefined) {
+      missing.push(ref);
+    } else if (!seen.has(found.id)) {
+      seen.add(found.id);
+      selected.push(found);
+    }
+  }
+  if (missing.length > 0) {
+    const known = knownProjects.map((project) => {
+      const name = typeof project.name === 'string' && project.name !== '' ? project.name : null;
+      return name !== null && name !== project.id ? `${project.id} (${name})` : project.id;
+    });
+    const preview = known.slice(0, 20).join(', ');
+    throw new Error(
+      `Project(s) not found on coordinator ${serverUrl}: ${missing.join(', ')}. ` +
+        `Known projects: ${known.length === 0 ? '(none)' : preview}${known.length > 20 ? ', …' : ''}`,
+    );
+  }
+  return selected;
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,46 +1499,62 @@ function formatError(error) {
   return sanitizeTerminal(error);
 }
 
+/** One human-readable line for a single finding (terminal-safetized). */
+function findingLine(finding) {
+  const title = finding.title !== '' ? `: ${sanitizeTerminal(finding.title)}` : '';
+  switch (finding.kind) {
+    case 'open_decisions_without_evidence': {
+      const outcome =
+        finding.outcomeId !== null ? ` outcome ${sanitizeTerminal(finding.outcomeId)},` : '';
+      return (
+        `${sanitizeTerminal(finding.decisionId)} [${sanitizeTerminal(finding.status)}]${outcome} ` +
+        `${finding.evidenceCount} linked evidence record(s): ${sanitizeTerminal(finding.question ?? '')}`
+      );
+    }
+    case 'expired_lease_tasks': {
+      const node =
+        finding.assignedNodeId !== null ? `, node ${sanitizeTerminal(finding.assignedNodeId)}` : '';
+      const lease = finding.leaseMs !== null ? `, lease ${round2(finding.leaseMs / 60_000)}m` : '';
+      return (
+        `${sanitizeTerminal(finding.taskId)} [claimed] lease expired ${finding.overdueHours}h ago` +
+        `${lease}${node} — reclaim or release the claim${title}`
+      );
+    }
+    case 'legacy_unleased_stale_tasks': {
+      const node =
+        finding.assignedNodeId !== null ? `, node ${sanitizeTerminal(finding.assignedNodeId)}` : '';
+      return (
+        `${sanitizeTerminal(finding.taskId)} [claimed] age ${finding.ageHours}h > ${finding.staleHours}h ` +
+        `(from ${sanitizeTerminal(finding.stalenessField)}${node})${title}`
+      );
+    }
+    case 'expired_claims':
+    case 'offline_node_claims': {
+      const node = finding.nodeId !== null ? `, node ${sanitizeTerminal(finding.nodeId)}` : '';
+      const branch = finding.branch !== null ? `, branch ${sanitizeTerminal(finding.branch)}` : '';
+      const fileCount = ` (${finding.files.length} file(s))`;
+      return `${sanitizeTerminal(finding.claimId ?? '(unnamed)')} [claim${node}${branch}]${fileCount} ${sanitizeTerminal(finding.detail)}`;
+    }
+    case 'completed_missing_pr':
+      return `${sanitizeTerminal(finding.taskId)} [completed] no PR links in task context and no GitHub PR URL in resultSummary${title}`;
+    default:
+      return `${sanitizeTerminal(finding.taskId)} [${sanitizeTerminal(finding.status)}] no outcomeIds linked${title}`;
+  }
+}
+
 function printFindingList(label, findings) {
   if (findings.length === 0) {
     return;
   }
   console.log(`  ${label} (${findings.length}):`);
   for (const finding of findings) {
-    if (finding.kind === 'open_decisions_without_evidence') {
-      const outcome =
-        finding.outcomeId !== null ? ` outcome ${sanitizeTerminal(finding.outcomeId)},` : '';
-      console.log(
-        `    - ${sanitizeTerminal(finding.decisionId)} [${sanitizeTerminal(finding.status)}]${outcome} ` +
-          `${finding.evidenceCount} linked evidence record(s): ${sanitizeTerminal(finding.question ?? '')}`,
-      );
-      continue;
-    }
-    const title = finding.title !== '' ? `: ${sanitizeTerminal(finding.title)}` : '';
-    if (finding.kind === 'stale_claimed_tasks') {
-      const node =
-        finding.assignedNodeId !== null ? `, node ${sanitizeTerminal(finding.assignedNodeId)}` : '';
-      console.log(
-        `    - ${sanitizeTerminal(finding.taskId)} [claimed] age ${finding.ageHours}h > ${finding.staleHours}h ` +
-          `(from ${sanitizeTerminal(finding.stalenessField)}${node})${title}`,
-      );
-      continue;
-    }
-    if (finding.kind === 'completed_missing_pr') {
-      console.log(
-        `    - ${sanitizeTerminal(finding.taskId)} [completed] no PR links in task context and no GitHub PR URL in resultSummary${title}`,
-      );
-      continue;
-    }
-    console.log(
-      `    - ${sanitizeTerminal(finding.taskId)} [${sanitizeTerminal(finding.status)}] no outcomeIds linked${title}`,
-    );
+    console.log(`    - ${findingLine(finding)}`);
   }
 }
 
 function printHumanReport(report) {
   console.log(
-    `LAN records audit — ${report.projectsAudited} project(s), stale threshold ${report.staleHours}h`,
+    `LAN records audit — ${report.projectsAudited} project(s), stale threshold ${report.staleHours}h, node-stale threshold ${report.nodeStaleHours}h`,
   );
   if (report.projects.length === 0) {
     console.log('  No projects on this coordinator.');
@@ -1128,10 +1578,23 @@ function printHumanReport(report) {
       `  decisions: ${audit.counts.decisions} (open/revisit_flagged ${audit.counts.openProvisionalDecisions}), ` +
         `evidence records: ${audit.counts.evidence}`,
     );
+    if (audit.claimsChecked) {
+      console.log(
+        `  active file claims: ${audit.counts.claims} (expired ${audit.counts.expiredClaims}, offline-node ${audit.counts.offlineNodeClaims})`,
+      );
+      if (!audit.nodesChecked) {
+        console.log('  node list unavailable; offline-node claim checks skipped');
+      }
+    } else {
+      console.log('  file claims: not supported on this coordinator (claim checks skipped)');
+    }
     if (audit.counts.findings === 0) {
       console.log('  findings: none — records look healthy');
     } else {
-      printFindingList('stale_claimed_tasks', audit.findings.staleClaimedTasks);
+      printFindingList('expired_lease_tasks', audit.findings.expiredLeaseTasks);
+      printFindingList('legacy_unleased_stale_tasks', audit.findings.legacyUnleasedStaleTasks);
+      printFindingList('expired_claims', audit.findings.expiredClaims);
+      printFindingList('offline_node_claims', audit.findings.offlineNodeClaims);
       printFindingList('completed_missing_pr', audit.findings.completedMissingPr);
       printFindingList('unlinked_tasks', audit.findings.unlinkedTasks);
       printFindingList(
@@ -1151,6 +1614,158 @@ function printHumanReport(report) {
 }
 
 // ---------------------------------------------------------------------------
+// CLI: markdown output
+// ---------------------------------------------------------------------------
+
+/** Inline-safe Markdown text: control-free, pipe/backtick hardened. */
+function mdText(value) {
+  return sanitizeTerminal(value).replace(/`/g, "'").replace(/\|/g, '\\|').trim();
+}
+
+/** Markdown inline-code span, "—" when empty. */
+function mdCode(value) {
+  const clean = mdText(value);
+  return clean === '' ? '—' : `\`${clean}\``;
+}
+
+/** Project label like `` `p1` (Alpha) ``. */
+function mdProjectLabel(audit) {
+  const name =
+    audit.projectName !== null && audit.projectName !== audit.projectId
+      ? ` (${mdText(audit.projectName)})`
+      : '';
+  return `${mdCode(audit.projectId)}${name}`;
+}
+
+function markdownFindingGroups(audit) {
+  return [
+    ['expired_lease_tasks', audit.findings.expiredLeaseTasks],
+    ['legacy_unleased_stale_tasks', audit.findings.legacyUnleasedStaleTasks],
+    ['expired_claims', audit.findings.expiredClaims],
+    ['offline_node_claims', audit.findings.offlineNodeClaims],
+    ['completed_missing_pr', audit.findings.completedMissingPr],
+    ['unlinked_tasks', audit.findings.unlinkedTasks],
+    ['open_decisions_without_evidence', audit.findings.openDecisionsWithoutEvidence],
+  ];
+}
+
+function markdownFindingLine(finding) {
+  const title = finding.title !== '' ? ` "${mdText(finding.title)}"` : '';
+  switch (finding.kind) {
+    case 'open_decisions_without_evidence': {
+      const outcome = finding.outcomeId !== null ? `, outcome ${mdCode(finding.outcomeId)}` : '';
+      return (
+        `${mdCode(finding.decisionId)} [${mdText(finding.status)}]${outcome} — ` +
+        `${finding.evidenceCount} linked evidence record(s): ${mdText(finding.question ?? '')}`
+      );
+    }
+    case 'expired_lease_tasks': {
+      const node =
+        finding.assignedNodeId !== null ? `, node ${mdCode(finding.assignedNodeId)}` : '';
+      const lease = finding.leaseMs !== null ? `, lease ${round2(finding.leaseMs / 60_000)}m` : '';
+      return (
+        `${mdCode(finding.taskId)}${title} — lease expired ${finding.overdueHours}h ago` +
+        `${lease}${node}; reclaim or release the claim.`
+      );
+    }
+    case 'legacy_unleased_stale_tasks': {
+      const node =
+        finding.assignedNodeId !== null ? `, node ${mdCode(finding.assignedNodeId)}` : '';
+      return (
+        `${mdCode(finding.taskId)}${title} — claimed ${finding.ageHours}h ago${node} ` +
+        `(threshold ${finding.staleHours}h, from ${mdText(finding.stalenessField)}).`
+      );
+    }
+    case 'expired_claims':
+    case 'offline_node_claims': {
+      const branch = finding.branch !== null ? ` on branch ${mdCode(finding.branch)}` : '';
+      const fileCount = finding.files.length > 0 ? `, ${finding.files.length} file(s)` : '';
+      return `claim ${mdCode(finding.claimId ?? '(unnamed)')}${branch}${fileCount} — ${mdText(finding.detail)}.`;
+    }
+    case 'completed_missing_pr':
+      return (
+        `${mdCode(finding.taskId)}${title} — no PR links in task context and no GitHub PR URL in ` +
+        'resultSummary.'
+      );
+    default:
+      return (
+        `${mdCode(finding.taskId)}${title} [${mdText(finding.status)}] — no outcomeIds linked in ` +
+        'task context.'
+      );
+  }
+}
+
+/**
+ * Render the audit report as concise Markdown: a per-project summary
+ * table followed by grouped findings, suitable for PRs or journals.
+ * Pure: takes the JSON report object and returns a string.
+ */
+export function formatMarkdownReport(report) {
+  const lines = [];
+  lines.push('# LAN records audit');
+  lines.push('');
+  lines.push(
+    `Generated ${mdText(report.generatedAt)} · ${report.projectsAudited} project(s) audited · ` +
+      `stale threshold ${report.staleHours}h · node-stale threshold ${report.nodeStaleHours}h`,
+  );
+  lines.push('');
+  lines.push('| Project | Tasks | Decisions | Claims | Findings | Status |');
+  lines.push('| --- | --- | --- | --- | --- | --- |');
+  for (const audit of report.projects) {
+    const status = audit.status === 'healthy' ? 'healthy' : '**needs attention**';
+    const tasksCell = `${audit.counts.tasks} (${audit.counts.claimedTasks} claimed, ${audit.counts.completedTasks} completed)`;
+    const claimsCell = audit.claimsChecked ? `${audit.counts.claims} active` : '—';
+    lines.push(
+      `| ${mdProjectLabel(audit)} | ${tasksCell} | ${audit.counts.decisions} | ${claimsCell} | ${audit.counts.findings} | ${status} |`,
+    );
+  }
+
+  const withFindings = report.projects.filter((audit) => audit.counts.findings > 0);
+  if (withFindings.length > 0) {
+    lines.push('');
+    lines.push('## Findings');
+    for (const audit of withFindings) {
+      lines.push('');
+      lines.push(`### ${mdProjectLabel(audit)}`);
+      for (const [kind, findings] of markdownFindingGroups(audit)) {
+        if (findings.length === 0) {
+          continue;
+        }
+        lines.push('');
+        lines.push(`- **${kind} (${findings.length})**`);
+        for (const finding of findings) {
+          lines.push(`  - ${markdownFindingLine(finding)}`);
+        }
+      }
+    }
+  }
+
+  const notes = [];
+  const claimsSkipped = report.projects.filter((audit) => !audit.claimsChecked).length;
+  if (claimsSkipped > 0) {
+    notes.push(
+      `file-claim checks unavailable for ${claimsSkipped} project(s) (no claims endpoint)`,
+    );
+  }
+  if (report.projects.some((audit) => audit.claimsChecked && !audit.nodesChecked)) {
+    notes.push('node-freshness checks skipped (coordinator has no /api/lan/nodes)');
+  }
+  if (notes.length > 0) {
+    lines.push('');
+    lines.push(`_Note: ${notes.join('; ')}._`);
+  }
+
+  lines.push('');
+  const totals = report.totals;
+  lines.push(
+    `**Overall: ${report.status === 'healthy' ? 'healthy' : 'needs attention'}** — ` +
+      `${totals.projects} project(s): ${totals.healthy} healthy, ${totals.needsAttention} needing attention; ` +
+      `${totals.findings} finding(s).`,
+  );
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
 // CLI entry
 // ---------------------------------------------------------------------------
 
@@ -1161,8 +1776,10 @@ async function main() {
     return;
   }
   const report = await runAudit(parsed);
-  if (parsed.json) {
+  if (parsed.format === 'json') {
     console.log(JSON.stringify(report, null, 2));
+  } else if (parsed.format === 'markdown') {
+    console.log(formatMarkdownReport(report));
   } else {
     printHumanReport(report);
   }
