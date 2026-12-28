@@ -77,9 +77,10 @@ Commands:
       linked intent (intentId null or empty). --intent <id> lists only tasks
       whose intentId equals <id> (passes ?intentId=<id>). --intent and
       --unlinked cannot be combined.
-  task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d> | --description-file <path>] [--json]
+  task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d> | --description-file <path>] [--deferred] [--hold] [--json]
       Warns on stderr when --intent is omitted. JSON stdout stays machine-readable.
-      Create a ranked shared task tied to an intent.
+      Create a ranked shared task tied to an intent. --deferred/--hold creates the
+      task in deferred or hold status.
   task-claim-next --project <p> [--agent <a>] [--cap <c1,c2>] [--intent <id>] [--lease-ms <ms>] [--json]
       Atomically claim the highest-ranked suitable open task.
   task-claim --project <p> --task <id> [--agent <a>] [--cap <c1,c2>] [--lease-ms <ms>] [--json]
@@ -96,6 +97,13 @@ Commands:
       At least one of --intent or --description/--description-file is required;
       pass only one of --description or --description-file.
       --expected-version is optional; the current task version is read when omitted.
+  task-defer --project <p> --task <id> [--reason <r> | --reason-file <path>] [--expected-version <n>] [--json]
+      Defer a task (status deferred). --reason-file reads a multi-line markdown
+      reason from a file (at most 2000 characters). Pass only one of --reason or
+      --reason-file. --expected-version is optional; the current task version is
+      read when omitted.
+  task-hold --project <p> --task <id> [--reason <r> | --reason-file <path>] [--expected-version <n>] [--json]
+      Hold a task (status hold). Alias of task-defer --hold; same flags as task-defer.
   task-release --project <p> --task <id> [--reason <r> | --reason-file <path>] [--json]
       Release a claimed task back to the open queue. --reason-file reads a
       multi-line markdown release reason from a file (at most 2000 characters).
@@ -1375,6 +1383,7 @@ function printOverviewHuman(overview) {
       console.log(
         `  ${sanitizeTerminal(project.projectId ?? project.id)} (${sanitizeTerminal(project.name ?? '')}): ` +
           `open=${sanitizeTerminal(project.open ?? 0)} claimed=${sanitizeTerminal(project.claimed ?? 0)} ` +
+          `deferred=${sanitizeTerminal(project.deferred ?? 0)} ` +
           `expiredLeases=${sanitizeTerminal(project.expiredLeases ?? 0)} completed=${sanitizeTerminal(project.completed ?? 0)} ` +
           `failed=${sanitizeTerminal(project.failed ?? 0)} activeFileClaims=${sanitizeTerminal(project.activeFileClaims ?? 0)} ` +
           `claimedFiles=${sanitizeTerminal(project.claimedFilesCount ?? 0)} openProposals=${sanitizeTerminal(project.openProposals ?? 0)} ` +
@@ -1385,6 +1394,7 @@ function printOverviewHuman(overview) {
   const totals = overview?.totals ?? {};
   console.log(
     `Totals: open=${sanitizeTerminal(totals.open ?? 0)} claimed=${sanitizeTerminal(totals.claimed ?? 0)} ` +
+      `deferred=${sanitizeTerminal(totals.deferred ?? 0)} ` +
       `expiredLeases=${sanitizeTerminal(totals.expiredLeases ?? 0)} completed=${sanitizeTerminal(totals.completed ?? 0)} ` +
       `failed=${sanitizeTerminal(totals.failed ?? 0)} activeFileClaims=${sanitizeTerminal(totals.activeFileClaims ?? 0)}`,
   );

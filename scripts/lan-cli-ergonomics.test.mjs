@@ -995,5 +995,15 @@ describe('LAN CLI summary files, length errors, and intent linking', () => {
     assert.match(text, /task-complete .*--summary-file <path>/);
     assert.match(text, /task-release .*--reason-file <path>/);
     assert.match(text, /task-update .*--description-file <path>/);
+    assert.match(text, /task-defer .*--reason .*--reason-file .*--expected-version/);
+    assert.match(text, /task-hold .*--reason .*--reason-file .*--expected-version/);
+    assert.match(text, /task-create .*--deferred.*--hold/);
+  });
+
+  it('shows deferred counts in human overview output', async () => {
+    const res = await runClient(['--config', ownerCfg, 'overview']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /deferred=\d+/);
+    assert.match(res.stdout, /Totals: .*deferred=\d+/);
   });
 });
