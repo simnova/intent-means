@@ -441,4 +441,146 @@ describe('LAN CLI summary files, length errors, and intent linking', () => {
     const body = JSON.parse(linked.stdout);
     assert.equal(body.intentId ?? body.task?.intentId, 'intent:prj_intentmeans');
   });
+
+  it('accepts valid intent IDs on task-create and rejects unknown or foreign ones with 400', async () => {
+    const valid = await runClient([
+      '--config',
+      workerCfg,
+      'task-create',
+      '--project',
+      'intent-means',
+      '--title',
+      'create with valid intent',
+      '--intent',
+      'OUT-A',
+      '--json',
+    ]);
+    assert.equal(valid.status, 0, valid.stderr);
+    const validBody = JSON.parse(valid.stdout);
+    assert.equal(validBody.intentId ?? validBody.task?.intentId, 'OUT-A');
+
+    const projectIntent = await runClient([
+      '--config',
+      workerCfg,
+      'task-create',
+      '--project',
+      'intent-means',
+      '--title',
+      'create with project intent',
+      '--intent',
+      'intent:prj_intentmeans',
+      '--json',
+    ]);
+    assert.equal(projectIntent.status, 0, projectIntent.stderr);
+
+    const before = (await owner.listTasks('intent-means')).length;
+    for (const bad of ['NO-SUCH-INTENT', 'intent:prj_other']) {
+      const rejected = await runClient([
+        '--config',
+        workerCfg,
+        'task-create',
+        '--project',
+        'intent-means',
+        '--title',
+        `create with bad intent ${bad}`,
+        '--intent',
+        bad,
+        '--json',
+      ]);
+      assert.notEqual(rejected.status, 0);
+      assert.match(
+        rejected.stderr,
+        new RegExp(`Intent node "${bad}" was not found in project "intent-means"`),
+      );
+    }
+    const direct = await fetch(`${server.url}/api/lan/projects/intent-means/tasks`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${JSON.parse(readFileSync(workerCfg, 'utf8')).token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'direct bad intent', intentId: 'NO-SUCH-INTENT' }),
+    });
+    assert.equal(direct.status, 400);
+    const directBody = await direct.json();
+    assert.equal(directBody.error, 'UNKNOWN_INTENT');
+    assert.equal(
+      directBody.message,
+      'Intent node "NO-SUCH-INTENT" was not found in project "intent-means"',
+    );
+
+    // Omitting intentId, or sending null, stays allowed.
+    const omitted = await fetch(`${server.url}/api/lan/projects/intent-means/tasks`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${JSON.parse(readFileSync(workerCfg, 'utf8')).token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'direct omitted intent' }),
+    });
+    assert.equal(omitted.status, 201);
+    const nullIntent = await fetch(`${server.url}/api/lan/projects/intent-means/tasks`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${JSON.parse(readFileSync(workerCfg, 'utf8')).token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'direct null intent', intentId: null }),
+    });
+    assert.equal(nullIntent.status, 201);
+
+    const after = await owner.listTasks('intent-means');
+    assert.equal(after.length, before + 2);
+    assert.equal(
+      after.some((task) => String(task.title).startsWith('create with bad intent')),
+      false,
+    );
+    assert.equal(
+      after.some((task) => task.title === 'direct bad intent'),
+      false,
+    );
+  });
+
+  it('lists only unlinked tasks with ?unlinked=true and tasks --unlinked', async () => {
+    const linked = await owner.request('/api/lan/projects/intent-means/tasks', {
+      method: 'POST',
+      body: { title: 'unlinked-filter linked', intentId: 'OUT-A' },
+    });
+    const unlinked = await owner.request('/api/lan/projects/intent-means/tasks', {
+      method: 'POST',
+      body: { title: 'unlinked-filter unlinked' },
+    });
+    const linkedId = linked.id ?? linked.task.id;
+    const unlinkedId = unlinked.id ?? unlinked.task.id;
+
+    const filtered = await owner.request('/api/lan/projects/intent-means/tasks?unlinked=true');
+    const ids = filtered.tasks.map((task) => task.id);
+    assert.ok(ids.includes(unlinkedId));
+    assert.equal(ids.includes(linkedId), false);
+    for (const task of filtered.tasks) {
+      assert.ok(task.intentId === null || task.intentId === undefined || task.intentId === '');
+    }
+
+    const all = await owner.request('/api/lan/projects/intent-means/tasks?unlinked=false');
+    const allIds = all.tasks.map((task) => task.id);
+    assert.ok(allIds.includes(linkedId));
+    assert.ok(allIds.includes(unlinkedId));
+
+    const cli = await runClient([
+      '--config',
+      workerCfg,
+      'tasks',
+      '--project',
+      'intent-means',
+      '--unlinked',
+      '--json',
+    ]);
+    assert.equal(cli.status, 0, cli.stderr);
+    const cliIds = JSON.parse(cli.stdout).tasks.map((task) => task.id);
+    assert.ok(cliIds.includes(unlinkedId));
+    assert.equal(cliIds.includes(linkedId), false);
+
+    const help = await runClient(['--help']);
+    assert.match(help.stdout, /--unlinked/);
+  });
 });

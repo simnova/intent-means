@@ -1853,6 +1853,38 @@ async function handleTaskCreateIntercept(
     return;
   }
 
+  // Reject a non-empty intentId that does not name an intent in this project,
+  // matching the PATCH/PUT task-update validation. Omitting intentId (or
+  // sending null/blank) stays allowed for backward compatibility.
+  let parsedCreate = null;
+  if (bodyBuf.length > 0) {
+    try {
+      parsedCreate = JSON.parse(bodyBuf.toString('utf8'));
+    } catch {
+      parsedCreate = null;
+    }
+  }
+  if (
+    isRecord(parsedCreate) &&
+    Object.hasOwn(parsedCreate, 'intentId') &&
+    typeof parsedCreate.intentId === 'string'
+  ) {
+    const intentId = parsedCreate.intentId.trim();
+    if (intentId !== '') {
+      const principal = requireAuth(dataDir, req, realRes);
+      if (!principal) return;
+      const summaries = await loadModelSummariesForProjects(server, req, [projectId], dataDir);
+      const { merged, derivedMeta } = mergeHierarchy(dataDir, summaries);
+      if (!intentBelongsToProject(merged, derivedMeta, projectId, intentId)) {
+        sendJson(realRes, 400, {
+          error: 'UNKNOWN_INTENT',
+          message: `Intent node "${intentId}" was not found in project "${projectId}"`,
+        });
+        return;
+      }
+    }
+  }
+
   const captured = captureResponse();
   const replayReq = makeReplayReq(req, bodyBuf);
   callOriginal(originalListeners, replayReq, captured);
