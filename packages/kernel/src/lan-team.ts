@@ -94,6 +94,7 @@ import {
   compareTasksByRank,
   deriveNodeAgents,
   deriveNodeCapabilities,
+  isTaskDeferred,
   isTaskOpen,
   isTaskSuitableForNode,
   normalizeCapabilities,
@@ -157,6 +158,7 @@ export {
   compareTasksByRank,
   deriveNodeAgents,
   deriveNodeCapabilities,
+  isTaskDeferred,
   isTaskOpen,
   isTaskSuitableForNode,
   LAN_TASK_STATUSES,
@@ -373,6 +375,7 @@ export interface LanTeamOverviewProject {
   id: string;
   name: string;
   open: number;
+  deferred: number;
   claimed: number;
   expiredLeases: number;
   completed: number;
@@ -388,6 +391,7 @@ export interface LanTeamOverviewProject {
   openProposals: number;
   tasks: {
     open: number;
+    deferred: number;
     claimed: number;
     expiredLeases: number;
     completed: number;
@@ -401,6 +405,7 @@ export interface LanTeamOverviewProject {
 
 export interface LanTeamOverviewTotals {
   open: number;
+  deferred: number;
   claimed: number;
   expiredLeases: number;
   completed: number;
@@ -3537,6 +3542,7 @@ export class LanTeamServer {
     const projects: LanTeamOverviewProject[] = [];
     const totals: LanTeamOverviewTotals = {
       open: 0,
+      deferred: 0,
       claimed: 0,
       expiredLeases: 0,
       completed: 0,
@@ -3548,6 +3554,7 @@ export class LanTeamServer {
 
     for (const project of this.state.projects) {
       let open = 0;
+      let deferred = 0;
       let claimed = 0;
       let expiredLeases = 0;
       let completed = 0;
@@ -3562,6 +3569,8 @@ export class LanTeamServer {
           if (task.status === 'pending') {
             pending += 1;
           }
+        } else if (isTaskDeferred(task)) {
+          deferred += 1;
         } else if (task.status === 'claimed' || task.status === 'in_progress') {
           if (task.status === 'in_progress') {
             inProgress += 1;
@@ -3601,6 +3610,7 @@ export class LanTeamServer {
         id: project.id,
         name: project.name,
         open,
+        deferred,
         claimed,
         expiredLeases,
         completed,
@@ -3616,6 +3626,7 @@ export class LanTeamServer {
         openProposals,
         tasks: {
           open,
+          deferred,
           claimed,
           expiredLeases,
           completed,
@@ -3628,6 +3639,7 @@ export class LanTeamServer {
       });
 
       totals.open += open;
+      totals.deferred += deferred;
       totals.claimed += claimed;
       totals.expiredLeases += expiredLeases;
       totals.completed += completed;
@@ -6541,6 +6553,16 @@ export class LanTeamServer {
           task.completedAt = null;
           task.leaseMs = null;
           task.leaseExpiresAt = null;
+        } else if (status === 'deferred' || status === 'hold') {
+          task.claimedAt = null;
+          task.completedAt = null;
+          task.leaseMs = null;
+          task.leaseExpiresAt = null;
+          if (!('assignedNodeId' in body)) {
+            task.assignedNodeId = null;
+            task.assignedAgent = null;
+          }
+          task.stale = false;
         } else if (status === 'claimed' || status === 'in_progress') {
           task.claimedAt = task.claimedAt ?? now;
           task.completedAt = null;
@@ -6685,8 +6707,40 @@ export class LanTeamServer {
     const body = bodyRecord(await this.readBody(ctx));
     const result = this.commitMutation(() => {
       const project = this.requireProject(projectId);
+      const sweepNowMs = this.nowMs();
+      const sweepNowIso = new Date(sweepNowMs).toISOString();
       for (const task of project.tasks) {
         this.ensureTaskDefaults(task);
+        if (task.status === 'claimed' && this.isTaskStale(task, sweepNowMs)) {
+          const previousAssignedNodeId = task.assignedNodeId;
+          const previousAssignedAgent = task.assignedAgent;
+          task.status = 'open';
+          task.assignedNodeId = null;
+          task.assignedAgent = null;
+          task.claimedAt = null;
+          task.completedAt = null;
+          task.leaseMs = null;
+          task.leaseExpiresAt = null;
+          this.refreshTaskStale(task);
+          task.version += 1;
+          task.updatedAt = sweepNowIso;
+          this.appendProjectEvent(
+            project,
+            'task_reclaimed',
+            {
+              taskId: task.id,
+              mode: 'release',
+              auto: true,
+              reason: 'lease_expired',
+              previousAssignedNodeId,
+              previousAssignedAgent,
+              assignedNodeId: null,
+              assignedAgent: null,
+              version: task.version,
+            },
+            principal,
+          );
+        }
       }
       // expectedVersion is not part of ClaimNextTaskInput (there is no
       // specific task version to compare against), so any supplied

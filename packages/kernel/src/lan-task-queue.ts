@@ -1,13 +1,23 @@
 import type { CodingAgentId, DiscoveredAgent } from './agent-discovery.js';
 
 export type LanTaskStatus =
-  'open' | 'pending' | 'claimed' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
+  | 'open'
+  | 'pending'
+  | 'deferred'
+  | 'hold'
+  | 'claimed'
+  | 'in_progress'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 
 export type TaskStatus = LanTaskStatus;
 
 export const LAN_TASK_STATUSES: readonly LanTaskStatus[] = [
   'open',
   'pending',
+  'deferred',
+  'hold',
   'claimed',
   'in_progress',
   'completed',
@@ -151,6 +161,10 @@ export function normalizeCapabilities(raw: unknown): string[] {
 
 export function isTaskOpen(task: { status: string; assignedNodeId?: string | null }): boolean {
   return (task.status === 'open' || task.status === 'pending') && task.assignedNodeId === null;
+}
+
+export function isTaskDeferred(task: { status: string }): boolean {
+  return task.status === 'deferred' || task.status === 'hold';
 }
 
 function agentIdFromEntry(entry: unknown): CodingAgentId | null {
