@@ -1,30 +1,5 @@
 import type { CodingAgentId, DiscoveredAgent } from './agent-discovery.js';
 
-export type LanTaskStatus =
-  | 'open'
-  | 'pending'
-  | 'deferred'
-  | 'hold'
-  | 'claimed'
-  | 'in_progress'
-  | 'completed'
-  | 'failed'
-  | 'cancelled';
-
-export type TaskStatus = LanTaskStatus;
-
-export const LAN_TASK_STATUSES: readonly LanTaskStatus[] = [
-  'open',
-  'pending',
-  'deferred',
-  'hold',
-  'claimed',
-  'in_progress',
-  'completed',
-  'failed',
-  'cancelled',
-];
-
 /**
  * Minimal structural shape of a shared task that ranking/suitability helpers
  * operate on. `LanTaskRecord` satisfies this shape.
@@ -41,8 +16,6 @@ export interface RankableTask {
   createdAt?: string;
   [key: string]: unknown;
 }
-
-export type TaskQueueTask = RankableTask;
 
 export interface TaskMatchContext {
   nodeId: string;

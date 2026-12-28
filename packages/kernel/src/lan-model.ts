@@ -17,9 +17,9 @@ import { normalizeOperatingMeans, type OperatingMeansEntry } from './capsule-ses
  * (`github_user_id`, hashes).
  */
 
-export type LanModelApprovalStatus = 'approved' | 'proposal';
+type LanModelApprovalStatus = 'approved' | 'proposal';
 
-export interface LanModelProvenance {
+interface LanModelProvenance {
   sourceProjectId: string;
   version: number | null;
   actorId: string | null;
@@ -284,13 +284,13 @@ export function emptyLanTaskLinks(projectId: string, taskId: string): LanTaskLin
   };
 }
 
-export interface LanModelWatchPath {
+interface LanModelWatchPath {
   prefix: string;
   repoFullName: string | null;
   githubRepoId: string | number | null;
 }
 
-export interface LanModelOutcome {
+interface LanModelOutcome {
   id: string;
   status: string | null;
   domain: string | null;
@@ -305,7 +305,7 @@ export interface LanModelOutcome {
   codePaths: string[];
 }
 
-export interface LanModelConstraint {
+interface LanModelConstraint {
   id: string;
   status: string | null;
   surface: string | null;
@@ -363,7 +363,7 @@ export interface LanModelActor {
 export type LanModelDecisionStatus =
   'open' | 'awaiting_real_surface' | 'certified' | 'revisit_flagged' | 'retired';
 
-export interface LanModelContenderInput {
+interface LanModelContenderInput {
   id: string;
   label?: string;
   github_repo_id?: string | number;
@@ -407,8 +407,6 @@ export interface LanModelDecisionUpdateInput extends LanModelDecisionCreateInput
   expectedVersion?: number;
   expected_version?: number;
 }
-
-export type LanModelEvidenceTargetType = 'outcome' | 'constraint' | 'decision' | 'contender';
 
 export interface LanModelEvidenceCreateInput {
   id?: string;

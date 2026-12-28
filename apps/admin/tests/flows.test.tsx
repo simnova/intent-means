@@ -1,8 +1,7 @@
-import { App } from '@intentmeans/admin';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 const consoleState = {
   project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
@@ -176,17 +175,9 @@ beforeEach(() => {
   );
 });
 
-function renderAt(path: string) {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <App />
-    </MemoryRouter>,
-  );
-}
-
 describe('IntentMeans admin persona flows', () => {
   it('renders the brand system with unsealed sockets and collapsed provenance', async () => {
-    renderAt('/');
+    openAdmin('/');
     expect(await screen.findByText(/Pin the proof/)).toBeInTheDocument();
     expect(screen.getAllByTestId('unsealed-socket').length).toBeGreaterThan(0);
     expect(screen.getByTestId('struck-verdict-stamp')).toBeInTheDocument();
@@ -195,7 +186,7 @@ describe('IntentMeans admin persona flows', () => {
   });
 
   it('shows the engineer amber causal lens and pinned handoff control', async () => {
-    renderAt('/engineer');
+    openAdmin('/engineer');
     expect(await screen.findByText(/touches one path group too many/)).toBeInTheDocument();
     expect(screen.getByTestId('changed-paths')).toHaveTextContent('3 path groups touched');
     expect(screen.getByTestId('copy-pinned-handoff')).toBeEnabled();
@@ -205,7 +196,7 @@ describe('IntentMeans admin persona flows', () => {
   });
 
   it('keeps owner settlement locked until human proof is attached', async () => {
-    renderAt('/owner');
+    openAdmin('/owner');
     expect(await screen.findByTestId('settle-decision-locked')).toBeDisabled();
     expect(screen.getByTestId('request-human-proof')).toBeEnabled();
     expect(screen.getAllByTestId('unsealed-socket').length).toBeGreaterThan(0);
@@ -213,7 +204,7 @@ describe('IntentMeans admin persona flows', () => {
 
   it('lets the closer choose a verdict and keeps provenance collapsed', async () => {
     const user = userEvent.setup();
-    renderAt('/closer');
+    openAdmin('/closer');
     expect(await screen.findByText(/Does the new Quest 3 build feel smooth/)).toBeInTheDocument();
     await user.click(screen.getByTestId('verdict-pass'));
     expect(screen.getByTestId('review-confirm-verdict')).toBeEnabled();
@@ -223,13 +214,13 @@ describe('IntentMeans admin persona flows', () => {
   });
 
   it('renders bounded contexts on the state map and glossary on the charter', async () => {
-    renderAt('/map');
+    openAdmin('/map');
     // The map renders the bounded-contexts section before console state loads, so wait for the data.
     const boundedContexts = await screen.findByTestId('bounded-contexts');
     await waitFor(() => expect(boundedContexts).toHaveTextContent('exam-encounter'));
     expect(screen.getByTestId('bounded-contexts')).toHaveTextContent('learner-xr-runtime');
     expect(screen.getByTestId('crossed-contexts')).toHaveTextContent('learner-xr-runtime');
-    renderAt('/owner/settle');
+    openAdmin('/owner/settle');
     const glossary = await screen.findAllByTestId('glossary-term');
     expect(glossary[0]).toHaveTextContent('Sealed Human Verdict');
     expect(screen.getByTestId('openclinxr-charter')).toHaveTextContent(
@@ -241,7 +232,7 @@ describe('IntentMeans admin persona flows', () => {
 
   it('lets dogfood switch to the IntentMeans self-model project', async () => {
     const user = userEvent.setup();
-    renderAt('/map');
+    openAdmin('/map');
     expect(await screen.findByTestId('project-intentmeans')).toBeEnabled();
     await user.click(screen.getByTestId('project-intentmeans'));
     expect(screen.getByTestId('project-intentmeans')).toBeInTheDocument();
@@ -316,14 +307,14 @@ describe('IntentMeans admin persona flows', () => {
       }),
     );
     sessionStorage.setItem('im-project', 'intentmeans');
-    renderAt('/owner/settle');
+    openAdmin('/owner/settle');
     expect(await screen.findByTestId('self-model-charter')).toHaveTextContent('C-UX-ANTI-SLOP');
     expect(screen.queryByTestId('settlement-diff')).not.toBeInTheDocument();
     expect(screen.getByTestId('glossary-term')).toHaveTextContent('Intent');
   });
 
   it('arms the stale-head guard on the confirm screen', async () => {
-    renderAt('/closer/confirm');
+    openAdmin('/closer/confirm');
     await waitFor(() => {
       expect(screen.getByTestId('confirm-strike-seal')).toBeInTheDocument();
     });

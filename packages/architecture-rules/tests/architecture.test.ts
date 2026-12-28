@@ -38,7 +38,9 @@ function walk(dir: string, exts: string[]): string[] {
 
 const EXT = ['.ts', '.tsx', '.js', '.mjs', '.cjs', '.jsx'];
 const isTestFile = (file: string) =>
-  file.includes('/tests/') || /\.test\.[tj]sx?$/.test(file) || /\.spec\.[tj]sx?$/.test(file);
+  file.includes('/tests/') ||
+  /\.test\.[cm]?[tj]sx?$/.test(file) ||
+  /\.spec\.[cm]?[tj]sx?$/.test(file);
 
 function workspaceRoot(file: string): string | null {
   const packagesMatch = file.match(/^(.*\/packages\/[^/]+)/);
@@ -161,10 +163,6 @@ for (const name of appNames) {
   testFiles.push(...walk(path.join(ROOT, 'apps', name, 'tests'), EXT));
 }
 
-// Exports that nothing outside their package used when this rule was introduced. Only ever
-// remove names from this file: a new export needs a consumer.
-const UNUSED_EXPORTS_FILE = path.resolve(__dirname, 'unused-exports.json');
-
 // Tests of helpers the package does not export. Only ever remove entries.
 const INTERNAL_TESTS = new Set(['packages/kernel/src/lan-coordination.test.ts']);
 
@@ -205,37 +203,31 @@ function usedExports(content: string, pkg: string): Set<string> {
   return used;
 }
 
+/** Nothing imports an app: a browser loads it through the script its index.html names. */
+function exportsLoadedByPage(appRoot: string): string[] {
+  const page = path.join(appRoot, 'index.html');
+  if (!fs.existsSync(page)) return [];
+  return [...fs.readFileSync(page, 'utf8').matchAll(/<script[^>]*\ssrc="\/([^"]+)"/g)].flatMap(
+    (m) => collectExportedSymbols(path.join(appRoot, m[1]!)),
+  );
+}
+
 describe('Architecture rules', () => {
-  it('A: every public export is used by non-test code outside its package', () => {
-    const unused: Record<string, string[]> = {};
+  it('A: every public export is used by non-test code outside its package, or loaded by its page', () => {
+    const violations: string[] = [];
     for (const pkg of packageNamesFull) {
-      const used = new Set<string>();
       const own = entrypoints.find((ep) =>
         ep.includes(`/${pkg.replace('@intentmeans/', '')}/src/`),
       );
       const ownRoot = own ? workspaceRoot(own) : null;
+      const used = new Set(ownRoot === null ? [] : exportsLoadedByPage(ownRoot));
       for (const file of filteredNonTest) {
         if (ownRoot !== null && workspaceRoot(file) === ownRoot) continue;
         for (const name of usedExports(fs.readFileSync(file, 'utf8'), pkg)) used.add(name);
       }
-      const names = (packageExportedSymbols[pkg] ?? []).filter((name) => !used.has(name)).sort();
-      if (names.length > 0) unused[pkg] = names;
-    }
-    const known = JSON.parse(fs.readFileSync(UNUSED_EXPORTS_FILE, 'utf8')) as Record<
-      string,
-      string[]
-    >;
-    const violations: string[] = [];
-    for (const pkg of new Set([...Object.keys(unused), ...Object.keys(known)])) {
-      const now = new Set(unused[pkg] ?? []);
-      const before = new Set(known[pkg] ?? []);
-      for (const name of now) {
-        if (!before.has(name))
+      for (const name of packageExportedSymbols[pkg] ?? []) {
+        if (!used.has(name))
           violations.push(`${pkg}: ${name} is exported but only its own package or tests use it`);
-      }
-      for (const name of before) {
-        if (!now.has(name))
-          violations.push(`${pkg}: ${name} is used or gone; remove it from unused-exports.json`);
       }
     }
     expect(violations).toEqual([]);

@@ -21,9 +21,6 @@ import {
   createLanTeamServer,
   decodeCertDerBase64Url,
   encodeCertDerBase64Url,
-  ensureLanTlsCertificate,
-  isPrivateLanHost,
-  LAN_NODE_STALE_MS,
   pinnedFetch,
 } from '../packages/kernel/dist/index.js';
 
@@ -1020,11 +1017,18 @@ describe('lan CLI scripts', () => {
     }
   });
 
-  test('isPrivateLanHost rejects fc-public.example.com', () => {
-    assert.equal(isPrivateLanHost('fc-public.example.com'), false);
-    assert.equal(isPrivateLanHost('fd-public.example.com'), false);
-    assert.equal(isPrivateLanHost('192.168.1.42'), true);
-    assert.equal(isPrivateLanHost('fd00::1'), true);
+  test('a server refuses fc-public.example.com but accepts private addresses', () => {
+    const create = (host) =>
+      createLanTeamServer({
+        dataDir: mkdtempSync(path.join(tmpdir(), 'lan-private-host-')),
+        host,
+        port: 0,
+        allowLan: true,
+      });
+    assert.throws(() => create('fc-public.example.com'), /non-private/);
+    assert.throws(() => create('fd-public.example.com'), /non-private/);
+    assert.doesNotThrow(() => create('192.168.1.42'));
+    assert.doesNotThrow(() => create('fd00::1'));
   });
 
   test('lan-join warns on stderr when joining a non-loopback http URL', async () => {
@@ -1149,8 +1153,13 @@ describe('lan CLI scripts', () => {
       // A WRONG certificate (a different valid self-signed EC P-256 cert)
       // fails with a mismatch before any HTTP is sent: no config is
       // written and the single-use code is not consumed.
-      const wrongCert = ensureLanTlsCertificate(path.join(root, 'wrong-cert-data'));
-      assert.notEqual(wrongCert.fingerprint, fingerprint);
+      const otherServer = createLanTeamServer({
+        dataDir: path.join(root, 'wrong-cert-data'),
+        port: 0,
+        tls: true,
+      });
+      const wrongCert = { cert: otherServer.tlsCertPem };
+      assert.notEqual(otherServer.tlsFingerprint, fingerprint);
       const wrongConfig = path.join(root, 'wrong-pin', 'lan-node.json');
       const wrongJoin = runScript(joinScript, [
         '--server',
@@ -2297,7 +2306,7 @@ describe('lan CLI scripts', () => {
       assert.equal(later.nodes.stale, 1);
 
       // Past the node-staleness window both nodes are stale.
-      const muchLater = server.getTeamOverview(currentMs + LAN_NODE_STALE_MS + 1000);
+      const muchLater = server.getTeamOverview(currentMs + 15 * 60_000 + 1000);
       assert.equal(muchLater.nodes.total, 2);
       assert.equal(muchLater.nodes.online, 0);
       assert.equal(muchLater.nodes.stale, 2);

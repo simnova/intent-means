@@ -14,13 +14,12 @@ import path from 'node:path';
 import {
   addPersistentProtectedPaths,
   cleanupManagedWorktrees,
-  detectLiveProcessWorktreeUsage,
   readPersistentProtectedPaths,
   removePersistentProtectedPaths,
-  resolveProtectedWorktreesFile,
-  scanManagedWorktrees,
 } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
+
+type CleanupReport = Awaited<ReturnType<typeof cleanupManagedWorktrees>>;
 
 const tmpRoots: string[] = [];
 
@@ -103,10 +102,7 @@ function normalizeTmpPath(input: string): string {
   return input.startsWith('/private/') ? input.slice('/private'.length) : input;
 }
 
-function entryFor(
-  report: ReturnType<typeof scanManagedWorktrees>,
-  targetPath: string,
-): ReturnType<typeof scanManagedWorktrees>['results'][number] {
+function entryFor(report: CleanupReport, targetPath: string): CleanupReport['results'][number] {
   const found = report.results.find(
     (entry) => normalizeTmpPath(entry.path) === normalizeTmpPath(targetPath),
   );
@@ -144,12 +140,12 @@ async function killChild(child: ReturnType<typeof spawn>): Promise<void> {
   await exited;
 }
 
-describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () => {
+describe('worktree cleanup safety classifications', { timeout: 15_000 }, () => {
   it('defaults cleanup to dry-run and never deletes a clean worktree', async () => {
     const fixture = makeFixture();
     const worktree = addWorktree(fixture, 'clean-wt');
 
-    const scanned = scanManagedWorktrees({
+    const scanned = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -179,7 +175,7 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     mkdirSync(path.join(worktree, 'node_modules'), { recursive: true });
     writeFileSync(path.join(worktree, 'node_modules', 'cache.txt'), '12345', 'utf8');
 
-    const scanned = scanManagedWorktrees({
+    const scanned = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -211,7 +207,7 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     const worktree = addWorktree(fixture, 'protected-wt');
     const mainReal = fixture.main;
 
-    const mainScan = scanManagedWorktrees({
+    const mainScan = await cleanupManagedWorktrees({
       managedRoots: [fixture.main],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -221,7 +217,7 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     expect(mainEntry.classification).toBe('skip-main');
     expect(mainEntry.isMainWorkingCopy).toBe(true);
 
-    const protectedScan = scanManagedWorktrees({
+    const protectedScan = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       protectedPaths: [worktree],
       minAgeHours: 0,
@@ -245,7 +241,7 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     expect(existsSync(path.join(worktree, 'a.txt'))).toBe(true);
   });
 
-  it('skips worktrees with an active compute-slot holder cwd inside them', () => {
+  it('skips worktrees with an active compute-slot holder cwd inside them', async () => {
     const fixture = makeFixture();
     const worktree = addWorktree(fixture, 'active-wt');
     const holderDir = path.join(fixture.locks, 'heavy');
@@ -263,7 +259,7 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
       'utf8',
     );
 
-    const byCoordinator = scanManagedWorktrees({
+    const byCoordinator = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -271,7 +267,7 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     });
     expect(entryFor(byCoordinator, worktree).classification).toBe('skip-active');
 
-    const byActiveCwds = scanManagedWorktrees({
+    const byActiveCwds = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       activeCwds: [worktree],
       minAgeHours: 0,
@@ -281,17 +277,17 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     expect(entryFor(byActiveCwds, worktree).classification).toBe('skip-active');
   });
 
-  it('skips recent worktrees by default', () => {
+  it('skips recent worktrees by default', async () => {
     const fixture = makeFixture();
     const worktree = addWorktree(fixture, 'recent-wt');
-    const recent = scanManagedWorktrees({
+    const recent = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       lockRoot: fixture.locks,
       protectedPathsFile: fixture.protectedFile,
     });
     expect(entryFor(recent, worktree).classification).toBe('skip-recent');
 
-    const oldEnough = scanManagedWorktrees({
+    const oldEnough = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -316,7 +312,7 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     const escapeLink = path.join(fixture.managed, 'escape-link');
     symlinkSync(outside, escapeLink, 'dir');
 
-    const report = scanManagedWorktrees({
+    const report = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -341,13 +337,13 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     expect(existsSync(path.join(outside, 'keep.txt'))).toBe(true);
   });
 
-  it('honours caller-provided preserveExtensions for ignored assets', () => {
+  it('honours caller-provided preserveExtensions for ignored assets', async () => {
     const fixture = makeFixture();
     const worktree = addWorktree(fixture, 'custom-asset-wt');
     const assetBytes = Buffer.from([1, 2, 3, 4, 5, 6]);
     writeFileSync(path.join(worktree, 'data.bin'), assetBytes);
 
-    const withoutPreserve = scanManagedWorktrees({
+    const withoutPreserve = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -355,7 +351,7 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
     });
     expect(entryFor(withoutPreserve, worktree).classification).toBe('removable-clean');
 
-    const withPreserve = scanManagedWorktrees({
+    const withPreserve = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       preserveExtensions: ['bin'],
@@ -384,7 +380,7 @@ describe('live-process detection (fail-safe)', { timeout: 20_000 }, () => {
     );
     try {
       await waitForFile(ready);
-      const scanned = scanManagedWorktrees({
+      const scanned = await cleanupManagedWorktrees({
         managedRoots: [fixture.managed],
         minAgeHours: 0,
         lockRoot: fixture.locks,
@@ -427,7 +423,7 @@ describe('live-process detection (fail-safe)', { timeout: 20_000 }, () => {
     });
     try {
       await waitForFile(ready);
-      const scanned = scanManagedWorktrees({
+      const scanned = await cleanupManagedWorktrees({
         managedRoots: [fixture.managed],
         minAgeHours: 0,
         lockRoot: fixture.locks,
@@ -458,7 +454,7 @@ describe('live-process detection (fail-safe)', { timeout: 20_000 }, () => {
     const worktree = addWorktree(fixture, 'probe-fail-wt');
     const liveProcessProbe = () => ({ ok: false, error: 'lsof unavailable' });
 
-    const scanned = scanManagedWorktrees({
+    const scanned = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -484,11 +480,14 @@ describe('live-process detection (fail-safe)', { timeout: 20_000 }, () => {
     expect(existsSync(worktree)).toBe(true);
   });
 
-  it('does not match a sibling path sharing the worktree prefix', () => {
+  it('does not match a sibling path sharing the worktree prefix', async () => {
     const fixture = makeFixture();
     const worktree = addWorktree(fixture, 'boundary-wt');
-    const usage = detectLiveProcessWorktreeUsage({
-      candidatePaths: [worktree],
+    const report = await cleanupManagedWorktrees({
+      managedRoots: [fixture.managed],
+      minAgeHours: 0,
+      lockRoot: fixture.locks,
+      protectedPathsFile: fixture.protectedFile,
       liveProcessProbe: () => ({
         ok: true,
         processes: [
@@ -500,10 +499,9 @@ describe('live-process detection (fail-safe)', { timeout: 20_000 }, () => {
         ],
       }),
     });
-    expect(usage.ok).toBe(true);
-    expect(usage.matches).toEqual([]);
+    expect(entryFor(report, worktree).classification).toBe('removable-clean');
 
-    const scanned = scanManagedWorktrees({
+    const scanned = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -527,7 +525,7 @@ describe('persistent protected paths', { timeout: 15_000 }, () => {
   it('protects worktrees persistently without protectedPaths, and removal restores removability', async () => {
     const fixture = makeFixture();
     const worktree = addWorktree(fixture, 'persist-protected-wt');
-    expect(resolveProtectedWorktreesFile({ protectedPathsFile: fixture.protectedFile })).toBe(
+    expect(readPersistentProtectedPaths({ protectedPathsFile: fixture.protectedFile }).file).toBe(
       path.resolve(fixture.protectedFile),
     );
     expect(readPersistentProtectedPaths({ protectedPathsFile: fixture.protectedFile })).toEqual({
@@ -552,7 +550,7 @@ describe('persistent protected paths', { timeout: 15_000 }, () => {
       normalizeTmpPath(worktree),
     );
 
-    const scanned = scanManagedWorktrees({
+    const scanned = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -576,7 +574,7 @@ describe('persistent protected paths', { timeout: 15_000 }, () => {
     });
     expect(removed.paths).toEqual([]);
 
-    const afterRemove = scanManagedWorktrees({
+    const afterRemove = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,
@@ -593,14 +591,14 @@ describe('persistent protected paths', { timeout: 15_000 }, () => {
     expect(() =>
       readPersistentProtectedPaths({ protectedPathsFile: fixture.protectedFile }),
     ).toThrow(/protected/i);
-    expect(() =>
-      scanManagedWorktrees({
+    await expect(
+      cleanupManagedWorktrees({
         managedRoots: [fixture.managed],
         minAgeHours: 0,
         lockRoot: fixture.locks,
         protectedPathsFile: fixture.protectedFile,
       }),
-    ).toThrow(/protected/i);
+    ).rejects.toThrow(/protected/i);
     await expect(
       cleanupManagedWorktrees({
         managedRoots: [fixture.managed],
@@ -634,7 +632,7 @@ describe('verified backup before removal', () => {
     mkdirSync(path.join(worktree, 'node_modules'), { recursive: true });
     writeFileSync(path.join(worktree, 'node_modules', 'cache.txt'), '12345', 'utf8');
 
-    const scanned = scanManagedWorktrees({
+    const scanned = await cleanupManagedWorktrees({
       managedRoots: [fixture.managed],
       minAgeHours: 0,
       lockRoot: fixture.locks,

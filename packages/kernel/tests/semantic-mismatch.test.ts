@@ -2,16 +2,10 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import {
   detectCrossLaneVocabularyDrift,
-  type ExtractedVocabulary,
   evaluateSemanticContracts,
   extractVocabularies,
-  type IntegrationReport,
   loadRepoManifestFromJson,
-  MAX_DRIFT_WARNINGS,
-  parseRepoManifest,
-  type SemanticContract,
   summarizeIntegrationReport,
-  validateRepoManifest,
 } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -32,6 +26,12 @@ import {
   testPassCommand,
   writeNodeScript,
 } from './helpers/parallel-integrate-fixture.js';
+
+type SemanticContract = Parameters<typeof evaluateSemanticContracts>[0][number];
+type ExtractedVocabulary = ReturnType<typeof extractVocabularies>[number];
+const parseManifest = (raw: unknown) => loadRepoManifestFromJson(JSON.stringify(raw));
+
+type IntegrationReport = Parameters<typeof summarizeIntegrationReport>[0];
 
 const CHANNELS_16 = [
   'wifi',
@@ -665,7 +665,7 @@ describe('detectCrossLaneVocabularyDrift', () => {
     expect(warnings[0]?.missingInLeft).toEqual(['dsl', 'fiber', 'satellite']);
   });
 
-  it('caps drift warnings at MAX_DRIFT_WARNINGS for highly overlapping lanes', () => {
+  it('caps drift warnings at 100 for highly overlapping lanes', () => {
     const shared = ['s0', 's1', 's2', 's3', 's4', 's5'];
     const laneContent = (prefix: string): string =>
       Array.from({ length: 20 }, (_unused, index) =>
@@ -683,9 +683,7 @@ describe('detectCrossLaneVocabularyDrift', () => {
       { lane: 'a', files: [{ path: 'src/left.ts', content: laneContent('LEFT') }] },
       { lane: 'b', files: [{ path: 'src/right.ts', content: laneContent('RIGHT') }] },
     ]);
-    expect(MAX_DRIFT_WARNINGS).toBe(100);
-    expect(warnings.length).toBeLessThanOrEqual(MAX_DRIFT_WARNINGS);
-    expect(warnings).toHaveLength(MAX_DRIFT_WARNINGS);
+    expect(warnings).toHaveLength(100);
   });
 
   it('does not falsely treat a 4-category-to-50-item grouping map as a companion alias map', () => {
@@ -1153,7 +1151,7 @@ describe('repo manifest semantic_contracts', () => {
   };
 
   it('parses and normalizes valid semantic contracts', () => {
-    const manifest = parseRepoManifest(minimalManifest({ semantic_contracts: [validContract] }));
+    const manifest = parseManifest(minimalManifest({ semantic_contracts: [validContract] }));
     expect(manifest.semantic_contracts).toEqual([
       {
         ...validContract,
@@ -1164,8 +1162,8 @@ describe('repo manifest semantic_contracts', () => {
       JSON.stringify(minimalManifest({ semantic_contracts: [validContract] })),
     );
     expect(fromJson.semantic_contracts?.[0]?.mode).toBe('mapped_coverage');
-    expect(validateRepoManifest(minimalManifest())).toMatchObject({ project_id: 'prj_demo' });
-    expect(parseRepoManifest(minimalManifest()).semantic_contracts).toBeUndefined();
+    expect(parseManifest(minimalManifest())).toMatchObject({ project_id: 'prj_demo' });
+    expect(parseManifest(minimalManifest()).semantic_contracts).toBeUndefined();
   });
 
   const invalidCases: ReadonlyArray<readonly [string, unknown, RegExp]> = [
@@ -1210,12 +1208,12 @@ describe('repo manifest semantic_contracts', () => {
 
   for (const [name, overrides, pattern] of invalidCases) {
     it(`rejects semantic_contracts: ${name}`, () => {
-      expect(() =>
-        parseRepoManifest(minimalManifest(overrides as Record<string, unknown>)),
-      ).toThrow(pattern);
-      expect(() =>
-        validateRepoManifest(minimalManifest(overrides as Record<string, unknown>)),
-      ).toThrow(/Invalid repo manifest:/);
+      expect(() => parseManifest(minimalManifest(overrides as Record<string, unknown>))).toThrow(
+        pattern,
+      );
+      expect(() => parseManifest(minimalManifest(overrides as Record<string, unknown>))).toThrow(
+        /Invalid repo manifest:/,
+      );
     });
   }
 });

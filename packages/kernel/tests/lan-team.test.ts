@@ -1,34 +1,29 @@
 import { createHash, X509Certificate } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { Agent as HttpsAgent } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  type AgentDiscoveryReport,
   assertNoSecretsInReport,
   computeCertFingerprintSha256,
-  createLanServer,
   createLanTeamServer,
-  createPinnedFetch,
-  createPinnedHttpsAgent,
   decodeCertDerBase64Url,
+  type detectLocalAgents,
   encodeCertDerBase64Url,
-  ensureLanTlsCertificate,
-  isLoopbackHost,
-  isPrivateLanHost,
   LanTeamClient,
-  LanTeamError,
-  type LanTeamServer,
-  type LanTeamServerOptions,
-  type MachineCapacitySnapshot,
   normalizeCertFingerprintSha256,
   pinnedFetch,
-  pinnedHttpsRequest,
-  startLanServer,
-  startLanTeamServer,
+  type readMachineCapacitySnapshot,
 } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  type LanTeamServer,
+  type LanTeamServerOptions,
+  startLanTeamServer,
+} from './helpers/lan-server.js';
+
+type AgentDiscoveryReport = ReturnType<typeof detectLocalAgents>;
+type MachineCapacitySnapshot = ReturnType<typeof readMachineCapacitySnapshot>;
 
 const tmpRoots: string[] = [];
 const servers: LanTeamServer[] = [];
@@ -239,35 +234,53 @@ async function joinWorker(
 }
 
 describe('host helpers and bind policy', () => {
+  /** Why a server refuses to be reachable at this host, or null when it accepts it. */
+  function bindRefusal(host: string, allowLan: boolean): string | null {
+    try {
+      servers.push(createLanTeamServer({ dataDir: makeDataDir(), host, port: 0, allowLan }));
+      return null;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+
   it('classifies loopback hosts', () => {
-    expect(isLoopbackHost('127.0.0.1')).toBe(true);
-    expect(isLoopbackHost('::1')).toBe(true);
-    expect(isLoopbackHost('localhost')).toBe(true);
-    expect(isLoopbackHost('192.168.1.10')).toBe(false);
-    expect(isLoopbackHost('0.0.0.0')).toBe(false);
+    for (const host of ['127.0.0.1', '::1', 'localhost']) {
+      expect(bindRefusal(host, false), host).toBeNull();
+    }
+    for (const host of ['192.168.1.10', '0.0.0.0']) {
+      expect(bindRefusal(host, false), host).toMatch(/allowLan/);
+    }
   });
 
   it('classifies private LAN hosts', () => {
-    expect(isPrivateLanHost('127.0.0.1')).toBe(true);
-    expect(isPrivateLanHost('0.0.0.0')).toBe(true);
-    expect(isPrivateLanHost('::')).toBe(true);
-    expect(isPrivateLanHost('10.0.0.5')).toBe(true);
-    expect(isPrivateLanHost('172.16.0.1')).toBe(true);
-    expect(isPrivateLanHost('172.31.255.1')).toBe(true);
-    expect(isPrivateLanHost('172.32.0.1')).toBe(false);
-    expect(isPrivateLanHost('192.168.1.20')).toBe(true);
-    expect(isPrivateLanHost('169.254.1.1')).toBe(true);
-    expect(isPrivateLanHost('fd00::1')).toBe(true);
-    expect(isPrivateLanHost('fc12::1')).toBe(true);
-    expect(isPrivateLanHost('fe80::1')).toBe(true);
-    expect(isPrivateLanHost('8.8.8.8')).toBe(false);
-    expect(isPrivateLanHost('example.com')).toBe(false);
-    // Hostnames that merely start with fc/fd/fe80 must not be treated as
-    // private IP literals.
-    expect(isPrivateLanHost('fc-public.example.com')).toBe(false);
-    expect(isPrivateLanHost('fd-public.example.com')).toBe(false);
-    expect(isPrivateLanHost('fe80host.example.com')).toBe(false);
-    expect(isPrivateLanHost('')).toBe(false);
+    for (const host of [
+      '127.0.0.1',
+      '0.0.0.0',
+      '::',
+      '10.0.0.5',
+      '172.16.0.1',
+      '172.31.255.1',
+      '192.168.1.20',
+      '169.254.1.1',
+      'fd00::1',
+      'fc12::1',
+      'fe80::1',
+    ]) {
+      expect(bindRefusal(host, true), host).toBeNull();
+    }
+    for (const host of [
+      '172.32.0.1',
+      '8.8.8.8',
+      'example.com',
+      // Hostnames that merely start with fc/fd/fe80 must not be treated as
+      // private IP literals.
+      'fc-public.example.com',
+      'fd-public.example.com',
+      'fe80host.example.com',
+    ]) {
+      expect(bindRefusal(host, true), host).toMatch(/non-private/);
+    }
   });
 
   it('refuses non-loopback bind without allowLan', () => {
@@ -1067,11 +1080,6 @@ describe('LanTeamClient', () => {
     expect(client.nodeId).toBe('node_1');
   });
 
-  it('exposes create/start aliases for the server factories', () => {
-    expect(typeof createLanServer).toBe('function');
-    expect(typeof startLanServer).toBe('function');
-  });
-
   it('retries network failures with exponential backoff and jitter', async () => {
     const delays: number[] = [];
     let calls = 0;
@@ -1136,7 +1144,7 @@ describe('LanTeamClient', () => {
         return new Response(JSON.stringify({ error: 'UNAUTHORIZED' }), { status: 401 });
       },
     });
-    await expect(failing.listProjects()).rejects.toBeInstanceOf(LanTeamError);
+    await expect(failing.listProjects()).rejects.toMatchObject({ name: 'LanTeamError' });
     expect(calls401).toBe(1);
   });
 
@@ -1880,16 +1888,7 @@ describe('auto-generated TLS and certificate pinning', () => {
     expect(() => decodeCertDerBase64Url('not-a-certificate')).toThrow(/Invalid TLS certificate/);
     expect(() => encodeCertDerBase64Url('not-a-certificate')).toThrow(/Invalid TLS certificate/);
 
-    // The exported helper tightens loosened files and reuses the cert.
-    chmodSync(keyPath, 0o644);
-    chmodSync(certPath, 0o644);
-    const ensured = ensureLanTlsCertificate(dataDir);
-    expect(ensured.fingerprint).toBe(fingerprint);
-    expect(ensured.tlsFingerprint).toBe(fingerprint);
-    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
-    expect(statSync(certPath).mode & 0o777).toBe(0o600);
-
-    // A fresh server boot on the same dataDir also tightens 0644 files and
+    // A fresh server boot on the same dataDir tightens 0644 files and
     // reuses the same certificate/fingerprint (no regeneration).
     await first.server.close();
     chmodSync(keyPath, 0o644);
@@ -1900,28 +1899,18 @@ describe('auto-generated TLS and certificate pinning', () => {
     expect(second.server.tlsFingerprint).toBe(fingerprint);
   });
 
-  it('ensureLanTlsCertificate creates a fresh 0o600 EC cert and sanitizes SAN hosts', () => {
-    const dataDir = makeDataDir();
-    const generated = ensureLanTlsCertificate(dataDir, [
-      '192.168.1.42',
-      'bad;rm -rf /',
-      'evil/$(touch pwned).example.com',
-      'valid-host.example.com',
-    ]);
-    expect(generated.fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
-    expect(generated.cert).toContain('BEGIN CERTIFICATE');
-    expect(generated.key).toContain('BEGIN PRIVATE KEY');
-    expect(statSync(generated.keyPath).mode & 0o777).toBe(0o600);
-    expect(statSync(generated.certPath).mode & 0o777).toBe(0o600);
-    // SAN text must not contain the hostile fragments (they are dropped,
-    // and OpenSSL is invoked via argv so nothing was ever shell-interpreted).
-    const sanText = new X509Certificate(generated.cert).subjectAltName;
-    expect(sanText).toContain('127.0.0.1');
-    expect(sanText).not.toContain('rm -rf');
-    expect(sanText).not.toContain('pwned');
+  it('gives a new data directory its own certificate for this machine', () => {
+    const generated = createLanTeamServer({ dataDir: makeDataDir(), port: 0, tls: true });
+    const other = createLanTeamServer({ dataDir: makeDataDir(), port: 0, tls: true });
+    servers.push(generated, other);
+    expect(generated.tlsFingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(generated.tlsFingerprint).not.toBe(other.tlsFingerprint);
+    const names = new X509Certificate(generated.tlsCertPem as string).subjectAltName;
+    expect(names).toContain('127.0.0.1');
+    expect(names).toContain('localhost');
   });
 
-  it('normalizes fingerprints (sha256: prefix, colons, uppercase) and rejects malformed pins', () => {
+  it('normalizes fingerprints (sha256: prefix, colons, uppercase) and rejects malformed pins', async () => {
     const hex = 'ab'.repeat(32);
     expect(normalizeCertFingerprintSha256(`sha256:${hex}`)).toBe(`sha256:${hex}`);
     expect(normalizeCertFingerprintSha256(hex.toUpperCase())).toBe(`sha256:${hex}`);
@@ -1931,12 +1920,12 @@ describe('auto-generated TLS and certificate pinning', () => {
     expect(() => normalizeCertFingerprintSha256('sha256:not-hex')).toThrow(
       /Invalid TLS certificate fingerprint/,
     );
-    expect(() => createPinnedHttpsAgent('sha256:1234')).toThrow(
+    await expect(pinnedFetch('https://127.0.0.1:1', 'sha256:1234')).rejects.toThrow(
       /Invalid TLS certificate fingerprint/,
     );
     // A fingerprint alone is no longer sufficient to pin a self-signed
     // certificate: the exact certificate must be supplied.
-    expect(() => createPinnedHttpsAgent(`sha256:${hex}`)).toThrow(
+    await expect(pinnedFetch('https://127.0.0.1:1', `sha256:${hex}`)).rejects.toThrow(
       /requires the pinned TLS certificate/,
     );
     expect(
@@ -1962,9 +1951,6 @@ describe('auto-generated TLS and certificate pinning', () => {
     const certPem = readFileSync(path.join(dataDir, 'lan-tls.crt'), 'utf8');
     const certBase64Url = encodeCertDerBase64Url(certPem);
     expect(server.tlsCertPem).toBe(certPem);
-    expect(createPinnedHttpsAgent(certPem)).toBeInstanceOf(HttpsAgent);
-    expect(createPinnedHttpsAgent(certBase64Url, pin)).toBeInstanceOf(HttpsAgent);
-    expect(createPinnedFetch(certPem)).toBeTypeOf('function');
 
     const owner = new LanTeamClient({
       serverUrl: url,
@@ -2039,15 +2025,13 @@ describe('auto-generated TLS and certificate pinning', () => {
 
     // Direct pinned helpers work, including with the base64url cert form
     // and an uppercase/colon fingerprint cross-check.
-    const health = await pinnedHttpsRequest(`${url}/health`, { method: 'GET' }, certPem, pin);
+    const health = await pinnedFetch(`${url}/health`, { method: 'GET' }, certPem, pin);
     expect(health.status).toBe(200);
-    expect(health.body).toContain('"ok":true');
+    expect(await health.text()).toContain('"ok":true');
     const colonPin = `SHA256:${pin.slice('sha256:'.length).toUpperCase().match(/.{2}/g)?.join(':')}`;
     const healthResponse = await pinnedFetch(`${url}/health`, {}, certBase64Url, colonPin);
     expect(healthResponse.status).toBe(200);
-    const fetchViaFactory = createPinnedFetch(certPem, pin);
-    const factoryResponse = await fetchViaFactory(`${url}/health`);
-    expect(factoryResponse.status).toBe(200);
+    expect((await pinnedFetch(`${url}/health`, certPem)).status).toBe(200);
     expect(workerToken).toMatch(/^im_lan_/);
   });
 
@@ -2072,8 +2056,10 @@ describe('auto-generated TLS and certificate pinning', () => {
 
     // A different, valid self-signed EC P-256 certificate is the wrong pin:
     // strict CA verification against it must reject the real server cert.
-    const wrongCert = ensureLanTlsCertificate(makeDataDir());
-    expect(wrongCert.fingerprint).not.toBe(pin);
+    const other = createLanTeamServer({ dataDir: makeDataDir(), port: 0, tls: true });
+    servers.push(other);
+    const wrongCert = { cert: other.tlsCertPem as string };
+    expect(other.tlsFingerprint).not.toBe(pin);
     const wrongCertBase64Url = encodeCertDerBase64Url(wrongCert.cert);
 
     // Joining with the wrong certificate must fail with a mismatch and must
@@ -2114,7 +2100,9 @@ describe('auto-generated TLS and certificate pinning', () => {
     // The correct certificate with a mismatched expected fingerprint is
     // rejected before a socket is even opened.
     const wrongPin = `sha256:${'00'.repeat(32)}`;
-    expect(() => createPinnedHttpsAgent(certPem, wrongPin)).toThrow(/fingerprint mismatch/i);
+    await expect(pinnedFetch(`${url}/health`, certPem, wrongPin)).rejects.toThrow(
+      /fingerprint mismatch/i,
+    );
     await expect(
       LanTeamClient.join({
         serverUrl: url,

@@ -3,8 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { LanTeamClient, startLanTeamServer } from '../packages/kernel/dist/index.js';
+import { LanTeamClient } from '../packages/kernel/dist/index.js';
 import { attachMissionBriefs } from './lan-mission.mjs';
+import { startLanTeamServer } from './lan-test-server.mjs';
 
 function seedHierarchy(dataDir) {
   const hierarchy = {

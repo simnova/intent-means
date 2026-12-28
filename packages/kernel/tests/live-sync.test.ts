@@ -14,13 +14,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   claimLane,
   getSyncStatus,
-  type LaneClaim,
-  type PublishBroadcastOptions,
   pollSync,
   publishBroadcast,
   releaseLane,
 } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
+
+type LaneClaim = ReturnType<typeof claimLane>['claim'];
+type PublishBroadcastOptions = Parameters<typeof publishBroadcast>[1];
 
 const T0 = '2026-01-01T00:00:00.000Z';
 const tmpRoots: string[] = [];

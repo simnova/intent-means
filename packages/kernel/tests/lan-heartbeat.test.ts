@@ -1,21 +1,18 @@
 import {
   createHeartbeatLoop,
-  DEFAULT_HEARTBEAT_INTERVAL_MS,
-  DEFAULT_HEARTBEAT_MAX_CONSECUTIVE_FAILURES,
-  type HeartbeatClientLike,
-  type HeartbeatLoopHandle,
-  type HeartbeatOwnedTask,
-  type HeartbeatTickContext,
-  type HeartbeatTickSummary,
-  MAX_HEARTBEAT_INTERVAL_MS,
-  type MachineCapacitySnapshot,
-  MIN_HEARTBEAT_INTERVAL_MS,
-  normalizeHeartbeatIntervalMs,
-  normalizeHeartbeatTasks,
-  normalizeMaxConsecutiveFailures,
+  type readMachineCapacitySnapshot,
   runHeartbeatTick,
 } from '@intentmeans/kernel';
 import { describe, expect, it, vi } from 'vitest';
+
+type HeartbeatLoopDeps = Parameters<typeof createHeartbeatLoop>[0];
+type HeartbeatClientLike = NonNullable<HeartbeatLoopDeps['client']>;
+type HeartbeatLoopHandle = ReturnType<typeof createHeartbeatLoop>;
+type HeartbeatTickSummary = Awaited<ReturnType<typeof runHeartbeatTick>>;
+type RenewTaskLease = NonNullable<HeartbeatLoopDeps['renewTaskLease']>;
+type HeartbeatOwnedTask = Parameters<RenewTaskLease>[0];
+type HeartbeatTickContext = Parameters<RenewTaskLease>[1];
+type MachineCapacitySnapshot = ReturnType<typeof readMachineCapacitySnapshot>;
 
 const capacityFixture: MachineCapacitySnapshot = {
   updatedAt: '2026-12-28T00:00:00.000Z',
@@ -40,47 +37,63 @@ function makeNow(start = 1_700_000_000_000, step = 25): () => number {
   };
 }
 
-describe('normalizeHeartbeatIntervalMs', () => {
-  it('defaults and clamps to safe bounds', () => {
-    expect(normalizeHeartbeatIntervalMs(undefined)).toBe(DEFAULT_HEARTBEAT_INTERVAL_MS);
-    expect(normalizeHeartbeatIntervalMs(null)).toBe(DEFAULT_HEARTBEAT_INTERVAL_MS);
-    expect(normalizeHeartbeatIntervalMs(Number.NaN)).toBe(DEFAULT_HEARTBEAT_INTERVAL_MS);
-    expect(normalizeHeartbeatIntervalMs(0)).toBe(MIN_HEARTBEAT_INTERVAL_MS);
-    expect(normalizeHeartbeatIntervalMs(1)).toBe(MIN_HEARTBEAT_INTERVAL_MS);
-    expect(normalizeHeartbeatIntervalMs(999)).toBe(1000);
-    expect(normalizeHeartbeatIntervalMs(-5000)).toBe(1000);
-    expect(normalizeHeartbeatIntervalMs(1500.9)).toBe(1500);
-    expect(normalizeHeartbeatIntervalMs(60_000)).toBe(60_000);
-    expect(normalizeHeartbeatIntervalMs(Number.MAX_SAFE_INTEGER)).toBe(MAX_HEARTBEAT_INTERVAL_MS);
-    expect(normalizeHeartbeatIntervalMs(Infinity)).toBe(MAX_HEARTBEAT_INTERVAL_MS);
-  });
+/** Starts a loop with these settings, stops it at once, and returns the settings it settled on. */
+async function loopSettings(deps: Partial<HeartbeatLoopDeps>) {
+  const loop = createHeartbeatLoop({ heartbeat: async () => ({}), ...deps });
+  loop.stop();
+  await loop.done;
+  return { intervalMs: loop.intervalMs, maxConsecutiveFailures: loop.maxConsecutiveFailures };
+}
 
-  it('exposes sane public constants', () => {
-    expect(MIN_HEARTBEAT_INTERVAL_MS).toBe(1000);
-    expect(MAX_HEARTBEAT_INTERVAL_MS).toBeGreaterThan(DEFAULT_HEARTBEAT_INTERVAL_MS);
-    expect(DEFAULT_HEARTBEAT_MAX_CONSECUTIVE_FAILURES).toBe(5);
-  });
-});
-
-describe('normalizeMaxConsecutiveFailures', () => {
-  it('defaults, floors, and treats <= 0 / Infinity as disabled', () => {
-    expect(normalizeMaxConsecutiveFailures(undefined)).toBe(
-      DEFAULT_HEARTBEAT_MAX_CONSECUTIVE_FAILURES,
-    );
-    expect(normalizeMaxConsecutiveFailures(Number.NaN)).toBe(
-      DEFAULT_HEARTBEAT_MAX_CONSECUTIVE_FAILURES,
-    );
-    expect(normalizeMaxConsecutiveFailures(3.9)).toBe(3);
-    expect(normalizeMaxConsecutiveFailures(0)).toBe(Infinity);
-    expect(normalizeMaxConsecutiveFailures(-2)).toBe(Infinity);
-    expect(normalizeMaxConsecutiveFailures(Infinity)).toBe(Infinity);
+describe('heartbeat interval', () => {
+  it('defaults and clamps to safe bounds', async () => {
+    // biome-ignore lint/suspicious/noExplicitAny: null is malformed runtime input
+    const interval = async (value: any) => (await loopSettings({ intervalMs: value })).intervalMs;
+    const fallback = await interval(undefined);
+    expect(await interval(null)).toBe(fallback);
+    expect(await interval(Number.NaN)).toBe(fallback);
+    expect(await interval(0)).toBe(1000);
+    expect(await interval(1)).toBe(1000);
+    expect(await interval(999)).toBe(1000);
+    expect(await interval(-5000)).toBe(1000);
+    expect(await interval(1500.9)).toBe(1500);
+    expect(await interval(60_000)).toBe(60_000);
+    const longest = await interval(Number.MAX_SAFE_INTEGER);
+    expect(longest).toBeGreaterThan(fallback);
+    expect(await interval(Infinity)).toBe(longest);
   });
 });
 
-describe('normalizeHeartbeatTasks', () => {
-  it('accepts canonical, alias, and full task-record shapes', () => {
+describe('heartbeat failure limit', () => {
+  it('defaults, floors, and treats <= 0 / Infinity as disabled', async () => {
+    const limit = async (value: number | undefined) =>
+      (await loopSettings({ maxConsecutiveFailures: value })).maxConsecutiveFailures;
+    expect(await limit(undefined)).toBe(5);
+    expect(await limit(Number.NaN)).toBe(5);
+    expect(await limit(3.9)).toBe(3);
+    expect(await limit(0)).toBe(Infinity);
+    expect(await limit(-2)).toBe(Infinity);
+    expect(await limit(Infinity)).toBe(Infinity);
+  });
+});
+
+/** The leases one tick renews for this input. */
+async function renewedFor(tasks: unknown): Promise<HeartbeatOwnedTask[]> {
+  const renewed: HeartbeatOwnedTask[] = [];
+  await runHeartbeatTick({
+    heartbeat: async () => ({}),
+    renewTaskLease: async (task) => {
+      renewed.push(task);
+    },
+    activeTasks: tasks,
+  } as HeartbeatLoopDeps);
+  return renewed;
+}
+
+describe('tasks a heartbeat renews', () => {
+  it('accepts canonical, alias, and full task-record shapes', async () => {
     expect(
-      normalizeHeartbeatTasks([
+      await renewedFor([
         { projectId: 'proj-a', taskId: 'task-1' },
         { project: ' proj-b ', id: ' task-2 ' },
         { projectId: 'proj-c', id: 'task-3', leaseMs: 1234.7, title: 'ignored' },
@@ -92,22 +105,20 @@ describe('normalizeHeartbeatTasks', () => {
     ]);
   });
 
-  it('dedupes, drops invalid entries, and drops invalid leaseMs', () => {
+  it('dedupes, drops invalid entries, and drops invalid leaseMs', async () => {
     expect(
-      normalizeHeartbeatTasks([
+      await renewedFor([
         { projectId: 'p', taskId: 't', leaseMs: -5 },
         { projectId: 'p', taskId: 't' },
         { projectId: '', taskId: 't' },
         { projectId: 'p', taskId: '  ' },
         {},
-        // biome-ignore lint/suspicious/noExplicitAny: deliberately malformed runtime input
-        null as any,
-        // biome-ignore lint/suspicious/noExplicitAny: deliberately malformed runtime input
-        'task-9' as any,
+        null,
+        'task-9',
       ]),
     ).toEqual([{ projectId: 'p', taskId: 't' }]);
-    expect(normalizeHeartbeatTasks(undefined)).toEqual([]);
-    expect(normalizeHeartbeatTasks(null)).toEqual([]);
+    expect(await renewedFor(undefined)).toEqual([]);
+    expect(await renewedFor(null)).toEqual([]);
   });
 });
 
@@ -418,13 +429,13 @@ describe('createHeartbeatLoop', () => {
         }
       },
     });
-    expect(loop.intervalMs).toBe(MIN_HEARTBEAT_INTERVAL_MS);
+    expect(loop.intervalMs).toBe(1000);
 
     const result = await loop.done;
     expect(heartbeat).toHaveBeenCalledTimes(3);
     // Sleeps happen between ticks only: after tick 1 and tick 2.
     expect(sleep).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenCalledWith(MIN_HEARTBEAT_INTERVAL_MS, expect.any(AbortSignal));
+    expect(sleep).toHaveBeenCalledWith(1000, expect.any(AbortSignal));
     expect(result).toMatchObject({
       ticks: 3,
       successfulTicks: 3,
