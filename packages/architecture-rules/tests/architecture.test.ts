@@ -288,6 +288,20 @@ describe('Architecture rules', () => {
     expect([...importing].sort()).toEqual([...INTERNAL_TESTS].sort());
   });
 
+  it('D: the root package.json links code packages, so an edit re-runs only what it affects', () => {
+    const root = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')) as Record<
+      string,
+      Record<string, string> | undefined
+    >;
+    // Turborepo makes a `workspace:` dependency of the root an input of every task in the repo.
+    // `link:` resolves the same way without that.
+    const listed = Object.entries({ ...root.dependencies, ...root.devDependencies });
+    const inputs = listed.filter(
+      ([name, version]) => packageNamesFull.includes(name) && !version.startsWith('link:'),
+    );
+    expect(inputs).toEqual([]);
+  });
+
   it('C: no circular dependencies (archunit)', async () => {
     const tsconfigs = [
       path.join(ROOT, 'tsconfig.json'),
