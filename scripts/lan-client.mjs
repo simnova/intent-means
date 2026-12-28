@@ -74,7 +74,9 @@ Commands:
   tasks --project <p> [--status <s>] [--ranked] [--suitable] [--stale] [--unlinked] [--intent <id>] [--cap <c1,c2>] [--json]
       List shared queue tasks for a project. --stale lists only claimed
       tasks whose lease has expired. --unlinked lists only tasks with no
-      linked intent (intentId null or empty).
+      linked intent (intentId null or empty). --intent <id> lists only tasks
+      whose intentId equals <id> (passes ?intentId=<id>). --intent and
+      --unlinked cannot be combined.
   task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d> | --description-file <path>] [--json]
       Warns on stderr when --intent is omitted. JSON stdout stays machine-readable.
       Create a ranked shared task tied to an intent.
@@ -1115,7 +1117,12 @@ function formatError(error) {
     const bodyMessage =
       body !== undefined && typeof body.message === 'string' ? body.message : undefined;
     const message = bodyMessage ?? (error instanceof Error ? error.message : String(error));
-    return sanitizeTerminal(status !== undefined ? `${message} (status ${status})` : message);
+    const bodyCode =
+      body !== undefined && typeof body.error === 'string' && body.error.trim() !== ''
+        ? body.error.trim()
+        : undefined;
+    const coded = bodyCode !== undefined ? `[${bodyCode}] ${message}` : message;
+    return sanitizeTerminal(status !== undefined ? `${coded} (status ${status})` : coded);
   }
   return sanitizeTerminal(error);
 }
@@ -2132,11 +2139,22 @@ async function main() {
 
   if (command === 'tasks') {
     const project = requireValue(values, 'project');
+    if (
+      booleans.has('unlinked') &&
+      values.intent !== undefined &&
+      String(values.intent).trim() !== ''
+    ) {
+      throw new UsageError(
+        'tasks --intent <id> and --unlinked cannot be combined: --intent selects tasks linked to one intent, while --unlinked selects tasks with no intent',
+      );
+    }
     const config = loadConfig(values);
     const agentName = values.agent ?? config.nodeId ?? 'agent';
     const options = {
       ...(values.status !== undefined ? { status: values.status } : {}),
-      ...(values.intent !== undefined ? { intentId: values.intent } : {}),
+      ...(values.intent !== undefined && String(values.intent).trim() !== ''
+        ? { intentId: String(values.intent).trim() }
+        : {}),
       ...(values.minPriority !== undefined
         ? { minPriority: parseInteger('min-priority', values.minPriority) }
         : {}),

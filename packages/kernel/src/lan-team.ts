@@ -4216,9 +4216,20 @@ export class LanTeamServer {
             .filter((entry) => entry !== '');
           tasks = tasks.filter((task) => wanted.includes(task.status));
         }
-        if (intentParam !== null) {
-          const wantedIntent = intentParam === 'null' ? null : intentParam;
-          tasks = tasks.filter((task) => (task.intentId ?? null) === wantedIntent);
+        const trimmedIntent = intentParam === null ? null : intentParam.trim();
+        if (trimmedIntent !== null && trimmedIntent !== '' && unlinkedOnly) {
+          throw new HttpError(400, {
+            error: 'CONFLICTING_FILTERS',
+            message:
+              'intentId and unlinked=true cannot be combined: intentId selects tasks linked to one intent, while unlinked=true selects tasks with no intent',
+          });
+        }
+        if (trimmedIntent !== null && trimmedIntent !== '') {
+          const wantedIntent = trimmedIntent === 'null' ? null : trimmedIntent;
+          tasks = tasks.filter((task) => {
+            const linked = typeof task.intentId === 'string' ? task.intentId.trim() : null;
+            return (linked === '' ? null : linked) === wantedIntent;
+          });
         }
         if (minPriority !== undefined) {
           tasks = tasks.filter((task) => (task.priority ?? 0) >= (minPriority as number));
