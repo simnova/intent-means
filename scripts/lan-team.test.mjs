@@ -1599,6 +1599,474 @@ describe('lan CLI scripts', () => {
     }
   });
 
+  test('CLI task leases: claim lease, stale listing, renew ownership, reclaim race', {
+    timeout: 120000,
+  }, async () => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const runAsync = (args) =>
+      new Promise((resolve) => {
+        const child = spawn(process.execPath, [clientScript, ...args], {
+          cwd: repoRoot,
+          env: { ...process.env },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk;
+        });
+        child.once('error', (error) => resolve({ code: 1, stdout, stderr: `${stderr}${error}` }));
+        child.once('close', (code) => resolve({ code, stdout, stderr }));
+      });
+    const root = makeTempRoot('lan-team-task-lease-');
+    const dataDir = path.join(root, 'server-data');
+    const port = await getFreePort();
+    const url = `http://127.0.0.1:${port}`;
+    let handle;
+    try {
+      handle = await startServer({ dataDir, port });
+      const joinNode = (name) => {
+        const pair = runJson(serverScript, [
+          'pair',
+          'create',
+          '--server',
+          url,
+          '--advertise-url',
+          url,
+          '--data-dir',
+          dataDir,
+          '--ttl',
+          '300',
+        ]);
+        const config = path.join(root, name, 'lan-node.json');
+        runOk(joinScript, [
+          '--server',
+          url,
+          '--code',
+          pair.code,
+          '--name',
+          name,
+          '--config',
+          config,
+          '--json',
+        ]);
+        return { config, saved: JSON.parse(readFileSync(config, 'utf8')) };
+      };
+      const a = joinNode('lease-a');
+      const b = joinNode('lease-b');
+      const configA = a.config;
+      const configB = b.config;
+      const savedA = a.saved;
+      const savedB = b.saved;
+
+      const createTask = (title, extra = []) => {
+        const created = runJson(clientScript, [
+          'task-create',
+          '--config',
+          configA,
+          '--project',
+          'openclinxr',
+          '--title',
+          title,
+          ...extra,
+        ]);
+        return created.task ?? created;
+      };
+
+      // claim-next also stores a lease.
+      const nextTask = createTask('lease via claim-next', ['--intent', 'intent-lease-next']);
+      const claimedNext = runJson(clientScript, [
+        'task-claim-next',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--agent',
+        'claude',
+        '--intent',
+        'intent-lease-next',
+        '--lease-ms',
+        '2000',
+      ]);
+      assert.equal(claimedNext.claimed, true);
+      const claimedNextTask = claimedNext.task ?? claimedNext;
+      assert.equal(claimedNextTask.id, nextTask.id);
+      assert.equal(claimedNextTask.leaseMs, 2000);
+      assert.equal(typeof claimedNextTask.leaseExpiresAt, 'string');
+      assert.equal(
+        Date.parse(claimedNextTask.leaseExpiresAt) - Date.parse(claimedNextTask.claimedAt),
+        2000,
+      );
+      assert.equal(claimedNextTask.stale, false);
+      runJson(clientScript, [
+        'task-complete',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--task',
+        nextTask.id,
+        '--summary',
+        'claim-next lease done',
+      ]);
+
+      // Claim sets leaseMs/leaseExpiresAt; a different node may not renew.
+      const leaseTask = createTask('lease lifecycle task');
+      const claimedLease = runJson(clientScript, [
+        'task-claim',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--agent',
+        'claude',
+        '--lease-ms',
+        '60000',
+      ]);
+      let current = claimedLease.task ?? claimedLease;
+      assert.equal(current.status, 'claimed');
+      assert.equal(current.leaseMs, 60000);
+      assert.equal(typeof current.leaseExpiresAt, 'string');
+      assert.equal(Date.parse(current.leaseExpiresAt) - Date.parse(current.claimedAt), 60000);
+      assert.equal(current.stale, false);
+
+      const renewByOther = runScript(clientScript, [
+        'task-renew',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--lease-ms',
+        '120000',
+        '--json',
+      ]);
+      assert.notEqual(renewByOther.code, 0);
+      assert.match(`${renewByOther.stdout}\n${renewByOther.stderr}`, /403/);
+
+      const renewed = runJson(clientScript, [
+        'task-renew',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--lease-ms',
+        '120000',
+      ]);
+      current = renewed.task ?? renewed;
+      assert.equal(current.leaseMs, 120000);
+      assert.ok(Date.parse(current.leaseExpiresAt) > Date.parse(claimedLease.task.claimedAt));
+      assert.equal(current.version, (claimedLease.task ?? claimedLease).version + 1);
+      assert.equal(current.stale, false);
+
+      // Reclaim is rejected with 409 while the lease is still active.
+      const earlyReclaim = runScript(clientScript, [
+        'task-reclaim',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--agent',
+        'codex',
+        '--json',
+      ]);
+      assert.notEqual(earlyReclaim.code, 0);
+      assert.match(`${earlyReclaim.stdout}\n${earlyReclaim.stderr}`, /409/);
+
+      // Shorten the lease, then observe stale before and after expiry.
+      const shortened = runJson(clientScript, [
+        'task-renew',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--lease-ms',
+        '1000',
+      ]);
+      current = shortened.task ?? shortened;
+      assert.equal(current.leaseMs, 1000);
+      assert.equal(current.version, (renewed.task ?? renewed).version + 1);
+      const notYetStale = await api(url, '/api/lan/projects/openclinxr/tasks?stale=true', {
+        token: savedA.token,
+      });
+      assert.equal(notYetStale.status, 200);
+      assert.equal(
+        notYetStale.body.tasks.some((task) => task.id === leaseTask.id),
+        false,
+      );
+
+      await sleep(1300);
+
+      const staleViaApi = await api(url, '/api/lan/projects/openclinxr/tasks?stale=true', {
+        token: savedA.token,
+      });
+      assert.equal(staleViaApi.status, 200);
+      const staleTask = staleViaApi.body.tasks.find((task) => task.id === leaseTask.id);
+      assert.ok(staleTask !== undefined, 'expired claimed task must be listed as stale');
+      assert.equal(staleTask.stale, true);
+
+      const listed = runJson(clientScript, [
+        'tasks',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+      ]);
+      const listedLeaseTask = listed.tasks.find((task) => task.id === leaseTask.id);
+      assert.equal(listedLeaseTask.stale, true);
+
+      const staleCli = runJson(clientScript, [
+        'tasks',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--stale',
+      ]);
+      assert.ok(staleCli.tasks.some((task) => task.id === leaseTask.id));
+      assert.ok(staleCli.tasks.every((task) => task.stale === true));
+      const staleHuman = runOk(clientScript, [
+        'tasks',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--stale',
+      ]);
+      assert.match(staleHuman.stdout, /lease lifecycle task/);
+      assert.match(staleHuman.stdout, /stale=true/);
+
+      // Concurrent reclaim race on a second expired task: exactly one wins.
+      const raceTask = createTask('lease race task');
+      runJson(clientScript, [
+        'task-claim',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--task',
+        raceTask.id,
+        '--agent',
+        'claude',
+        '--lease-ms',
+        '1000',
+      ]);
+      await sleep(1300);
+      const raceAttempts = await Promise.all([
+        runAsync([
+          'task-reclaim',
+          '--config',
+          configA,
+          '--project',
+          'openclinxr',
+          '--task',
+          raceTask.id,
+          '--agent',
+          'claude',
+          '--lease-ms',
+          '60000',
+          '--json',
+        ]),
+        runAsync([
+          'task-reclaim',
+          '--config',
+          configB,
+          '--project',
+          'openclinxr',
+          '--task',
+          raceTask.id,
+          '--agent',
+          'codex',
+          '--lease-ms',
+          '60000',
+          '--json',
+        ]),
+      ]);
+      const winners = raceAttempts.filter((attempt) => attempt.code === 0);
+      const losers = raceAttempts.filter((attempt) => attempt.code !== 0);
+      assert.equal(winners.length, 1, JSON.stringify(raceAttempts));
+      assert.equal(losers.length, 1, JSON.stringify(raceAttempts));
+      assert.match(`${losers[0].stdout}\n${losers[0].stderr}`, /409/);
+      const raceWinner = JSON.parse(winners[0].stdout);
+      const raceWinnerTask = raceWinner.task ?? raceWinner;
+      assert.equal(raceWinnerTask.status, 'claimed');
+      assert.equal(raceWinnerTask.leaseMs, 60000);
+      assert.equal(raceWinnerTask.stale, false);
+      assert.equal(raceWinnerTask.version, 3);
+      if (raceWinnerTask.assignedNodeId === savedA.nodeId) {
+        assert.equal(raceWinnerTask.assignedAgent, 'claude');
+      } else {
+        assert.equal(raceWinnerTask.assignedNodeId, savedB.nodeId);
+        assert.equal(raceWinnerTask.assignedAgent, 'codex');
+      }
+
+      // The first expired task now reclaims successfully for B, and the
+      // previous claiming node may no longer renew it.
+      const versionBeforeReclaim = staleTask.version ?? listedLeaseTask.version;
+      const reclaimedLease = runJson(clientScript, [
+        'task-reclaim',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--agent',
+        'codex',
+        '--lease-ms',
+        '60000',
+      ]);
+      current = reclaimedLease.task ?? reclaimedLease;
+      assert.equal(current.status, 'claimed');
+      assert.equal(current.assignedNodeId, savedB.nodeId);
+      assert.equal(current.assignedAgent, 'codex');
+      assert.equal(current.leaseMs, 60000);
+      assert.equal(current.stale, false);
+      assert.equal(current.version, versionBeforeReclaim + 1);
+
+      const staleRenew = runScript(clientScript, [
+        'task-renew',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--lease-ms',
+        '60000',
+        '--json',
+      ]);
+      assert.notEqual(staleRenew.code, 0);
+      assert.match(`${staleRenew.stdout}\n${staleRenew.stderr}`, /403/);
+
+      const renewedByNewOwner = runJson(clientScript, [
+        'task-renew',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--lease-ms',
+        '120000',
+      ]);
+      current = renewedByNewOwner.task ?? renewedByNewOwner;
+      assert.equal(current.leaseMs, 120000);
+      assert.equal(current.version, (reclaimedLease.task ?? reclaimedLease).version + 1);
+
+      // Invalid lease values are rejected by the API on claim paths.
+      const invalidTaskResponse = await api(url, '/api/lan/projects/openclinxr/tasks', {
+        method: 'POST',
+        token: savedA.token,
+        body: { title: 'invalid lease task' },
+      });
+      assert.equal(invalidTaskResponse.status, 201);
+      const invalidTask = invalidTaskResponse.body.task;
+      for (const badLeaseMs of [0, 999, 86400001]) {
+        const badClaim = await api(
+          url,
+          `/api/lan/projects/openclinxr/tasks/${invalidTask.id}/claim`,
+          {
+            method: 'POST',
+            token: savedA.token,
+            body: { leaseMs: badLeaseMs },
+          },
+        );
+        assert.equal(badClaim.status, 400, `leaseMs=${badLeaseMs}`);
+        assert.equal(badClaim.body.error, 'VALIDATION_ERROR');
+      }
+      const badClaimNext = await api(url, '/api/lan/projects/openclinxr/tasks/claim-next', {
+        method: 'POST',
+        token: savedA.token,
+        body: { leaseMs: 0 },
+      });
+      assert.equal(badClaimNext.status, 400);
+
+      // --release returns an expired task to open; a non-claimed renew is 409.
+      const shortenedAgain = runJson(clientScript, [
+        'task-renew',
+        '--config',
+        configB,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--lease-ms',
+        '1000',
+      ]);
+      await sleep(1300);
+      const releasedStale = runJson(clientScript, [
+        'task-reclaim',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--release',
+      ]);
+      current = releasedStale.task ?? releasedStale;
+      assert.equal(current.status, 'open');
+      assert.equal(current.assignedNodeId, null);
+      assert.equal(current.assignedAgent, null);
+      assert.equal(current.claimedAt, null);
+      assert.equal(current.leaseMs, null);
+      assert.equal(current.leaseExpiresAt, null);
+      assert.equal(current.stale, false);
+      assert.equal(current.version, (shortenedAgain.task ?? shortenedAgain).version + 1);
+
+      const renewOpen = runScript(clientScript, [
+        'task-renew',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--task',
+        leaseTask.id,
+        '--json',
+      ]);
+      assert.notEqual(renewOpen.code, 0);
+      assert.match(`${renewOpen.stdout}\n${renewOpen.stderr}`, /409/);
+
+      // History is preserved: reclaim/renew events are appended, not rewritten.
+      const polled = runJson(clientScript, [
+        'poll',
+        '--config',
+        configA,
+        '--project',
+        'openclinxr',
+        '--since',
+        '0',
+      ]);
+      const eventTypes = polled.events.map((event) => event.type);
+      assert.ok(eventTypes.includes('task_claimed'));
+      assert.ok(eventTypes.includes('task_renewed'));
+      assert.ok(eventTypes.includes('task_reclaimed'));
+
+      const stopped = await stopServer(handle, 'SIGTERM');
+      assert.equal(stopped.code, 0, `SIGTERM must shut down cleanly\n${handle.output()}`);
+      handle = undefined;
+    } finally {
+      if (handle !== undefined && handle !== null) {
+        await stopServer(handle, 'SIGKILL').catch(() => undefined);
+      }
+    }
+  });
+
   test('docs make encrypted direct LAN the primary path and keep loopback + SSH tunnel an alternative', () => {
     const docs = readFileSync(path.join(repoRoot, 'docs', 'lan-team-setup.md'), 'utf8');
     // Primary: Encrypted Direct LAN (Auto-TLS + Certificate Pinning).
