@@ -1,0 +1,8 @@
+# Snyk (https://snyk.io) policy file, patches or ignores known vulnerabilities.
+version: v1.25.0
+ignore:
+  SNYK-JS-PGPROTOCOL-23400642:
+    - '*':
+        reason: 'CVE-2026-142201 in pg-protocol <= 1.16.1 has no upstream fix yet; IntentMeans uses server-side DB config rather than user-controlled StartupMessage parameters.'
+        expires: '2027-01-27T23:59:59.000Z'
+        created: '2026-12-28T17:48:00.000Z'
