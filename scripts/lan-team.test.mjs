@@ -18,10 +18,12 @@ import { fileURLToPath } from 'node:url';
 import {
   assertNoSecretsInReport,
   computeCertFingerprintSha256,
+  createLanTeamServer,
   decodeCertDerBase64Url,
   encodeCertDerBase64Url,
   ensureLanTlsCertificate,
   isPrivateLanHost,
+  LAN_NODE_STALE_MS,
   pinnedFetch,
 } from '../packages/kernel/dist/index.js';
 
@@ -2056,6 +2058,388 @@ describe('lan CLI scripts', () => {
       assert.ok(eventTypes.includes('task_claimed'));
       assert.ok(eventTypes.includes('task_renewed'));
       assert.ok(eventTypes.includes('task_reclaimed'));
+
+      const stopped = await stopServer(handle, 'SIGTERM');
+      assert.equal(stopped.code, 0, `SIGTERM must shut down cleanly\n${handle.output()}`);
+      handle = undefined;
+    } finally {
+      if (handle !== undefined && handle !== null) {
+        await stopServer(handle, 'SIGKILL').catch(() => undefined);
+      }
+    }
+  });
+
+  test('getTeamOverview + GET /api/team/overview: active/stale nodes, expired vs active leases, file claims, secret redaction', {
+    timeout: 60000,
+  }, async () => {
+    const root = makeTempRoot('lan-team-overview-unit-');
+    const dataDir = path.join(root, 'server-data');
+    const t0 = Date.parse('2026-01-01T00:00:00.000Z');
+    let currentMs = t0;
+    const ownerToken = 'im_lan_owner_overview_test_token';
+    const server = createLanTeamServer({
+      dataDir,
+      port: 0,
+      seedProjects: ['openclinxr'],
+      ownerToken,
+      now: () => currentMs,
+    });
+    await server.listen();
+    const url = server.url;
+    const agent = (id) => ({
+      id,
+      displayName: id,
+      installed: true,
+      signedIn: true,
+      authSource: 'local-subscription',
+      binaryPath: `/opt/${id}`,
+      version: '1.0.0',
+      canDelegate: true,
+    });
+    const joinWorker = async (nodeName, hostname, agents) => {
+      const pairing = await api(url, '/api/lan/pair', {
+        method: 'POST',
+        token: ownerToken,
+        body: {},
+      });
+      assert.equal(pairing.status, 201);
+      const exchange = await api(url, '/api/lan/pair/exchange', {
+        method: 'POST',
+        body: {
+          code: pairing.body.code,
+          nodeName,
+          hostname,
+          platform: 'darwin',
+          arch: 'arm64',
+          agents,
+        },
+      });
+      assert.equal(exchange.status, 201);
+      return { nodeId: exchange.body.nodeId, token: exchange.body.token };
+    };
+    try {
+      // Worker A joins at T0 and never heartbeats again (stale later);
+      // worker B joins 20 minutes later and heartbeats with capacity.
+      const staleWorker = await joinWorker('stale-mac', 'stale-host.local', [agent('claude')]);
+      currentMs = t0 + 20 * 60 * 1000;
+      const freshWorker = await joinWorker('fresh-mac', 'fresh-host.local', [
+        agent('claude'),
+        agent('codex'),
+      ]);
+      const capacity = {
+        updatedAt: '2026-01-01T00:20:00.000Z',
+        hostname: 'fresh-host.local',
+        cpuCount: 12,
+        loadAvg1m: 1.5,
+        freeMemMb: 4096,
+        totalMemMb: 16384,
+        diskFreeGb: 100,
+        quiesced: false,
+        activeSlots: 1,
+        waitingJobs: 2,
+        pools: [{ pool: 'heavy', size: 2, active: 1, waiting: 2 }],
+      };
+      const heartbeat = await api(url, `/api/lan/nodes/${freshWorker.nodeId}/heartbeat`, {
+        method: 'POST',
+        token: freshWorker.token,
+        body: { agents: [agent('claude'), agent('codex')], capacity },
+      });
+      assert.equal(heartbeat.status, 200);
+
+      const createTask = async (title) => {
+        const created = await api(url, '/api/lan/projects/openclinxr/tasks', {
+          method: 'POST',
+          token: ownerToken,
+          body: { title },
+        });
+        assert.equal(created.status, 201);
+        return created.body.task;
+      };
+      const claimTask = async (task, leaseMs, agentId = 'claude') => {
+        const claimed = await api(url, `/api/lan/projects/openclinxr/tasks/${task.id}/claim`, {
+          method: 'POST',
+          token: freshWorker.token,
+          body: { agentId, leaseMs },
+        });
+        assert.equal(claimed.status, 200);
+        return claimed.body.task;
+      };
+      await createTask('overview open task');
+      await claimTask(await createTask('overview active claimed'), 3600000);
+      await claimTask(await createTask('overview short lease'), 1000);
+      const doneTask = await claimTask(await createTask('overview done'), 3600000);
+      assert.equal(
+        (
+          await api(url, `/api/lan/projects/openclinxr/tasks/${doneTask.id}/complete`, {
+            method: 'POST',
+            token: freshWorker.token,
+            body: { summary: 'done' },
+          })
+        ).status,
+        200,
+      );
+      const failedTask = await claimTask(await createTask('overview failed'), 3600000, 'codex');
+      assert.equal(
+        (
+          await api(url, `/api/lan/projects/openclinxr/tasks/${failedTask.id}/complete`, {
+            method: 'POST',
+            token: freshWorker.token,
+            body: { status: 'failed' },
+          })
+        ).status,
+        200,
+      );
+
+      const fileClaim = await api(url, '/api/lan/projects/openclinxr/claims', {
+        method: 'POST',
+        token: freshWorker.token,
+        body: {
+          branch: 'feat/overview',
+          files: ['src/a.ts', 'src/b.ts'],
+          agentId: 'claude',
+          worktree: '/tmp/overview-wt',
+        },
+      });
+      assert.equal(fileClaim.status, 201);
+      const proposal = await api(url, '/api/lan/projects/openclinxr/intent-proposals', {
+        method: 'POST',
+        token: freshWorker.token,
+        body: { title: 'Overview proposal', rationale: 'reason', agentId: 'claude' },
+      });
+      assert.equal(proposal.status, 201);
+
+      // The overview route is authenticated: anonymous/bogus callers get 401.
+      assert.equal((await api(url, '/api/team/overview')).status, 401);
+      assert.equal((await api(url, '/api/team/overview', { token: 'im_lan_bogus' })).status, 401);
+
+      const overviewResponse = await api(url, '/api/team/overview', { token: ownerToken });
+      assert.equal(overviewResponse.status, 200);
+      const overview = overviewResponse.body;
+      assert.equal(overview.generatedAt, new Date(currentMs).toISOString());
+      // Enveloped alias matches the direct top-level fields, and the
+      // map-style projectsById mirrors the projects array.
+      assert.equal(overview.overview.generatedAt, overview.generatedAt);
+      assert.deepEqual(overview.overview.totals, overview.totals);
+      assert.equal(overview.projectsById.openclinxr.open, 1);
+      assert.equal(overview.projectsById.openclinxr.projectId, 'openclinxr');
+      assert.equal(overview.nodes.total, 2);
+      assert.equal(overview.nodes.online, 1);
+      assert.equal(overview.nodes.stale, 1);
+      const staleItem = overview.nodes.items.find((item) => item.nodeId === staleWorker.nodeId);
+      assert.equal(staleItem.label, 'stale-mac');
+      assert.equal(staleItem.hostname, 'stale-host.local');
+      assert.equal(staleItem.role, 'agent-worker');
+      assert.equal(staleItem.stale, true);
+      assert.equal(staleItem.online, false);
+      assert.equal(staleItem.agentsCount, 1);
+      assert.equal(Object.hasOwn(staleItem, 'capacity'), false);
+      const freshItem = overview.nodes.items.find((item) => item.nodeId === freshWorker.nodeId);
+      assert.equal(freshItem.label, 'fresh-mac');
+      assert.equal(freshItem.stale, false);
+      assert.equal(freshItem.online, true);
+      assert.equal(freshItem.agentsCount, 2);
+      assert.equal(freshItem.capacity.cpuCount, 12);
+      assert.equal(freshItem.capacity.activeSlots, 1);
+      assert.deepEqual(freshItem.capacity.pools, [
+        { pool: 'heavy', size: 2, active: 1, waiting: 2 },
+      ]);
+
+      const projectList = await api(url, '/api/lan/projects', { token: ownerToken });
+      const listedProject = projectList.body.projects.find(
+        (project) => project.id === 'openclinxr',
+      );
+      const project = overview.projects.find((entry) => entry.projectId === 'openclinxr');
+      assert.ok(project !== undefined);
+      assert.equal(project.open, 1);
+      assert.equal(project.claimed, 2);
+      assert.equal(project.expiredLeases, 0);
+      assert.equal(project.completed, 1);
+      assert.equal(project.failed, 1);
+      assert.equal(project.activeFileClaims, 1);
+      assert.equal(project.claimedFilesCount, 2);
+      assert.equal(project.openProposals, 1);
+      assert.equal(project.latestEventSeq, listedProject.latestSeq);
+      assert.deepEqual(overview.totals, {
+        open: 1,
+        claimed: 2,
+        expiredLeases: 0,
+        completed: 1,
+        failed: 1,
+        activeFileClaims: 1,
+        claimedFilesCount: 2,
+        openProposals: 1,
+      });
+
+      // Secret redaction: no owner/node token or persisted token hash leaks.
+      const serialized = JSON.stringify(overview);
+      assert.equal(serialized.includes(ownerToken), false);
+      assert.equal(serialized.includes(staleWorker.token), false);
+      assert.equal(serialized.includes(freshWorker.token), false);
+      assert.equal(serialized.includes('tokenHash'), false);
+      const persisted = JSON.parse(readFileSync(path.join(dataDir, 'lan-state.json'), 'utf8'));
+      for (const node of persisted.nodes) {
+        assert.equal(serialized.includes(node.tokenHash), false);
+      }
+
+      // Explicit nowMs past the short lease: it moves claimed -> expiredLeases,
+      // the long lease stays claimed, and freshness is evaluated at that time.
+      const later = server.getTeamOverview(currentMs + 2000);
+      assert.equal(
+        server.getTeamOverview({ nowMs: currentMs + 2000 }).generatedAt,
+        new Date(currentMs + 2000).toISOString(),
+      );
+      const laterProject = later.projects.find((entry) => entry.projectId === 'openclinxr');
+      assert.equal(laterProject.claimed, 1);
+      assert.equal(laterProject.expiredLeases, 1);
+      assert.equal(later.totals.claimed, 1);
+      assert.equal(later.totals.expiredLeases, 1);
+      assert.equal(later.nodes.online, 1);
+      assert.equal(later.nodes.stale, 1);
+
+      // Past the node-staleness window both nodes are stale.
+      const muchLater = server.getTeamOverview(currentMs + LAN_NODE_STALE_MS + 1000);
+      assert.equal(muchLater.nodes.total, 2);
+      assert.equal(muchLater.nodes.online, 0);
+      assert.equal(muchLater.nodes.stale, 2);
+      assert.ok(muchLater.nodes.items.every((item) => item.stale === true));
+    } finally {
+      await server.close().catch(() => undefined);
+    }
+  });
+
+  test('CLI overview: lan-client overview (--json and human) and lan-server overview', {
+    timeout: 120000,
+  }, async () => {
+    const root = makeTempRoot('lan-team-overview-cli-');
+    const dataDir = path.join(root, 'server-data');
+    const port = await getFreePort();
+    const url = `http://127.0.0.1:${port}`;
+    let handle;
+    try {
+      handle = await startServer({ dataDir, port });
+      const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+      const pair = runJson(serverScript, [
+        'pair',
+        'create',
+        '--server',
+        url,
+        '--advertise-url',
+        url,
+        '--data-dir',
+        dataDir,
+        '--ttl',
+        '300',
+      ]);
+      const config = path.join(root, 'overview-worker', 'lan-node.json');
+      runOk(joinScript, [
+        '--server',
+        url,
+        '--code',
+        pair.code,
+        '--name',
+        'overview-worker',
+        '--config',
+        config,
+        '--json',
+      ]);
+      const saved = JSON.parse(readFileSync(config, 'utf8'));
+
+      assert.equal((await api(url, '/api/team/overview')).status, 401);
+
+      // Deterministic state: 1 open + 1 actively claimed task, 1 active
+      // file claim (1 file), and 1 open proposal on openclinxr.
+      const openTask = await api(url, '/api/lan/projects/openclinxr/tasks', {
+        method: 'POST',
+        token: saved.token,
+        body: { title: 'overview cli open' },
+      });
+      assert.equal(openTask.status, 201);
+      const claimedTaskCreate = await api(url, '/api/lan/projects/openclinxr/tasks', {
+        method: 'POST',
+        token: saved.token,
+        body: { title: 'overview cli claimed' },
+      });
+      assert.equal(claimedTaskCreate.status, 201);
+      const claimed = await api(
+        url,
+        `/api/lan/projects/openclinxr/tasks/${claimedTaskCreate.body.task.id}/claim`,
+        { method: 'POST', token: saved.token, body: { agentId: 'claude', leaseMs: 3600000 } },
+      );
+      assert.equal(claimed.status, 200);
+      const fileClaim = await api(url, '/api/lan/projects/openclinxr/claims', {
+        method: 'POST',
+        token: saved.token,
+        body: {
+          branch: 'feat/overview-cli',
+          files: ['src/overview.ts'],
+          agentId: 'claude',
+          worktree: '/tmp/overview-cli-wt',
+        },
+      });
+      assert.equal(fileClaim.status, 201);
+      const proposal = await api(url, '/api/lan/projects/openclinxr/intent-proposals', {
+        method: 'POST',
+        token: saved.token,
+        body: { title: 'Overview CLI proposal', rationale: 'reason', agentId: 'claude' },
+      });
+      assert.equal(proposal.status, 201);
+
+      // lan-client overview --json prints the raw overview.
+      const overviewJson = runJson(clientScript, ['overview', '--config', config]);
+      assert.equal(typeof overviewJson.generatedAt, 'string');
+      assert.equal(overviewJson.overview.generatedAt, overviewJson.generatedAt);
+      assert.equal(overviewJson.overview.totals.open, overviewJson.totals.open);
+      assert.equal(overviewJson.projectsById.openclinxr.open, 1);
+      assert.ok(Number.isFinite(Date.parse(overviewJson.generatedAt)));
+      assert.equal(overviewJson.nodes.total, 1);
+      assert.equal(overviewJson.nodes.online, 1);
+      assert.equal(overviewJson.nodes.stale, 0);
+      assert.equal(overviewJson.nodes.items[0].nodeId, saved.nodeId);
+      assert.equal(overviewJson.nodes.items[0].stale, false);
+      const cliProject = overviewJson.projects.find(
+        (project) => project.projectId === 'openclinxr',
+      );
+      assert.ok(cliProject !== undefined);
+      assert.equal(cliProject.open, 1);
+      assert.equal(cliProject.claimed, 1);
+      assert.equal(cliProject.expiredLeases, 0);
+      assert.equal(cliProject.completed, 0);
+      assert.equal(cliProject.failed, 0);
+      assert.equal(cliProject.activeFileClaims, 1);
+      assert.equal(cliProject.claimedFilesCount, 1);
+      assert.equal(cliProject.openProposals, 1);
+      assert.ok(cliProject.latestEventSeq > 0);
+      assert.equal(overviewJson.totals.open, 1);
+      assert.equal(overviewJson.totals.claimed, 1);
+      assert.equal(overviewJson.totals.activeFileClaims, 1);
+      assert.equal(JSON.stringify(overviewJson).includes(saved.token), false);
+      assert.equal(JSON.stringify(overviewJson).includes(ownerToken), false);
+
+      // Human-readable dashboard: concise, sanitized, no credentials.
+      const human = runOk(clientScript, ['overview', '--config', config]);
+      assert.match(human.stdout, /Team overview at /);
+      assert.match(human.stdout, /Nodes: 1 total, 1 online, 0 stale/);
+      assert.match(human.stdout, /overview-worker/);
+      assert.match(human.stdout, /openclinxr/);
+      assert.match(human.stdout, /Totals: open=1 claimed=1/);
+      assert.equal(human.stdout.includes(saved.token), false);
+      assert.equal(human.stdout.includes(ownerToken), false);
+
+      // Owner-side lan-server overview reaches the same endpoint.
+      const serverOverview = runJson(serverScript, [
+        'overview',
+        '--server',
+        url,
+        '--data-dir',
+        dataDir,
+      ]);
+      assert.equal(serverOverview.totals.open, 1);
+      assert.equal(serverOverview.overview.totals.open, 1);
+      assert.equal(serverOverview.totals.claimed, 1);
+      assert.equal(serverOverview.nodes.total, 1);
+      const serverHuman = runOk(serverScript, ['overview', '--server', url, '--data-dir', dataDir]);
+      assert.match(serverHuman.stdout, /Team overview at /);
+      assert.match(serverHuman.stdout, /Totals:/);
 
       const stopped = await stopServer(handle, 'SIGTERM');
       assert.equal(stopped.code, 0, `SIGTERM must shut down cleanly\n${handle.output()}`);

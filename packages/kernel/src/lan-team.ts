@@ -293,6 +293,100 @@ export interface LanHeartbeatResult {
   node?: TeamNode;
 }
 
+/**
+ * A node is stale in the team overview when its last heartbeat/join was
+ * more than this long ago (matching the default file-claim TTL window).
+ */
+export const LAN_NODE_STALE_MS = 15 * 60 * 1000;
+
+export interface LanTeamOverviewCapacitySummary {
+  updatedAt: string;
+  hostname: string;
+  cpuCount: number;
+  loadAvg1m: number;
+  freeMemMb: number;
+  totalMemMb: number;
+  diskFreeGb?: number;
+  quiesced: boolean;
+  activeSlots: number;
+  waitingJobs: number;
+  pools: Array<{ pool: string; size: number; active: number; waiting: number }>;
+}
+
+export interface LanTeamOverviewNode {
+  nodeId: string;
+  id: string;
+  label: string;
+  hostname: string;
+  nodeName: string;
+  name: string;
+  role: LanRole;
+  lastSeenAt: string;
+  stale: boolean;
+  online: boolean;
+  revoked: boolean;
+  agentsCount: number;
+  capacity?: LanTeamOverviewCapacitySummary;
+}
+
+export interface LanTeamOverviewProject {
+  projectId: string;
+  id: string;
+  name: string;
+  open: number;
+  claimed: number;
+  expiredLeases: number;
+  completed: number;
+  failed: number;
+  pending: number;
+  inProgress: number;
+  cancelled: number;
+  activeFileClaims: number;
+  claimedFilesCount: number;
+  latestEventSeq: number;
+  latestSeq: number;
+  seq: number;
+  openProposals: number;
+  tasks: {
+    open: number;
+    claimed: number;
+    expiredLeases: number;
+    completed: number;
+    failed: number;
+    pending: number;
+    inProgress: number;
+    cancelled: number;
+    total: number;
+  };
+}
+
+export interface LanTeamOverviewTotals {
+  open: number;
+  claimed: number;
+  expiredLeases: number;
+  completed: number;
+  failed: number;
+  activeFileClaims: number;
+  claimedFilesCount: number;
+  openProposals: number;
+}
+
+export interface LanTeamOverview {
+  generatedAt: string;
+  nodes: {
+    total: number;
+    online: number;
+    stale: number;
+    items: LanTeamOverviewNode[];
+  };
+  projects: LanTeamOverviewProject[];
+  /** Same per-project summaries as `projects`, keyed by projectId. */
+  projectsById?: Record<string, LanTeamOverviewProject>;
+  totals: LanTeamOverviewTotals;
+}
+
+export type TeamOverview = LanTeamOverview;
+
 export interface LanPollEventsResult {
   projectId: string;
   events: LanEvent[];
@@ -3174,6 +3268,276 @@ export class LanTeamServer {
     return result;
   }
 
+  private isNodeStale(node: InternalNode, nowMs: number): boolean {
+    const lastSeenMs = Date.parse(node.lastSeenAt);
+    if (!Number.isFinite(lastSeenMs)) {
+      return true;
+    }
+    return nowMs - lastSeenMs > LAN_NODE_STALE_MS;
+  }
+
+  private overviewLeaseExpiryMs(task: LanTaskRecord): number | null {
+    // Mirrors isTaskStale()'s expiry resolution (stored lease expiry, else
+    // claimedAt + lease) for both claimed and in_progress tasks.
+    if (typeof task.leaseExpiresAt === 'string' && task.leaseExpiresAt.trim() !== '') {
+      const expiresAtMs = Date.parse(task.leaseExpiresAt);
+      if (Number.isFinite(expiresAtMs)) {
+        return expiresAtMs;
+      }
+    }
+    if (typeof task.claimedAt === 'string' && task.claimedAt.trim() !== '') {
+      const claimedAtMs = Date.parse(task.claimedAt);
+      if (Number.isFinite(claimedAtMs)) {
+        const leaseMs =
+          typeof task.leaseMs === 'number' && Number.isInteger(task.leaseMs) && task.leaseMs > 0
+            ? task.leaseMs
+            : DEFAULT_TASK_LEASE_MS;
+        return claimedAtMs + leaseMs;
+      }
+    }
+    return null;
+  }
+
+  private overviewCapacitySummary(
+    capacity: MachineCapacitySnapshot | undefined,
+  ): LanTeamOverviewCapacitySummary | undefined {
+    if (capacity === undefined || capacity === null || typeof capacity !== 'object') {
+      return undefined;
+    }
+    // Build the summary field-by-field: unknown persisted keys (which
+    // could carry tokens if state was hand-edited) never reach callers.
+    const record = capacity as unknown as Record<string, unknown>;
+    const numberField = (key: string): number => {
+      const value = record[key];
+      return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+    };
+    const stringFieldValue = (key: string): string => {
+      const value = record[key];
+      return typeof value === 'string' ? value : '';
+    };
+    const pools = Array.isArray(record.pools)
+      ? record.pools
+          .filter((entry) => isRecord(entry))
+          .map((entry) => {
+            const poolRecord = entry as Record<string, unknown>;
+            const poolNumber = (key: string): number => {
+              const value = poolRecord[key];
+              return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+            };
+            return {
+              pool: typeof poolRecord.pool === 'string' ? poolRecord.pool : '',
+              size: poolNumber('size'),
+              active: poolNumber('active'),
+              waiting: poolNumber('waiting'),
+            };
+          })
+      : [];
+    const summary: LanTeamOverviewCapacitySummary = {
+      updatedAt: stringFieldValue('updatedAt'),
+      hostname: stringFieldValue('hostname'),
+      cpuCount: numberField('cpuCount'),
+      loadAvg1m: numberField('loadAvg1m'),
+      freeMemMb: numberField('freeMemMb'),
+      totalMemMb: numberField('totalMemMb'),
+      quiesced: record.quiesced === true,
+      activeSlots: numberField('activeSlots'),
+      waitingJobs: numberField('waitingJobs'),
+      pools,
+    };
+    if (typeof record.diskFreeGb === 'number' && Number.isFinite(record.diskFreeGb)) {
+      summary.diskFreeGb = record.diskFreeGb;
+    }
+    return summary;
+  }
+
+  private overviewIsClaimActive(claim: LanClaimRecord, nowMs: number): boolean {
+    if (claim.status !== 'active') {
+      return false;
+    }
+    const expires = Date.parse(claim.expiresAt);
+    return Number.isNaN(expires) || expires > nowMs;
+  }
+
+  /**
+   * Unified multi-Mac parallelism & health summary across every node and
+   * project. Read-only: counts are computed against `nowMs` (or the
+   * server time source) without mutating task/claim state, and the
+   * result is built field-by-field so no node token, token hash, or
+   * other secret material is ever included.
+   */
+  getTeamOverview(
+    nowMs?:
+      | number
+      | Date
+      | string
+      | { nowMs?: number | Date | string; now?: number | Date | string },
+  ): LanTeamOverview {
+    let rawNow: number | Date | string | undefined;
+    if (
+      nowMs !== null &&
+      nowMs !== undefined &&
+      typeof nowMs === 'object' &&
+      !(nowMs instanceof Date) &&
+      !Array.isArray(nowMs)
+    ) {
+      const options = nowMs as { nowMs?: number | Date | string; now?: number | Date | string };
+      rawNow = options.nowMs ?? options.now;
+    } else if (typeof nowMs === 'number' || typeof nowMs === 'string' || nowMs instanceof Date) {
+      rawNow = nowMs;
+    }
+    const effectiveNowMs = rawNow === undefined ? this.nowMs() : timeToMs(rawNow);
+
+    const nodeItems: LanTeamOverviewNode[] = this.state.nodes.map((node) => {
+      const stale = this.isNodeStale(node, effectiveNowMs);
+      const revoked = node.revoked === true;
+      const label =
+        typeof node.nodeName === 'string' && node.nodeName.trim() !== ''
+          ? node.nodeName
+          : typeof node.hostname === 'string' && node.hostname.trim() !== ''
+            ? node.hostname
+            : node.nodeId;
+      const capacity = this.overviewCapacitySummary(node.capacity);
+      return {
+        nodeId: node.nodeId,
+        id: node.nodeId,
+        label,
+        hostname: typeof node.hostname === 'string' ? node.hostname : '',
+        nodeName: typeof node.nodeName === 'string' ? node.nodeName : label,
+        name: typeof node.nodeName === 'string' ? node.nodeName : label,
+        role: node.role,
+        lastSeenAt: node.lastSeenAt,
+        stale,
+        online: !stale && !revoked,
+        revoked,
+        agentsCount: Array.isArray(node.agents) ? node.agents.length : 0,
+        ...(capacity !== undefined ? { capacity } : {}),
+      };
+    });
+
+    const projects: LanTeamOverviewProject[] = [];
+    const totals: LanTeamOverviewTotals = {
+      open: 0,
+      claimed: 0,
+      expiredLeases: 0,
+      completed: 0,
+      failed: 0,
+      activeFileClaims: 0,
+      claimedFilesCount: 0,
+      openProposals: 0,
+    };
+
+    for (const project of this.state.projects) {
+      let open = 0;
+      let claimed = 0;
+      let expiredLeases = 0;
+      let completed = 0;
+      let failed = 0;
+      let pending = 0;
+      let inProgress = 0;
+      let cancelled = 0;
+      const tasks = Array.isArray(project.tasks) ? project.tasks : [];
+      for (const task of tasks) {
+        if (task.status === 'open' || task.status === 'pending') {
+          open += 1;
+          if (task.status === 'pending') {
+            pending += 1;
+          }
+        } else if (task.status === 'claimed' || task.status === 'in_progress') {
+          if (task.status === 'in_progress') {
+            inProgress += 1;
+          }
+          const expiryMs = this.overviewLeaseExpiryMs(task);
+          if (expiryMs !== null && expiryMs <= effectiveNowMs) {
+            expiredLeases += 1;
+          } else {
+            claimed += 1;
+          }
+        } else if (task.status === 'completed') {
+          completed += 1;
+        } else if (task.status === 'failed') {
+          failed += 1;
+        } else if (task.status === 'cancelled') {
+          cancelled += 1;
+        }
+      }
+
+      let activeFileClaims = 0;
+      let claimedFilesCount = 0;
+      const claims = Array.isArray(project.claims) ? project.claims : [];
+      for (const claim of claims) {
+        if (this.overviewIsClaimActive(claim, effectiveNowMs)) {
+          activeFileClaims += 1;
+          claimedFilesCount += Array.isArray(claim.files) ? claim.files.length : 0;
+        }
+      }
+
+      const proposals = Array.isArray(project.proposals) ? project.proposals : [];
+      const openProposals = proposals.filter(
+        (proposal) => proposal.status === 'pending_human_approval' || proposal.status === undefined,
+      ).length;
+
+      projects.push({
+        projectId: project.id,
+        id: project.id,
+        name: project.name,
+        open,
+        claimed,
+        expiredLeases,
+        completed,
+        failed,
+        pending,
+        inProgress,
+        cancelled,
+        activeFileClaims,
+        claimedFilesCount,
+        latestEventSeq: project.seq,
+        latestSeq: project.seq,
+        seq: project.seq,
+        openProposals,
+        tasks: {
+          open,
+          claimed,
+          expiredLeases,
+          completed,
+          failed,
+          pending,
+          inProgress,
+          cancelled,
+          total: tasks.length,
+        },
+      });
+
+      totals.open += open;
+      totals.claimed += claimed;
+      totals.expiredLeases += expiredLeases;
+      totals.completed += completed;
+      totals.failed += failed;
+      totals.activeFileClaims += activeFileClaims;
+      totals.claimedFilesCount += claimedFilesCount;
+      totals.openProposals += openProposals;
+    }
+
+    return {
+      generatedAt: new Date(effectiveNowMs).toISOString(),
+      nodes: {
+        total: nodeItems.length,
+        online: nodeItems.filter((item) => item.online).length,
+        stale: nodeItems.filter((item) => item.stale).length,
+        items: nodeItems,
+      },
+      projects,
+      projectsById: Object.fromEntries(projects.map((project) => [project.projectId, project])),
+      totals,
+    };
+  }
+
+  private sendTeamOverview(ctx: RequestContext): void {
+    const overview = this.getTeamOverview();
+    // Direct top-level fields plus the enveloped `overview` key used by
+    // the other LAN single-resource responses ({ project }, { node }, ...).
+    sendJson(ctx.res, 200, { ...overview, overview });
+  }
+
   private authenticate(req: IncomingMessage): Principal | null {
     const header = req.headers.authorization;
     if (typeof header !== 'string') {
@@ -3440,6 +3804,17 @@ export class LanTeamServer {
       sendJson(ctx.res, 200, { ok: true, status: 'ok' });
       return;
     }
+    if (
+      segments.length === 3 &&
+      segments[0] === 'api' &&
+      segments[1] === 'team' &&
+      segments[2] === 'overview' &&
+      method === 'GET'
+    ) {
+      this.requireAuth(ctx);
+      this.sendTeamOverview(ctx);
+      return;
+    }
     // `/api/v1/projects/:projectId/...` is an alias for the project routes
     // below (the canonical LAN prefix remains `/api/lan/...`).
     if (
@@ -3478,6 +3853,15 @@ export class LanTeamServer {
     if (rest.length === 1 && rest[0] === 'nodes' && method === 'GET') {
       this.requireAuth(ctx);
       sendJson(ctx.res, 200, { nodes: this.state.nodes.map((n) => this.publicNode(n)) });
+      return;
+    }
+    if (
+      method === 'GET' &&
+      ((rest.length === 2 && rest[0] === 'team' && rest[1] === 'overview') ||
+        (rest.length === 1 && rest[0] === 'overview'))
+    ) {
+      this.requireAuth(ctx);
+      this.sendTeamOverview(ctx);
       return;
     }
     if (rest.length === 1 && rest[0] === 'heartbeat' && method === 'POST') {
@@ -6944,6 +7328,14 @@ export class LanTeamClient {
   async getIntent(projectId: string): Promise<LanIntentRecord | null> {
     const result = await this.request<unknown>(this.projectPath(projectId, '/intent'));
     return this.unwrap<LanIntentRecord | null>(result, 'intent');
+  }
+
+  async getTeamOverview(): Promise<LanTeamOverview> {
+    const result = await this.request<unknown>('/api/team/overview');
+    if (isRecord(result) && 'overview' in result && isRecord(result.overview)) {
+      return result.overview as unknown as LanTeamOverview;
+    }
+    return result as LanTeamOverview;
   }
 
   async listNodes(): Promise<TeamNode[]> {

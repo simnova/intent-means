@@ -28,6 +28,10 @@ Commands:
       List all joined nodes and their advertised agents.
   projects [--json]
       List projects on the coordinator.
+  overview [--json]
+      Unified multi-Mac parallelism & health overview: nodes (online vs
+      stale, agents, capacity), per-project task/file-claim/proposal
+      counts, and totals. --json prints the raw overview JSON.
   claim --project <p> --branch <b> --files <f1,f2> [--worktree <w>] [--agent <id>] [--json]
       Claim files on a branch; conflicts with other nodes/agents fail.
   release --project <p> --claim <id> --version <v> [--json]
@@ -266,6 +270,7 @@ const COMMAND_VALUES = {
   heartbeat: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root', 'cap']),
   nodes: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   projects: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
+  overview: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   claim: new Set([
     'config',
     'server',
@@ -993,6 +998,68 @@ function printNodesHuman(nodes) {
   }
 }
 
+function printOverviewHuman(overview) {
+  const generatedAt = sanitizeTerminal(overview?.generatedAt ?? '');
+  console.log(`Team overview at ${generatedAt}`.trimEnd());
+  const nodes = overview?.nodes ?? {};
+  const items = Array.isArray(nodes.items) ? nodes.items : [];
+  console.log(
+    `Nodes: ${sanitizeTerminal(nodes.total ?? items.length)} total, ${sanitizeTerminal(nodes.online ?? 0)} online, ${sanitizeTerminal(nodes.stale ?? 0)} stale`,
+  );
+  if (items.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const node of items) {
+      const label = sanitizeTerminal(node.label ?? node.nodeName ?? node.name ?? 'unknown-node');
+      const hostname = sanitizeTerminal(node.hostname ?? '');
+      console.log(
+        `  ${label}${hostname !== '' && hostname !== label ? ` (${hostname})` : ''} ` +
+          `(${sanitizeTerminal(node.nodeId ?? node.id)}) role=${sanitizeTerminal(node.role)} ` +
+          `agents=${sanitizeTerminal(node.agentsCount ?? 0)} stale=${node.stale ? 'true' : 'false'} ` +
+          `lastSeenAt=${sanitizeTerminal(node.lastSeenAt ?? '')}`.trimEnd(),
+      );
+      if (node.capacity !== undefined && node.capacity !== null) {
+        const capacity = node.capacity;
+        const pools = Array.isArray(capacity.pools)
+          ? capacity.pools
+              .map(
+                (pool) =>
+                  `${sanitizeTerminal(pool.pool)} ${sanitizeTerminal(pool.active)}/${sanitizeTerminal(pool.size)} active, ${sanitizeTerminal(pool.waiting)} waiting`,
+              )
+              .join('; ')
+          : '';
+        console.log(
+          `    capacity: cpu=${sanitizeTerminal(capacity.cpuCount)} load1m=${sanitizeTerminal(capacity.loadAvg1m)} ` +
+            `activeSlots=${sanitizeTerminal(capacity.activeSlots)} waiting=${sanitizeTerminal(capacity.waitingJobs)} ` +
+            `quiesced=${capacity.quiesced ? 'yes' : 'no'}${pools === '' ? '' : ` pools=[${pools}]`}`,
+        );
+      }
+    }
+  }
+  const projects = Array.isArray(overview?.projects) ? overview.projects : [];
+  console.log(`Projects (${projects.length}):`);
+  if (projects.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const project of projects) {
+      console.log(
+        `  ${sanitizeTerminal(project.projectId ?? project.id)} (${sanitizeTerminal(project.name ?? '')}): ` +
+          `open=${sanitizeTerminal(project.open ?? 0)} claimed=${sanitizeTerminal(project.claimed ?? 0)} ` +
+          `expiredLeases=${sanitizeTerminal(project.expiredLeases ?? 0)} completed=${sanitizeTerminal(project.completed ?? 0)} ` +
+          `failed=${sanitizeTerminal(project.failed ?? 0)} activeFileClaims=${sanitizeTerminal(project.activeFileClaims ?? 0)} ` +
+          `claimedFiles=${sanitizeTerminal(project.claimedFilesCount ?? 0)} openProposals=${sanitizeTerminal(project.openProposals ?? 0)} ` +
+          `latestSeq=${sanitizeTerminal(project.latestEventSeq ?? project.latestSeq ?? project.seq ?? 0)}`,
+      );
+    }
+  }
+  const totals = overview?.totals ?? {};
+  console.log(
+    `Totals: open=${sanitizeTerminal(totals.open ?? 0)} claimed=${sanitizeTerminal(totals.claimed ?? 0)} ` +
+      `expiredLeases=${sanitizeTerminal(totals.expiredLeases ?? 0)} completed=${sanitizeTerminal(totals.completed ?? 0)} ` +
+      `failed=${sanitizeTerminal(totals.failed ?? 0)} activeFileClaims=${sanitizeTerminal(totals.activeFileClaims ?? 0)}`,
+  );
+}
+
 function printTasksHuman(tasks, project) {
   console.log(`Tasks on ${sanitizeTerminal(project)} (${tasks.length}):`);
   if (tasks.length === 0) {
@@ -1249,6 +1316,22 @@ async function main() {
           );
         }
       }
+    }
+    return;
+  }
+
+  if (command === 'overview') {
+    let overview;
+    if (typeof client.getTeamOverview === 'function') {
+      overview = await client.getTeamOverview();
+    } else {
+      const result = await client.request('/api/team/overview');
+      overview = result?.overview ?? result;
+    }
+    if (asJson) {
+      console.log(JSON.stringify({ ...overview, overview }, null, 2));
+    } else {
+      printOverviewHuman(overview);
     }
     return;
   }
