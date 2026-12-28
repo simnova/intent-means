@@ -46,6 +46,37 @@ export function getSavedCursor(state) {
   return typeof n === 'number' && Number.isInteger(n) && n >= 0 ? n : null;
 }
 
+export function cursorScopeKey(
+  projectId,
+  { command = 'poll', taskIds, kinds, excludeSelf, excludeNodeId, excludeAgent } = {},
+) {
+  const norm = (v) => {
+    if (v === undefined || v === null) return '';
+    const arr = Array.isArray(v) ? v : String(v).split(',');
+    return arr
+      .map((s) => String(s).trim())
+      .filter(Boolean)
+      .sort()
+      .join(',');
+  };
+  const t = norm(taskIds);
+  const k = norm(kinds);
+  const xn = norm(excludeNodeId);
+  const xa = norm(excludeAgent);
+  const xs = excludeSelf ? '1' : '';
+  // plain unfiltered poll keeps legacy scope name for backward compat
+  if (command === 'poll' && !t && !k && !xs && !xn && !xa) return projectId;
+  return [
+    safeName(projectId),
+    safeName(command),
+    `t=${t}`,
+    `k=${k}`,
+    `xs=${xs}`,
+    `xn=${xn}`,
+    `xa=${xa}`,
+  ].join('__');
+}
+
 export function getSavedCacheToken(state, key) {
   const tokens = state?.cacheTokens;
   if (!tokens || typeof tokens !== 'object') return null;
@@ -60,6 +91,15 @@ export function withSavedCacheToken(state, key, token) {
   if (token === null || token === undefined || token === '') delete cacheTokens[key];
   else cacheTokens[key] = token;
   base.cacheTokens = cacheTokens;
+  base.updatedAt = new Date().toISOString();
+  return base;
+}
+
+function withSavedCursor(state, sinceSeq) {
+  const base = state && typeof state === 'object' ? { ...state } : {};
+  if (typeof sinceSeq === 'number' && Number.isInteger(sinceSeq) && sinceSeq >= 0) {
+    base.sinceSeq = sinceSeq;
+  }
   base.updatedAt = new Date().toISOString();
   return base;
 }

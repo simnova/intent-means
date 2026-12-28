@@ -104,11 +104,12 @@ describe('bothy followups', () => {
     });
     const worker = new LanTeamClient({ baseUrl: server.url, token: joined.token });
     // worker publishes its own event
-    await worker.publishUpdate(project, { kind: 'update', summary: 'worker note' });
+    await worker.publishUpdate(project, { kind: 'update', summary: 'worker note', agent: 'codex' });
     const workerSeen = await worker.pollEvents(project, {
       sinceSeq: cursor,
       waitMs: 0,
       excludeSelf: true,
+      selfAgent: 'codex',
     });
     assert.equal(
       workerSeen.events.some((e) => e.summary === 'worker note'),
@@ -278,5 +279,140 @@ describe('bothy followups', () => {
     assert.equal(ctx.failedApproaches.length, 2);
     assert.equal(ctx.readiness.ready, true);
     assert.equal(notReady.ready, false);
+  });
+
+  it('legacy poll without limit returns all matching events (>200) and does not skip cursor', async () => {
+    const project = 'intent-means';
+    const before = await owner.pollEvents(project, { sinceSeq: 0 });
+    const startSeq = before.latestSeq;
+    // create >200 events
+    for (let i = 0; i < 210; i++) {
+      await owner.publishUpdate(project, { kind: 'note', summary: `bulk-${i}` });
+    }
+    // legacy call: no limit, no waitMs
+    const page = await owner.pollEvents(project, { sinceSeq: startSeq });
+    const bulk = page.events.filter(
+      (e) => typeof e.summary === 'string' && e.summary.startsWith('bulk-'),
+    );
+    assert.equal(bulk.length, 210);
+    assert.equal(page.hasMore, false);
+    // nextSince should be at end
+    assert.equal(page.nextSince, page.latestSeq);
+  });
+
+  it('excludeSelf excludes by agent identity, not node id (same-node coordinator visible)', async () => {
+    const project = 'intent-means';
+    const before = await owner.pollEvents(project, { sinceSeq: 0 });
+    const since = before.latestSeq;
+    // owner issues a directive-like update as coordinator identity
+    await owner.publishUpdate(project, {
+      kind: 'update',
+      summary: 'coord-msg',
+      agent: 'coordinator-agent',
+    });
+    // worker agent on different identity should see coordinator message when excluding self
+    const workerPair = await owner.request('/api/lan/pair', { method: 'POST', body: {} });
+    const joined = await owner.request('/api/lan/pair/exchange', {
+      method: 'POST',
+      body: {
+        code: workerPair.code,
+        nodeName: 'worker2',
+        hostname: 'h',
+        agents: [{ id: 'codex', installed: true, signedIn: true }],
+      },
+    });
+    const worker = new LanTeamClient({ baseUrl: server.url, token: joined.token });
+    const seen = await worker.pollEvents(project, {
+      sinceSeq: since,
+      excludeSelf: true,
+      selfAgent: 'worker-agent',
+    });
+    assert.equal(
+      seen.events.some((e) => e.summary === 'coord-msg'),
+      true,
+    );
+    // but excluding the coordinator agent hides it
+    const hidden = await worker.pollEvents(project, {
+      sinceSeq: since,
+      excludeAgent: ['coordinator-agent'],
+    });
+    assert.equal(
+      hidden.events.some((e) => e.summary === 'coord-msg'),
+      false,
+    );
+  });
+
+  it('filtered poll cursor does not advance unfiltered cursor scope', async () => {
+    const project = 'intent-means';
+    const dir = mkdtempSync(path.join(tmpdir(), 'im-scope-'));
+    // simulate two scopes: unfiltered poll vs filtered inbox
+    const { cursorScopeKey } = await import('./lan-state.mjs');
+    const unfiltered = cursorScopeKey(project, { command: 'poll' });
+    const filtered = cursorScopeKey(project, {
+      command: 'inbox',
+      taskIds: ['task_x'],
+      kinds: ['directive'],
+    });
+    assert.equal(unfiltered, project);
+    assert.notEqual(filtered, unfiltered);
+    assert.match(filtered, /task_x/);
+    const unfilteredPath = cursorStatePath(dir, 'n1', 'a1', unfiltered);
+    const filteredPath = cursorStatePath(dir, 'n1', 'a1', filtered);
+    assert.notEqual(unfilteredPath, filteredPath);
+    // advance filtered only
+    await deliverAndAdvanceCursor({
+      statePath: filteredPath,
+      state: {},
+      nextSinceSeq: 99,
+      deliver: async () => {},
+    });
+    assert.equal(getSavedCursor(readCursorState(filteredPath)), 99);
+    assert.equal(getSavedCursor(readCursorState(unfilteredPath)), null);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('dry-run launch does not claim task or record progress', async () => {
+    const project = 'intent-means';
+    const t = await owner.createTask(project, {
+      title: 'dryrun',
+      description: 'GOAL: g\nSUCCESS: s',
+      priority: 1,
+    });
+    const { runCoordCli } = await import('./lan-coord.mjs');
+    const configPath = path.join(tmpDir, 'owner-config.json');
+    const fs = await import('node:fs');
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ serverUrl: server.url, token: ownerToken, nodeId: 'node_test' }),
+    );
+    let out = '';
+    const code = await runCoordCli(
+      [
+        '--config',
+        configPath,
+        'launch',
+        '--project',
+        project,
+        '--task',
+        t.id,
+        '--agent',
+        'opencode',
+        '--dry-run',
+        '--json',
+      ],
+      {
+        out: (s) => {
+          out += s;
+        },
+        err: () => {},
+      },
+    );
+    assert.equal(code, 0);
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.dryRun, true);
+    assert.equal(parsed.claimState, 'dry_run');
+    // task should still be open (not claimed)
+    const ctx = await owner.getTaskContext(project, t.id);
+    assert.equal(ctx.task.status, 'open');
   });
 });

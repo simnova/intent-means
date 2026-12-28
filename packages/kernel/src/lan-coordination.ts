@@ -72,6 +72,7 @@ export interface TaskHandoffPacket {
   nextSteps: string[];
   blockers: string[];
   execution: TaskExecutionContext | null;
+  failedApproaches?: TaskFailedApproach[];
   createdAt: string;
   acceptedAt: string | null;
   acceptedBy: string | null;

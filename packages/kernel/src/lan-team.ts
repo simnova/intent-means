@@ -4387,9 +4387,14 @@ export class LanTeamServer {
       const waitMsRaw = Number(ctx.url.searchParams.get('waitMs') ?? '0');
       const waitMs =
         Number.isFinite(waitMsRaw) && waitMsRaw > 0 ? Math.min(Math.floor(waitMsRaw), 20000) : 0;
-      const limitRaw = Number(ctx.url.searchParams.get('limit') ?? '200');
+      const limitParam = ctx.url.searchParams.get('limit');
+      const limitRaw = limitParam === null ? null : Number(limitParam);
       const limit =
-        Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 500) : 200;
+        limitRaw === null
+          ? null
+          : Number.isFinite(limitRaw) && limitRaw > 0
+            ? Math.min(Math.floor(limitRaw), 500)
+            : 200;
       const taskIdFilters = new Set<string>();
       for (const key of ['taskId', 'taskIds', 'task']) {
         for (const value of ctx.url.searchParams.getAll(key)) {
@@ -4428,15 +4433,22 @@ export class LanTeamServer {
           }
         }
       }
-      if (excludeSelf) excludeNodeIds.add(principal.nodeId);
+      // excludeSelf excludes by agent identity, NOT by node. Coordinator and workers
+      // often share one node; node-level exclusion would hide coordinator directives.
+      // Use excludeNodeId explicitly when node-level exclusion is truly wanted.
       const excludeAgents = new Set<string>();
-      for (const key of ['excludeAgent', 'excludeAgents']) {
+      for (const key of ['excludeAgent', 'excludeAgents', 'selfAgent']) {
         for (const value of ctx.url.searchParams.getAll(key)) {
           for (const part of value.split(',')) {
             const trimmed = part.trim();
             if (trimmed) excludeAgents.add(trimmed);
           }
         }
+      }
+      if (excludeSelf) {
+        const selfAgent = (ctx.url.searchParams.get('selfAgent') ?? '').trim();
+        if (selfAgent) excludeAgents.add(selfAgent);
+        // no nodeId exclusion: same node may host coordinator + worker
       }
 
       const eventTaskId = (event: LanEvent): string | null => {
@@ -4525,20 +4537,21 @@ export class LanTeamServer {
         const selected: LanEvent[] = [];
         let scannedMaxSeq = sinceSeq;
         let hasMore = false;
+        const cap = limit ?? Number.POSITIVE_INFINITY;
         for (const event of project.events) {
           if (event.seq <= sinceSeq) continue;
           scannedMaxSeq = Math.max(scannedMaxSeq, event.seq);
           if (!matches(event)) continue;
-          if (selected.length >= limit) {
+          if (selected.length >= cap) {
             hasMore = true;
-            // keep scanning cursor advancement? we should not advance past unseen matching events
+            // do not advance past unseen matching events
             scannedMaxSeq = Math.max(sinceSeq, selected[selected.length - 1]?.seq ?? sinceSeq);
             break;
           }
           selected.push(event);
         }
         // If we returned some but there may be more matching after last selected, detect hasMore.
-        if (!hasMore && selected.length > 0) {
+        if (!hasMore && selected.length > 0 && Number.isFinite(cap)) {
           const lastSelected = selected[selected.length - 1]?.seq ?? sinceSeq;
           for (const event of project.events) {
             if (event.seq <= lastSelected) continue;
@@ -4551,6 +4564,7 @@ export class LanTeamServer {
         // When no matching events are returned, advance cursor past filtered rows we scanned
         // ONLY when we scanned to the end of available events (no hasMore) - this avoids re-scanning
         // filtered rows forever while preserving exclusive cursor semantics.
+        // When limit was omitted (legacy), return all matching events and report hasMore=false.
         const nextSince =
           selected.length > 0
             ? (selected[selected.length - 1]?.seq ?? sinceSeq)
@@ -7124,6 +7138,9 @@ export class LanTeamServer {
         nextSteps,
         blockers,
         execution: task.execution ? cloneJson(task.execution) : null,
+        failedApproaches: Array.isArray(task.failedApproaches)
+          ? (cloneJson(task.failedApproaches) as TaskFailedApproach[])
+          : [],
         createdAt: now,
         acceptedAt: null,
         acceptedBy: null,
@@ -8227,6 +8244,8 @@ export class LanTeamClient {
           excludeNodeId?: string | string[];
           excludeAgent?: string | string[];
           excludeSelf?: boolean;
+          selfAgent?: string;
+          agent?: string;
         }
       | number,
   ): Promise<LanPollEventsResult> {
@@ -8250,7 +8269,12 @@ export class LanTeamClient {
     addList('kind', opts.type);
     addList('excludeNodeId', opts.excludeNodeId);
     addList('excludeAgent', opts.excludeAgent);
-    if (opts.excludeSelf === true) params.set('excludeSelf', '1');
+    if (opts.excludeSelf === true) {
+      params.set('excludeSelf', '1');
+      const selfAgent = opts.selfAgent ?? opts.agent;
+      if (typeof selfAgent === 'string' && selfAgent.trim())
+        params.set('selfAgent', selfAgent.trim());
+    }
     const result = await this.request<unknown>(
       `${this.projectPath(projectId, '/events')}?${params.toString()}`,
     );
@@ -8275,10 +8299,10 @@ export class LanTeamClient {
         : typeof record.cursor === 'number'
           ? record.cursor
           : Math.max(latestSeq, latestFromEvents);
-    // The server is authoritative after a restart: adopt its latestSeq even
-    // when it is behind a stale local cursor so missed events resync cleanly
-    // because events are filtered by seq > sinceSeq on the server.
-    this.cursors.set(projectId, Math.max(nextSince, latestFromEvents, latestSeq));
+    // Advance only to nextSince (last delivered/scanned boundary). Do NOT jump to
+    // latestSeq when hasMore or a limit truncated the page - that would skip events.
+    // Server is authoritative for nextSince; Math.max keeps cursor monotonic.
+    this.cursors.set(projectId, Math.max(sinceSeq, nextSince, latestFromEvents));
     return {
       projectId,
       events,

@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import {
+  cursorScopeKey,
   cursorStatePath,
   deliverAndAdvanceCursor,
   deliverAndSaveState,
@@ -304,7 +305,6 @@ const BOOLEAN_FLAGS = new Set([
 ]);
 const COMMAND_BOOLEAN_VALUES = {
   heartbeat: new Set(['with-capacity']),
-  tasks: new Set(['ranked', 'suitable', 'stale']),
   'task-complete': new Set(['failed']),
   'task-reclaim': new Set(['release']),
   'task-link': new Set(['merge', 'replace']),
@@ -312,6 +312,7 @@ const COMMAND_BOOLEAN_VALUES = {
   inbox: new Set(['full', 'exclude-self', 'quiet']),
   watch: new Set(['full', 'exclude-self', 'quiet']),
   'task-context': new Set(['full']),
+  tasks: new Set(['ranked', 'suitable', 'stale', 'full']),
 };
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
@@ -1666,13 +1667,21 @@ async function main() {
     const project = requireValue(values, 'project');
     const config = loadConfig(values);
     const agentName = values.agent ?? config.nodeId ?? 'agent';
+    const scope = cursorScopeKey(project, {
+      command: 'poll',
+      taskIds: values.task,
+      kinds: values.kind,
+      excludeSelf: booleans.has('exclude-self'),
+      excludeNodeId: values['exclude-node'],
+      excludeAgent: values['exclude-agent'],
+    });
     const statePath = values['cursor-state']
       ? path.resolve(expandHome(String(values['cursor-state'])))
       : cursorStatePath(
           resolveConfigDir(config.configPath),
           config.nodeId ?? 'node',
           agentName,
-          project,
+          scope,
         );
     const state = readCursorState(statePath) ?? {};
     const explicitSince =
@@ -1698,7 +1707,7 @@ async function main() {
       ...(values['exclude-agent'] !== undefined
         ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
         : {}),
-      ...(booleans.has('exclude-self') ? { excludeSelf: true } : {}),
+      ...(booleans.has('exclude-self') ? { excludeSelf: true, selfAgent: agentName } : {}),
     });
     const nextSince =
       typeof result.nextSince === 'number'
@@ -1748,13 +1757,21 @@ async function main() {
     const project = requireValue(values, 'project');
     const config = loadConfig(values);
     const agentName = values.agent ?? config.nodeId ?? 'agent';
+    const scope = cursorScopeKey(project, {
+      command: 'inbox',
+      taskIds: values.task,
+      kinds: values.kind,
+      excludeSelf: booleans.has('exclude-self'),
+      excludeNodeId: values['exclude-node'],
+      excludeAgent: values['exclude-agent'],
+    });
     const statePath = values['cursor-state']
       ? path.resolve(expandHome(String(values['cursor-state'])))
       : cursorStatePath(
           resolveConfigDir(config.configPath),
           config.nodeId ?? 'node',
           agentName,
-          project,
+          scope,
         );
     const state = readCursorState(statePath) ?? {};
     const explicitSince =
@@ -1785,7 +1802,7 @@ async function main() {
       ...(values['exclude-agent'] !== undefined
         ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
         : {}),
-      ...(booleans.has('exclude-self') ? { excludeSelf: true } : {}),
+      ...(booleans.has('exclude-self') ? { excludeSelf: true, selfAgent: agentName } : {}),
     });
     const nextSince =
       typeof result.nextSince === 'number'
@@ -1827,13 +1844,21 @@ async function main() {
     const project = requireValue(values, 'project');
     const config = loadConfig(values);
     const agentName = values.agent ?? config.nodeId ?? 'agent';
+    const scope = cursorScopeKey(project, {
+      command: 'watch',
+      taskIds: values.task,
+      kinds: values.kind,
+      excludeSelf: booleans.has('exclude-self'),
+      excludeNodeId: values['exclude-node'],
+      excludeAgent: values['exclude-agent'],
+    });
     const statePath = values['cursor-state']
       ? path.resolve(expandHome(String(values['cursor-state'])))
       : cursorStatePath(
           resolveConfigDir(config.configPath),
           config.nodeId ?? 'node',
           agentName,
-          project,
+          scope,
         );
     let state = readCursorState(statePath) ?? {};
     const saved = getSavedCursor(state);
@@ -1883,7 +1908,7 @@ async function main() {
           ...(values['exclude-agent'] !== undefined
             ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
             : {}),
-          excludeSelf: booleans.has('exclude-self') ? true : undefined,
+          ...(booleans.has('exclude-self') ? { excludeSelf: true, selfAgent: agentName } : {}),
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1968,6 +1993,8 @@ async function main() {
 
   if (command === 'tasks') {
     const project = requireValue(values, 'project');
+    const config = loadConfig(values);
+    const agentName = values.agent ?? config.nodeId ?? 'agent';
     const options = {
       ...(values.status !== undefined ? { status: values.status } : {}),
       ...(values.intent !== undefined ? { intentId: values.intent } : {}),
@@ -1978,19 +2005,82 @@ async function main() {
       ...(values.agent !== undefined ? { agentId: values.agent } : {}),
       ...(booleans.has('stale') ? { stale: true } : {}),
     };
-    let tasks;
-    if (booleans.has('suitable')) {
-      tasks = await client.listRankedTasks(project, { ...options, suitable: true, ranked: true });
-    } else if (booleans.has('ranked')) {
-      tasks = await client.listRankedTasks(project, options);
-    } else {
-      tasks = await client.listTasks(project, options);
-    }
-    if (asJson) {
-      console.log(JSON.stringify({ tasks, projectId: project }, null, 2));
-    } else {
-      printTasksHuman(tasks, project);
-    }
+    const scope = cursorScopeKey(project, {
+      command: 'tasks',
+      taskIds: undefined,
+      kinds:
+        values.status ??
+        (booleans.has('suitable') ? 'suitable' : booleans.has('ranked') ? 'ranked' : ''),
+      excludeSelf: false,
+      excludeNodeId: undefined,
+      excludeAgent: undefined,
+    });
+    const statePath = values['cursor-state']
+      ? path.resolve(expandHome(String(values['cursor-state'])))
+      : cursorStatePath(
+          resolveConfigDir(config.configPath),
+          config.nodeId ?? 'node',
+          agentName,
+          `${scope}__tasks`,
+        );
+    const state = readCursorState(statePath) ?? {};
+    const cacheKey = `tasks:${project}:${JSON.stringify(options)}:${booleans.has('suitable') ? 's' : ''}:${booleans.has('ranked') ? 'r' : ''}`;
+    const savedToken = getSavedCacheToken(state, cacheKey);
+    const full = booleans.has('full');
+    // Build query manually to support cacheToken passthrough.
+    const params = new URLSearchParams();
+    if (options.status !== undefined) params.set('status', String(options.status));
+    if (options.intentId !== undefined)
+      params.set('intentId', options.intentId === null ? 'null' : String(options.intentId));
+    if (options.minPriority !== undefined) params.set('minPriority', String(options.minPriority));
+    if (booleans.has('ranked') || booleans.has('suitable')) params.set('ranked', '1');
+    if (booleans.has('suitable')) params.set('suitable', '1');
+    if (options.stale === true) params.set('stale', 'true');
+    if (options.capabilities)
+      params.set('capabilities', parseCommaList('cap', values.cap).join(','));
+    if (options.agentId) params.set('agents', String(options.agentId));
+    if (!full && savedToken) params.set('cacheToken', savedToken);
+    const result = await client.request(
+      `/api/lan/projects/${encodeURIComponent(project)}/tasks${params.toString() ? `?${params.toString()}` : ''}`,
+    );
+    const nextToken =
+      typeof result?.cacheToken === 'string'
+        ? result.cacheToken
+        : typeof result?.revision === 'string'
+          ? result.revision
+          : null;
+    const nextState = nextToken ? withSavedCacheToken(state, cacheKey, nextToken) : state;
+    const tasks = Array.isArray(result?.tasks) ? result.tasks : [];
+    await deliverAndSaveState({
+      statePath,
+      state: nextState,
+      deliver: async () => {
+        if (asJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ...result,
+                tasks,
+                projectId: project,
+                cursorState: {
+                  path: statePath,
+                  cacheKey,
+                  usedCacheToken: full ? null : savedToken,
+                },
+              },
+              null,
+              2,
+            ),
+          );
+        } else if (result?.unchanged === true) {
+          console.log(
+            `Tasks ${sanitizeTerminal(project)}: unchanged (cacheToken ${sanitizeTerminal(String(result.cacheToken ?? ''))}). Use --full for a full read.`,
+          );
+        } else {
+          printTasksHuman(tasks, project);
+        }
+      },
+    });
     return;
   }
 
