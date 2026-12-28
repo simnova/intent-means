@@ -15,6 +15,7 @@ import {
   openSync,
   readFileSync,
   rmSync,
+  statSync,
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -73,7 +74,8 @@ Commands:
   tasks --project <p> [--status <s>] [--ranked] [--suitable] [--stale] [--intent <id>] [--cap <c1,c2>] [--json]
       List shared queue tasks for a project. --stale lists only claimed
       tasks whose lease has expired.
-  task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d>] [--json]
+  task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d> | --description-file <path>] [--json]
+      Warns on stderr when --intent is omitted. JSON stdout stays machine-readable.
       Create a ranked shared task tied to an intent.
   task-claim-next --project <p> [--agent <a>] [--cap <c1,c2>] [--intent <id>] [--lease-ms <ms>] [--json]
       Atomically claim the highest-ranked suitable open task.
@@ -81,6 +83,9 @@ Commands:
       Atomically claim a specific open task.
   task-complete --project <p> --task <id> [--summary <s>] [--failed] [--json]
       Complete (or fail) a claimed task.
+  task-update --project <p> --task <id> --intent <intentId> [--expected-version <n>] [--json]
+      Link a task to an intent by updating its intentId. The intent must exist in the project.
+      --expected-version is optional; the current task version is read when omitted.
   task-release --project <p> --task <id> [--reason <r>] [--json]
       Release a claimed task back to the open queue.
   task-renew --project <p> --task <id> [--lease-ms <ms>] [--json]
@@ -200,6 +205,7 @@ const VALUE_ALIASES = new Map([
   ['title', 'title'],
   ['rationale', 'rationale'],
   ['description', 'rationale'],
+  ['description-file', 'description-file'],
   ['content', 'rationale'],
   ['tls-pin', 'tls-pin'],
   ['tlsPin', 'tls-pin'],
@@ -452,6 +458,7 @@ const COMMAND_VALUES = {
     'prefer-agent',
     'files',
     'rationale',
+    'description-file',
   ]),
   'task-claim-next': new Set([
     'config',
@@ -484,6 +491,16 @@ const COMMAND_VALUES = {
     'project',
     'task',
     'summary',
+  ]),
+  'task-update': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'intent',
+    'version',
   ]),
   'task-release': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task', 'reason']),
   'task-renew': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task', 'lease-ms']),
@@ -1042,6 +1059,51 @@ function sanitizeTerminal(value) {
     result += code < 0x20 || code === 0x7f ? ' ' : text[index];
   }
   return result;
+}
+
+const MAX_TASK_DESCRIPTION_LENGTH = 4000;
+const MAX_TEXT_FILE_BYTES = 1024 * 1024;
+
+function readTextFileOption(filePath, flag) {
+  const resolved = path.resolve(expandHome(filePath));
+  let stat;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    throw new UsageError(`Cannot read --${flag}: ${filePath} was not found`);
+  }
+  if (!stat.isFile()) {
+    throw new UsageError(`Cannot read --${flag}: ${filePath} is not a file`);
+  }
+  if (stat.size > MAX_TEXT_FILE_BYTES) {
+    throw new UsageError(
+      `--${flag} ${filePath} is ${stat.size} bytes; refusing files larger than ${MAX_TEXT_FILE_BYTES} bytes`,
+    );
+  }
+  try {
+    return readFileSync(resolved, 'utf8');
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new UsageError(`Cannot read --${flag} ${filePath}: ${detail}`);
+  }
+}
+
+function resolveDescriptionOption(values) {
+  const hasInline = values.rationale !== undefined;
+  const hasFile = values['description-file'] !== undefined;
+  if (hasInline && hasFile) {
+    throw new UsageError('Pass only one of --description or --description-file');
+  }
+  if (!hasInline && !hasFile) return undefined;
+  const raw = hasFile
+    ? readTextFileOption(values['description-file'], 'description-file')
+    : values.rationale;
+  if (raw.length > MAX_TASK_DESCRIPTION_LENGTH) {
+    throw new UsageError(
+      `description is ${raw.length} characters; must be at most ${MAX_TASK_DESCRIPTION_LENGTH} characters. Shorten the description${hasFile ? ' in --description-file' : ''}.`,
+    );
+  }
+  return raw;
 }
 
 function formatError(error) {
@@ -2165,6 +2227,12 @@ async function main() {
   if (command === 'task-create') {
     const project = requireValue(values, 'project');
     const title = requireValue(values, 'title');
+    const description = resolveDescriptionOption(values);
+    if (values.intent === undefined || values.intent.trim() === '') {
+      console.error(
+        'Warning: task-create omitted --intent, so this task will have intentId null. Pass --intent <intentId> to link it to a parent intent, or link it later with task-update --project <project> --task <taskId> --intent <intentId>.',
+      );
+    }
     const task = await client.createTask(project, {
       title,
       ...(values.intent !== undefined ? { intentId: values.intent } : {}),
@@ -2177,7 +2245,7 @@ async function main() {
       ...(values['require-agent'] !== undefined ? { requiredAgent: values['require-agent'] } : {}),
       ...(values['prefer-agent'] !== undefined ? { preferredAgent: values['prefer-agent'] } : {}),
       ...(values.files !== undefined ? { filesHint: parseCommaList('files', values.files) } : {}),
-      ...(values.rationale !== undefined ? { description: values.rationale } : {}),
+      ...(description !== undefined ? { description } : {}),
     });
     if (asJson) {
       console.log(JSON.stringify({ ...task, task }, null, 2));
@@ -2238,6 +2306,35 @@ async function main() {
       console.log(JSON.stringify({ ...task, task }, null, 2));
     } else {
       printTaskHuman(task, 'Claimed task');
+    }
+    return;
+  }
+
+  if (command === 'task-update') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    const intent = requireValue(values, 'intent');
+    let expectedVersion;
+    if (values.version !== undefined) {
+      expectedVersion = parsePositiveInteger('expected-version', values.version);
+    } else {
+      const context = await client.getTaskContext(project, taskId, { full: true });
+      const taskRecord =
+        context.task !== null && typeof context.task === 'object' ? context.task : context;
+      expectedVersion = taskRecord.version;
+      if (typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion)) {
+        throw new Error('Could not read the current task version; pass --expected-version <n>');
+      }
+    }
+    const task = await client.updateTask(project, taskId, {
+      intentId: intent,
+      expectedVersion,
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...task, task }, null, 2));
+    } else {
+      printTaskHuman(task, 'Updated task');
+      console.log(`  intentId: ${sanitizeTerminal(task.intentId ?? '')}`);
     }
     return;
   }

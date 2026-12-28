@@ -3005,7 +3005,7 @@ export class LanTeamServer {
     if (value !== undefined && value.length > maxLength) {
       throw new HttpError(400, {
         error: 'VALIDATION_ERROR',
-        message: `${field} must be at most ${maxLength} characters`,
+        message: `${field} is ${value.length} characters; must be at most ${maxLength} characters`,
       });
     }
   }
@@ -6486,7 +6486,28 @@ export class LanTeamServer {
           'preferredAgent',
           'filesHint',
         ] as const;
-        if ((!isCreator || isActivelyClaimed) && schedulingFields.some((field) => field in body)) {
+        const otherSchedulingFields = [
+          'priority',
+          'requiredCapabilities',
+          'requiredAgent',
+          'preferredAgent',
+          'filesHint',
+        ] as const;
+        // Linking a task to an intent is coordination metadata, not a
+        // scheduling change. The creator or the current assignee may set
+        // intentId, including while the task is actively claimed, so an
+        // unlinked task can be linked retroactively. Other scheduling
+        // fields keep the stricter creator-only, not-while-claimed rule.
+        const intentLinkOnly =
+          'intentId' in body && !otherSchedulingFields.some((field) => field in body);
+        if (intentLinkOnly) {
+          if (!isCreator && !isAssignee) {
+            throw forbidden();
+          }
+        } else if (
+          (!isCreator || isActivelyClaimed) &&
+          schedulingFields.some((field) => field in body)
+        ) {
           throw forbidden();
         }
       }
