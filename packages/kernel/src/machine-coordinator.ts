@@ -738,57 +738,139 @@ function appendUsageLog(root: string, entry: Record<string, unknown>): void {
   }
 }
 
-function allocateQueueSequence(dir: string): number {
-  mkdirSync(dir, { recursive: true });
-  const lockPath = path.join(dir, '.seq.lock');
-  const seqPath = path.join(dir, '.seq');
-  for (let attempt = 0; attempt < 500; attempt += 1) {
-    try {
-      mkdirSync(lockPath);
-    } catch (error) {
-      if (errCode(error) !== 'EEXIST') {
-        throw error;
-      }
-      try {
-        const ageMs = Date.now() - statSync(lockPath).mtimeMs;
-        if (ageMs > 10_000) {
-          rmSync(lockPath, { recursive: true, force: true });
-        }
-      } catch {
-        // Lock may have been released while we inspected it.
-      }
-      // Brief backoff to avoid a tight spin under contention.
-      try {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
-      } catch {
-        const until = Date.now() + 2;
-        while (Date.now() < until) {
-          // Busy-wait fallback when Atomics.wait is unavailable.
-        }
-      }
+const SEQ_MARKER_DIR = '.seq.d';
+const SEQ_MARKER_NAME = /^\d{16}$/;
+
+function readSeqCounter(seqPath: string): number {
+  try {
+    const raw = readFileSync(seqPath, 'utf8').trim();
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  } catch {
+    // Missing or corrupt sequence file starts at 0.
+  }
+  return 0;
+}
+
+function seqMarkerName(n: number): string {
+  return String(n).padStart(16, '0');
+}
+
+function listSeqMarkers(markerDir: string): number[] {
+  let names: string[];
+  try {
+    names = readdirSync(markerDir);
+  } catch {
+    return [];
+  }
+  const markers: number[] = [];
+  for (const name of names) {
+    if (!SEQ_MARKER_NAME.test(name)) {
       continue;
     }
+    const parsed = Number.parseInt(name, 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      markers.push(parsed);
+    }
+  }
+  return markers;
+}
+
+/** Creates marker n exclusively; returns false when another allocator already created it. */
+function tryCreateSeqMarker(markerDir: string, n: number): boolean {
+  const target = path.join(markerDir, seqMarkerName(n));
+  const draft = path.join(markerDir, `.draft-${process.pid}-${randomUUID()}`);
+  try {
+    writeFileSync(draft, `${n}\n`, { encoding: 'utf8', flag: 'wx' });
     try {
-      let current = 0;
-      try {
-        const raw = readFileSync(seqPath, 'utf8').trim();
-        const parsed = Number.parseInt(raw, 10);
-        if (Number.isFinite(parsed) && parsed >= 0) {
-          current = parsed;
-        }
-      } catch {
-        // Missing or corrupt sequence file starts at 0.
+      linkSync(draft, target);
+      return true;
+    } catch (error) {
+      if (errCode(error) === 'EEXIST') {
+        return false;
       }
-      const next = current + 1;
-      const tmp = `${seqPath}.tmp-${process.pid}-${randomUUID()}`;
-      writeFileSync(tmp, `${next}\n`, 'utf8');
-      renameSync(tmp, seqPath);
-      return next;
-    } finally {
+      throw error;
+    }
+  } finally {
+    rmSync(draft, { force: true });
+  }
+}
+
+/**
+ * Best-effort monotonic update of the legacy `.seq` counter so older readers and
+ * downgraded processes keep counting upward. The marker files stay authoritative.
+ */
+function publishSeqCounter(seqPath: string, n: number): void {
+  if (readSeqCounter(seqPath) >= n) {
+    return;
+  }
+  const tmp = `${seqPath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    writeFileSync(tmp, `${n}\n`, 'utf8');
+    if (readSeqCounter(seqPath) >= n) {
+      return;
+    }
+    renameSync(tmp, seqPath);
+  } catch {
+    // Marker files remain authoritative if the legacy counter cannot be written.
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/** Removes markers strictly below the current highest marker, which is always kept. */
+function compactSeqMarkers(markerDir: string): void {
+  const markers = listSeqMarkers(markerDir);
+  if (markers.length < 2) {
+    return;
+  }
+  const highest = Math.max(...markers);
+  for (const marker of markers) {
+    if (marker < highest) {
       try {
-        rmSync(lockPath, { recursive: true, force: true });
+        rmSync(path.join(markerDir, seqMarkerName(marker)), { force: true });
       } catch {
-        // Best-effort lock release.
+        // Another allocator may have compacted it first.
+      }
+    }
+  }
+}
+
+/**
+ * Allocates a unique, monotonically increasing queue sequence number.
+ *
+ * Each number is claimed by exclusively creating a marker file (hard link, which
+ * fails with EEXIST if the marker already exists). Because a claim never depends
+ * on removing another process's lock, a paused, suspended, or slow allocator can
+ * never be displaced and hand out a duplicate. This replaces the earlier
+ * `.seq.lock` directory lock, whose age-based (>10 s) stale-lock removal could
+ * let two allocators write the same sequence. A leftover `.seq.lock` is ignored.
+ * The legacy `.seq` counter is still read (so upgrades continue from it) and
+ * written monotonically for older readers.
+ */
+function allocateQueueSequence(dir: string): number {
+  mkdirSync(dir, { recursive: true });
+  const seqPath = path.join(dir, '.seq');
+  const markerDir = path.join(dir, SEQ_MARKER_DIR);
+  mkdirSync(markerDir, { recursive: true });
+  for (let attempt = 0; attempt < 10_000; attempt += 1) {
+    const markers = listSeqMarkers(markerDir);
+    const highestMarker = markers.length > 0 ? Math.max(...markers) : 0;
+    const next = Math.max(readSeqCounter(seqPath), highestMarker) + 1;
+    if (tryCreateSeqMarker(markerDir, next)) {
+      publishSeqCounter(seqPath, next);
+      compactSeqMarkers(markerDir);
+      return next;
+    }
+    // Lost the race for this number; brief backoff, then recompute the high-water mark.
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    } catch {
+      const until = Date.now() + 1;
+      while (Date.now() < until) {
+        // Busy-wait fallback when Atomics.wait is unavailable.
       }
     }
   }
