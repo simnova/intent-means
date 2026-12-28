@@ -225,6 +225,9 @@ export interface LanTaskRecord {
   filesHint: string[];
   claimedAt: string | null;
   completedAt: string | null;
+  leaseMs: number | null;
+  leaseExpiresAt: string | null;
+  stale: boolean;
   version: number;
   createdBy: string;
   createdAt: string;
@@ -422,6 +425,22 @@ export interface ClaimNextTaskInput {
   capabilities?: string[] | string;
   intentId?: string | null;
   minPriority?: number;
+  leaseMs?: number;
+}
+
+export interface RenewTaskInput {
+  leaseMs?: number;
+  expectedVersion?: number;
+  [key: string]: unknown;
+}
+
+export interface ReclaimTaskInput {
+  agentId?: string;
+  agent?: string;
+  leaseMs?: number;
+  release?: boolean;
+  expectedVersion?: number;
+  [key: string]: unknown;
 }
 
 export interface ClaimTaskInput extends ClaimNextTaskInput {
@@ -459,6 +478,7 @@ export interface ListRankedTasksOptions {
   agentId?: string;
   agent?: string;
   minPriority?: number;
+  stale?: boolean;
   [key: string]: unknown;
 }
 
@@ -496,6 +516,9 @@ const CAPABILITY_TOKEN_PATTERN = /^[a-z0-9._:-]+$/;
 const DEFAULT_BODY_LIMIT_BYTES = 256 * 1024;
 const DEFAULT_CLAIM_TTL_MS = 15 * 60 * 1000;
 const MAX_CLAIM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const DEFAULT_TASK_LEASE_MS = 1800000;
+export const MIN_TASK_LEASE_MS = 1000;
+export const MAX_TASK_LEASE_MS = 86400000;
 const DEFAULT_PAIRING_TTL_SECONDS = 300;
 const MIN_PAIRING_TTL_SECONDS = 30;
 const MAX_PAIRING_TTL_SECONDS = 900;
@@ -2678,12 +2701,89 @@ export class LanTeamServer {
         : [];
     record.claimedAt = typeof record.claimedAt === 'string' ? record.claimedAt : null;
     record.completedAt = typeof record.completedAt === 'string' ? record.completedAt : null;
+    record.leaseExpiresAt =
+      typeof record.leaseExpiresAt === 'string' &&
+      record.leaseExpiresAt.trim() !== '' &&
+      Number.isFinite(Date.parse(record.leaseExpiresAt))
+        ? record.leaseExpiresAt
+        : null;
+    record.leaseMs =
+      typeof record.leaseMs === 'number' && Number.isInteger(record.leaseMs) && record.leaseMs > 0
+        ? record.leaseMs
+        : null;
     if (typeof record.status !== 'string' || record.status.trim() === '') {
       record.status = 'open';
     }
     if (record.assignedNodeId === undefined) {
       record.assignedNodeId = null;
     }
+    this.refreshTaskStale(task);
+    return task;
+  }
+
+  private parseTaskLeaseMs(body: Record<string, unknown>, fallback?: number): number {
+    const fallbackMs =
+      fallback !== undefined &&
+      Number.isInteger(fallback) &&
+      fallback >= MIN_TASK_LEASE_MS &&
+      fallback <= MAX_TASK_LEASE_MS
+        ? fallback
+        : DEFAULT_TASK_LEASE_MS;
+    let raw: unknown;
+    let present = false;
+    for (const key of ['leaseMs', 'lease_ms', 'lease']) {
+      if (key in body && body[key] !== undefined && body[key] !== null) {
+        raw = body[key];
+        present = true;
+        break;
+      }
+    }
+    if (!present) {
+      return fallbackMs;
+    }
+    const value =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+          ? Number(raw.trim())
+          : Number.NaN;
+    if (!Number.isInteger(value) || value < MIN_TASK_LEASE_MS || value > MAX_TASK_LEASE_MS) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: `leaseMs must be an integer between ${MIN_TASK_LEASE_MS} and ${MAX_TASK_LEASE_MS}`,
+      });
+    }
+    return value;
+  }
+
+  private isTaskStale(task: LanTaskRecord, nowMs: number = this.nowMs()): boolean {
+    if (task.status !== 'claimed') {
+      return false;
+    }
+    if (typeof task.leaseExpiresAt === 'string' && task.leaseExpiresAt.trim() !== '') {
+      const expiresAtMs = Date.parse(task.leaseExpiresAt);
+      if (Number.isFinite(expiresAtMs)) {
+        return expiresAtMs <= nowMs;
+      }
+    }
+    // Backwards compatibility: tasks claimed before leases were stored have
+    // no leaseExpiresAt, so fall back to claimedAt plus the stored lease
+    // (or the default lease when leaseMs is also missing).
+    if (typeof task.claimedAt === 'string' && task.claimedAt.trim() !== '') {
+      const claimedAtMs = Date.parse(task.claimedAt);
+      if (Number.isFinite(claimedAtMs)) {
+        const leaseMs =
+          typeof task.leaseMs === 'number' && Number.isInteger(task.leaseMs) && task.leaseMs > 0
+            ? task.leaseMs
+            : DEFAULT_TASK_LEASE_MS;
+        return claimedAtMs + leaseMs <= nowMs;
+      }
+    }
+    return false;
+  }
+
+  private refreshTaskStale(task: LanTaskRecord): LanTaskRecord {
+    task.stale = this.isTaskStale(task);
     return task;
   }
 
@@ -3033,6 +3133,7 @@ export class LanTeamServer {
     agentId: string | undefined;
     intentId: string | null | undefined;
     minPriority: number | undefined;
+    leaseMs: number;
   } {
     const agentId = this.boundedStringField(
       body,
@@ -3061,7 +3162,8 @@ export class LanTeamServer {
       }
       minPriority = value;
     }
-    return { agentId, intentId, minPriority };
+    const leaseMs = this.parseTaskLeaseMs(body);
+    return { agentId, intentId, minPriority, leaseMs };
   }
 
   private latestSeqByProject(): Record<string, number> {
@@ -3547,6 +3649,7 @@ export class LanTeamServer {
           value === '1' || (value ?? '').toLowerCase() === 'true';
         const ranked = isTruthy(params.get('ranked'));
         const suitable = isTruthy(params.get('suitable'));
+        const staleOnly = isTruthy(params.get('stale'));
         const statusParam = params.get('status');
         const intentParam = params.get('intentId');
         const minPriorityParam = params.get('minPriority');
@@ -3606,6 +3709,9 @@ export class LanTeamServer {
         if (minPriority !== undefined) {
           tasks = tasks.filter((task) => (task.priority ?? 0) >= (minPriority as number));
         }
+        if (staleOnly) {
+          tasks = tasks.filter((task) => this.isTaskStale(task));
+        }
         if (suitable && matchCtx !== null) {
           tasks = tasks.filter((task) => isTaskSuitableForNode(task, matchCtx as TaskMatchContext));
         }
@@ -3620,15 +3726,23 @@ export class LanTeamServer {
       tail.length === 3 &&
       tail[0] === 'tasks' &&
       method === 'POST' &&
-      (tail[2] === 'claim' || tail[2] === 'complete' || tail[2] === 'release')
+      (tail[2] === 'claim' ||
+        tail[2] === 'complete' ||
+        tail[2] === 'release' ||
+        tail[2] === 'renew' ||
+        tail[2] === 'reclaim')
     ) {
       const taskId = tail[1] ?? '';
       if (tail[2] === 'claim') {
         await this.handleClaimTask(ctx, projectId, taskId);
       } else if (tail[2] === 'complete') {
         await this.handleCompleteTask(ctx, projectId, taskId);
-      } else {
+      } else if (tail[2] === 'release') {
         await this.handleReleaseTask(ctx, projectId, taskId);
+      } else if (tail[2] === 'renew') {
+        await this.handleRenewTask(ctx, projectId, taskId);
+      } else {
+        await this.handleReclaimTask(ctx, projectId, taskId);
       }
       return;
     }
@@ -5164,6 +5278,12 @@ export class LanTeamServer {
           : null;
       const completedAt =
         effectiveStatus === 'completed' || effectiveStatus === 'failed' ? now : null;
+      const leaseMs =
+        effectiveStatus === 'claimed' || effectiveStatus === 'in_progress'
+          ? DEFAULT_TASK_LEASE_MS
+          : null;
+      const leaseExpiresAt =
+        leaseMs !== null ? new Date(Date.parse(now) + leaseMs).toISOString() : null;
       // Explicit allowlist only: unknown body properties (e.g. accidental
       // secrets) are never persisted or echoed via the spread of `body`.
       const task: LanTaskRecord = {
@@ -5181,6 +5301,9 @@ export class LanTeamServer {
         filesHint,
         claimedAt,
         completedAt,
+        leaseMs,
+        leaseExpiresAt,
+        stale: false,
         assignedAgent: assignedAgent ?? null,
         assignedNodeId,
         resultSummary: resultSummary ?? null,
@@ -5295,9 +5418,24 @@ export class LanTeamServer {
         if (status === 'open' || status === 'pending') {
           task.claimedAt = null;
           task.completedAt = null;
+          task.leaseMs = null;
+          task.leaseExpiresAt = null;
         } else if (status === 'claimed' || status === 'in_progress') {
           task.claimedAt = task.claimedAt ?? now;
           task.completedAt = null;
+          if (task.leaseExpiresAt === null || task.leaseExpiresAt === undefined) {
+            const existingLeaseMs =
+              typeof task.leaseMs === 'number' &&
+              Number.isInteger(task.leaseMs) &&
+              task.leaseMs >= MIN_TASK_LEASE_MS &&
+              task.leaseMs <= MAX_TASK_LEASE_MS
+                ? task.leaseMs
+                : DEFAULT_TASK_LEASE_MS;
+            task.leaseMs = existingLeaseMs;
+            task.leaseExpiresAt = new Date(
+              Date.parse(task.claimedAt) + existingLeaseMs,
+            ).toISOString();
+          }
         } else if (status === 'completed' || status === 'failed') {
           task.completedAt = now;
         } else if (status === 'cancelled') {
@@ -5446,7 +5584,7 @@ export class LanTeamServer {
           message: 'expectedVersion is not supported on claim-next',
         });
       }
-      const { agentId, intentId, minPriority } = this.parseClaimNextBody(body);
+      const { agentId, intentId, minPriority, leaseMs } = this.parseClaimNextBody(body);
       const matchCtx = this.buildTaskMatchContext(principal, {
         capabilities: body.capabilities ?? body.capability ?? body.caps,
         agents: body.agents,
@@ -5467,6 +5605,9 @@ export class LanTeamServer {
       task.assignedNodeId = principal.nodeId;
       task.assignedAgent = this.assignedAgentForClaim(task, matchCtx, agentId);
       task.claimedAt = now;
+      task.leaseMs = leaseMs;
+      task.leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+      this.refreshTaskStale(task);
       task.version += 1;
       task.updatedAt = now;
       this.appendProjectEvent(
@@ -5478,6 +5619,8 @@ export class LanTeamServer {
           assignedAgent: task.assignedAgent,
           intentId: task.intentId,
           priority: task.priority,
+          leaseMs: task.leaseMs,
+          leaseExpiresAt: task.leaseExpiresAt,
           version: task.version,
         },
         principal,
@@ -5508,7 +5651,7 @@ export class LanTeamServer {
           task,
         });
       }
-      const { agentId } = this.parseClaimNextBody(body);
+      const { agentId, leaseMs } = this.parseClaimNextBody(body);
       const matchCtx = this.buildTaskMatchContext(principal, {
         capabilities: body.capabilities ?? body.capability ?? body.caps,
         agents: body.agents,
@@ -5528,6 +5671,9 @@ export class LanTeamServer {
       task.assignedNodeId = principal.nodeId;
       task.assignedAgent = this.assignedAgentForClaim(task, matchCtx, agentId);
       task.claimedAt = now;
+      task.leaseMs = leaseMs;
+      task.leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+      this.refreshTaskStale(task);
       task.version += 1;
       task.updatedAt = now;
       this.appendProjectEvent(
@@ -5539,6 +5685,8 @@ export class LanTeamServer {
           assignedAgent: task.assignedAgent,
           intentId: task.intentId,
           priority: task.priority,
+          leaseMs: task.leaseMs,
+          leaseExpiresAt: task.leaseExpiresAt,
           version: task.version,
         },
         principal,
@@ -5583,6 +5731,7 @@ export class LanTeamServer {
       task.status = finalStatus;
       task.resultSummary = summary;
       task.completedAt = now;
+      this.refreshTaskStale(task);
       task.version += 1;
       task.updatedAt = now;
       this.appendProjectEvent(
@@ -5622,6 +5771,9 @@ export class LanTeamServer {
       task.assignedAgent = null;
       task.claimedAt = null;
       task.completedAt = null;
+      task.leaseMs = null;
+      task.leaseExpiresAt = null;
+      this.refreshTaskStale(task);
       task.version += 1;
       task.updatedAt = now;
       this.appendProjectEvent(
@@ -5637,6 +5789,142 @@ export class LanTeamServer {
       );
       const releasedTask = cloneJson(task);
       return { ...releasedTask, task: releasedTask, projectId };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private async handleRenewTask(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      if (task.status !== 'claimed') {
+        throw new HttpError(409, {
+          error: 'TASK_NOT_CLAIMED',
+          message: 'Only a claimed task can be renewed',
+          task,
+        });
+      }
+      this.enforceTaskOwnership(task, principal);
+      this.checkOptionalVersion(ctx, body, task.version, task);
+      const leaseMs = this.parseTaskLeaseMs(
+        body,
+        typeof task.leaseMs === 'number' ? task.leaseMs : undefined,
+      );
+      const now = this.nowIso();
+      task.leaseMs = leaseMs;
+      task.leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+      this.refreshTaskStale(task);
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_renewed',
+        {
+          taskId: task.id,
+          assignedNodeId: task.assignedNodeId,
+          assignedAgent: task.assignedAgent,
+          leaseMs: task.leaseMs,
+          leaseExpiresAt: task.leaseExpiresAt,
+          version: task.version,
+        },
+        principal,
+      );
+      const renewedTask = cloneJson(task);
+      return { ...renewedTask, task: renewedTask, projectId };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private async handleReclaimTask(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      // The whole check-and-reassign runs inside the synchronous
+      // commitMutation block (no awaits), so parallel reclaim attempts
+      // are serialized: the first commits a fresh lease (or an open
+      // status) and every later attempt observes a non-stale task.
+      if (task.status !== 'claimed') {
+        throw new HttpError(409, {
+          error: 'TASK_NOT_CLAIMED',
+          message: 'Only a claimed task with an expired lease can be reclaimed',
+          task,
+        });
+      }
+      if (!this.isTaskStale(task)) {
+        throw new HttpError(409, {
+          error: 'TASK_LEASE_ACTIVE',
+          message: 'Task lease has not expired yet',
+          task,
+        });
+      }
+      this.checkOptionalVersion(ctx, body, task.version, task);
+      const agentId = this.boundedStringField(
+        body,
+        ['agentId', 'agent'],
+        'agentId',
+        MAX_TASK_AGENT_LENGTH,
+      );
+      const release = body.release === true || body.mode === 'release' || body.action === 'release';
+      const previousAssignedNodeId = task.assignedNodeId;
+      const previousAssignedAgent = task.assignedAgent;
+      const now = this.nowIso();
+      if (release) {
+        task.status = 'open';
+        task.assignedNodeId = null;
+        task.assignedAgent = null;
+        task.claimedAt = null;
+        task.completedAt = null;
+        task.leaseMs = null;
+        task.leaseExpiresAt = null;
+      } else {
+        const leaseMs = this.parseTaskLeaseMs(body);
+        const matchCtx = this.buildTaskMatchContext(principal, {
+          capabilities: body.capabilities ?? body.capability ?? body.caps,
+          agents: body.agents,
+          agentId: body.agentId,
+          agent: body.agent,
+        });
+        task.status = 'claimed';
+        task.assignedNodeId = principal.nodeId;
+        task.assignedAgent = this.assignedAgentForClaim(task, matchCtx, agentId);
+        task.claimedAt = now;
+        task.leaseMs = leaseMs;
+        task.leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+      }
+      this.refreshTaskStale(task);
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_reclaimed',
+        {
+          taskId: task.id,
+          status: task.status,
+          release,
+          previousAssignedNodeId,
+          previousAssignedAgent,
+          assignedNodeId: task.assignedNodeId,
+          assignedAgent: task.assignedAgent,
+          leaseMs: task.leaseMs,
+          leaseExpiresAt: task.leaseExpiresAt,
+          version: task.version,
+        },
+        principal,
+      );
+      const reclaimedTask = cloneJson(task);
+      return { ...reclaimedTask, task: reclaimedTask, projectId };
     });
     sendJson(ctx.res, 200, result);
   }
@@ -6502,6 +6790,9 @@ export class LanTeamClient {
       if (options.suitable === true) {
         params.set('suitable', '1');
       }
+      if (options.stale === true) {
+        params.set('stale', 'true');
+      }
       const caps = normalizeCapabilities(options.capabilities);
       if (caps.length > 0) {
         params.set('capabilities', caps.join(','));
@@ -6594,6 +6885,33 @@ export class LanTeamClient {
           : { ...(input as Record<string, unknown>) };
     const result = await this.request<unknown>(
       this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/release`),
+      { method: 'POST', body },
+    );
+    return this.unwrap<LanTaskRecord>(result, 'task');
+  }
+
+  async renewTask(
+    projectId: string,
+    taskId: string,
+    input: RenewTaskInput | number = {},
+  ): Promise<LanTaskRecord> {
+    const body: Record<string, unknown> =
+      typeof input === 'number' ? { leaseMs: input } : { ...(input as Record<string, unknown>) };
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/renew`),
+      { method: 'POST', body },
+    );
+    return this.unwrap<LanTaskRecord>(result, 'task');
+  }
+
+  async reclaimTask(
+    projectId: string,
+    taskId: string,
+    input: ReclaimTaskInput = {},
+  ): Promise<LanTaskRecord> {
+    const body: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/reclaim`),
       { method: 'POST', body },
     );
     return this.unwrap<LanTaskRecord>(result, 'task');

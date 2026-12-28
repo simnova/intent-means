@@ -40,18 +40,25 @@ Commands:
       [--proposal-kind <intent|high_risk_means>] [--target-decision <id>] [--json]
       Propose an intent change (or a high-risk means change against
       --target-decision) for human owner approval.
-  tasks --project <p> [--status <s>] [--ranked] [--suitable] [--intent <id>] [--cap <c1,c2>] [--json]
-      List shared queue tasks for a project.
+  tasks --project <p> [--status <s>] [--ranked] [--suitable] [--stale] [--intent <id>] [--cap <c1,c2>] [--json]
+      List shared queue tasks for a project. --stale lists only claimed
+      tasks whose lease has expired.
   task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d>] [--json]
       Create a ranked shared task tied to an intent.
-  task-claim-next --project <p> [--agent <a>] [--cap <c1,c2>] [--intent <id>] [--json]
+  task-claim-next --project <p> [--agent <a>] [--cap <c1,c2>] [--intent <id>] [--lease-ms <ms>] [--json]
       Atomically claim the highest-ranked suitable open task.
-  task-claim --project <p> --task <id> [--agent <a>] [--cap <c1,c2>] [--json]
+  task-claim --project <p> --task <id> [--agent <a>] [--cap <c1,c2>] [--lease-ms <ms>] [--json]
       Atomically claim a specific open task.
   task-complete --project <p> --task <id> [--summary <s>] [--failed] [--json]
       Complete (or fail) a claimed task.
   task-release --project <p> --task <id> [--reason <r>] [--json]
       Release a claimed task back to the open queue.
+  task-renew --project <p> --task <id> [--lease-ms <ms>] [--json]
+      Renew the lease on a claimed task (claiming node only).
+  task-reclaim --project <p> --task <id> [--agent <a>] [--lease-ms <ms>] [--release] [--json]
+      Reclaim an expired-lease claimed task for this node; with
+      --release, return it to the open queue instead. Fails with 409
+      while the lease is still active.
   model --project <p> [--json]
       Full-model project summary (intent, outcomes, constraints, repos).
   outcome --project <p> --outcome <id> [--json]
@@ -130,6 +137,9 @@ const VALUE_ALIASES = new Map([
   ['path', 'files'],
   ['ttl-ms', 'ttl'],
   ['ttlMs', 'ttl'],
+  ['lease-ms', 'lease-ms'],
+  ['leaseMs', 'lease-ms'],
+  ['lease_ms', 'lease-ms'],
   ['worktree', 'worktree'],
   ['agent', 'agent'],
   ['agent-id', 'agent'],
@@ -238,14 +248,17 @@ const BOOLEAN_FLAGS = new Set([
   'with-capacity',
   'ranked',
   'suitable',
+  'stale',
+  'release',
   'failed',
   'merge',
   'replace',
 ]);
 const COMMAND_BOOLEAN_VALUES = {
   heartbeat: new Set(['with-capacity']),
-  tasks: new Set(['ranked', 'suitable']),
+  tasks: new Set(['ranked', 'suitable', 'stale']),
   'task-complete': new Set(['failed']),
+  'task-reclaim': new Set(['release']),
   'task-link': new Set(['merge', 'replace']),
 };
 const COMMAND_VALUES = {
@@ -328,6 +341,7 @@ const COMMAND_VALUES = {
     'cap',
     'intent',
     'minPriority',
+    'lease-ms',
   ]),
   'task-claim': new Set([
     'config',
@@ -338,6 +352,7 @@ const COMMAND_VALUES = {
     'task',
     'agent',
     'cap',
+    'lease-ms',
   ]),
   'task-complete': new Set([
     'config',
@@ -349,6 +364,17 @@ const COMMAND_VALUES = {
     'summary',
   ]),
   'task-release': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task', 'reason']),
+  'task-renew': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task', 'lease-ms']),
+  'task-reclaim': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'agent',
+    'lease-ms',
+  ]),
   model: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project']),
   outcome: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'outcome']),
   means: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project']),
@@ -793,6 +819,12 @@ function parsePositiveInteger(name, raw) {
   return Number(raw);
 }
 
+function parseLeaseMsFlag(values) {
+  return values['lease-ms'] !== undefined
+    ? parsePositiveInteger('lease-ms', values['lease-ms'])
+    : undefined;
+}
+
 // Strip ANSI escape sequences and replace terminal control characters
 // (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted server-supplied
 // strings (node/agent names, event kind/summary, ...) cannot forge extra
@@ -979,6 +1011,8 @@ function printTasksHuman(tasks, project) {
         `${task.preferredAgent ? ` preferAgent=${sanitizeTerminal(task.preferredAgent)}` : ''}` +
         `${caps !== '' ? ` requires=${caps}` : ''}` +
         `${task.assignedNodeId ? ` assigned=${sanitizeTerminal(task.assignedNodeId)}` : ''}` +
+        `${task.leaseExpiresAt ? ` leaseExpiresAt=${sanitizeTerminal(task.leaseExpiresAt)}` : ''}` +
+        `${task.stale ? ' stale=true' : ''}` +
         ` ${sanitizeTerminal(task.title ?? '')}`,
     );
   }
@@ -988,6 +1022,11 @@ function printTaskHuman(task, label) {
   console.log(
     `${sanitizeTerminal(label)} ${sanitizeTerminal(task.id)} [${sanitizeTerminal(task.status)}] ${sanitizeTerminal(task.title ?? '')}`,
   );
+  if (task.leaseExpiresAt) {
+    console.log(
+      `  leaseMs: ${sanitizeTerminal(task.leaseMs ?? '')} leaseExpiresAt: ${sanitizeTerminal(task.leaseExpiresAt)} stale: ${task.stale ? 'true' : 'false'}`,
+    );
+  }
   if (task.resultSummary) {
     console.log(`  summary: ${sanitizeTerminal(task.resultSummary)}`);
   }
@@ -1357,6 +1396,7 @@ async function main() {
         : {}),
       ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
       ...(values.agent !== undefined ? { agentId: values.agent } : {}),
+      ...(booleans.has('stale') ? { stale: true } : {}),
     };
     let tasks;
     if (booleans.has('suitable')) {
@@ -1409,6 +1449,7 @@ async function main() {
         agentId = undefined;
       }
     }
+    const leaseMs = parseLeaseMsFlag(values);
     const result = await client.claimNextTask(project, {
       ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
       ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
@@ -1416,6 +1457,7 @@ async function main() {
       ...(values.minPriority !== undefined
         ? { minPriority: parseInteger('min-priority', values.minPriority) }
         : {}),
+      ...(leaseMs !== undefined ? { leaseMs } : {}),
     });
     if (asJson) {
       console.log(JSON.stringify(result, null, 2));
@@ -1438,9 +1480,11 @@ async function main() {
         agentId = undefined;
       }
     }
+    const leaseMs = parseLeaseMsFlag(values);
     const task = await client.claimTask(project, taskId, {
       ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
       ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
+      ...(leaseMs !== undefined ? { leaseMs } : {}),
     });
     if (asJson) {
       console.log(JSON.stringify({ ...task, task }, null, 2));
@@ -1477,6 +1521,47 @@ async function main() {
       console.log(JSON.stringify({ ...task, task }, null, 2));
     } else {
       printTaskHuman(task, 'Released task');
+    }
+    return;
+  }
+
+  if (command === 'task-renew') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    const leaseMs = parseLeaseMsFlag(values);
+    const task = await client.renewTask(project, taskId, {
+      ...(leaseMs !== undefined ? { leaseMs } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...task, task }, null, 2));
+    } else {
+      printTaskHuman(task, 'Renewed task');
+    }
+    return;
+  }
+
+  if (command === 'task-reclaim') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    const release = booleans.has('release');
+    let agentId = values.agent;
+    if (!release && (agentId === undefined || agentId === '')) {
+      try {
+        agentId = pickDefaultAgentId(detectReport(kernel));
+      } catch {
+        agentId = undefined;
+      }
+    }
+    const leaseMs = parseLeaseMsFlag(values);
+    const task = await client.reclaimTask(project, taskId, {
+      ...(release ? { release: true } : {}),
+      ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
+      ...(leaseMs !== undefined ? { leaseMs } : {}),
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...task, task }, null, 2));
+    } else {
+      printTaskHuman(task, release ? 'Released stale task' : 'Reclaimed task');
     }
     return;
   }
