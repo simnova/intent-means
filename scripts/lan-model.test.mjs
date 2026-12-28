@@ -190,6 +190,116 @@ async function createSourceModelDb() {
   return dir;
 }
 
+function seedBackfillFiles(dataDir) {
+  const taskId = 'task_backfill1';
+  const state = {
+    version: 1,
+    ownerTokenHash: null,
+    projects: [
+      {
+        id: 'testproj',
+        name: 'testproj',
+        createdAt: '2026-12-27T00:00:00.000Z',
+        updatedAt: '2026-12-27T01:00:00.000Z',
+        intent: null,
+        proposals: [],
+        claims: [],
+        tasks: [
+          {
+            id: taskId,
+            taskId,
+            projectId: 'testproj',
+            title: 'Backfill task',
+            description: 'did the work',
+            status: 'completed',
+            intentId: 'INT-BACKFILL',
+            priority: 0,
+            requiredCapabilities: [],
+            requiredAgent: null,
+            preferredAgent: null,
+            assignedAgent: null,
+            assignedNodeId: null,
+            resultSummary: 'Done, PR https://github.com/owner/TestRepo/pull/77',
+            filesHint: ['src/a/x.ts'],
+            claimedAt: '2026-12-27T00:30:00.000Z',
+            completedAt: '2026-12-27T01:00:00.000Z',
+            version: 2,
+            createdBy: 'owner',
+            createdAt: '2026-12-27T00:00:00.000Z',
+            updatedAt: '2026-12-27T01:00:00.000Z',
+          },
+        ],
+        events: [],
+        seq: 0,
+      },
+    ],
+    pairings: [],
+    nodes: [],
+  };
+  writeFileSync(path.join(dataDir, 'lan-state.json'), JSON.stringify(state, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  const meansEvent = {
+    id: 'evt_means_backfill',
+    seq: 1,
+    projectId: 'testproj',
+    type: 'update',
+    kind: 'means',
+    summary: 'Use approach X',
+    payload: {
+      kind: 'means',
+      means_key: 'approach-x',
+      message: 'Use approach X',
+      outcomeId: 'OUT-1',
+      taskId,
+    },
+    createdAt: '2026-12-27T00:30:00.000Z',
+  };
+  writeFileSync(path.join(dataDir, 'lan-events.ndjson'), `${JSON.stringify(meansEvent)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  writeFileSync(
+    path.join(dataDir, 'model-links.json'),
+    JSON.stringify({
+      version: 1,
+      links: {
+        [`testproj::${taskId}`]: {
+          projectId: 'testproj',
+          taskId,
+          outcomeIds: ['OUT-1'],
+          decisionIds: [],
+          meansKeys: [],
+          evidenceIds: [],
+          pullRequests: [],
+          codePaths: [],
+          intentLabel: null,
+          version: 1,
+          updatedAt: '2026-12-27T00:00:00.000Z',
+          updatedBy: 'seed',
+        },
+      },
+    }),
+    { encoding: 'utf8', mode: 0o600 },
+  );
+  return { taskId };
+}
+
+async function importSourceModel(dataDir) {
+  const source = await createSourceModelDb();
+  runOk(modelScript, [
+    'import',
+    '--source',
+    source,
+    '--data-dir',
+    dataDir,
+    '--map',
+    'testproj=prj_test',
+    '--json',
+  ]);
+}
+
 describe('lan-model CLI and server integration', () => {
   test('import copies (never opens source), preserves counts, refuses overwrite, then serves model + CLI links', async () => {
     const source = await createSourceModelDb();
@@ -398,5 +508,441 @@ describe('lan-model CLI and server integration', () => {
     assert.equal(model.status, 404);
     const modelBody = await model.json();
     assert.equal(modelBody.error, 'MODEL_NOT_CONFIGURED');
+  });
+
+  test('writable CLI: decision-create/update, evidence-record, and task-link --merge', async () => {
+    const dataDir = makeTempRoot('lan-model-writable-');
+    await importSourceModel(dataDir);
+    const port = await getFreePort();
+    const server = startServer([
+      'serve',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      '--data-dir',
+      dataDir,
+      '--projects',
+      'testproj',
+      '--no-tls',
+    ]);
+    await server.ready;
+    const url = `http://127.0.0.1:${port}`;
+    const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+    const configPath = path.join(makeTempRoot('lan-node-config-'), 'lan-node.json');
+    writeFileSync(
+      configPath,
+      JSON.stringify({ serverUrl: url, token: ownerToken, nodeId: 'owner', role: 'owner' }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    const clientJson = (args) =>
+      JSON.parse(runOk(clientScript, ['--config', configPath, ...args, '--json']).stdout);
+
+    const createdTask = await fetch(`${url}/api/lan/projects/testproj/tasks`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${ownerToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Writable CLI task', intentId: 'INT-WRITABLE' }),
+    });
+    assert.equal(createdTask.status, 201);
+    const taskId = (await createdTask.json()).task.id;
+
+    const created = clientJson([
+      'decision-create',
+      '--project',
+      'testproj',
+      '--outcome',
+      'OUT-1',
+      '--question',
+      'Which CLI means?',
+      '--contenders',
+      JSON.stringify([
+        { id: 'D-CLI:opt-1', label: 'A', github_repo_id: 111, ref: 'main', ref_verified: true },
+        { id: 'D-CLI:opt-2', label: 'B' },
+      ]),
+      '--provisional',
+      'D-CLI:opt-1',
+      '--constraints',
+      'CON-1',
+      '--task',
+      taskId,
+    ]);
+    assert.match(created.decision.id, /^D-OUT-1-/);
+    assert.equal(created.decision.status, 'open');
+    assert.equal(created.decision.version, 1);
+    assert.equal(created.decision.contenders.length, 2);
+    const decisionId = created.decision.id;
+
+    const updated = clientJson([
+      'means-update',
+      '--project',
+      'testproj',
+      '--decision',
+      decisionId,
+      '--expected-version',
+      '1',
+      '--status',
+      'awaiting_real_surface',
+    ]);
+    assert.equal(updated.decision.version, 2);
+    assert.equal(updated.decision.status, 'awaiting_real_surface');
+
+    const stale = runScript(clientScript, [
+      '--config',
+      configPath,
+      'decision-update',
+      '--project',
+      'testproj',
+      '--decision',
+      decisionId,
+      '--expected-version',
+      '1',
+      '--status',
+      'open',
+      '--json',
+    ]);
+    assert.notEqual(stale.code, 0);
+    assert.match(stale.stderr, /409|VERSION_CONFLICT|Stale/i);
+
+    const evidence = clientJson([
+      'evidence-record',
+      '--project',
+      'testproj',
+      '--target-type',
+      'decision',
+      '--target-id',
+      decisionId,
+      '--kind',
+      'benchmark',
+      '--result',
+      'pass',
+      '--uri',
+      'https://example.test/cli-bench',
+      '--metrics',
+      JSON.stringify({ summary: 'ok' }),
+      '--repo',
+      'owner/TestRepo',
+      '--env-tier',
+      'offline_ci',
+      '--task',
+      taskId,
+    ]);
+    assert.match(evidence.evidence.id, /^ev_/);
+    assert.equal(evidence.evidence.targetType, 'decision');
+    assert.equal(evidence.evidence.githubRepoId, 111);
+
+    const merged = clientJson([
+      'task-link',
+      '--merge',
+      '--project',
+      'testproj',
+      '--task',
+      taskId,
+      '--prs',
+      'https://github.com/owner/TestRepo/pull/31',
+    ]);
+    assert.deepEqual(merged.links.outcomeIds, ['OUT-1']);
+    assert.ok(merged.links.decisionIds.includes(decisionId));
+    assert.ok(merged.links.evidenceIds.includes(evidence.evidence.id));
+    assert.ok(merged.links.pullRequests.includes('https://github.com/owner/TestRepo/pull/31'));
+
+    const means = clientJson(['means', '--project', 'testproj']);
+    assert.ok(
+      means.decisions.some((d) => d.id === decisionId && d.status === 'awaiting_real_surface'),
+    );
+
+    const context = clientJson(['task-context', '--project', 'testproj', '--task', taskId]);
+    assert.ok(context.decisions.some((d) => d.id === decisionId));
+    assert.ok(context.evidence.some((e) => e.id === evidence.evidence.id));
+  });
+
+  test('backfill (offline) creates deterministic decisions/evidence idempotently and updates links', async () => {
+    const dataDir = makeTempRoot('lan-model-backfill-');
+    await importSourceModel(dataDir);
+    const { taskId } = seedBackfillFiles(dataDir);
+
+    const dryRun = JSON.parse(
+      runOk(modelScript, ['backfill', '--data-dir', dataDir, '--dry-run', '--json']).stdout,
+    );
+    assert.equal(dryRun.mode, 'offline');
+    assert.deepEqual(dryRun.planned, { decisions: 1, evidence: 1 });
+    assert.deepEqual(dryRun.created, { decisions: 0, evidence: 0 });
+
+    const first = JSON.parse(
+      runOk(modelScript, ['backfill', '--data-dir', dataDir, '--json']).stdout,
+    );
+    assert.deepEqual(first.created, { decisions: 1, evidence: 1 });
+    assert.equal(first.failures.length, 0);
+    assert.equal(first.linksUpdated, 1);
+
+    const linksFile = JSON.parse(readFileSync(path.join(dataDir, 'model-links.json'), 'utf8'));
+    const stored = linksFile.links[`testproj::${taskId}`];
+    assert.match(stored.decisionIds[0], /^D-EVT-[0-9a-f]{12}$/);
+    assert.deepEqual(stored.evidenceIds, [`ev_task_${taskId}`]);
+    assert.ok(stored.pullRequests.includes('https://github.com/owner/TestRepo/pull/77'));
+
+    const second = JSON.parse(
+      runOk(modelScript, ['backfill', '--data-dir', dataDir, '--json']).stdout,
+    );
+    assert.deepEqual(second.created, { decisions: 0, evidence: 0 });
+    assert.ok(second.skipped >= 2);
+    assert.equal(second.failures.length, 0);
+
+    // The backfilled rows are served by a fresh server over the same dir.
+    const port = await getFreePort();
+    const server = startServer([
+      'serve',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      '--data-dir',
+      dataDir,
+      '--projects',
+      'testproj',
+      '--no-tls',
+    ]);
+    await server.ready;
+    const url = `http://127.0.0.1:${port}`;
+    const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+    const configPath = path.join(makeTempRoot('lan-node-config-'), 'lan-node.json');
+    writeFileSync(
+      configPath,
+      JSON.stringify({ serverUrl: url, token: ownerToken, nodeId: 'owner', role: 'owner' }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    const means = JSON.parse(
+      runOk(clientScript, ['--config', configPath, 'means', '--project', 'testproj', '--json'])
+        .stdout,
+    );
+    assert.ok(means.decisions.some((d) => /^D-EVT-/.test(d.id)));
+    const evidence = JSON.parse(
+      runOk(clientScript, ['--config', configPath, 'evidence', '--project', 'testproj', '--json'])
+        .stdout,
+    );
+    assert.ok(evidence.evidence.some((e) => e.id === `ev_task_${taskId}`));
+  });
+
+  test('backfill creates a structured decision from a plain-summary decision event and links its task', async () => {
+    const dataDir = makeTempRoot('lan-model-backfill-plain-decision-');
+    await importSourceModel(dataDir);
+    const taskId = 'task_0123456789abcdef';
+    const summary = `DECISION RECORD for ${taskId}: use approach X`;
+    const state = {
+      version: 1,
+      ownerTokenHash: null,
+      projects: [
+        {
+          id: 'testproj',
+          name: 'testproj',
+          createdAt: '2026-12-27T00:00:00.000Z',
+          updatedAt: '2026-12-27T01:00:00.000Z',
+          intent: null,
+          proposals: [],
+          claims: [],
+          tasks: [
+            {
+              id: taskId,
+              taskId,
+              projectId: 'testproj',
+              title: 'Plain decision task',
+              description: 'did the work',
+              status: 'completed',
+              intentId: 'INT-PLAIN-DECISION',
+              priority: 0,
+              requiredCapabilities: [],
+              requiredAgent: null,
+              preferredAgent: null,
+              assignedAgent: null,
+              assignedNodeId: null,
+              resultSummary: '',
+              filesHint: [],
+              claimedAt: '2026-12-27T00:30:00.000Z',
+              completedAt: '2026-12-27T01:00:00.000Z',
+              version: 2,
+              createdBy: 'owner',
+              createdAt: '2026-12-27T00:00:00.000Z',
+              updatedAt: '2026-12-27T01:00:00.000Z',
+            },
+          ],
+          events: [],
+          seq: 0,
+        },
+      ],
+      pairings: [],
+      nodes: [],
+    };
+    writeFileSync(path.join(dataDir, 'lan-state.json'), JSON.stringify(state, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    const decisionEvent = {
+      id: 'evt_decision_plain',
+      seq: 1,
+      projectId: 'testproj',
+      type: 'update',
+      kind: 'decision',
+      summary,
+      payload: { kind: 'decision' },
+      createdAt: '2026-12-27T00:30:00.000Z',
+    };
+    writeFileSync(path.join(dataDir, 'lan-events.ndjson'), `${JSON.stringify(decisionEvent)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    writeFileSync(
+      path.join(dataDir, 'model-links.json'),
+      JSON.stringify({ version: 1, links: {} }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+
+    const first = JSON.parse(
+      runOk(modelScript, ['backfill', '--data-dir', dataDir, '--json']).stdout,
+    );
+    assert.deepEqual(first.planned, { decisions: 1, evidence: 0 });
+    assert.deepEqual(first.created, { decisions: 1, evidence: 0 });
+    assert.equal(first.failures.length, 0);
+    assert.equal(first.linksUpdated, 1);
+
+    const linksFile = JSON.parse(readFileSync(path.join(dataDir, 'model-links.json'), 'utf8'));
+    const stored = linksFile.links[`testproj::${taskId}`];
+    assert.ok(stored);
+    assert.match(stored.decisionIds[0], /^D-EVT-[0-9a-f]{12}$/);
+    const decisionId = stored.decisionIds[0];
+
+    const second = JSON.parse(
+      runOk(modelScript, ['backfill', '--data-dir', dataDir, '--json']).stdout,
+    );
+    assert.deepEqual(second.created, { decisions: 0, evidence: 0 });
+    assert.ok(second.skipped >= 1);
+    assert.equal(second.failures.length, 0);
+
+    // The backfilled row is served as a structured decision whose question
+    // is the plain summary and whose default contender is recorded.
+    const port = await getFreePort();
+    const server = startServer([
+      'serve',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      '--data-dir',
+      dataDir,
+      '--projects',
+      'testproj',
+      '--no-tls',
+    ]);
+    await server.ready;
+    const url = `http://127.0.0.1:${port}`;
+    const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+    const configPath = path.join(makeTempRoot('lan-node-config-'), 'lan-node.json');
+    writeFileSync(
+      configPath,
+      JSON.stringify({ serverUrl: url, token: ownerToken, nodeId: 'owner', role: 'owner' }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    const means = JSON.parse(
+      runOk(clientScript, ['--config', configPath, 'means', '--project', 'testproj', '--json'])
+        .stdout,
+    );
+    const decision = means.decisions.find((d) => d.id === decisionId);
+    assert.ok(decision);
+    assert.equal(decision.question, summary);
+    assert.equal(decision.contenders[0].label, 'Recorded decision');
+
+    const context = JSON.parse(
+      runOk(clientScript, [
+        '--config',
+        configPath,
+        'task-context',
+        '--project',
+        'testproj',
+        '--task',
+        taskId,
+        '--json',
+      ]).stdout,
+    );
+    assert.ok(context.decisions.some((d) => d.id === decisionId));
+  });
+
+  test('backfill --server applies through the live API without opening model-db locally', async () => {
+    const dataDir = makeTempRoot('lan-model-backfill-server-');
+    await importSourceModel(dataDir);
+    const { taskId } = seedBackfillFiles(dataDir);
+    const port = await getFreePort();
+    const server = startServer([
+      'serve',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      '--data-dir',
+      dataDir,
+      '--projects',
+      'testproj',
+      '--no-tls',
+    ]);
+    await server.ready;
+    const url = `http://127.0.0.1:${port}`;
+    const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+    const configPath = path.join(makeTempRoot('lan-node-config-'), 'lan-node.json');
+    writeFileSync(
+      configPath,
+      JSON.stringify({ serverUrl: url, token: ownerToken, nodeId: 'owner', role: 'owner' }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+
+    const first = JSON.parse(
+      runOk(modelScript, [
+        'backfill',
+        '--data-dir',
+        dataDir,
+        '--server',
+        url,
+        '--config',
+        configPath,
+        '--json',
+      ]).stdout,
+    );
+    assert.equal(first.mode, 'server');
+    assert.deepEqual(first.created, { decisions: 1, evidence: 1 });
+    assert.equal(first.failures.length, 0);
+
+    const second = JSON.parse(
+      runOk(modelScript, [
+        'backfill',
+        '--data-dir',
+        dataDir,
+        '--server',
+        url,
+        '--config',
+        configPath,
+        '--json',
+      ]).stdout,
+    );
+    assert.deepEqual(second.created, { decisions: 0, evidence: 0 });
+    assert.ok(second.skipped >= 2);
+
+    const means = JSON.parse(
+      runOk(clientScript, ['--config', configPath, 'means', '--project', 'testproj', '--json'])
+        .stdout,
+    );
+    assert.ok(means.decisions.some((d) => /^D-EVT-/.test(d.id)));
+    const context = JSON.parse(
+      runOk(clientScript, [
+        '--config',
+        configPath,
+        'task-context',
+        '--project',
+        'testproj',
+        '--task',
+        taskId,
+        '--json',
+      ]).stdout,
+    );
+    assert.ok(context.evidence.some((e) => e.id === `ev_task_${taskId}`));
+    assert.ok(context.decisions.some((d) => /^D-EVT-/.test(d.id)));
   });
 });

@@ -36,8 +36,10 @@ Commands:
       Publish an update event to a project.
   poll --project <p> [--since <seq>] [--json]
       Poll project events after a sequence cursor (default 0).
-  propose-intent --project <p> --title <t> --rationale <r> [--json]
-      Propose an intent change for human owner approval.
+  propose-intent --project <p> --title <t> --rationale <r>
+      [--proposal-kind <intent|high_risk_means>] [--target-decision <id>] [--json]
+      Propose an intent change (or a high-risk means change against
+      --target-decision) for human owner approval.
   tasks --project <p> [--status <s>] [--ranked] [--suitable] [--intent <id>] [--cap <c1,c2>] [--json]
       List shared queue tasks for a project.
   task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d>] [--json]
@@ -62,9 +64,34 @@ Commands:
       Task with resolved parent intent, outcomes, means, evidence, and PRs.
   task-link --project <p> --task <id> [--outcomes <a,b>] [--decisions <a,b>]
       [--means <a,b>] [--evidence <a,b>] [--prs <url,...>] [--code <p1,p2>]
-      [--intent <label>] [--json]
+      [--intent <label>] [--merge|--replace] [--json]
       Persist task relationships to the full model (never changes intent
-      content or approval status). Workers may add links.
+      content or approval status). Workers may add links. Default is the
+      historical per-field replace (PUT); --merge (PATCH) unions the given
+      lists into the stored lists so adding a PR link cannot wipe existing
+      outcome/decision/evidence links.
+  decision-create --project <p> --outcome <id> --question <q>
+      [--id <id>] [--surface <s>] [--status <s>] [--contenders '<json-array>']
+      [--provisional <contender-id>] [--constraints <c1,c2>] [--triggers <t1,t2>]
+      [--external-ref <ref>] [--max-rounds <n>] [--task <task-id>] [--json]
+      Create a provisional means / cage-match decision in the writable model
+      store (alias: means-create). Workers may only use open,
+      awaiting_real_surface, or revisit_flagged status and may not set a
+      verdict; certifying/retiring requires an intent-proposals submission.
+  decision-update --project <p> --decision <id> --expected-version <n>
+      [--question <q>] [--status <s>] [--surface <s>] [--contenders '<json-array>']
+      [--provisional <contender-id>] [--constraints <c1,c2>] [--triggers <t1,t2>]
+      [--external-ref <ref>] [--max-rounds <n>] [--json]
+      Update a provisional decision with optimistic concurrency (alias:
+      means-update). Stale versions answer 409.
+  evidence-record --project <p> --target-type <outcome|constraint|decision|contender>
+      --target-id <id> --kind <k> --result <pass|fail|partial|info> --uri <uri>
+      [--metrics '<json-object>'] [--head-sha <sha>] [--repo <owner/repo>]
+      [--review-surface <automated>] [--env-tier <offline_ci|local_gpu|headset_live>]
+      [--task <task-id>] [--json]
+      Record structured evidence in the writable model store. Workers may
+      not use tier real_surface_verdict or review surfaces web_reviewed /
+      headset_worn.
 
 Options:
   --config <path>   Node config file (default ~/.intentmeans/lan-node.json).
@@ -167,13 +194,59 @@ const VALUE_ALIASES = new Map([
   ['target-id', 'target-id'],
   ['min-priority', 'minPriority'],
   ['minPriority', 'minPriority'],
+  ['question', 'question'],
+  ['id', 'decision-id'],
+  ['decision-id', 'decision-id'],
+  ['surface', 'surface'],
+  ['status_', 'status'],
+  ['contenders', 'contenders'],
+  ['provisional', 'provisional'],
+  ['provisional-contender', 'provisional'],
+  ['provisional-contender-id', 'provisional'],
+  ['provisionalContenderId', 'provisional'],
+  ['constraints', 'constraints'],
+  ['constraint-ids', 'constraints'],
+  ['triggers', 'triggers'],
+  ['external-ref', 'external-ref'],
+  ['externalRef', 'external-ref'],
+  ['external', 'external-ref'],
+  ['max-rounds', 'max-rounds'],
+  ['maxRounds', 'max-rounds'],
+  ['budget', 'max-rounds'],
+  ['result', 'result'],
+  ['metrics', 'metrics'],
+  ['head-sha', 'head-sha'],
+  ['headSha', 'head-sha'],
+  ['repo', 'repo'],
+  ['repo-full-name', 'repo'],
+  ['review-surface', 'review-surface'],
+  ['reviewSurface', 'review-surface'],
+  ['env-tier', 'env-tier'],
+  ['environment-tier', 'env-tier'],
+  ['environmentTier', 'env-tier'],
+  ['uri', 'uri'],
+  ['mode', 'mode'],
+  ['proposal-kind', 'proposal-kind'],
+  ['proposalKind', 'proposal-kind'],
+  ['target-decision', 'target-decision'],
+  ['targetDecisionId', 'target-decision'],
 ]);
 const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root']);
-const BOOLEAN_FLAGS = new Set(['json', 'help', 'with-capacity', 'ranked', 'suitable', 'failed']);
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'help',
+  'with-capacity',
+  'ranked',
+  'suitable',
+  'failed',
+  'merge',
+  'replace',
+]);
 const COMMAND_BOOLEAN_VALUES = {
   heartbeat: new Set(['with-capacity']),
   tasks: new Set(['ranked', 'suitable']),
   'task-complete': new Set(['failed']),
+  'task-link': new Set(['merge', 'replace']),
 };
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
@@ -215,6 +288,8 @@ const COMMAND_VALUES = {
     'title',
     'rationale',
     'agent',
+    'proposal-kind',
+    'target-decision',
   ]),
   tasks: new Set([
     'config',
@@ -301,6 +376,105 @@ const COMMAND_VALUES = {
     'prs',
     'code',
     'intent',
+    'mode',
+  ]),
+  'decision-create': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'outcome',
+    'question',
+    'decision-id',
+    'surface',
+    'status',
+    'contenders',
+    'provisional',
+    'constraints',
+    'triggers',
+    'external-ref',
+    'max-rounds',
+    'task',
+  ]),
+  'means-create': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'outcome',
+    'question',
+    'decision-id',
+    'surface',
+    'status',
+    'contenders',
+    'provisional',
+    'constraints',
+    'triggers',
+    'external-ref',
+    'max-rounds',
+    'task',
+  ]),
+  'decision-update': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'decisions',
+    'decision-id',
+    'version',
+    'question',
+    'outcome',
+    'surface',
+    'status',
+    'contenders',
+    'provisional',
+    'constraints',
+    'triggers',
+    'external-ref',
+    'max-rounds',
+    'task',
+  ]),
+  'means-update': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'decisions',
+    'decision-id',
+    'version',
+    'question',
+    'outcome',
+    'surface',
+    'status',
+    'contenders',
+    'provisional',
+    'constraints',
+    'triggers',
+    'external-ref',
+    'max-rounds',
+    'task',
+  ]),
+  'evidence-record': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'target-type',
+    'target-id',
+    'kind',
+    'result',
+    'uri',
+    'metrics',
+    'head-sha',
+    'repo',
+    'review-surface',
+    'env-tier',
+    'task',
   ]),
 };
 
@@ -819,6 +993,53 @@ function printTaskHuman(task, label) {
   }
 }
 
+function parseJsonArrayFlag(name, raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new UsageError(`Invalid --${name}: expected a JSON array`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new UsageError(`Invalid --${name}: expected a JSON array`);
+  }
+  return parsed;
+}
+
+function parseJsonObjectFlag(name, raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new UsageError(`Invalid --${name}: expected a JSON object`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new UsageError(`Invalid --${name}: expected a JSON object`);
+  }
+  return parsed;
+}
+
+function printDecisionHuman(decision, label) {
+  console.log(
+    `${sanitizeTerminal(label)} ${sanitizeTerminal(decision.id ?? '')} [${sanitizeTerminal(decision.status ?? '')}] outcome=${sanitizeTerminal(decision.outcomeId ?? '')} surface=${sanitizeTerminal(decision.surface ?? '')} version=${sanitizeTerminal(decision.version ?? '')}`,
+  );
+  if (decision.question) {
+    console.log(`  question: ${sanitizeTerminal(decision.question)}`);
+  }
+  const contenders = Array.isArray(decision.contenders) ? decision.contenders : [];
+  if (contenders.length > 0) {
+    console.log(
+      `  contenders: ${contenders.map((c) => sanitizeTerminal(typeof c === 'object' && c !== null ? (c.id ?? '?') : '?')).join(', ')}`,
+    );
+  }
+}
+
+function printEvidenceHuman(evidence, label) {
+  console.log(
+    `${sanitizeTerminal(label)} ${sanitizeTerminal(evidence.id ?? '')} [${sanitizeTerminal(evidence.result ?? '')}] ${sanitizeTerminal(evidence.targetType ?? '')}:${sanitizeTerminal(evidence.targetId ?? '')} ${sanitizeTerminal(evidence.uri ?? '')}`,
+  );
+}
+
 function printModelHuman(model) {
   const intent = model.intent ?? null;
   console.log(
@@ -1111,6 +1332,10 @@ async function main() {
       rationale,
       content: rationale,
       ...(values.agent !== undefined ? { agentId: values.agent } : {}),
+      ...(values['proposal-kind'] !== undefined ? { proposalKind: values['proposal-kind'] } : {}),
+      ...(values['target-decision'] !== undefined
+        ? { targetDecisionId: values['target-decision'] }
+        : {}),
     });
     if (asJson) {
       console.log(JSON.stringify({ ...proposal, proposal }, null, 2));
@@ -1322,6 +1547,138 @@ async function main() {
     return;
   }
 
+  if (command === 'decision-create' || command === 'means-create') {
+    const project = requireValue(values, 'project');
+    const outcome = requireValue(values, 'outcome');
+    const question = requireValue(values, 'question');
+    const body = {
+      outcomeId: outcome,
+      question,
+      ...(values['decision-id'] !== undefined ? { id: values['decision-id'] } : {}),
+      ...(values.surface !== undefined ? { surface: values.surface } : {}),
+      ...(values.status !== undefined ? { status: values.status } : {}),
+      ...(values.contenders !== undefined
+        ? { contenders: parseJsonArrayFlag('contenders', values.contenders) }
+        : {}),
+      ...(values.provisional !== undefined ? { provisionalContenderId: values.provisional } : {}),
+      ...(values.constraints !== undefined
+        ? { constraintIds: parseCommaList('constraints', values.constraints) }
+        : {}),
+      ...(values.triggers !== undefined
+        ? { triggers: parseCommaList('triggers', values.triggers) }
+        : {}),
+      ...(values['external-ref'] !== undefined ? { externalRef: values['external-ref'] } : {}),
+      ...(values['max-rounds'] !== undefined
+        ? { budget: { max_rounds: parsePositiveInteger('max-rounds', values['max-rounds']) } }
+        : {}),
+      ...(values.task !== undefined ? { taskId: values.task } : {}),
+    };
+    const decision =
+      typeof client.createDecision === 'function'
+        ? await client.createDecision(project, body)
+        : (
+            await client.request(`/api/lan/projects/${encodeURIComponent(project)}/decisions`, {
+              method: 'POST',
+              body,
+            })
+          ).decision;
+    if (asJson) {
+      console.log(JSON.stringify({ ...decision, decision }, null, 2));
+    } else {
+      printDecisionHuman(decision, 'Created decision');
+    }
+    return;
+  }
+
+  if (command === 'decision-update' || command === 'means-update') {
+    const project = requireValue(values, 'project');
+    const decisionId = values['decision-id'] ?? values.decisions;
+    if (decisionId === undefined || decisionId === '') {
+      throw new UsageError('Missing required option: --decision');
+    }
+    const expectedVersion = parsePositiveInteger(
+      'expected-version',
+      requireValue(values, 'version'),
+    );
+    const body = {
+      expectedVersion,
+      ...(values.question !== undefined ? { question: values.question } : {}),
+      ...(values.status !== undefined ? { status: values.status } : {}),
+      ...(values.surface !== undefined ? { surface: values.surface } : {}),
+      ...(values.contenders !== undefined
+        ? { contenders: parseJsonArrayFlag('contenders', values.contenders) }
+        : {}),
+      ...(values.provisional !== undefined ? { provisionalContenderId: values.provisional } : {}),
+      ...(values.constraints !== undefined
+        ? { constraintIds: parseCommaList('constraints', values.constraints) }
+        : {}),
+      ...(values.triggers !== undefined
+        ? { triggers: parseCommaList('triggers', values.triggers) }
+        : {}),
+      ...(values['external-ref'] !== undefined ? { externalRef: values['external-ref'] } : {}),
+      ...(values['max-rounds'] !== undefined
+        ? { budget: { max_rounds: parsePositiveInteger('max-rounds', values['max-rounds']) } }
+        : {}),
+      ...(values.task !== undefined ? { taskId: values.task } : {}),
+    };
+    const decision =
+      typeof client.updateDecision === 'function'
+        ? await client.updateDecision(project, decisionId, body)
+        : (
+            await client.request(
+              `/api/lan/projects/${encodeURIComponent(project)}/decisions/${encodeURIComponent(decisionId)}`,
+              { method: 'PATCH', body },
+            )
+          ).decision;
+    if (asJson) {
+      console.log(JSON.stringify({ ...decision, decision }, null, 2));
+    } else {
+      printDecisionHuman(decision, 'Updated decision');
+    }
+    return;
+  }
+
+  if (command === 'evidence-record') {
+    const project = requireValue(values, 'project');
+    const targetType = requireValue(values, 'target-type');
+    const targetId = requireValue(values, 'target-id');
+    const kind = requireValue(values, 'kind');
+    const result = requireValue(values, 'result');
+    const uri = requireValue(values, 'uri');
+    const body = {
+      targetType,
+      targetId,
+      kind,
+      result,
+      uri,
+      ...(values.metrics !== undefined
+        ? { metrics: parseJsonObjectFlag('metrics', values.metrics) }
+        : {}),
+      ...(values['head-sha'] !== undefined ? { headSha: values['head-sha'] } : {}),
+      ...(values.repo !== undefined ? { repoFullName: values.repo } : {}),
+      ...(values['review-surface'] !== undefined
+        ? { reviewSurface: values['review-surface'] }
+        : {}),
+      ...(values['env-tier'] !== undefined ? { environmentTier: values['env-tier'] } : {}),
+      ...(values.task !== undefined ? { taskId: values.task } : {}),
+    };
+    const evidence =
+      typeof client.recordEvidence === 'function'
+        ? await client.recordEvidence(project, body)
+        : (
+            await client.request(`/api/lan/projects/${encodeURIComponent(project)}/evidence`, {
+              method: 'POST',
+              body,
+            })
+          ).evidence;
+    if (asJson) {
+      console.log(JSON.stringify({ ...evidence, evidence }, null, 2));
+    } else {
+      printEvidenceHuman(evidence, 'Recorded evidence');
+    }
+    return;
+  }
+
   if (command === 'task-link') {
     const project = requireValue(values, 'project');
     const taskId = requireValue(values, 'task');
@@ -1339,7 +1696,16 @@ async function main() {
         'task-link requires at least one of --outcomes, --decisions, --means, --evidence, --prs, --code, --intent',
       );
     }
-    const links = await client.putTaskLinks(project, taskId, {
+    if (booleans.has('merge') && booleans.has('replace')) {
+      throw new UsageError('task-link: pass only one of --merge or --replace');
+    }
+    const mode =
+      values.mode ??
+      (booleans.has('merge') ? 'merge' : booleans.has('replace') ? 'replace' : undefined);
+    if (mode !== undefined && mode !== 'merge' && mode !== 'replace') {
+      throw new UsageError('Invalid --mode: expected "merge" or "replace"');
+    }
+    const linkInput = {
       ...(values.outcomes !== undefined
         ? { outcomeIds: parseCommaList('outcomes', values.outcomes) }
         : {}),
@@ -1353,7 +1719,14 @@ async function main() {
       ...(values.prs !== undefined ? { pullRequests: parseCommaList('prs', values.prs) } : {}),
       ...(values.code !== undefined ? { codePaths: parseCommaList('code', values.code) } : {}),
       ...(values.intent !== undefined ? { intentLabel: values.intent } : {}),
-    });
+      ...(mode !== undefined ? { mode } : {}),
+    };
+    // Backward compatible default: PUT per-field replace. --merge uses
+    // PATCH so existing outcome/decision/evidence links are preserved.
+    const links =
+      mode === 'merge' && typeof client.patchTaskLinks === 'function'
+        ? await client.patchTaskLinks(project, taskId, linkInput)
+        : await client.putTaskLinks(project, taskId, linkInput);
     if (asJson) {
       console.log(JSON.stringify({ ...links, links }, null, 2));
     } else {

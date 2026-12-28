@@ -54,7 +54,8 @@ Options:
                            binding plus an SSH tunnel.
   --port <port>            Listen port (default 4310; 0 picks a free port).
   --data-dir <dir>         Durable state directory (default ~/.intentmeans/lan-data).
-  --model-db <dir>         Read-only full-model PGLite copy to serve (default
+  --model-db <dir>         LAN-owned full-model PGLite copy to serve as the
+                           single authoritative writable store (default
                            <data-dir>/model-db when it exists; see
                            scripts/lan-model.mjs import and docs/lan-full-model.md).
   --projects <a,b,c>       Projects to seed idempotently on boot.

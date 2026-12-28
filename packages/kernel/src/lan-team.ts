@@ -36,13 +36,23 @@ import {
   DEFAULT_LAN_MODEL_MAP,
   emptyLanTaskLinks,
   extractGithubPullRequestUrls,
+  type LanModelActor,
+  LanModelConflictError,
+  type LanModelDecision,
+  type LanModelDecisionCreateInput,
+  type LanModelDecisionUpdateInput,
+  type LanModelEvidence,
+  type LanModelEvidenceCreateInput,
   type LanModelEvidenceResult,
+  LanModelForbiddenError,
   type LanModelMap,
   type LanModelMeansResult,
+  LanModelNotFoundError,
   type LanModelOutcomeDetail,
   type LanModelProjectSummary,
   type LanModelStoreLike,
   LanModelUnavailableError,
+  LanModelValidationError,
   type LanTaskLinks,
   type LanTaskLinksInput,
   normalizeGithubPullRequestUrl,
@@ -62,11 +72,18 @@ import {
 import type { MachineCapacitySnapshot } from './machine-coordinator.js';
 
 export type {
+  LanModelActor,
   LanModelApprovalStatus,
   LanModelBoundedContext,
   LanModelConstraint,
+  LanModelContenderInput,
   LanModelDecision,
+  LanModelDecisionCreateInput,
+  LanModelDecisionStatus,
+  LanModelDecisionUpdateInput,
   LanModelEvidence,
+  LanModelEvidenceCreateInput,
+  LanModelEvidenceTargetType,
   LanModelIntent,
   LanModelMap,
   LanModelMapEntry,
@@ -86,7 +103,11 @@ export {
   createPgliteLanModelStore,
   DEFAULT_LAN_MODEL_MAP,
   extractGithubPullRequestUrls,
+  LanModelConflictError,
+  LanModelForbiddenError,
+  LanModelNotFoundError,
   LanModelUnavailableError,
+  LanModelValidationError,
   normalizeGithubPullRequestUrl,
   PgliteLanModelStore,
   parseLanModelMap,
@@ -147,6 +168,8 @@ export interface LanIntentProposal {
   title: string | null;
   content: string | null;
   rationale: string | null;
+  proposalKind?: 'intent' | 'high_risk_means';
+  targetDecisionId?: string | null;
   createdAt: string;
   updatedAt: string;
   version: number;
@@ -324,8 +347,10 @@ export interface LanTeamServerOptions {
    */
   tls?: boolean | { cert: string; key: string };
   /**
-   * PGLite full-model database directory to serve read-only through the
-   * `/model` routes. Defaults to `<dataDir>/model-db` when that directory
+   * PGLite full-model database directory served through the `/model`
+   * routes and the authenticated writable decision/evidence routes. It is
+   * the single authoritative writable store, opened only in this server
+   * process. Defaults to `<dataDir>/model-db` when that directory
    * exists; without either, model routes report not configured and every
    * other route behaves exactly as before.
    */
@@ -3448,6 +3473,30 @@ export class LanTeamServer {
       await this.handleModelEvidence(ctx, projectId);
       return;
     }
+    // Writable model routes: provisional means / cage-match decisions and
+    // structured evidence. The single-process PGLite store serializes and
+    // transaction-wraps every write; governance (worker 403s) is enforced
+    // in the store and mapped to HTTP errors below.
+    if (
+      tail.length === 1 &&
+      (tail[0] === 'means' || tail[0] === 'decisions') &&
+      method === 'POST'
+    ) {
+      await this.handleCreateModelDecision(ctx, projectId);
+      return;
+    }
+    if (
+      tail.length === 2 &&
+      (tail[0] === 'decisions' || tail[0] === 'means') &&
+      (method === 'PATCH' || method === 'PUT')
+    ) {
+      await this.handleUpdateModelDecision(ctx, projectId, tail[1] ?? '');
+      return;
+    }
+    if (tail.length === 1 && tail[0] === 'evidence' && method === 'POST') {
+      await this.handleRecordModelEvidence(ctx, projectId);
+      return;
+    }
     if (tail.length === 1 && tail[0] === 'claims') {
       if (method === 'POST') {
         await this.handleCreateClaim(ctx, projectId);
@@ -3611,7 +3660,7 @@ export class LanTeamServer {
         await this.handleGetTaskLinks(ctx, projectId, taskId);
         return;
       }
-      if (method === 'PUT' || method === 'POST') {
+      if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
         await this.handlePutTaskLinks(ctx, projectId, taskId);
         return;
       }
@@ -3781,6 +3830,304 @@ export class LanTeamServer {
       projectId,
       modelProjectId: summary?.modelProjectId ?? null,
       evidence: result.evidence,
+    });
+  }
+
+  private modelWriteError(error: unknown): HttpError {
+    if (error instanceof HttpError) {
+      return error;
+    }
+    if (error instanceof LanModelForbiddenError) {
+      return new HttpError(403, { error: 'FORBIDDEN', message: error.message });
+    }
+    if (error instanceof LanModelConflictError) {
+      return new HttpError(409, {
+        error: 'VERSION_CONFLICT',
+        message: error.message,
+        ...(error.currentVersion !== undefined ? { currentVersion: error.currentVersion } : {}),
+      });
+    }
+    if (error instanceof LanModelValidationError) {
+      return new HttpError(400, { error: 'VALIDATION_ERROR', message: error.message });
+    }
+    if (error instanceof LanModelNotFoundError) {
+      return new HttpError(404, { error: 'NOT_FOUND', message: error.message });
+    }
+    return this.modelUnavailable(error);
+  }
+
+  private extractPrUrls(values: readonly unknown[]): string[] {
+    const out: string[] = [];
+    for (const value of values) {
+      if (typeof value === 'string') {
+        const normalized = normalizeGithubPullRequestUrl(value);
+        const candidates = normalized !== null ? [normalized] : extractGithubPullRequestUrls(value);
+        for (const url of candidates) {
+          if (!out.includes(url)) {
+            out.push(url);
+          }
+        }
+      } else if (Array.isArray(value)) {
+        for (const url of this.extractPrUrls(value)) {
+          if (!out.includes(url)) {
+            out.push(url);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private mergeTaskLinksForModelWrite(
+    projectId: string,
+    taskId: string,
+    principal: Principal,
+    partial: {
+      outcomeIds?: string[];
+      decisionIds?: string[];
+      evidenceIds?: string[];
+      pullRequests?: string[];
+    },
+  ): LanTaskLinks {
+    const existing = this.storedLinks(projectId, taskId);
+    const union = (current: string[], added: string[] | undefined): string[] =>
+      added === undefined ? current : this.dedupeStrings([...current, ...added]);
+    const candidate: LanTaskLinks = {
+      ...existing,
+      outcomeIds: union(existing.outcomeIds, partial.outcomeIds),
+      decisionIds: union(existing.decisionIds, partial.decisionIds),
+      evidenceIds: union(existing.evidenceIds, partial.evidenceIds),
+      pullRequests: union(existing.pullRequests, partial.pullRequests),
+      version: existing.version + 1,
+      updatedAt: this.nowIso(),
+      updatedBy: principal.nodeId,
+    };
+    let snapshot = '';
+    try {
+      snapshot = JSON.stringify(this.modelLinkRecords);
+    } catch {
+      snapshot = '';
+    }
+    try {
+      this.modelLinkRecords[LanTeamServer.linkKey(projectId, taskId)] = candidate;
+      this.persistModelLinks();
+    } catch (error) {
+      if (snapshot !== '') {
+        try {
+          this.modelLinkRecords = JSON.parse(snapshot) as Record<string, LanTaskLinks>;
+        } catch {
+          // Keep original error.
+        }
+      }
+      throw error;
+    }
+    return candidate;
+  }
+
+  private emitLanModelEvent(
+    projectId: string,
+    type: string,
+    payload: Record<string, unknown>,
+    principal: Principal,
+  ): void {
+    try {
+      this.commitMutation(() => {
+        const project = this.requireProject(projectId);
+        this.appendProjectEvent(project, type, payload, principal);
+        return true;
+      });
+    } catch {
+      // The structured model row is authoritative; the LAN event mirror
+      // also lands in lan-events.ndjson via appendProjectEvent best-effort.
+    }
+  }
+
+  private requireExistingTask(projectId: string, taskId: string): void {
+    const project = this.requireProject(projectId);
+    if (!project.tasks.some((entry) => entry.id === taskId)) {
+      throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
+    }
+  }
+
+  private async handleCreateModelDecision(ctx: RequestContext, projectId: string): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const store = this.requireModelStore(projectId);
+    const body = bodyRecord(await this.readBody(ctx));
+    const taskId = stringField(body, ['taskId', 'task']);
+    if (taskId !== undefined) {
+      this.requireExistingTask(projectId, taskId);
+    }
+    let decision: LanModelDecision;
+    try {
+      decision = await store.createDecision(projectId, body as LanModelDecisionCreateInput, {
+        role: principal.role,
+        nodeId: principal.nodeId,
+      } satisfies LanModelActor);
+    } catch (error) {
+      throw this.modelWriteError(error);
+    }
+    let links: LanTaskLinks | undefined;
+    if (taskId !== undefined) {
+      const contenderValues: unknown[] = [];
+      for (const contender of decision.contenders) {
+        if (isRecord(contender)) {
+          contenderValues.push(
+            contender.pr_urls,
+            contender.prUrls,
+            contender.pullRequests,
+            contender.pull_requests,
+            contender.summary,
+          );
+        }
+      }
+      const pullRequests = this.extractPrUrls([
+        body.pullRequests,
+        body.prs,
+        body.prLinks,
+        ...contenderValues,
+      ]);
+      links = this.mergeTaskLinksForModelWrite(projectId, taskId, principal, {
+        outcomeIds: decision.outcomeId !== '' ? [decision.outcomeId] : undefined,
+        decisionIds: [decision.id],
+        ...(pullRequests.length > 0 ? { pullRequests } : {}),
+      });
+    }
+    this.emitLanModelEvent(
+      projectId,
+      'decision_created',
+      {
+        decisionId: decision.id,
+        outcomeId: decision.outcomeId,
+        status: decision.status,
+        ...(taskId !== undefined ? { taskId } : {}),
+        summary: `Decision ${decision.id} created for outcome ${decision.outcomeId}`,
+      },
+      principal,
+    );
+    sendJson(ctx.res, 201, {
+      ...decision,
+      decision,
+      projectId,
+      ...(taskId !== undefined ? { taskId } : {}),
+      ...(links !== undefined ? { links, taskLinks: links } : {}),
+    });
+  }
+
+  private async handleUpdateModelDecision(
+    ctx: RequestContext,
+    projectId: string,
+    decisionId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const store = this.requireModelStore(projectId);
+    const body = bodyRecord(await this.readBody(ctx));
+    const taskId = stringField(body, ['taskId', 'task']);
+    if (taskId !== undefined) {
+      this.requireExistingTask(projectId, taskId);
+    }
+    let decision: LanModelDecision;
+    try {
+      decision = await store.updateDecision(
+        projectId,
+        decisionId,
+        body as LanModelDecisionUpdateInput,
+        { role: principal.role, nodeId: principal.nodeId } satisfies LanModelActor,
+      );
+    } catch (error) {
+      throw this.modelWriteError(error);
+    }
+    let links: LanTaskLinks | undefined;
+    if (taskId !== undefined) {
+      links = this.mergeTaskLinksForModelWrite(projectId, taskId, principal, {
+        outcomeIds: decision.outcomeId !== '' ? [decision.outcomeId] : undefined,
+        decisionIds: [decision.id],
+      });
+    }
+    this.emitLanModelEvent(
+      projectId,
+      'decision_updated',
+      {
+        decisionId: decision.id,
+        outcomeId: decision.outcomeId,
+        status: decision.status,
+        version: decision.version,
+        ...(taskId !== undefined ? { taskId } : {}),
+        summary: `Decision ${decision.id} updated to version ${decision.version ?? '?'}`,
+      },
+      principal,
+    );
+    sendJson(ctx.res, 200, {
+      ...decision,
+      decision,
+      projectId,
+      ...(taskId !== undefined ? { taskId } : {}),
+      ...(links !== undefined ? { links, taskLinks: links } : {}),
+    });
+  }
+
+  private async handleRecordModelEvidence(ctx: RequestContext, projectId: string): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const store = this.requireModelStore(projectId);
+    const body = bodyRecord(await this.readBody(ctx));
+    const taskId = stringField(body, ['taskId', 'task']);
+    if (taskId !== undefined) {
+      this.requireExistingTask(projectId, taskId);
+    }
+    let evidence: LanModelEvidence;
+    try {
+      evidence = await store.recordEvidence(projectId, body as LanModelEvidenceCreateInput, {
+        role: principal.role,
+        nodeId: principal.nodeId,
+      } satisfies LanModelActor);
+    } catch (error) {
+      throw this.modelWriteError(error);
+    }
+    let links: LanTaskLinks | undefined;
+    if (taskId !== undefined) {
+      const metrics = isRecord(evidence.metrics) ? evidence.metrics : {};
+      const pullRequests = this.extractPrUrls([
+        body.pullRequests,
+        body.prs,
+        evidence.uri,
+        metrics.prUrls,
+        metrics.pr_urls,
+        metrics.pullRequests,
+      ]);
+      const partial: Parameters<LanTeamServer['mergeTaskLinksForModelWrite']>[3] = {
+        evidenceIds: [evidence.id],
+        ...(pullRequests.length > 0 ? { pullRequests } : {}),
+      };
+      if (evidence.targetType === 'outcome') {
+        partial.outcomeIds = [evidence.targetId];
+      } else if (evidence.targetType === 'decision') {
+        partial.decisionIds = [evidence.targetId];
+      } else if (evidence.targetType === 'contender') {
+        const separator = evidence.targetId.lastIndexOf(':');
+        if (separator > 0) {
+          partial.decisionIds = [evidence.targetId.slice(0, separator)];
+        }
+      }
+      links = this.mergeTaskLinksForModelWrite(projectId, taskId, principal, partial);
+    }
+    this.emitLanModelEvent(
+      projectId,
+      'evidence_recorded',
+      {
+        evidenceId: evidence.id,
+        targetType: evidence.targetType,
+        targetId: evidence.targetId,
+        result: evidence.result,
+        ...(taskId !== undefined ? { taskId } : {}),
+        summary: `Evidence ${evidence.id} recorded for ${evidence.targetType} ${evidence.targetId}`,
+      },
+      principal,
+    );
+    sendJson(ctx.res, 201, {
+      ...evidence,
+      evidence,
+      projectId,
+      ...(taskId !== undefined ? { taskId } : {}),
+      ...(links !== undefined ? { links, taskLinks: links } : {}),
     });
   }
 
@@ -4103,6 +4450,25 @@ export class LanTeamServer {
       intentLabel = body.intentId.trim() || null;
     }
 
+    const modeRaw = stringField(body, ['mode']) ?? ctx.url.searchParams.get('mode') ?? undefined;
+    if (
+      modeRaw !== undefined &&
+      modeRaw !== 'merge' &&
+      modeRaw !== 'replace' &&
+      modeRaw !== 'add' &&
+      modeRaw !== 'append'
+    ) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'mode must be "merge" or "replace"',
+      });
+    }
+    // PUT/POST keep the historical per-field replace behaviour; PATCH (or
+    // mode:"merge" / merge:true) unions provided lists into the stored
+    // lists so adding a PR link cannot wipe outcome/decision links.
+    const mergeMode =
+      modeRaw !== undefined ? modeRaw !== 'replace' : body.merge === true || ctx.method === 'PATCH';
+
     const provided: LanTaskLinksInput = {
       ...(outcomeIds !== undefined ? { outcomeIds } : {}),
       ...(decisionIds !== undefined ? { decisionIds } : {}),
@@ -4141,15 +4507,30 @@ export class LanTeamServer {
     }
 
     const existing = this.storedLinks(projectId, taskId);
+    const unionOrReplace = (
+      current: string[],
+      incoming: string[] | undefined,
+    ): string[] | undefined => {
+      if (incoming === undefined) {
+        return undefined;
+      }
+      return mergeMode ? this.dedupeStrings([...current, ...incoming]) : incoming;
+    };
+    const mergedOutcomeIds = unionOrReplace(existing.outcomeIds, outcomeIds);
+    const mergedDecisionIds = unionOrReplace(existing.decisionIds, decisionIds);
+    const mergedMeansKeys = unionOrReplace(existing.meansKeys, meansKeys);
+    const mergedEvidenceIds = unionOrReplace(existing.evidenceIds, evidenceIds);
+    const mergedPullRequests = unionOrReplace(existing.pullRequests, pullRequests);
+    const mergedCodePaths = unionOrReplace(existing.codePaths, codePaths);
     const candidate: LanTaskLinks = {
       ...existing,
-      ...(outcomeIds !== undefined ? { outcomeIds } : {}),
-      ...(decisionIds !== undefined ? { decisionIds } : {}),
-      ...(meansKeys !== undefined ? { meansKeys } : {}),
-      ...(evidenceIds !== undefined ? { evidenceIds } : {}),
-      ...(pullRequests !== undefined ? { pullRequests } : {}),
-      ...(codePaths !== undefined ? { codePaths } : {}),
-      ...(intentLabel !== undefined ? { intentLabel } : {}),
+      ...(mergedOutcomeIds !== undefined ? { outcomeIds: mergedOutcomeIds } : {}),
+      ...(mergedDecisionIds !== undefined ? { decisionIds: mergedDecisionIds } : {}),
+      ...(mergedMeansKeys !== undefined ? { meansKeys: mergedMeansKeys } : {}),
+      ...(mergedEvidenceIds !== undefined ? { evidenceIds: mergedEvidenceIds } : {}),
+      ...(mergedPullRequests !== undefined ? { pullRequests: mergedPullRequests } : {}),
+      ...(mergedCodePaths !== undefined ? { codePaths: mergedCodePaths } : {}),
+      ...(intentLabel !== undefined && !(mergeMode && intentLabel === null) ? { intentLabel } : {}),
       version: existing.version + 1,
       updatedAt: this.nowIso(),
       updatedBy: principal.nodeId,
@@ -4415,7 +4796,10 @@ export class LanTeamServer {
       delete body.intent;
     }
     const result = this.commitMutation(() => {
-      const principal = this.requireOwner(ctx, 'Intent changes require human owner approval');
+      const principal = this.requireOwner(
+        ctx,
+        'Intent changes require human owner approval; workers should submit a proposal via POST /intent-proposals (proposalKind "intent") instead',
+      );
       const project = this.requireProject(projectId);
       const existing = project.intent;
       const currentVersion = existing?.version ?? 0;
@@ -4470,10 +4854,26 @@ export class LanTeamServer {
       const project = this.requireProject(projectId);
       const now = this.nowIso();
       const rationale = stringField(body, ['rationale']) ?? null;
+      const proposalKindRaw = stringField(body, ['proposalKind', 'proposal_kind']);
+      if (
+        proposalKindRaw !== undefined &&
+        proposalKindRaw !== 'intent' &&
+        proposalKindRaw !== 'high_risk_means'
+      ) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'proposalKind must be "intent" or "high_risk_means"',
+        });
+      }
+      const targetDecisionId =
+        stringField(body, ['targetDecisionId', 'target_decision_id', 'decisionId']) ?? null;
       // Strict allowlist: the id is always minted here and every other
       // client-supplied field (approvedBy, a forged status/proposedBy,
       // arbitrary extras) is ignored so a worker cannot forge the human
-      // approval gate by smuggling fields into the stored proposal.
+      // approval gate by smuggling fields into the stored proposal. The
+      // only extra allowlisted fields are proposalKind/targetDecisionId,
+      // which let workers formally propose certifying, retiring, or
+      // changing a certified decision for owner approval.
       const proposal: LanIntentProposal = {
         id: `proposal_${randomHex(12)}`,
         projectId,
@@ -4484,6 +4884,8 @@ export class LanTeamServer {
         title: stringField(body, ['title', 'name']) ?? null,
         content: this.intentContent(body) ?? rationale,
         rationale,
+        proposalKind: proposalKindRaw ?? 'intent',
+        targetDecisionId,
         version: 1,
         createdAt: now,
         updatedAt: now,
@@ -4492,7 +4894,12 @@ export class LanTeamServer {
       this.appendProjectEvent(
         project,
         'intent_proposal_created',
-        { proposalId: proposal.id, agentId: proposal.agentId },
+        {
+          proposalId: proposal.id,
+          agentId: proposal.agentId,
+          proposalKind: proposal.proposalKind,
+          targetDecisionId: proposal.targetDecisionId,
+        },
         principal,
       );
       return { ...proposal, proposal, projectId };
@@ -6312,6 +6719,68 @@ export class LanTeamClient {
     links: LanTaskLinksInput,
   ): Promise<LanTaskLinks> {
     return this.putTaskLinks(projectId, taskId, links);
+  }
+
+  /** Additive union merge of task links (PATCH; never wipes existing lists). */
+  async patchTaskLinks(
+    projectId: string,
+    taskId: string,
+    links: LanTaskLinksInput,
+  ): Promise<LanTaskLinks> {
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/links`),
+      { method: 'PATCH', body: { ...links, mode: links.mode ?? 'merge' } },
+    );
+    return this.unwrap<LanTaskLinks>(result, 'links');
+  }
+
+  async createDecision(
+    projectId: string,
+    input: LanModelDecisionCreateInput & { taskId?: string },
+  ): Promise<LanModelDecision> {
+    const result = await this.request<unknown>(this.projectPath(projectId, '/decisions'), {
+      method: 'POST',
+      body: input,
+    });
+    return this.unwrap<LanModelDecision>(result, 'decision');
+  }
+
+  async createMeans(
+    projectId: string,
+    input: LanModelDecisionCreateInput & { taskId?: string },
+  ): Promise<LanModelDecision> {
+    return this.createDecision(projectId, input);
+  }
+
+  async updateDecision(
+    projectId: string,
+    decisionId: string,
+    input: LanModelDecisionUpdateInput & { taskId?: string },
+  ): Promise<LanModelDecision> {
+    const result = await this.request<unknown>(
+      this.projectPath(projectId, `/decisions/${encodeURIComponent(decisionId)}`),
+      { method: 'PATCH', body: input },
+    );
+    return this.unwrap<LanModelDecision>(result, 'decision');
+  }
+
+  async updateMeans(
+    projectId: string,
+    decisionId: string,
+    input: LanModelDecisionUpdateInput & { taskId?: string },
+  ): Promise<LanModelDecision> {
+    return this.updateDecision(projectId, decisionId, input);
+  }
+
+  async recordEvidence(
+    projectId: string,
+    input: LanModelEvidenceCreateInput & { taskId?: string },
+  ): Promise<LanModelEvidence> {
+    const result = await this.request<unknown>(this.projectPath(projectId, '/evidence'), {
+      method: 'POST',
+      body: input,
+    });
+    return this.unwrap<LanModelEvidence>(result, 'evidence');
   }
 
   async revokeNode(nodeId: string): Promise<TeamNode> {

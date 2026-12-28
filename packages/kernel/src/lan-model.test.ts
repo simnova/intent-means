@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createPgliteLanModelStore, parseLanModelMap } from './lan-model.js';
 import { type LanTeamServer, startLanTeamServer } from './lan-team.js';
 
 const tmpRoots: string[] = [];
@@ -43,7 +44,19 @@ async function createModelDb(): Promise<string> {
   await db.exec(FIXTURE_SCHEMA);
   const q = async (sql: string, params: unknown[] = []) => db.query(sql, params);
   await q(
-    `INSERT INTO projects (id, name, intent_version) VALUES ('prj_test','Test Project',1),('prj_prop','Proposal Project',1)`,
+    `INSERT INTO projects (id, name, intent_version, profile) VALUES
+     ('prj_test','Test Project',1,$1::jsonb),('prj_prop','Proposal Project',1,$2::jsonb)`,
+    [
+      JSON.stringify({
+        surfaces: [
+          { id: 'surf-1', accepted_kinds: ['test'], metrics_schema: [] },
+          { id: 'surf-2', accepted_kinds: ['test'], metrics_schema: [] },
+        ],
+      }),
+      JSON.stringify({
+        surfaces: [{ id: 'surf-p', accepted_kinds: ['test'], metrics_schema: [] }],
+      }),
+    ],
   );
   await q(
     `INSERT INTO project_repos (id, project_id, github_repo_id, repo_full_name) VALUES
@@ -71,6 +84,7 @@ async function createModelDb(): Promise<string> {
       JSON.stringify([
         {
           id: 'OUT-1',
+          definition_sha256: 'def-out-1',
           status: 'active',
           domain: 'runtime',
           surface: 'surf-1',
@@ -83,6 +97,7 @@ async function createModelDb(): Promise<string> {
         },
         {
           id: 'OUT-2',
+          definition_sha256: 'def-out-2',
           status: 'active',
           domain: 'runtime',
           surface: 'surf-1',
@@ -93,6 +108,7 @@ async function createModelDb(): Promise<string> {
       JSON.stringify([
         {
           id: 'CON-1',
+          definition_sha256: 'def-con-1',
           status: 'active',
           surface: 'surf-1',
           invariant: 'Must not break outcome one',
@@ -499,5 +515,530 @@ describe('LAN full-model routes', { timeout: 30_000 }, () => {
     expect(context.status).toBe(200);
     expect(context.body.parentIntent).toBeNull();
     expect(context.body.approved).toBe(false);
+  });
+});
+
+describe('LAN writable model store (decisions + evidence)', { timeout: 30_000 }, () => {
+  const contenders = [
+    { id: 'D-NEW:opt-1', label: 'Option A', github_repo_id: 111, ref: 'main', ref_verified: true },
+    { id: 'D-NEW:opt-2', label: 'Option B', github_repo_id: 222, ref: 'main', ref_verified: true },
+  ];
+
+  it('lets a worker create a provisional decision, reads it back everywhere, and links the task', async () => {
+    const modelDb = await createModelDb();
+    const { url, ownerToken } = await startWithModel(modelDb);
+    const worker = await joinWorker(url, ownerToken);
+    const task = await createTaskWithPr(url, worker.token);
+
+    const created = await api(url, '/api/lan/projects/testproj/decisions', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        outcomeId: 'OUT-1',
+        question: 'Which means for the new cage match?',
+        constraintIds: ['CON-1'],
+        contenders,
+        provisionalContenderId: 'D-NEW:opt-1',
+        triggers: ['on_ttl'],
+        externalRef: 'cage-1',
+        taskId: task.id,
+      },
+    });
+    expect(created.status).toBe(201);
+    const decision = created.body.decision as Record<string, unknown>;
+    expect(decision.id).toMatch(/^D-OUT-1-/);
+    expect(decision.status).toBe('open');
+    expect(decision.surface).toBe('surf-1');
+    expect(decision.version).toBe(1);
+    expect(decision.provisionalContenderId).toBe('D-NEW:opt-1');
+    expect(decision.constraintIds).toEqual(['CON-1']);
+
+    const means = await api(url, '/api/lan/projects/testproj/model/means', { token: worker.token });
+    expect((means.body.decisions as Array<Record<string, unknown>>).map((d) => d.id)).toContain(
+      decision.id,
+    );
+
+    const outcome = await api(url, '/api/lan/projects/testproj/model/outcomes/OUT-1', {
+      token: worker.token,
+    });
+    expect((outcome.body.decisions as Array<Record<string, unknown>>).map((d) => d.id)).toContain(
+      decision.id,
+    );
+
+    const summary = await api(url, '/api/lan/projects/testproj/model', { token: worker.token });
+    expect((summary.body.counts as Record<string, unknown>).decisions).toBe(2);
+
+    const links = await api(url, `/api/lan/projects/testproj/tasks/${task.id}/links`, {
+      token: worker.token,
+    });
+    const stored = links.body.links as Record<string, unknown>;
+    expect(stored.decisionIds).toContain(decision.id);
+    expect(stored.outcomeIds).toContain('OUT-1');
+
+    const context = await api(url, `/api/lan/projects/testproj/tasks/${task.id}/context`, {
+      token: worker.token,
+    });
+    expect((context.body.decisions as Array<Record<string, unknown>>).map((d) => d.id)).toContain(
+      decision.id,
+    );
+  });
+
+  it('validates outcome, constraints, surface, and provisional contender on create/update', async () => {
+    const modelDb = await createModelDb();
+    const { url, ownerToken } = await startWithModel(modelDb);
+    const worker = await joinWorker(url, ownerToken);
+
+    const unknownOutcome = await api(url, '/api/lan/projects/testproj/decisions', {
+      method: 'POST',
+      token: worker.token,
+      body: { outcomeId: 'OUT-NOPE', question: 'Q?', contenders },
+    });
+    expect(unknownOutcome.status).toBe(400);
+
+    const unknownConstraint = await api(url, '/api/lan/projects/testproj/decisions', {
+      method: 'POST',
+      token: worker.token,
+      body: { outcomeId: 'OUT-1', question: 'Q?', constraintIds: ['CON-NOPE'], contenders },
+    });
+    expect(unknownConstraint.status).toBe(400);
+
+    const badSurface = await api(url, '/api/lan/projects/testproj/decisions', {
+      method: 'POST',
+      token: worker.token,
+      body: { outcomeId: 'OUT-1', question: 'Q?', surface: 'no-such-surface', contenders },
+    });
+    expect(badSurface.status).toBe(400);
+    expect(String(badSurface.body.message)).toContain('surface');
+
+    const badProvisional = await api(url, '/api/lan/projects/testproj/decisions', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        outcomeId: 'OUT-1',
+        question: 'Q?',
+        contenders,
+        provisionalContenderId: 'D-NEW:opt-9',
+      },
+    });
+    expect(badProvisional.status).toBe(400);
+
+    const alias = await api(url, '/api/lan/projects/testproj/means', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        id: 'D-ALIAS',
+        outcomeId: 'OUT-2',
+        surface: 'surf-2',
+        question: 'Alias route works?',
+        contenders: [{ id: 'D-ALIAS:opt-1', label: 'Only' }],
+      },
+    });
+    expect(alias.status).toBe(201);
+    expect((alias.body.decision as Record<string, unknown>).surface).toBe('surf-2');
+  });
+
+  it('blocks worker certification, verdicts, and certified-decision edits with a proposal hint; owner may certify', async () => {
+    const modelDb = await createModelDb();
+    const { url, ownerToken } = await startWithModel(modelDb);
+    const worker = await joinWorker(url, ownerToken);
+
+    const certifyAttempt = await api(url, '/api/lan/projects/testproj/decisions', {
+      method: 'POST',
+      token: worker.token,
+      body: { outcomeId: 'OUT-1', question: 'Q?', status: 'certified', contenders },
+    });
+    expect(certifyAttempt.status).toBe(403);
+    expect(String(certifyAttempt.body.message)).toContain('intent-proposals');
+    expect(String(certifyAttempt.body.message)).toContain('high_risk_means');
+
+    const verdictAttempt = await api(url, '/api/lan/projects/testproj/decisions', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        outcomeId: 'OUT-1',
+        question: 'Q?',
+        verdict: { winner_id: 'D-NEW:opt-1' },
+        contenders,
+      },
+    });
+    expect(verdictAttempt.status).toBe(403);
+
+    const retireAttempt = await api(url, '/api/lan/projects/testproj/decisions/D-1', {
+      method: 'PATCH',
+      token: worker.token,
+      body: { expectedVersion: 1, status: 'retired' },
+    });
+    expect(retireAttempt.status).toBe(403);
+
+    const verdictPatch = await api(url, '/api/lan/projects/testproj/decisions/D-1', {
+      method: 'PATCH',
+      token: worker.token,
+      body: { expectedVersion: 1, verdict: { winner_id: 'D-1:opt-1' } },
+    });
+    expect(verdictPatch.status).toBe(403);
+
+    // Owner certifies D-1; workers may then no longer touch it at all.
+    const certified = await api(url, '/api/lan/projects/testproj/decisions/D-1', {
+      method: 'PATCH',
+      token: ownerToken,
+      body: {
+        expectedVersion: 1,
+        status: 'certified',
+        verdict: {
+          winner_id: 'D-1:opt-1',
+          result: 'pass',
+          rationale: 'evidence',
+          tier: 'agent_harness',
+          actor_id: 'own_test',
+          at: '2026-12-27T00:00:00.000Z',
+        },
+      },
+    });
+    expect(certified.status).toBe(200);
+    expect((certified.body.decision as Record<string, unknown>).status).toBe('certified');
+    expect((certified.body.decision as Record<string, unknown>).version).toBe(2);
+
+    const workerEditCertified = await api(url, '/api/lan/projects/testproj/decisions/D-1', {
+      method: 'PATCH',
+      token: worker.token,
+      body: { expectedVersion: 2, question: 'worker rewrite' },
+    });
+    expect(workerEditCertified.status).toBe(403);
+    expect(String(workerEditCertified.body.message)).toContain('intent-proposals');
+
+    // The formal path works: a high-risk-means proposal naming D-1.
+    const proposal = await api(url, '/api/lan/projects/testproj/intent-proposals', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        title: 'Please certify D-1',
+        rationale: 'benchmarks attached',
+        proposalKind: 'high_risk_means',
+        targetDecisionId: 'D-1',
+      },
+    });
+    expect(proposal.status).toBe(201);
+    const storedProposal = proposal.body.proposal as Record<string, unknown>;
+    expect(storedProposal.proposalKind).toBe('high_risk_means');
+    expect(storedProposal.targetDecisionId).toBe('D-1');
+    expect(storedProposal.status).toBe('pending_human_approval');
+  });
+
+  it('enforces optimistic concurrency on decision updates (409 on stale versions)', async () => {
+    const modelDb = await createModelDb();
+    const { url, ownerToken } = await startWithModel(modelDb);
+    const worker = await joinWorker(url, ownerToken);
+
+    const missingVersion = await api(url, '/api/lan/projects/testproj/decisions/D-1', {
+      method: 'PATCH',
+      token: worker.token,
+      body: { question: 'no version' },
+    });
+    expect(missingVersion.status).toBe(400);
+
+    const stale = await api(url, '/api/lan/projects/testproj/decisions/D-1', {
+      method: 'PATCH',
+      token: worker.token,
+      body: { expectedVersion: 99, question: 'stale write' },
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body.currentVersion).toBe(1);
+
+    const updated = await api(url, '/api/lan/projects/testproj/means/D-1', {
+      method: 'PATCH',
+      token: worker.token,
+      body: { expectedVersion: 1, question: 'Updated question?', status: 'revisit_flagged' },
+    });
+    expect(updated.status).toBe(200);
+    expect((updated.body.decision as Record<string, unknown>).version).toBe(2);
+    expect((updated.body.decision as Record<string, unknown>).question).toBe('Updated question?');
+    expect((updated.body.decision as Record<string, unknown>).status).toBe('revisit_flagged');
+
+    const replayed = await api(url, '/api/lan/projects/testproj/decisions/D-1', {
+      method: 'PATCH',
+      token: worker.token,
+      body: { expectedVersion: 1, question: 'replay' },
+    });
+    expect(replayed.status).toBe(409);
+    expect(replayed.body.currentVersion).toBe(2);
+  });
+
+  it('records structured evidence with definition stamping and worker governance', async () => {
+    const modelDb = await createModelDb();
+    const { url, ownerToken } = await startWithModel(modelDb);
+    const worker = await joinWorker(url, ownerToken);
+    const task = await createTaskWithPr(url, worker.token);
+
+    const recorded = await api(url, '/api/lan/projects/testproj/evidence', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        targetType: 'outcome',
+        targetId: 'OUT-1',
+        kind: 'benchmark',
+        result: 'pass',
+        uri: 'https://example.test/bench-1',
+        repoFullName: 'owner/TestRepo',
+        headSha: 'abc123',
+        reviewSurface: 'automated',
+        environmentTier: 'offline_ci',
+        metrics: {
+          summary: 'fast',
+          taskId: task.id,
+          prUrls: ['https://github.com/owner/TestRepo/pull/55'],
+        },
+        taskId: task.id,
+      },
+    });
+    expect(recorded.status).toBe(201);
+    const evidence = recorded.body.evidence as Record<string, unknown>;
+    expect(evidence.id).toMatch(/^ev_[0-9a-f]+$/);
+    expect(evidence.definitionSha256).toBe('def-out-1');
+    expect(evidence.actorId).toBe(`lan_node_${worker.nodeId}`);
+    expect(evidence.tier).toBe('agent_harness');
+    expect(evidence.reviewSurface).toBe('automated');
+    expect(evidence.environmentTier).toBe('offline_ci');
+    expect(evidence.githubRepoId).toBe(111);
+
+    const filtered = await api(
+      url,
+      '/api/lan/projects/testproj/model/evidence?targetType=outcome&targetId=OUT-1',
+      { token: worker.token },
+    );
+    expect((filtered.body.evidence as Array<Record<string, unknown>>).map((e) => e.id)).toContain(
+      evidence.id,
+    );
+
+    const outcomeDetail = await api(url, '/api/lan/projects/testproj/model/outcomes/OUT-1', {
+      token: worker.token,
+    });
+    expect(
+      (outcomeDetail.body.evidence as Array<Record<string, unknown>>).map((e) => e.id),
+    ).toContain(evidence.id);
+
+    const links = await api(url, `/api/lan/projects/testproj/tasks/${task.id}/links`, {
+      token: worker.token,
+    });
+    const storedLinks = links.body.links as Record<string, unknown>;
+    expect(storedLinks.evidenceIds).toContain(evidence.id);
+    expect(storedLinks.pullRequests).toContain('https://github.com/owner/TestRepo/pull/55');
+
+    const contenderEvidence = await api(url, '/api/lan/projects/testproj/evidence', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        targetType: 'contender',
+        targetId: 'D-1:opt-1',
+        kind: 'test',
+        result: 'partial',
+        uri: 'https://example.test/contender-1',
+      },
+    });
+    expect(contenderEvidence.status).toBe(201);
+
+    const unknownTarget = await api(url, '/api/lan/projects/testproj/evidence', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        targetType: 'outcome',
+        targetId: 'OUT-NOPE',
+        kind: 'test',
+        result: 'pass',
+        uri: 'https://example.test/x',
+      },
+    });
+    expect(unknownTarget.status).toBe(400);
+
+    const realSurface = await api(url, '/api/lan/projects/testproj/evidence', {
+      method: 'POST',
+      token: worker.token,
+      body: {
+        targetType: 'outcome',
+        targetId: 'OUT-1',
+        tier: 'real_surface_verdict',
+        kind: 'test',
+        result: 'pass',
+        uri: 'https://example.test/x',
+      },
+    });
+    expect(realSurface.status).toBe(403);
+    expect(String(realSurface.body.message)).toContain('intent-proposals');
+
+    for (const reviewSurface of ['web_reviewed', 'headset_worn']) {
+      const blocked = await api(url, '/api/lan/projects/testproj/evidence', {
+        method: 'POST',
+        token: worker.token,
+        body: {
+          targetType: 'outcome',
+          targetId: 'OUT-1',
+          kind: 'test',
+          result: 'pass',
+          uri: 'https://example.test/x',
+          reviewSurface,
+        },
+      });
+      expect(blocked.status).toBe(403);
+    }
+
+    // Owner authority: human verdict tiers/surfaces are allowed, stamped
+    // with the existing owner principal (never a worker principal).
+    const ownerEvidence = await api(url, '/api/lan/projects/testproj/evidence', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        targetType: 'constraint',
+        targetId: 'CON-1',
+        tier: 'real_surface_verdict',
+        kind: 'test',
+        result: 'pass',
+        uri: 'https://example.test/owner-verdict',
+        reviewSurface: 'web_reviewed',
+      },
+    });
+    expect(ownerEvidence.status).toBe(201);
+    const ownerRow = ownerEvidence.body.evidence as Record<string, unknown>;
+    expect(ownerRow.actorId).toBe('own_test');
+    expect(ownerRow.definitionSha256).toBe('def-con-1');
+    expect(ownerRow.reviewSurface).toBe('web_reviewed');
+  });
+
+  it('merges task links additively (PATCH / mode merge) without wiping existing links', async () => {
+    const modelDb = await createModelDb();
+    const { url, ownerToken } = await startWithModel(modelDb);
+    const worker = await joinWorker(url, ownerToken);
+    const task = await createTaskWithPr(url, worker.token);
+
+    const seeded = await api(url, `/api/lan/projects/testproj/tasks/${task.id}/links`, {
+      method: 'PUT',
+      token: worker.token,
+      body: {
+        outcomeIds: ['OUT-1'],
+        decisionIds: ['D-1'],
+        pullRequests: ['https://github.com/owner/TestRepo/pull/1'],
+      },
+    });
+    expect(seeded.status).toBe(200);
+
+    const merged = await api(url, `/api/lan/projects/testproj/tasks/${task.id}/links`, {
+      method: 'PATCH',
+      token: worker.token,
+      body: { pullRequests: ['https://github.com/owner/TestRepo/pull/2'] },
+    });
+    expect(merged.status).toBe(200);
+    let stored = merged.body.links as Record<string, unknown>;
+    expect(stored.outcomeIds).toEqual(['OUT-1']);
+    expect(stored.decisionIds).toEqual(['D-1']);
+    expect(stored.pullRequests).toEqual([
+      'https://github.com/owner/TestRepo/pull/1',
+      'https://github.com/owner/TestRepo/pull/2',
+    ]);
+
+    const modeMerged = await api(url, `/api/lan/projects/testproj/tasks/${task.id}/links`, {
+      method: 'PUT',
+      token: worker.token,
+      body: {
+        mode: 'merge',
+        evidenceIds: ['ev-1'],
+        pullRequests: ['https://github.com/owner/TestRepo/pull/3'],
+      },
+    });
+    expect(modeMerged.status).toBe(200);
+    stored = modeMerged.body.links as Record<string, unknown>;
+    expect(stored.evidenceIds).toEqual(['ev-1']);
+    expect(stored.pullRequests).toContain('https://github.com/owner/TestRepo/pull/1');
+    expect(stored.outcomeIds).toEqual(['OUT-1']);
+
+    const replaced = await api(url, `/api/lan/projects/testproj/tasks/${task.id}/links`, {
+      method: 'PUT',
+      token: worker.token,
+      body: { mode: 'replace', pullRequests: ['https://github.com/owner/TestRepo/pull/9'] },
+    });
+    expect(replaced.status).toBe(200);
+    stored = replaced.body.links as Record<string, unknown>;
+    expect(stored.pullRequests).toEqual(['https://github.com/owner/TestRepo/pull/9']);
+    expect(stored.outcomeIds).toEqual(['OUT-1']);
+  });
+
+  it('serializes parallel concurrent decision + evidence writes safely', async () => {
+    const modelDb = await createModelDb();
+    const { url, ownerToken } = await startWithModel(modelDb);
+    const worker = await joinWorker(url, ownerToken);
+
+    const writes = Array.from({ length: 12 }, (_, index) =>
+      api(url, '/api/lan/projects/testproj/decisions', {
+        method: 'POST',
+        token: worker.token,
+        body: {
+          outcomeId: index % 2 === 0 ? 'OUT-1' : 'OUT-2',
+          question: `Parallel decision ${index}?`,
+          contenders: [{ id: `D-PAR:opt-${index}`, label: `P${index}` }],
+        },
+      }),
+    );
+    const evidenceWrites = Array.from({ length: 6 }, (_, index) =>
+      api(url, '/api/lan/projects/testproj/evidence', {
+        method: 'POST',
+        token: worker.token,
+        body: {
+          targetType: 'outcome',
+          targetId: 'OUT-1',
+          kind: 'test',
+          result: 'pass',
+          uri: `https://example.test/parallel-${index}`,
+          metrics: { index },
+        },
+      }),
+    );
+    const results = await Promise.all([...writes, ...evidenceWrites]);
+    for (const result of results) {
+      expect(result.status).toBe(201);
+    }
+    const ids = new Set(
+      results.slice(0, 12).map((r) => (r.body.decision as Record<string, unknown>).id),
+    );
+    expect(ids.size).toBe(12);
+
+    const summary = await api(url, '/api/lan/projects/testproj/model', { token: worker.token });
+    const counts = summary.body.counts as Record<string, unknown>;
+    expect(counts.decisions).toBe(13);
+    expect(counts.evidence).toBe(8);
+  });
+
+  it('store-level: concurrent creates through PgliteLanModelStore stay consistent', async () => {
+    const modelDb = await createModelDb();
+    const store = createPgliteLanModelStore(
+      modelDb,
+      parseLanModelMap({
+        version: 1,
+        projects: { testproj: { modelProjectId: 'prj_test', repoFullName: null } },
+      }),
+    );
+    try {
+      const created = await Promise.all(
+        Array.from({ length: 10 }, (_, index) =>
+          store.createDecision(
+            'testproj',
+            {
+              outcomeId: 'OUT-1',
+              question: `Direct parallel ${index}?`,
+              contenders: [{ id: `D-DIRECT:opt-${index}`, label: `D${index}` }],
+            },
+            { role: 'agent-worker', nodeId: `direct-node-${index}` },
+          ),
+        ),
+      );
+      expect(new Set(created.map((d) => d.id)).size).toBe(10);
+      const means = await store.getMeans('testproj');
+      expect(means?.decisions.length).toBe(11);
+      await expect(
+        store.createDecision(
+          'testproj',
+          { outcomeId: 'OUT-1', question: 'Q?', status: 'certified', contenders: [] },
+          { role: 'agent-worker', nodeId: 'direct-node-x' },
+        ),
+      ).rejects.toThrowError(/intent-proposals/);
+    } finally {
+      await store.close();
+    }
   });
 });
