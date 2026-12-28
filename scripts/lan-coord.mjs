@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+
 /**
  * IntentMeans agent coordination CLI.
  *
@@ -9,9 +10,19 @@
  * structured context, watch for new directives, and detect stalled tasks.
  */
 
+import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import path from 'node:path';
+
+import {
+  cursorStatePath,
+  deliverAndSaveState,
+  getSavedCacheToken,
+  readCursorState,
+  resolveConfigDir,
+  withSavedCacheToken,
+} from './lan-state.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-coord.mjs [--config <path>] <command> [options]
@@ -44,9 +55,18 @@ Commands:
   stalled --project <p> [--no-progress-ms <ms>] [--unacked-ms <ms>] [--json]
       Show project-wide coordination health: stalled tasks, unacked directives,
       and pending handoffs.
-  watch --project <p> --task <id> [--wait-ms <ms>] [--interval-ms <ms>] [--json]
-      Wait for unacknowledged directives on a task (exits immediately when found
-      or when --wait-ms elapses).
+  watch --project <p> --task <id> [--wait-ms <ms>] [--since <seq>] [--json]
+      Wait for unacknowledged directives/events on a task using server long-poll
+      (exits immediately when found or when --wait-ms elapses).
+  inbox --project <p> [--task <id,...>] [--since <seq>] [--wait-ms <ms>] [--kind <k,...>] [--exclude-self] [--json]
+      Long-poll the project event inbox filtered to task(s)/kinds. Returns
+      cursor/nextSince/hasMore/nextPollMs for efficient follow-up polls.
+  launch --project <p> --task <id> --agent <claude|codex|opencode|grok>
+      [--branch <b>] [--worktree <w>] [--machine <m>] [--resume <sessionId>]
+      [--model <m>] [--dry-run] [--no-sidecar] [--json]
+      Claim/verify the task, record execution metadata, and start the chosen
+      agent with a fixed bootstrap prompt containing only the task reference.
+      Starts a lease-renewal heartbeat sidecar tied to the worker process.
 
 Options:
   --config <path>   Node config JSON (default ~/.intentmeans/lan-node.json).
@@ -95,13 +115,40 @@ const VALUE_FLAGS = new Set([
   'unacked-ms',
   'wait-ms',
   'interval-ms',
+  'since',
+  'task-ids',
+  'tasks',
+  'kind',
+  'kinds',
+  'limit',
+  'exclude-self',
+  'exclude-node',
+  'exclude-agent',
+  'agent-id',
+  'cursor-state',
+  'resume',
+  'session',
+  'model',
+  'agent-cmd',
+  'sidecar-interval-sec',
   'server',
   'token',
   'tls-pin',
   'tls-cert',
 ]);
 
-const BOOL_FLAGS = new Set(['json', 'unacked', 'no-ack', 'failed', 'help']);
+const BOOL_FLAGS = new Set([
+  'json',
+  'unacked',
+  'no-ack',
+  'failed',
+  'help',
+  'exclude-self',
+  'full',
+  'dry-run',
+  'print-only',
+  'no-sidecar',
+]);
 
 export function parseArgs(argv) {
   const opts = {};
@@ -161,6 +208,8 @@ function resolveClientConfig(opts) {
     );
   }
   return {
+    configPath,
+    nodeId: typeof fileCfg.nodeId === 'string' ? fileCfg.nodeId : null,
     baseUrl,
     token,
     tlsCertPem: opts['tls-cert'] || fileCfg.tlsCertPem || fileCfg.tlsCert,
@@ -197,8 +246,67 @@ function splitCsv(raw) {
     .filter(Boolean);
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function buildBootstrapPrompt({ projectId, taskId }) {
+  return [
+    'IntentMeans assignment.',
+    `project: ${projectId}`,
+    `task: ${taskId}`,
+    '',
+    'Read your full assignment from IntentMeans task-context before doing anything else. Read project updates since your saved cursor. Acknowledge directives, post progress check-ins, and write results/handoff back to IntentMeans.',
+  ].join('\n');
+}
+
+export function buildLaunchSpec({
+  agent,
+  projectId,
+  taskId,
+  configPath,
+  resumeSessionId = null,
+  model = null,
+}) {
+  const prompt = buildBootstrapPrompt({ projectId, taskId });
+  const normalized = String(agent || '')
+    .trim()
+    .toLowerCase();
+  const cfg = configPath ? String(configPath) : undefined;
+  const baseEnv = { INTENTMEANS_PROJECT: projectId, INTENTMEANS_TASK: taskId };
+  if (cfg) baseEnv.INTENTMEANS_CONFIG = cfg;
+
+  if (normalized === 'codex') {
+    const args = ['exec'];
+    if (resumeSessionId) args.push('resume', String(resumeSessionId));
+    if (model) args.push('--model', String(model));
+    args.push(prompt);
+    return { agent: 'codex', command: 'codex', args, prompt, env: baseEnv, resumeSessionId };
+  }
+
+  if (normalized === 'claude') {
+    const args = ['-p', prompt, '--output-format', 'text'];
+    if (resumeSessionId) args.push('--resume', String(resumeSessionId));
+    if (model) args.push('--model', String(model));
+    return { agent: 'claude', command: 'claude', args, prompt, env: baseEnv, resumeSessionId };
+  }
+
+  if (normalized === 'grok') {
+    const args = [];
+    if (resumeSessionId) args.push('-s', String(resumeSessionId), '-w');
+    args.push('-p', prompt);
+    return { agent: 'grok', command: 'grok', args, prompt, env: baseEnv, resumeSessionId };
+  }
+
+  // opencode (default / agent-neutral)
+  const args = ['run'];
+  if (model) args.push('--model', String(model));
+  if (resumeSessionId) args.push('--session', String(resumeSessionId));
+  args.push(prompt);
+  return {
+    agent: normalized || 'opencode',
+    command: 'opencode',
+    args,
+    prompt,
+    env: baseEnv,
+    resumeSessionId,
+  };
 }
 
 export async function runCoordCli(argv, io = { out: console.log, err: console.error }) {
@@ -209,13 +317,42 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
   }
 
   const kernel = await loadKernel();
-  const client = new kernel.LanTeamClient(resolveClientConfig(opts));
+  const cfg = resolveClientConfig(opts);
+  const client = new kernel.LanTeamClient(cfg);
 
   let result;
   if (command === 'context') {
     const project = requireOpt(opts, 'project');
     const task = requireOpt(opts, 'task');
-    result = await client.getTaskContext(project, task);
+    const agentName = opts.agent ?? cfg.nodeId ?? 'agent';
+    const statePath = opts['cursor-state']
+      ? path.resolve(String(opts['cursor-state']))
+      : cursorStatePath(
+          resolveConfigDir(cfg.configPath),
+          cfg.nodeId ?? 'node',
+          agentName,
+          `${project}__taskctx__${task}`,
+        );
+    const state = readCursorState(statePath) ?? {};
+    const cacheKey = `task-context:${task}`;
+    const savedToken = getSavedCacheToken(state, cacheKey);
+    const full = Boolean(opts.full);
+    result = await client.getTaskContext(
+      project,
+      task,
+      full ? { full: true } : { cacheToken: savedToken ?? undefined },
+    );
+    const nextToken =
+      typeof result.cacheToken === 'string'
+        ? result.cacheToken
+        : typeof result.revision === 'string'
+          ? result.revision
+          : null;
+    if (nextToken) writeCursorState(statePath, withSavedCacheToken(state, cacheKey, nextToken));
+    result = {
+      ...result,
+      cursorState: { path: statePath, cacheKey, usedCacheToken: full ? null : savedToken, full },
+    };
   } else if (command === 'claim') {
     const project = requireOpt(opts, 'project');
     const task = requireOpt(opts, 'task');
@@ -302,18 +439,197 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       noProgressMs: optionalInt(opts, 'no-progress-ms'),
       unackedMs: optionalInt(opts, 'unacked-ms'),
     });
+  } else if (command === 'inbox') {
+    const project = requireOpt(opts, 'project');
+    const since = optionalInt(opts, 'since') ?? 0;
+    const waitMs = optionalInt(opts, 'wait-ms') ?? 20000;
+    const limit = optionalInt(opts, 'limit') ?? 200;
+    const taskIds = splitCsv(opts.task ?? opts.tasks ?? opts['task-ids']);
+    const kinds = splitCsv(opts.kind ?? opts.kinds) ?? [
+      'directive',
+      'progress',
+      'handoff',
+      'task_lifecycle',
+      'update',
+    ];
+    result = await client.pollEvents(project, {
+      sinceSeq: since,
+      waitMs,
+      limit,
+      ...(taskIds ? { taskId: taskIds.slice(0, 16) } : {}),
+      kind: kinds,
+      ...(opts['exclude-node'] ? { excludeNodeId: splitCsv(opts['exclude-node']) } : {}),
+      ...(opts['exclude-agent'] ? { excludeAgent: splitCsv(opts['exclude-agent']) } : {}),
+      ...(opts['exclude-self'] ? { excludeSelf: true } : {}),
+    });
   } else if (command === 'watch') {
     const project = requireOpt(opts, 'project');
     const task = requireOpt(opts, 'task');
     const waitMs = optionalInt(opts, 'wait-ms') ?? 15_000;
-    const intervalMs = Math.max(100, optionalInt(opts, 'interval-ms') ?? 500);
-    const deadline = Date.now() + waitMs;
-    let latest = await client.listTaskDirectives(project, task, { unacked: true });
-    while (latest.unackedCount === 0 && Date.now() < deadline) {
-      await sleep(Math.min(intervalMs, Math.max(50, deadline - Date.now())));
-      latest = await client.listTaskDirectives(project, task, { unacked: true });
+    // Server-side long poll (no 500ms client loop). We watch project events
+    // filtered to this task's directive/handoff/progress lifecycle, then
+    // return the current unacked directives for compatibility.
+    const since = optionalInt(opts, 'since') ?? 0;
+    let poll = null;
+    try {
+      poll = await client.pollEvents(project, {
+        sinceSeq: since,
+        waitMs,
+        taskId: task,
+        kind: ['directive', 'handoff', 'progress', 'task_lifecycle'],
+        limit: 50,
+      });
+    } catch {
+      // fall back to direct directives listing on older servers
+      poll = null;
     }
-    result = { ...latest, found: latest.unackedCount > 0 };
+    const latest = await client.listTaskDirectives(project, task, { unacked: true });
+    result = {
+      ...latest,
+      found: latest.unackedCount > 0 || (poll?.events?.length ?? 0) > 0,
+      poll: poll
+        ? {
+            sinceSeq: poll.sinceSeq,
+            nextSince: poll.nextSince ?? poll.cursor ?? poll.latestSeq,
+            latestSeq: poll.latestSeq,
+            hasMore: poll.hasMore ?? false,
+            nextPollMs: poll.nextPollMs,
+            events: poll.events,
+          }
+        : null,
+    };
+  } else if (command === 'launch') {
+    const project = requireOpt(opts, 'project');
+    const task = requireOpt(opts, 'task');
+    const agent = requireOpt(opts, 'agent');
+    const resumeSessionId = opts.resume ?? opts.session ?? null;
+    const model = opts.model ?? null;
+    const spec = buildLaunchSpec({
+      agent,
+      projectId: project,
+      taskId: task,
+      configPath: cfg.configPath,
+      resumeSessionId,
+      model,
+    });
+    if (opts['agent-cmd']) {
+      spec.command = String(opts['agent-cmd']);
+    }
+
+    // Claim or verify the claim, then record execution metadata.
+    let claimedTask = null;
+    let claimState = 'already_claimed_by_self';
+    try {
+      claimedTask = await client.claimTask(project, task, {
+        agent,
+        branch: opts.branch,
+        worktree: opts.worktree,
+        machine: opts.machine ?? process.env['INTENTMEANS_MACHINE'] ?? null,
+        hostname: opts.hostname || osHostname(),
+      });
+      claimState = 'claimed';
+    } catch (err) {
+      // If already claimed, verify it is claimed by us/same node; otherwise fail.
+      const ctx = await client.getTaskContext(project, task);
+      const t = ctx.task ?? {};
+      const assignee = t.assignedAgent ?? t.agent ?? null;
+      const assignedNode = t.assignedNodeId ?? t.nodeId ?? null;
+      const sameAgent = assignee && String(assignee) === String(agent);
+      const sameNode = cfg.nodeId && assignedNode && String(assignedNode) === String(cfg.nodeId);
+      if (t.status === 'claimed' && (sameAgent || sameNode || !assignee)) {
+        claimedTask = t;
+        claimState = 'verified_existing_claim';
+      } else {
+        throw err;
+      }
+    }
+
+    // Record execution metadata (idempotent progress marker).
+    try {
+      await client.recordTaskProgress(project, task, {
+        summary: `Launcher prepared ${spec.agent} worker for ${task}`,
+        stage: 'launched',
+        agent,
+        branch: opts.branch,
+        worktree: opts.worktree,
+        machine: opts.machine ?? process.env['INTENTMEANS_MACHINE'] ?? null,
+        hostname: opts.hostname || osHostname(),
+        commitSha: opts.commit,
+        prUrl: opts.pr,
+      });
+    } catch {
+      // non-fatal: launch can still proceed
+    }
+
+    const dryRun = Boolean(opts['dry-run'] || opts['print-only']);
+    const sidecar = {
+      enabled: !opts['no-sidecar'] && !dryRun,
+      intervalSec: Math.max(30, optionalInt(opts, 'sidecar-interval-sec') ?? 120),
+      command: process.execPath,
+      args: [
+        path.resolve(path.dirname(new URL(import.meta.url).pathname), 'lan-client.mjs'),
+        '--config',
+        cfg.configPath,
+        'heartbeat',
+        '--interval',
+        String(Math.max(30, optionalInt(opts, 'sidecar-interval-sec') ?? 120)),
+        '--renew-tasks',
+        `${project}:${task}`,
+      ],
+      pid: null,
+    };
+
+    result = {
+      projectId: project,
+      taskId: task,
+      agent: spec.agent,
+      claimState,
+      task: claimedTask,
+      prompt: spec.prompt,
+      command: spec.command,
+      args: spec.args,
+      env: spec.env,
+      sidecar,
+      dryRun,
+    };
+
+    if (dryRun) {
+      // do not start anything
+    } else {
+      const childEnv = { ...process.env, ...spec.env };
+      // start lease-renewal sidecar tied to the worker pid (stops when worker exits)
+      let sidecarProc = null;
+      const child = spawn(spec.command, spec.args, {
+        stdio: 'inherit',
+        env: childEnv,
+      });
+      result.pid = child.pid ?? null;
+      if (sidecar.enabled) {
+        sidecarProc = spawn(sidecar.command, sidecar.args, {
+          stdio: 'ignore',
+          env: process.env,
+          detached: false,
+        });
+        sidecar.pid = sidecarProc.pid ?? null;
+        result.sidecar = sidecar;
+      }
+      const exitCode = await new Promise((resolveP) => {
+        child.on('error', () => resolveP(127));
+        child.on('exit', (code, signal) => {
+          if (signal) resolveP(128);
+          else resolveP(code ?? 0);
+        });
+      });
+      if (sidecarProc && !sidecarProc.killed) {
+        try {
+          sidecarProc.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+      }
+      result.exitCode = exitCode;
+      result.sidecar = sidecar;
+    }
   } else {
     throw new Error(`Unknown command: ${command}`);
   }

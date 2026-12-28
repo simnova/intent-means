@@ -12,6 +12,18 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
+import {
+  cursorStatePath,
+  deliverAndAdvanceCursor,
+  deliverAndSaveState,
+  getSavedCacheToken,
+  getSavedCursor,
+  readCursorState,
+  resolveConfigDir,
+  withSavedCacheToken,
+  writeCursorState,
+} from './lan-state.mjs';
+
 const USAGE = `Usage:
   node scripts/lan-client.mjs [--config <path>] <command> [options]
 
@@ -261,9 +273,24 @@ const VALUE_ALIASES = new Map([
   ['proposalKind', 'proposal-kind'],
   ['target-decision', 'target-decision'],
   ['targetDecisionId', 'target-decision'],
+  ['wait-ms', 'wait-ms'],
+  ['waitMs', 'wait-ms'],
+  ['exclude-node', 'exclude-node'],
+  ['excludeNode', 'exclude-node'],
+  ['exclude-agent', 'exclude-agent'],
+  ['excludeAgent', 'exclude-agent'],
+  ['cursor-state', 'cursor-state'],
+  ['cursorState', 'cursor-state'],
+  ['max-tasks', 'max-tasks'],
+  ['maxTasks', 'max-tasks'],
+  ['interval-ms', 'interval-ms'],
+  ['intervalMs', 'interval-ms'],
 ]);
 const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root']);
 const BOOLEAN_FLAGS = new Set([
+  'full',
+  'exclude-self',
+  'quiet',
   'json',
   'help',
   'with-capacity',
@@ -281,6 +308,10 @@ const COMMAND_BOOLEAN_VALUES = {
   'task-complete': new Set(['failed']),
   'task-reclaim': new Set(['release']),
   'task-link': new Set(['merge', 'replace']),
+  poll: new Set(['full', 'exclude-self']),
+  inbox: new Set(['full', 'exclude-self', 'quiet']),
+  watch: new Set(['full', 'exclude-self', 'quiet']),
+  'task-context': new Set(['full']),
 };
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
@@ -322,7 +353,57 @@ const COMMAND_VALUES = {
     'agent',
     'symbols',
   ]),
-  poll: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'since']),
+  poll: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'since',
+    'wait-ms',
+    'limit',
+    'task',
+    'kind',
+    'exclude-node',
+    'exclude-agent',
+    'agent',
+    'cursor-state',
+  ]),
+  inbox: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'since',
+    'wait-ms',
+    'limit',
+    'task',
+    'kind',
+    'exclude-node',
+    'exclude-agent',
+    'agent',
+    'cursor-state',
+    'max-tasks',
+  ]),
+  watch: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'since',
+    'wait-ms',
+    'limit',
+    'task',
+    'kind',
+    'exclude-node',
+    'exclude-agent',
+    'agent',
+    'cursor-state',
+    'interval-ms',
+    'max-tasks',
+  ]),
   'propose-intent': new Set([
     'config',
     'server',
@@ -418,7 +499,16 @@ const COMMAND_VALUES = {
     'target-type',
     'target-id',
   ]),
-  'task-context': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task']),
+  'task-context': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'agent',
+    'cursor-state',
+  ]),
   'task-link': new Set([
     'config',
     'server',
@@ -1574,37 +1664,282 @@ async function main() {
 
   if (command === 'poll') {
     const project = requireValue(values, 'project');
-    const since =
+    const config = loadConfig(values);
+    const agentName = values.agent ?? config.nodeId ?? 'agent';
+    const statePath = values['cursor-state']
+      ? path.resolve(expandHome(String(values['cursor-state'])))
+      : cursorStatePath(
+          resolveConfigDir(config.configPath),
+          config.nodeId ?? 'node',
+          agentName,
+          project,
+        );
+    const state = readCursorState(statePath) ?? {};
+    const explicitSince =
       values.since !== undefined ? parseNonNegativeInteger('since', values.since) : undefined;
-    const result = await client.pollEvents(
-      project,
-      since !== undefined ? { sinceSeq: since } : undefined,
-    );
-    if (asJson) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      console.log(
-        `Project ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(result.sinceSeq)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
-      );
-      if (result.events.length === 0) {
-        console.log('  (none)');
-      } else {
-        for (const event of result.events) {
-          const kindLabel = sanitizeTerminal(event.kind ?? event.type ?? 'update');
-          // Trusted server-stamped fields come FIRST (seq, type, role,
-          // nodeId) and every interpolated string is sanitized, so a
-          // worker-controlled kind/summary cannot forge a new terminal
-          // line or disguise the origin of an event in poll output.
-          const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
-          const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
-          const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
+    const savedSince = getSavedCursor(state);
+    const full = booleans.has('full');
+    const sinceSeq = explicitSince ?? (full ? 0 : (savedSince ?? 0));
+    const waitMs =
+      values['wait-ms'] !== undefined
+        ? parseNonNegativeInteger('wait-ms', values['wait-ms'])
+        : undefined;
+    const limit =
+      values.limit !== undefined ? parseNonNegativeInteger('limit', values.limit) : undefined;
+    const result = await client.pollEvents(project, {
+      sinceSeq,
+      ...(waitMs !== undefined ? { waitMs } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(values.task !== undefined ? { taskId: parseCommaList('task', values.task) } : {}),
+      ...(values.kind !== undefined ? { kind: parseCommaList('kind', values.kind) } : {}),
+      ...(values['exclude-node'] !== undefined
+        ? { excludeNodeId: parseCommaList('exclude-node', values['exclude-node']) }
+        : {}),
+      ...(values['exclude-agent'] !== undefined
+        ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
+        : {}),
+      ...(booleans.has('exclude-self') ? { excludeSelf: true } : {}),
+    });
+    const nextSince =
+      typeof result.nextSince === 'number'
+        ? result.nextSince
+        : typeof result.cursor === 'number'
+          ? result.cursor
+          : result.latestSeq;
+    const output = {
+      ...result,
+      cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: sinceSeq, full },
+    };
+    await deliverAndAdvanceCursor({
+      statePath,
+      state,
+      nextSinceSeq: nextSince,
+      deliver: async () => {
+        if (asJson) {
+          console.log(JSON.stringify(output, null, 2));
+        } else {
           console.log(
-            `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} [kind=${kindLabel}] ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
+            `Project ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(sinceSeq)}, cursor=${sanitizeTerminal(nextSince)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
           );
+          if (result.events.length === 0) {
+            console.log('  (none)');
+          } else {
+            for (const event of result.events) {
+              const kindLabel = sanitizeTerminal(event.kind ?? event.type ?? 'update');
+              // Trusted server-stamped fields come FIRST (seq, type, role,
+              // nodeId) and every interpolated string is sanitized, so a
+              // worker-controlled kind/summary cannot forge a new terminal
+              // line or disguise the origin of an event in poll output.
+              const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
+              const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
+              const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
+              console.log(
+                `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} [kind=${kindLabel}] ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
+              );
+            }
+          }
         }
+      },
+    });
+    return;
+  }
+
+  if (command === 'inbox') {
+    const project = requireValue(values, 'project');
+    const config = loadConfig(values);
+    const agentName = values.agent ?? config.nodeId ?? 'agent';
+    const statePath = values['cursor-state']
+      ? path.resolve(expandHome(String(values['cursor-state'])))
+      : cursorStatePath(
+          resolveConfigDir(config.configPath),
+          config.nodeId ?? 'node',
+          agentName,
+          project,
+        );
+    const state = readCursorState(statePath) ?? {};
+    const explicitSince =
+      values.since !== undefined ? parseNonNegativeInteger('since', values.since) : undefined;
+    const savedSince = getSavedCursor(state);
+    const full = booleans.has('full');
+    const sinceSeq = explicitSince ?? (full ? 0 : (savedSince ?? 0));
+    const waitMs =
+      values['wait-ms'] !== undefined
+        ? parseNonNegativeInteger('wait-ms', values['wait-ms'])
+        : 20000;
+    const limit = values.limit !== undefined ? parseNonNegativeInteger('limit', values.limit) : 200;
+    const taskIds =
+      values.task !== undefined ? parseCommaList('task', values.task).slice(0, 16) : undefined;
+    const kinds =
+      values.kind !== undefined
+        ? parseCommaList('kind', values.kind)
+        : ['directive', 'progress', 'handoff', 'task_lifecycle', 'update'];
+    const result = await client.pollEvents(project, {
+      sinceSeq,
+      waitMs,
+      limit,
+      ...(taskIds && taskIds.length > 0 ? { taskId: taskIds } : {}),
+      kind: kinds,
+      ...(values['exclude-node'] !== undefined
+        ? { excludeNodeId: parseCommaList('exclude-node', values['exclude-node']) }
+        : {}),
+      ...(values['exclude-agent'] !== undefined
+        ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
+        : {}),
+      ...(booleans.has('exclude-self') ? { excludeSelf: true } : {}),
+    });
+    const nextSince =
+      typeof result.nextSince === 'number'
+        ? result.nextSince
+        : typeof result.cursor === 'number'
+          ? result.cursor
+          : result.latestSeq;
+    const output = {
+      ...result,
+      cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: sinceSeq, full },
+      filter: { taskIds: taskIds ?? null, kinds },
+    };
+    await deliverAndAdvanceCursor({
+      statePath,
+      state,
+      nextSinceSeq: nextSince,
+      deliver: async () => {
+        if (asJson) {
+          console.log(JSON.stringify(output, null, 2));
+        } else {
+          console.log(
+            `Inbox ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(sinceSeq)}, cursor=${sanitizeTerminal(nextSince)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
+          );
+          for (const event of result.events) {
+            const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
+            const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
+            const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
+            console.log(
+              `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
+            );
+          }
+        }
+      },
+    });
+    return;
+  }
+
+  if (command === 'watch') {
+    const project = requireValue(values, 'project');
+    const config = loadConfig(values);
+    const agentName = values.agent ?? config.nodeId ?? 'agent';
+    const statePath = values['cursor-state']
+      ? path.resolve(expandHome(String(values['cursor-state'])))
+      : cursorStatePath(
+          resolveConfigDir(config.configPath),
+          config.nodeId ?? 'node',
+          agentName,
+          project,
+        );
+    let state = readCursorState(statePath) ?? {};
+    const saved = getSavedCursor(state);
+    const explicitSince =
+      values.since !== undefined ? parseNonNegativeInteger('since', values.since) : undefined;
+    const full = booleans.has('full');
+    let sinceSeq = explicitSince ?? (full ? 0 : (saved ?? 0));
+    const waitMs =
+      values['wait-ms'] !== undefined
+        ? parseNonNegativeInteger('wait-ms', values['wait-ms'])
+        : 20000;
+    const limit = values.limit !== undefined ? parseNonNegativeInteger('limit', values.limit) : 200;
+    const taskIds =
+      values.task !== undefined ? parseCommaList('task', values.task).slice(0, 16) : undefined;
+    const kinds =
+      values.kind !== undefined
+        ? parseCommaList('kind', values.kind)
+        : ['directive', 'progress', 'handoff', 'task_lifecycle', 'update'];
+    const intervalMs =
+      values['interval-ms'] !== undefined
+        ? parseNonNegativeInteger('interval-ms', values['interval-ms'])
+        : 0;
+    // Silent seed/baseline on first run: do not replay old history, just record cursor.
+    if (explicitSince === undefined && saved === null && !full) {
+      const seed = await client.pollEvents(project, { sinceSeq: 0, waitMs: 0, limit: 1 });
+      sinceSeq = typeof seed.latestSeq === 'number' ? seed.latestSeq : 0;
+      state = { ...(state || {}), sinceSeq, seededAt: new Date().toISOString() };
+      writeCursorState(statePath, state);
+      if (!booleans.has('quiet')) {
+        console.error(`watch seeded cursor for ${project} at ${sinceSeq} (silent baseline)`);
       }
     }
-    return;
+    // Detached watcher mode: long-poll until a relevant event arrives, then print and exit.
+    // --interval-ms > 0 keeps watching (streaming). Default is one-shot wake.
+    while (true) {
+      let result;
+      try {
+        result = await client.pollEvents(project, {
+          sinceSeq,
+          waitMs,
+          limit,
+          ...(taskIds && taskIds.length > 0 ? { taskId: taskIds } : {}),
+          kind: kinds,
+          ...(values['exclude-node'] !== undefined
+            ? { excludeNodeId: parseCommaList('exclude-node', values['exclude-node']) }
+            : {}),
+          ...(values['exclude-agent'] !== undefined
+            ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
+            : {}),
+          excludeSelf: booleans.has('exclude-self') ? true : undefined,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // stop on auth errors; back off on transient
+        if (/\b(401|403)\b/.test(msg) || /UNAUTHORIZED|FORBIDDEN/i.test(msg)) {
+          throw err;
+        }
+        if (!booleans.has('quiet')) console.error(`watch transient error, backing off: ${msg}`);
+        await new Promise((r) => setTimeout(r, 5000));
+        continue;
+      }
+      const nextSince =
+        typeof result.nextSince === 'number'
+          ? result.nextSince
+          : typeof result.cursor === 'number'
+            ? result.cursor
+            : result.latestSeq;
+      const hadEvents = result.events.length > 0;
+      // Persist cursor only after delivery.
+      await deliverAndAdvanceCursor({
+        statePath,
+        state,
+        nextSinceSeq: nextSince,
+        deliver: async () => {
+          if (hadEvents || !booleans.has('quiet')) {
+            const output = {
+              ...result,
+              cursorState: { path: statePath, usedSinceSeq: sinceSeq, nextSince },
+            };
+            if (asJson) console.log(JSON.stringify(output));
+            else {
+              if (hadEvents) {
+                console.log(
+                  `WATCH ${sanitizeTerminal(project)}: ${result.events.length} event(s) cursor=${sanitizeTerminal(nextSince)}`,
+                );
+                for (const event of result.events) {
+                  console.log(
+                    `#${sanitizeTerminal(event.seq)} type=${sanitizeTerminal(event.type ?? 'unknown')} nodeId=${sanitizeTerminal(event.nodeId ?? 'unknown')} ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
+                  );
+                }
+              }
+            }
+          }
+        },
+      });
+      state = readCursorState(statePath) ?? state;
+      sinceSeq = nextSince;
+      if (hadEvents) {
+        if (intervalMs <= 0) return; // one-shot wake
+        // continue streaming
+      }
+      if (intervalMs > 0) {
+        await new Promise((r) => setTimeout(r, intervalMs));
+      }
+      // if one-shot and no events, loop (long poll already waited server-side)
+    }
   }
 
   if (command === 'propose-intent') {
@@ -1868,12 +2203,63 @@ async function main() {
   if (command === 'task-context') {
     const project = requireValue(values, 'project');
     const taskId = requireValue(values, 'task');
-    const result = await client.getTaskContext(project, taskId);
-    if (asJson) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      printTaskContextHuman(result);
-    }
+    const config = loadConfig(values);
+    const agentName = values.agent ?? config.nodeId ?? 'agent';
+    const statePath = values['cursor-state']
+      ? path.resolve(expandHome(String(values['cursor-state'])))
+      : cursorStatePath(
+          resolveConfigDir(config.configPath),
+          config.nodeId ?? 'node',
+          agentName,
+          `${project}__taskctx__${taskId}`,
+        );
+    const state = readCursorState(statePath) ?? {};
+    const cacheKey = `task-context:${taskId}`;
+    const savedToken = getSavedCacheToken(state, cacheKey);
+    const full = booleans.has('full');
+    const result = await client.getTaskContext(
+      project,
+      taskId,
+      full ? { full: true } : { cacheToken: savedToken ?? undefined },
+    );
+    const nextToken =
+      typeof result.cacheToken === 'string'
+        ? result.cacheToken
+        : typeof result.revision === 'string'
+          ? result.revision
+          : null;
+    const nextState = nextToken ? withSavedCacheToken(state, cacheKey, nextToken) : state;
+    await deliverAndSaveState({
+      statePath,
+      state: nextState,
+      deliver: async () => {
+        if (asJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ...result,
+                cursorState: {
+                  path: statePath,
+                  cacheKey,
+                  usedCacheToken: full ? null : savedToken,
+                  full,
+                },
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          if (result.unchanged === true) {
+            console.log(
+              `Task ${sanitizeTerminal(taskId)} context unchanged (cacheToken ${sanitizeTerminal(String(result.cacheToken ?? ''))}). Use --full for a full read.`,
+            );
+          } else {
+            printTaskContextHuman(result);
+          }
+        }
+      },
+    });
     return;
   }
 

@@ -33,6 +33,7 @@ import {
 } from './agent-discovery.js';
 import { hashToken, safeEqual } from './hash.js';
 import {
+  assessTaskReadiness,
   assessTaskStall,
   computeProjectCoordinationStatus,
   DEFAULT_NO_PROGRESS_STALL_MS,
@@ -47,6 +48,7 @@ import {
   type TaskDirectiveKind,
   type TaskExecutionContext,
   type TaskExecutionPatch,
+  type TaskFailedApproach,
   type TaskHandoffPacket,
   type TaskProgressEntry,
   type TaskStallAssessment,
@@ -253,6 +255,8 @@ export interface LanTaskRecord {
   directives?: TaskDirective[];
   handoffs?: TaskHandoffPacket[];
   pendingHandoff?: TaskHandoffPacket | null;
+  failedApproaches?: TaskFailedApproach[];
+  ready?: boolean;
   version: number;
   createdBy: string;
   createdAt: string;
@@ -418,6 +422,11 @@ export interface LanPollEventsResult {
   updates: LanEvent[];
   sinceSeq: number;
   latestSeq: number;
+  cursor?: number;
+  nextSince?: number;
+  hasMore?: boolean;
+  nextPollMs?: number;
+  waitedMs?: number;
 }
 
 export interface LanPairCreateResult {
@@ -2043,6 +2052,50 @@ export class LanTeamServer {
   private readonly modelStore: LanModelStoreLike | null;
   private modelLinkRecords: Record<string, LanTaskLinks>;
 
+  // Long-poll waiters for project events (notify on append).
+  private readonly eventWaiters = new Set<() => void>();
+
+  private notifyEventWaiters(): void {
+    for (const wake of Array.from(this.eventWaiters)) {
+      try {
+        wake();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private waitForProjectEvent(timeoutMs: number, req?: IncomingMessage): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        this.eventWaiters.delete(finish);
+        if (req) {
+          req.off?.('close', finish);
+          req.off?.('aborted', finish);
+        }
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.max(0, timeoutMs));
+      (timer as unknown as { unref?: () => void }).unref?.();
+      if (req) {
+        const closed =
+          (req as unknown as { destroyed?: boolean; aborted?: boolean }).destroyed === true ||
+          (req as unknown as { aborted?: boolean }).aborted === true;
+        if (closed) {
+          finish();
+          return;
+        }
+        req.on?.('close', finish);
+        req.on?.('aborted', finish);
+      }
+      this.eventWaiters.add(finish);
+    });
+  }
+
   constructor(options: LanTeamServerOptions = {}) {
     this.host = options.host ?? '127.0.0.1';
     this.requestedPort = options.port ?? 0;
@@ -2755,6 +2808,7 @@ export class LanTeamServer {
       // The authoritative state file still persists the event; the NDJSON
       // log is an append-only audit mirror.
     }
+    this.notifyEventWaiters();
     return event;
   }
 
@@ -2841,6 +2895,12 @@ export class LanTeamServer {
     }
     if (typeof record.lastProgressAt !== 'string' || record.lastProgressAt.trim() === '') {
       record.lastProgressAt = null;
+    }
+    if (!Array.isArray(record.failedApproaches)) {
+      record.failedApproaches = [];
+    }
+    if (typeof record.ready !== 'boolean') {
+      record.ready = undefined;
     }
     if (!Array.isArray(record.progress)) {
       record.progress = [];
@@ -4163,7 +4223,32 @@ export class LanTeamServer {
         if (ranked || suitable) {
           tasks = [...tasks].sort((a, b) => compareTasksByRank(a, b, matchCtx ?? undefined));
         }
-        sendJson(ctx.res, 200, { tasks, projectId });
+        const listPayload = { tasks, projectId };
+        const listToken = createHash('sha256')
+          .update(JSON.stringify(listPayload))
+          .digest('hex')
+          .slice(0, 32);
+        const ifNoneMatch =
+          ctx.url.searchParams.get('ifNoneMatch') ??
+          ctx.url.searchParams.get('cacheToken') ??
+          ctx.req.headers['if-none-match'];
+        if (typeof ifNoneMatch === 'string' && ifNoneMatch.replace(/^"|"$/g, '') === listToken) {
+          sendJson(ctx.res, 200, {
+            projectId,
+            tasks: [],
+            unchanged: true,
+            cacheToken: listToken,
+            revision: listToken,
+            count: tasks.length,
+          });
+          return;
+        }
+        sendJson(ctx.res, 200, {
+          ...listPayload,
+          unchanged: false,
+          cacheToken: listToken,
+          revision: listToken,
+        });
         return;
       }
     }
@@ -4247,6 +4332,24 @@ export class LanTeamServer {
       await this.handleHandoffTask(ctx, projectId, tail[1] ?? '');
       return;
     }
+    if (
+      tail.length === 3 &&
+      tail[0] === 'tasks' &&
+      tail[2] === 'failed-approach' &&
+      method === 'POST'
+    ) {
+      await this.handleRecordFailedApproach(ctx, projectId, tail[1] ?? '');
+      return;
+    }
+    if (
+      tail.length === 3 &&
+      tail[0] === 'tasks' &&
+      tail[2] === 'failed-approaches' &&
+      method === 'GET'
+    ) {
+      await this.handleListFailedApproaches(ctx, projectId, tail[1] ?? '');
+      return;
+    }
     if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'context' && method === 'GET') {
       await this.handleTaskContext(ctx, projectId, tail[1] ?? '');
       return;
@@ -4267,7 +4370,7 @@ export class LanTeamServer {
       return;
     }
     if (tail.length === 1 && (tail[0] === 'events' || tail[0] === 'updates') && method === 'GET') {
-      this.requireAuth(ctx);
+      const principal = this.requireAuth(ctx);
       const project = this.requireProject(projectId);
       const raw =
         ctx.url.searchParams.get('sinceSeq') ??
@@ -4281,13 +4384,223 @@ export class LanTeamServer {
           message: 'sinceSeq must be a non-negative integer',
         });
       }
-      const events = project.events.filter((event) => event.seq > sinceSeq);
+      const waitMsRaw = Number(ctx.url.searchParams.get('waitMs') ?? '0');
+      const waitMs =
+        Number.isFinite(waitMsRaw) && waitMsRaw > 0 ? Math.min(Math.floor(waitMsRaw), 20000) : 0;
+      const limitRaw = Number(ctx.url.searchParams.get('limit') ?? '200');
+      const limit =
+        Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 500) : 200;
+      const taskIdFilters = new Set<string>();
+      for (const key of ['taskId', 'taskIds', 'task']) {
+        for (const value of ctx.url.searchParams.getAll(key)) {
+          for (const part of value.split(',')) {
+            const trimmed = part.trim();
+            if (trimmed) taskIdFilters.add(trimmed);
+          }
+        }
+      }
+      if (taskIdFilters.size > 16) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'taskId filter supports at most 16 task ids',
+        });
+      }
+      const kindFilters = new Set<string>();
+      for (const key of ['kind', 'kinds', 'type', 'types', 'eventType']) {
+        for (const value of ctx.url.searchParams.getAll(key)) {
+          for (const part of value.split(',')) {
+            const trimmed = part.trim().toLowerCase();
+            if (trimmed) kindFilters.add(trimmed);
+          }
+        }
+      }
+      const excludeSelf = ['1', 'true', 'yes'].includes(
+        (ctx.url.searchParams.get('excludeSelf') ?? '').toLowerCase(),
+      );
+      const excludeNodeIds = new Set<string>();
+      for (const key of ['excludeNodeId', 'excludeNodeIds']) {
+        for (const value of ctx.url.searchParams.getAll(key)) {
+          for (const part of value.split(',')) {
+            const trimmed = part.trim();
+            if (!trimmed) continue;
+            if (trimmed === 'self') excludeNodeIds.add(principal.nodeId);
+            else excludeNodeIds.add(trimmed);
+          }
+        }
+      }
+      if (excludeSelf) excludeNodeIds.add(principal.nodeId);
+      const excludeAgents = new Set<string>();
+      for (const key of ['excludeAgent', 'excludeAgents']) {
+        for (const value of ctx.url.searchParams.getAll(key)) {
+          for (const part of value.split(',')) {
+            const trimmed = part.trim();
+            if (trimmed) excludeAgents.add(trimmed);
+          }
+        }
+      }
+
+      const eventTaskId = (event: LanEvent): string | null => {
+        const payload = isRecord(event.payload) ? event.payload : null;
+        const candidates = [
+          payload?.taskId,
+          payload?.task_id,
+          payload?.id,
+          isRecord(payload?.task) ? payload.task.id : undefined,
+          isRecord(payload?.task) ? payload.task.taskId : undefined,
+        ];
+        for (const c of candidates) {
+          if (typeof c === 'string' && c.trim()) return c.trim();
+        }
+        return null;
+      };
+      const eventAgentNames = (event: LanEvent): string[] => {
+        const payload = isRecord(event.payload) ? event.payload : null;
+        const out: string[] = [];
+        const candidates = [
+          payload?.agent,
+          payload?.agentId,
+          payload?.assignedAgent,
+          payload?.issuedBy,
+          payload?.acknowledgedBy,
+          payload?.acceptedBy,
+          payload?.fromAgent,
+          payload?.toAgent,
+          payload?.createdBy,
+          isRecord(payload?.task) ? payload.task.assignedAgent : undefined,
+        ];
+        for (const c of candidates) {
+          if (typeof c === 'string' && c.trim()) out.push(c.trim());
+        }
+        return out;
+      };
+      const matchesKind = (event: LanEvent): boolean => {
+        if (kindFilters.size === 0) return true;
+        const type = String(event.type ?? '').toLowerCase();
+        const kind = typeof event.kind === 'string' ? event.kind.toLowerCase() : '';
+        for (const f of kindFilters) {
+          if (f === type || f === kind) return true;
+          if (f === 'directive' && type.startsWith('task_directive')) return true;
+          if (f === 'progress' && type === 'task_progress') return true;
+          if (f === 'handoff' && type.startsWith('task_handoff')) return true;
+          if ((f === 'task_lifecycle' || f === 'task') && type.startsWith('task_')) return true;
+          if (
+            f === 'update' &&
+            (type === 'update' ||
+              kind === 'update' ||
+              kind === 'progress' ||
+              kind === 'milestone' ||
+              kind === 'note')
+          )
+            return true;
+          if (
+            f === 'claim' &&
+            (type.includes('claim') || type === 'claim_created' || type === 'claim_released')
+          )
+            return true;
+          if (type.includes(f) || kind.includes(f)) return true;
+        }
+        return false;
+      };
+      const matches = (event: LanEvent): boolean => {
+        if (event.seq <= sinceSeq) return false;
+        if (
+          excludeNodeIds.size > 0 &&
+          typeof event.nodeId === 'string' &&
+          excludeNodeIds.has(event.nodeId)
+        )
+          return false;
+        if (excludeAgents.size > 0) {
+          const agents = eventAgentNames(event);
+          if (agents.some((a) => excludeAgents.has(a))) return false;
+        }
+        if (taskIdFilters.size > 0) {
+          const tid = eventTaskId(event);
+          if (!tid || !taskIdFilters.has(tid)) return false;
+        }
+        if (!matchesKind(event)) return false;
+        return true;
+      };
+
+      const collect = () => {
+        const selected: LanEvent[] = [];
+        let scannedMaxSeq = sinceSeq;
+        let hasMore = false;
+        for (const event of project.events) {
+          if (event.seq <= sinceSeq) continue;
+          scannedMaxSeq = Math.max(scannedMaxSeq, event.seq);
+          if (!matches(event)) continue;
+          if (selected.length >= limit) {
+            hasMore = true;
+            // keep scanning cursor advancement? we should not advance past unseen matching events
+            scannedMaxSeq = Math.max(sinceSeq, selected[selected.length - 1]?.seq ?? sinceSeq);
+            break;
+          }
+          selected.push(event);
+        }
+        // If we returned some but there may be more matching after last selected, detect hasMore.
+        if (!hasMore && selected.length > 0) {
+          const lastSelected = selected[selected.length - 1]?.seq ?? sinceSeq;
+          for (const event of project.events) {
+            if (event.seq <= lastSelected) continue;
+            if (matches(event)) {
+              hasMore = true;
+              break;
+            }
+          }
+        }
+        // When no matching events are returned, advance cursor past filtered rows we scanned
+        // ONLY when we scanned to the end of available events (no hasMore) - this avoids re-scanning
+        // filtered rows forever while preserving exclusive cursor semantics.
+        const nextSince =
+          selected.length > 0
+            ? (selected[selected.length - 1]?.seq ?? sinceSeq)
+            : hasMore
+              ? scannedMaxSeq
+              : project.seq;
+        return { selected, hasMore, nextSince };
+      };
+
+      let collected = collect();
+      let waited = false;
+      if (collected.selected.length === 0 && !collected.hasMore && waitMs > 0) {
+        waited = true;
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline) {
+          const remaining = deadline - Date.now();
+          await this.waitForProjectEvent(Math.min(1000, remaining), ctx.req);
+          if (
+            (ctx.req as unknown as { aborted?: boolean; destroyed?: boolean }).aborted ||
+            (ctx.req as unknown as { destroyed?: boolean }).destroyed
+          )
+            break;
+          collected = collect();
+          if (collected.selected.length > 0 || collected.hasMore) break;
+          // If nothing matched but project advanced, we can continue waiting until deadline
+          // (filtered rows / unrelated events should not wake the caller as a match).
+          // collect() already advances nextSince past scanned filtered rows when none match.
+        }
+        // final collect after wait window
+        collected = collect();
+      }
+
+      const nextPollMs = collected.hasMore
+        ? 1000
+        : waited && collected.selected.length === 0
+          ? 0
+          : collected.selected.length === 0
+            ? 15000
+            : 1000;
       sendJson(ctx.res, 200, {
         projectId,
-        events,
-        updates: events,
+        events: collected.selected,
+        updates: collected.selected,
         sinceSeq,
+        cursor: collected.nextSince,
+        nextSince: collected.nextSince,
         latestSeq: project.seq,
+        hasMore: collected.hasMore,
+        nextPollMs,
+        waitedMs: waited ? waitMs : 0,
       });
       return;
     }
@@ -4860,7 +5173,7 @@ export class LanTeamServer {
     ]);
     const linkedOutcomeSet = new Set(links.outcomeIds);
     const inferredSet = new Set(inferredIds);
-    sendJson(ctx.res, 200, {
+    const payload = {
       projectId,
       taskId,
       task: publicTask,
@@ -4912,6 +5225,10 @@ export class LanTeamServer {
       unackedDirectives: getUnackedDirectives(publicTask.directives),
       handoffs: publicTask.handoffs ?? [],
       pendingHandoff: publicTask.pendingHandoff ?? null,
+      failedApproaches: publicTask.failedApproaches ?? [],
+      readiness: assessTaskReadiness(
+        publicTask as { title?: string; description?: string | null; ready?: boolean | null },
+      ),
       stall: assessTaskStall(publicTask, {
         nowMs: this.nowMs(),
         staleLease: this.isTaskStale(task),
@@ -4920,7 +5237,48 @@ export class LanTeamServer {
         nowMs: this.nowMs(),
         staleLease: this.isTaskStale(task),
       }),
-    });
+    };
+    // Stable revision token: volatile fields (stall assessedAt) must not bust the cache.
+    const stable = {
+      projectId,
+      taskId,
+      taskVersion: publicTask.version,
+      taskUpdatedAt: publicTask.updatedAt,
+      taskStatus: publicTask.status,
+      linksVersion: links.version ?? 0,
+      linksUpdatedAt: links.updatedAt ?? '',
+      projectSeq: project.seq,
+      progressCount: Array.isArray(publicTask.progress) ? publicTask.progress.length : 0,
+      directivesCount: Array.isArray(publicTask.directives) ? publicTask.directives.length : 0,
+      handoffsCount: Array.isArray(publicTask.handoffs) ? publicTask.handoffs.length : 0,
+      failedApproachesCount: Array.isArray(publicTask.failedApproaches)
+        ? publicTask.failedApproaches.length
+        : 0,
+      lastProgressAt: publicTask.lastProgressAt ?? null,
+      pendingHandoffId: publicTask.pendingHandoff?.id ?? null,
+    };
+    const cacheToken = createHash('sha256')
+      .update(JSON.stringify(stable))
+      .digest('hex')
+      .slice(0, 32);
+    const ifNoneMatch =
+      ctx.url.searchParams.get('ifNoneMatch') ??
+      ctx.url.searchParams.get('cacheToken') ??
+      ctx.req.headers['if-none-match'];
+    if (
+      typeof ifNoneMatch === 'string' &&
+      ifNoneMatch.replace(/^W\/"|"$/g, '').replace(/^"|"$/g, '') === cacheToken
+    ) {
+      sendJson(ctx.res, 200, {
+        projectId,
+        taskId,
+        unchanged: true,
+        cacheToken,
+        revision: cacheToken,
+      });
+      return;
+    }
+    sendJson(ctx.res, 200, { ...payload, cacheToken, revision: cacheToken, unchanged: false });
   }
 
   private async handleGetTaskLinks(
@@ -5805,6 +6163,8 @@ export class LanTeamServer {
         assignedAgent: assignedAgent ?? null,
         assignedNodeId,
         resultSummary: resultSummary ?? null,
+        ready: typeof body.ready === 'boolean' ? body.ready : undefined,
+        failedApproaches: [],
         version: 1,
         createdBy: principal.nodeId,
         createdAt: now,
@@ -6089,11 +6449,17 @@ export class LanTeamServer {
         agentId: body.agentId,
         agent: body.agent,
       });
-      const candidates = rankTasks(project.tasks, {
+      const requireReady = body.requireReady === true || body.readyOnly === true;
+      let candidates = rankTasks(project.tasks, {
         suitableFor: matchCtx,
         intentId,
         minPriority,
       }) as LanTaskRecord[];
+      candidates = candidates.filter((t) => {
+        if (t.ready === false) return false;
+        if (requireReady) return assessTaskReadiness(t).ready;
+        return true;
+      });
       const task = candidates[0];
       if (task === undefined) {
         return { claimed: false, task: null, projectId };
@@ -6604,6 +6970,93 @@ export class LanTeamServer {
       };
     });
     sendJson(ctx.res, 200, result);
+  }
+
+  private async handleListFailedApproaches(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    const task = project.tasks.find((entry) => entry.id === taskId);
+    if (task === undefined) {
+      throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
+    }
+    this.ensureTaskDefaults(task);
+    sendJson(ctx.res, 200, {
+      projectId,
+      taskId,
+      failedApproaches: Array.isArray(task.failedApproaches) ? task.failedApproaches : [],
+    });
+  }
+
+  private async handleRecordFailedApproach(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const parsed = await this.readBody(ctx);
+    const body = isRecord(parsed) ? parsed : {};
+    const approach = stringField(body, ['approach', 'title', 'summary']);
+    const resultText = stringField(body, ['result', 'outcome', 'details', 'reason']);
+    if (approach === undefined || resultText === undefined) {
+      throw new HttpError(400, {
+        error: 'VALIDATION_ERROR',
+        message: 'Failed approach requires approach and result',
+      });
+    }
+    const evidence =
+      stringField(body, ['evidence', 'evidenceLink', 'evidence_link', 'uri', 'url']) ?? null;
+    const recordedBy = stringField(body, ['agent', 'recordedBy', 'actor']) ?? null;
+    const result = this.commitMutation(() => {
+      const principal = this.requireAuth(ctx);
+      const project = this.requireProject(projectId);
+      const task = project.tasks.find((entry) => entry.id === taskId);
+      if (task === undefined) {
+        throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
+      }
+      this.ensureTaskDefaults(task);
+      const entries = Array.isArray(task.failedApproaches) ? task.failedApproaches : [];
+      const seq = entries.length + 1;
+      const entry: TaskFailedApproach = {
+        id: `fa_${randomHex(8)}`,
+        seq,
+        approach,
+        result: resultText,
+        evidence,
+        recordedBy,
+        recordedByNodeId: principal.nodeId,
+        createdAt: this.nowIso(),
+      };
+      // append-only
+      task.failedApproaches = [...entries, entry];
+      task.updatedAt = entry.createdAt;
+      task.version += 1;
+      this.appendProjectEvent(
+        project,
+        'task_failed_approach',
+        {
+          taskId: task.id,
+          failedApproachId: entry.id,
+          approach: entry.approach,
+          result: entry.result,
+          evidence: entry.evidence,
+          recordedBy: entry.recordedBy,
+          recordedByNodeId: entry.recordedByNodeId,
+          version: task.version,
+        },
+        principal,
+      );
+      return {
+        projectId,
+        taskId: task.id,
+        failedApproach: entry,
+        failedApproaches: task.failedApproaches,
+        task: cloneJson(task),
+      };
+    });
+    sendJson(ctx.res, 201, result);
   }
 
   private async handleHandoffTask(
@@ -7760,12 +8213,46 @@ export class LanTeamClient {
 
   async pollEvents(
     projectId: string,
-    options?: { sinceSeq?: number } | number,
+    options?:
+      | {
+          sinceSeq?: number;
+          since?: number;
+          waitMs?: number;
+          limit?: number;
+          taskId?: string | string[];
+          taskIds?: string | string[];
+          kind?: string | string[];
+          kinds?: string | string[];
+          type?: string | string[];
+          excludeNodeId?: string | string[];
+          excludeAgent?: string | string[];
+          excludeSelf?: boolean;
+        }
+      | number,
   ): Promise<LanPollEventsResult> {
-    const sinceSeq =
-      (typeof options === 'number' ? options : options?.sinceSeq) ?? this.sinceSeqFor(projectId);
+    const opts = typeof options === 'number' ? { sinceSeq: options } : (options ?? {});
+    const sinceSeq = opts.sinceSeq ?? opts.since ?? this.sinceSeqFor(projectId);
+    const params = new URLSearchParams();
+    params.set('sinceSeq', String(sinceSeq));
+    if (opts.waitMs !== undefined) params.set('waitMs', String(opts.waitMs));
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+    const addList = (key: string, value: string | string[] | undefined) => {
+      if (value === undefined) return;
+      const items = Array.isArray(value) ? value : [value];
+      for (const item of items) {
+        if (typeof item === 'string' && item.trim()) params.append(key, item);
+      }
+    };
+    addList('taskId', opts.taskId);
+    addList('taskId', opts.taskIds);
+    addList('kind', opts.kind);
+    addList('kind', opts.kinds);
+    addList('kind', opts.type);
+    addList('excludeNodeId', opts.excludeNodeId);
+    addList('excludeAgent', opts.excludeAgent);
+    if (opts.excludeSelf === true) params.set('excludeSelf', '1');
     const result = await this.request<unknown>(
-      `${this.projectPath(projectId, '/events')}?sinceSeq=${encodeURIComponent(String(sinceSeq))}`,
+      `${this.projectPath(projectId, '/events')}?${params.toString()}`,
     );
     const record = isRecord(result) ? result : {};
     const events = (
@@ -7782,11 +8269,28 @@ export class LanTeamClient {
       0,
     );
     const latestSeq = typeof record.latestSeq === 'number' ? record.latestSeq : latestFromEvents;
+    const nextSince =
+      typeof record.nextSince === 'number'
+        ? record.nextSince
+        : typeof record.cursor === 'number'
+          ? record.cursor
+          : Math.max(latestSeq, latestFromEvents);
     // The server is authoritative after a restart: adopt its latestSeq even
     // when it is behind a stale local cursor so missed events resync cleanly
     // because events are filtered by seq > sinceSeq on the server.
-    this.cursors.set(projectId, Math.max(latestSeq, latestFromEvents));
-    return { projectId, events, updates: events, sinceSeq, latestSeq };
+    this.cursors.set(projectId, Math.max(nextSince, latestFromEvents, latestSeq));
+    return {
+      projectId,
+      events,
+      updates: events,
+      sinceSeq,
+      latestSeq,
+      cursor: typeof record.cursor === 'number' ? record.cursor : nextSince,
+      nextSince,
+      hasMore: record.hasMore === true,
+      nextPollMs: typeof record.nextPollMs === 'number' ? record.nextPollMs : undefined,
+      waitedMs: typeof record.waitedMs === 'number' ? record.waitedMs : undefined,
+    };
   }
 
   async createTask(projectId: string, input: TaskInput): Promise<LanTaskRecord> {
@@ -8053,9 +8557,17 @@ export class LanTeamClient {
     return (result ?? {}) as Record<string, unknown>;
   }
 
-  async getTaskContext(projectId: string, taskId: string): Promise<Record<string, unknown>> {
+  async getTaskContext(
+    projectId: string,
+    taskId: string,
+    options?: { cacheToken?: string; ifNoneMatch?: string; full?: boolean },
+  ): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    const token = options?.full ? undefined : (options?.cacheToken ?? options?.ifNoneMatch);
+    if (token) params.set('cacheToken', token);
+    const query = params.toString();
     const result = await this.request<unknown>(
-      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/context`),
+      `${this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/context`)}${query ? `?${query}` : ''}`,
     );
     return (result ?? {}) as Record<string, unknown>;
   }
@@ -8269,6 +8781,32 @@ export class LanTeamClient {
     return this.request(
       this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/handoff`),
       { method: 'POST', body: input },
+    );
+  }
+
+  async recordTaskFailedApproach(
+    projectId: string,
+    taskId: string,
+    input: { approach: string; result: string; evidence?: string | null; agent?: string },
+  ): Promise<{
+    projectId: string;
+    taskId: string;
+    failedApproach: TaskFailedApproach;
+    failedApproaches: TaskFailedApproach[];
+    task: LanTaskRecord;
+  }> {
+    return this.request(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/failed-approach`),
+      { method: 'POST', body: input },
+    );
+  }
+
+  async listTaskFailedApproaches(
+    projectId: string,
+    taskId: string,
+  ): Promise<{ projectId: string; taskId: string; failedApproaches: TaskFailedApproach[] }> {
+    return this.request(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/failed-approaches`),
     );
   }
 

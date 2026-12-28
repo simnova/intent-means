@@ -78,6 +78,44 @@ export interface TaskHandoffPacket {
   acceptedByNodeId: string | null;
 }
 
+export interface TaskFailedApproach {
+  id: string;
+  seq: number;
+  approach: string;
+  result: string;
+  evidence: string | null;
+  recordedBy: string | null;
+  recordedByNodeId: string | null;
+  createdAt: string;
+}
+
+export interface TaskReadiness {
+  ready: boolean;
+  reason: string | null;
+}
+
+export function assessTaskReadiness(task: {
+  title?: string | null;
+  description?: string | null;
+  ready?: boolean | null;
+  successCriteria?: string | null;
+  goal?: string | null;
+}): TaskReadiness {
+  if (task.ready === false) {
+    return { ready: false, reason: 'Task is explicitly marked not ready' };
+  }
+  const text = `${task.description ?? ''}\n${task.successCriteria ?? ''}\n${task.goal ?? ''}`;
+  const hasGoal = /\b(goal|objective)\b\s*:/i.test(text) || (task.goal ?? '').trim().length > 0;
+  const hasSuccess =
+    /\b(success|acceptance|done when|criteria)\b\s*:/i.test(text) ||
+    (task.successCriteria ?? '').trim().length > 0;
+  if (hasGoal && hasSuccess) return { ready: true, reason: null };
+  // Backward-compatible fallback: a substantial description counts as ready.
+  const desc = (task.description ?? '').trim();
+  if (desc.length >= 40) return { ready: true, reason: null };
+  return { ready: false, reason: 'Task lacks explicit goal/success criteria in description' };
+}
+
 type TaskStallReason = 'lease_expired' | 'no_progress' | 'unacked_directive' | 'blocked';
 
 export interface TaskStallAssessment {
