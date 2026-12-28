@@ -58,6 +58,12 @@ describe('environment_tier on evidence (descriptive only)', () => {
       autoReconcile: false,
     });
     const tokens = await seedDevConsole(runtime);
+    // H1: seeded owner uses a negative placeholder GitHub ID. Bind a real (test) positive
+    // ID so webhook-authenticated /im verdict commands resolve to the owner principal.
+    await runtime.db.query(
+      `UPDATE principals SET github_user_id = 1 WHERE project_id = $1 AND id = 'own_patrick'`,
+      [OPENCLINXR_PROJECT_ID],
+    );
     ownerToken = tokens.owner;
     workerToken = tokens.agents.claude!;
   });

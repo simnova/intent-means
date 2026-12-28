@@ -1,3 +1,18 @@
+export {
+  acceptInvite,
+  createInvite,
+  declineInvite,
+  issueTokenForPrincipal,
+  listAdminProjects,
+  listInvites,
+  listMembers,
+  listTokens,
+  requireProjectMember,
+  requireProjectOwner,
+  revokeInvite,
+  revokeMember,
+  revokeToken,
+} from './admin-site.js';
 export { handleHttpTool } from './http.js';
 export { handleMcp, handleMcpGet } from './mcp.js';
 export {

@@ -159,13 +159,13 @@ export async function fetchSession(): Promise<{
   authenticated: boolean;
   dogfood: boolean;
   oauth_configured: boolean;
-  user?: { login: string };
+  user?: { login: string; github_user_id: number };
 }> {
   return (await parse(await fetch('/api/ui/session'))) as {
     authenticated: boolean;
     dogfood: boolean;
     oauth_configured: boolean;
-    user?: { login: string };
+    user?: { login: string; github_user_id: number };
   };
 }
 
@@ -187,4 +187,157 @@ export async function callTool(token: string, name: string, body: unknown): Prom
       body: JSON.stringify(body ?? {}),
     }),
   );
+}
+
+export type AdminProject = { project_id: string; name: string; role: string };
+export type PendingInvite = {
+  id: string;
+  project_id: string;
+  project_name: string;
+  github_login: string;
+  github_user_id: number;
+  role: string;
+  invited_by: string;
+  created_at: string;
+  expires_at: string;
+};
+export type AdminMember = {
+  principal_id: string;
+  project_id: string;
+  role: string;
+  github_user_id: number | null;
+  github_login: string | null;
+  frozen_at: string | null;
+  revoked_at: string | null;
+  status: 'active' | 'revoked' | 'frozen';
+};
+export type AdminToken = {
+  id: string;
+  project_id: string;
+  principal_id: string;
+  principal_role: string;
+  github_login: string | null;
+  github_user_id: number | null;
+  expires_at: string;
+  revoked_at: string | null;
+  status: 'active' | 'revoked' | 'expired';
+};
+export type AdminInvite = {
+  id: string;
+  project_id: string;
+  github_login: string;
+  github_user_id: number;
+  role: string;
+  invited_by: string;
+  created_at: string;
+  expires_at: string;
+  accepted_at: string | null;
+  accepted_principal_id: string | null;
+  revoked_at: string | null;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+};
+
+async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await parse(
+    await fetch(path, {
+      credentials: 'same-origin',
+      ...init,
+      headers: {
+        ...(init?.body ? { 'content-type': 'application/json' } : {}),
+        ...(init?.headers ?? {}),
+      },
+    }),
+  )) as T;
+}
+
+export async function fetchAdminProjects(): Promise<{
+  projects: AdminProject[];
+  pending_invites: PendingInvite[];
+}> {
+  return adminRequest('/api/ui/admin/projects');
+}
+
+export async function fetchProjectMembers(projectId: string): Promise<{
+  project_id: string;
+  viewer_role: string;
+  members: AdminMember[];
+}> {
+  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/members`);
+}
+
+export async function fetchProjectTokens(projectId: string): Promise<{
+  project_id: string;
+  viewer_role: string;
+  tokens: AdminToken[];
+}> {
+  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/tokens`);
+}
+
+export async function fetchProjectInvites(projectId: string): Promise<{
+  project_id: string;
+  invites: AdminInvite[];
+}> {
+  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/invites`);
+}
+
+export async function issueProjectToken(
+  projectId: string,
+  principalId: string,
+): Promise<{ token: string; token_record: AdminToken; warning: string }> {
+  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/tokens`, {
+    method: 'POST',
+    body: JSON.stringify({ principal_id: principalId }),
+  });
+}
+
+export async function revokeProjectToken(projectId: string, tokenId: string): Promise<unknown> {
+  return adminRequest(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/tokens/${encodeURIComponent(tokenId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function revokeProjectMember(
+  projectId: string,
+  principalId: string,
+): Promise<unknown> {
+  return adminRequest(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(principalId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function createProjectInvite(
+  projectId: string,
+  body: { github_login: string; role: string },
+): Promise<{ invite: AdminInvite }> {
+  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/invites`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function revokeProjectInvite(projectId: string, inviteId: string): Promise<unknown> {
+  return adminRequest(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/invites/${encodeURIComponent(inviteId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function acceptAdminInvite(inviteId: string): Promise<unknown> {
+  return adminRequest(`/api/ui/admin/invites/${encodeURIComponent(inviteId)}/accept`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function declineAdminInvite(inviteId: string): Promise<unknown> {
+  return adminRequest(`/api/ui/admin/invites/${encodeURIComponent(inviteId)}/decline`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function signOut(): Promise<void> {
+  await parse(await fetch('/api/ui/session', { method: 'DELETE', credentials: 'same-origin' }));
 }

@@ -102,6 +102,7 @@ async function deleteDemoProject(runtime: Runtime): Promise<void> {
   await runtime.db.query(`DELETE FROM glossary_terms WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM bounded_contexts WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM tokens WHERE project_id = $1`, [projectId]);
+  await runtime.db.query(`DELETE FROM project_invites WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM principals WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM self_model_seeds WHERE project_id = $1`, [projectId]);
   await runtime.db.query(`DELETE FROM project_repos WHERE project_id = $1`, [projectId]);

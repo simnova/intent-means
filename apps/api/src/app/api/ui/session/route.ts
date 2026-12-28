@@ -5,6 +5,7 @@ import {
   readSessionCookie,
   readUiSession,
 } from '@intentmeans/engine';
+import { jsonError, jsonOk, requireSameOrigin } from '../../../../lib/admin-api';
 import { localDogfoodEnabled } from '../../../../lib/dogfood';
 import { getRuntime } from '../../../../lib/runtime';
 
@@ -18,7 +19,7 @@ export async function GET(request: Request): Promise<Response> {
   );
   const sessionId = readSessionCookie(request.headers);
   if (!sessionId) {
-    return Response.json({
+    return jsonOk({
       authenticated: false,
       dogfood,
       oauth_configured: oauthConfigured,
@@ -26,14 +27,14 @@ export async function GET(request: Request): Promise<Response> {
   }
   try {
     const session = await readUiSession((await getRuntime()).db, sessionId);
-    return Response.json({
+    return jsonOk({
       authenticated: true,
       dogfood,
       oauth_configured: oauthConfigured,
       user: { login: session.login, github_user_id: session.githubUserId },
     });
   } catch {
-    return Response.json({
+    return jsonOk({
       authenticated: false,
       dogfood,
       oauth_configured: oauthConfigured,
@@ -42,10 +43,15 @@ export async function GET(request: Request): Promise<Response> {
 }
 
 export async function DELETE(request: Request): Promise<Response> {
-  const sessionId = readSessionCookie(request.headers);
-  await deleteUiSession((await getRuntime()).db, sessionId);
-  return Response.json(
-    { ok: true },
-    { headers: { 'set-cookie': clearSessionCookie(isProductionRuntime()) } },
-  );
+  try {
+    requireSameOrigin(request);
+    const sessionId = readSessionCookie(request.headers);
+    await deleteUiSession((await getRuntime()).db, sessionId);
+    return jsonOk(
+      { ok: true },
+      { headers: { 'set-cookie': clearSessionCookie(isProductionRuntime()) } },
+    );
+  } catch (error) {
+    return jsonError(error);
+  }
 }

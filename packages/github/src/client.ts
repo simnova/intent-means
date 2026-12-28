@@ -16,6 +16,7 @@ import {
 export type GithubUser = {
   id: number;
   login: string;
+  type?: string;
 };
 
 export type GithubRepo = {
@@ -60,6 +61,7 @@ export type PullRequestHead = {
 
 export interface GithubClient extends PathTreeLookup {
   getAuthenticatedUser(oauthToken: string): Promise<GithubUser>;
+  getUserByLogin(oauthToken: string, login: string): Promise<GithubUser | null>;
   getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo>;
   userIsAdmin(oauthToken: string, githubRepoId: number): Promise<boolean>;
   userCanReadRepo(oauthToken: string, githubRepoId: number): Promise<boolean>;
@@ -172,8 +174,23 @@ export class LiveGithubClient implements GithubClient {
     if (!response.ok) {
       throw new Error(`GitHub OAuth user lookup failed: ${response.status}`);
     }
-    const body = (await response.json()) as { id: number; login: string };
-    return { id: body.id, login: body.login };
+    const body = (await response.json()) as { id: number; login: string; type?: string };
+    return { id: body.id, login: body.login, type: body.type };
+  }
+
+  async getUserByLogin(oauthToken: string, login: string): Promise<GithubUser | null> {
+    const response = await githubFetch(
+      `https://api.github.com/users/${encodeURIComponent(login)}`,
+      oauthToken,
+    );
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      throw new Error(`GitHub user lookup failed: ${response.status}`);
+    }
+    const body = (await response.json()) as { id: number; login: string; type?: string };
+    return { id: body.id, login: body.login, type: body.type };
   }
 
   async getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo> {

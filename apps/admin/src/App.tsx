@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { Link, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { AdminPage, AdminProjectPage } from './admin';
 import {
   type Bootstrap,
   type ConsoleState,
@@ -32,6 +33,7 @@ const NAV = [
   ['/closer/confirm', 'Confirm'],
   ['/owner', 'Cage Match'],
   ['/owner/settle', 'Charter'],
+  ['/admin', 'Admin'],
 ] as const;
 
 type DogfoodProject = 'openclinxr' | 'intentmeans';
@@ -119,6 +121,15 @@ function Shell({
       </footer>
     </div>
   );
+}
+
+function AdminProjectRoute({
+  session,
+}: {
+  session: Parameters<typeof AdminProjectPage>[0]['session'];
+}) {
+  const { projectId } = useParams();
+  return <AdminProjectPage key={projectId ?? ''} session={session} />;
 }
 
 function BrandPage({ state }: { state: ConsoleState | null }) {
@@ -851,6 +862,7 @@ function SettlePage({
 }
 
 export function App() {
+  const location = useLocation();
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [persona, setPersona] = useState<PersonaKey>(() => {
     const stored = sessionStorage.getItem('im-persona');
@@ -858,6 +870,11 @@ export function App() {
   });
   const [consoleState, setConsoleState] = useState<ConsoleState | null>(null);
   const [sessionNote, setSessionNote] = useState('Loading session');
+  const [sessionInfo, setSessionInfo] = useState<{
+    authenticated: boolean;
+    oauth_configured: boolean;
+    user?: { login: string; github_user_id: number };
+  } | null>(null);
   const [notes, setNotes] = useState(
     'Wore Quest 3 for 7 minutes through full exam bay walkthrough and vital-chart check. Zero judder on quick head turns, crisp chart legibility at 60cm, and zero eye fatigue.',
   );
@@ -886,6 +903,7 @@ export function App() {
     void (async () => {
       try {
         const session = await fetchSession();
+        setSessionInfo(session as typeof sessionInfo);
         setOauthConfigured(session.oauth_configured);
         const boot = await fetchBootstrap();
         setBootstrap(boot);
@@ -931,7 +949,7 @@ export function App() {
   const dogfood = Boolean(bootstrap);
 
   const body = useMemo(() => {
-    if (!bootstrap && oauthConfigured) {
+    if (!bootstrap && oauthConfigured && !location.pathname.startsWith('/admin')) {
       return (
         <p>
           <a href="/api/auth/github">Sign in with GitHub</a> for org-scoped read-only visibility.
@@ -969,6 +987,11 @@ export function App() {
             />
           }
         />
+        <Route path="/admin" element={<AdminPage session={sessionInfo} />} />
+        <Route
+          path="/admin/projects/:projectId"
+          element={<AdminProjectRoute session={sessionInfo} />}
+        />
         <Route
           path="/owner"
           element={
@@ -991,7 +1014,18 @@ export function App() {
         />
       </Routes>
     );
-  }, [bootstrap, consoleState, dogfood, notes, oauthConfigured, outcome, reload, token]);
+  }, [
+    bootstrap,
+    consoleState,
+    dogfood,
+    location.pathname,
+    notes,
+    oauthConfigured,
+    outcome,
+    reload,
+    sessionInfo,
+    token,
+  ]);
 
   return (
     <Shell

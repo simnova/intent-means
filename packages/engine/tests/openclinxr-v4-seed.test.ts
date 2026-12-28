@@ -2,6 +2,7 @@ import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
+  listAdminProjects,
   OPENCLINXR_PROJECT_ID,
   OPENCLINXR_SEED_KEY,
   OPENCLINXR_SEED_VERSION,
@@ -185,5 +186,28 @@ describe('OpenClinXR v4 seed', () => {
       'SD-PERSISTENCE',
       'SD-RENDER-LOCATION',
     ]);
+  });
+
+  it('uses negative placeholder GitHub IDs so real GitHub accounts cannot authenticate as seeded principals', async () => {
+    await seedDevConsole(runtime);
+
+    const seeded = await runtime.db.query<{ id: string; github_user_id: number | null }>(
+      `SELECT id, github_user_id FROM principals WHERE project_id = $1 ORDER BY id ASC`,
+      [OPENCLINXR_PROJECT_ID],
+    );
+    expect(seeded.length).toBeGreaterThan(0);
+    for (const row of seeded) {
+      expect(row.github_user_id).not.toBeNull();
+      expect(Number(row.github_user_id)).toBeLessThan(0);
+    }
+    // Legacy positive placeholder IDs must not grant project membership.
+    for (const githubUserId of [1, 2, 3, 20, 21, 22, 23, 24, 25]) {
+      const result = await listAdminProjects(runtime.db, {
+        githubUserId,
+        login: `user-${githubUserId}`,
+        oauthToken: 'oauth',
+      });
+      expect(result.projects.map((p) => p.project_id)).not.toContain(OPENCLINXR_PROJECT_ID);
+    }
   });
 });

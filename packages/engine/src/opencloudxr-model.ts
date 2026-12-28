@@ -546,12 +546,20 @@ export async function seedOpenCloudXrModel(runtime: Runtime): Promise<{
         [projectId, 'OpenCloudXR', JSON.stringify(profile), JSON.stringify([RELATED_PROJECT_ID])],
       );
     }
+    // Placeholder github_user_id values are negative so they can never match a real
+    // GitHub account. A real owner must be bound by GitHub-username invite or by an
+    // operator update to a verified positive GitHub user id.
     await tx.query(
       `INSERT INTO principals (project_id, id, role, github_user_id, display_name, harness, personality)
        VALUES
-         ($1, $2, 'owner', 1, 'Patrick Gidich', 'human', 'Project Owner'),
-         ($1, 'wrk_engineer', 'worker', 3, 'Org Engineer', 'human', 'Read-only scope gate engineer')
-       ON CONFLICT (project_id, id) DO NOTHING`,
+         ($1, $2, 'owner', -1, 'Patrick Gidich', 'human', 'Project Owner'),
+         ($1, 'wrk_engineer', 'worker', -3, 'Org Engineer', 'human', 'Read-only scope gate engineer')
+       ON CONFLICT (project_id, id) DO UPDATE SET
+         github_user_id = CASE
+           WHEN principals.github_user_id IS NULL OR principals.github_user_id > 0 AND principals.github_user_id NOT IN (1, 3)
+             THEN principals.github_user_id
+           ELSE EXCLUDED.github_user_id
+         END`,
       [projectId, OWNER_ID],
     );
     // related_project_ids are plain text ids with no FK: prj_openclinxr need not exist in this database.

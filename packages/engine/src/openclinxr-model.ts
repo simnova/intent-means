@@ -238,9 +238,14 @@ async function upsertPersonas(runtime: Runtime, projectId: string, personas: Mod
     await runtime.db.query(
       `INSERT INTO principals (
          project_id, id, role, github_user_id, agent_id, display_name, harness, model, personality, capabilities
-       ) VALUES ($1, $2, 'worker', 3, $3, $4, $5, $6, $7, $8::jsonb)
+       ) VALUES ($1, $2, 'worker', -3, $3, $4, $5, $6, $7, $8::jsonb)
        ON CONFLICT (project_id, id) DO UPDATE SET
          role = 'worker',
+         github_user_id = CASE
+           WHEN principals.github_user_id IS NULL OR principals.github_user_id > 0 AND principals.github_user_id <> 3
+             THEN principals.github_user_id
+           ELSE EXCLUDED.github_user_id
+         END,
          agent_id = EXCLUDED.agent_id,
          display_name = EXCLUDED.display_name,
          harness = EXCLUDED.harness,
@@ -266,7 +271,8 @@ async function upsertClosers(runtime: Runtime, projectId: string, scopes: ModelC
   for (const [index, scope] of scopes.entries()) {
     const isQuestCloser = scope.scope_id === 'quest-wear-test-closer';
     const principalId = isQuestCloser ? 'cls_maya' : `cls_${scope.scope_id.replace(/-/g, '_')}`;
-    const githubUserId = isQuestCloser ? 2 : 20 + index;
+    const legacyGithubUserId = isQuestCloser ? 2 : 20 + index;
+    const githubUserId = -legacyGithubUserId;
     const displayName = isQuestCloser ? 'Dr. Maya Chen' : scope.label;
     await runtime.db.query(
       `INSERT INTO principals (
@@ -274,7 +280,11 @@ async function upsertClosers(runtime: Runtime, projectId: string, scopes: ModelC
        ) VALUES ($1, $2, 'delegated_closer', $3, $4, 'human', $5, $6::jsonb)
        ON CONFLICT (project_id, id) DO UPDATE SET
          role = 'delegated_closer',
-         github_user_id = EXCLUDED.github_user_id,
+         github_user_id = CASE
+           WHEN principals.github_user_id IS NULL OR principals.github_user_id > 0 AND principals.github_user_id <> $7
+             THEN principals.github_user_id
+           ELSE EXCLUDED.github_user_id
+         END,
          display_name = EXCLUDED.display_name,
          personality = EXCLUDED.personality,
          closer_scope = EXCLUDED.closer_scope,
@@ -286,6 +296,7 @@ async function upsertClosers(runtime: Runtime, projectId: string, scopes: ModelC
         displayName,
         scope.label,
         JSON.stringify(scope.closer_scope),
+        legacyGithubUserId,
       ],
     );
   }
@@ -495,20 +506,28 @@ export async function seedOpenClinxrModelV4(runtime: Runtime): Promise<void> {
       `INSERT INTO projects (id, name, intent_version, profile) VALUES ($1, $2, 0, $3::jsonb)`,
       [projectId, parsed.raw.project.name, JSON.stringify(parsed.profile)],
     );
+    // Placeholder github_user_id values are negative so they can never match a real
+    // GitHub account. A real owner must be bound by GitHub-username invite or by an
+    // operator update to a verified positive GitHub user id.
     await runtime.db.query(
       `INSERT INTO principals (project_id, id, role, github_user_id, display_name, harness, personality)
        VALUES
-         ($1, $2, 'owner', 1, 'Patrick Gidich', 'human', 'Project Owner'),
-         ($1, 'wrk_engineer', 'worker', 3, 'Org Engineer', 'human', 'Read-only scope gate engineer')`,
+         ($1, $2, 'owner', -1, 'Patrick Gidich', 'human', 'Project Owner'),
+         ($1, 'wrk_engineer', 'worker', -3, 'Org Engineer', 'human', 'Read-only scope gate engineer')`,
       [projectId, OWNER_ID],
     );
   } else {
     await runtime.db.query(
       `INSERT INTO principals (project_id, id, role, github_user_id, display_name, harness, personality)
        VALUES
-         ($1, $2, 'owner', 1, 'Patrick Gidich', 'human', 'Project Owner'),
-         ($1, 'wrk_engineer', 'worker', 3, 'Org Engineer', 'human', 'Read-only scope gate engineer')
-       ON CONFLICT (project_id, id) DO NOTHING`,
+         ($1, $2, 'owner', -1, 'Patrick Gidich', 'human', 'Project Owner'),
+         ($1, 'wrk_engineer', 'worker', -3, 'Org Engineer', 'human', 'Read-only scope gate engineer')
+       ON CONFLICT (project_id, id) DO UPDATE SET
+         github_user_id = CASE
+           WHEN principals.github_user_id IS NULL OR principals.github_user_id > 0 AND principals.github_user_id NOT IN (1, 3)
+             THEN principals.github_user_id
+           ELSE EXCLUDED.github_user_id
+         END`,
       [projectId, OWNER_ID],
     );
   }

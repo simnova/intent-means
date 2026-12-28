@@ -512,4 +512,65 @@ ALTER TABLE projects
   ADD COLUMN IF NOT EXISTS related_project_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
 `,
   },
+  {
+    id: '014_admin_invites.sql',
+    sql: `-- Admin site: project invites by GitHub username/id and display login on principals. Additive only.
+ALTER TABLE principals ADD COLUMN IF NOT EXISTS github_login TEXT;
+
+CREATE TABLE IF NOT EXISTS project_invites (
+  id                    TEXT PRIMARY KEY,
+  project_id            TEXT NOT NULL REFERENCES projects(id),
+  github_login          TEXT NOT NULL,
+  github_user_id        BIGINT NOT NULL,
+  role                  TEXT NOT NULL CHECK (role IN ('owner','worker','delegated_closer')),
+  invited_by            TEXT NOT NULL,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at            TIMESTAMPTZ NOT NULL DEFAULT (now() + interval '14 days'),
+  accepted_at           TIMESTAMPTZ,
+  accepted_principal_id TEXT,
+  revoked_at            TIMESTAMPTZ,
+  FOREIGN KEY (project_id, invited_by) REFERENCES principals(project_id, id),
+  FOREIGN KEY (project_id, accepted_principal_id) REFERENCES principals(project_id, id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS project_invites_pending_unique
+  ON project_invites(project_id, github_user_id)
+  WHERE accepted_at IS NULL AND revoked_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS project_invites_project_pending
+  ON project_invites(project_id, created_at DESC)
+  WHERE accepted_at IS NULL AND revoked_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS project_invites_github_user_pending
+  ON project_invites(github_user_id, created_at DESC)
+  WHERE accepted_at IS NULL AND revoked_at IS NULL;
+`,
+  },
+  {
+    id: '015_placeholder_github_ids.sql',
+    sql: `-- Seeded demo principals used positive placeholder GitHub IDs that could collide with
+-- real GitHub accounts. GitHub user IDs are always positive, so move seed placeholders
+-- to negative IDs. A real owner must be bound by GitHub-username invite or by an
+-- operator update to a verified positive GitHub user id.
+--
+-- Scoped to known seeded principal IDs so legitimately invited real users are never
+-- rewritten, even if they happen to share a legacy numeric placeholder.
+
+UPDATE principals
+SET github_user_id = -github_user_id
+WHERE github_user_id > 0
+  AND (
+    (project_id = 'prj_openclinxr' AND id = 'own_patrick' AND github_user_id = 1)
+    OR (project_id = 'prj_openclinxr' AND id = 'cls_maya' AND github_user_id = 2)
+    OR (project_id = 'prj_openclinxr' AND role = 'worker' AND github_user_id = 3
+        AND id IN ('wrk_engineer', 'wrk_claude', 'wrk_codex', 'wrk_grok', 'wrk_opencode', 'wrk_antigravity'))
+    OR (project_id = 'prj_openclinxr' AND role = 'delegated_closer' AND github_user_id BETWEEN 20 AND 99
+        AND id LIKE 'cls_%' AND id <> 'cls_maya')
+    OR (project_id = 'prj_opencloudxr' AND id = 'own_patrick' AND github_user_id = 1)
+    OR (project_id = 'prj_opencloudxr' AND id = 'wrk_engineer' AND github_user_id = 3)
+    OR (project_id = 'prj_intentmeans' AND id = 'own_intentmeans' AND github_user_id = 11)
+    OR (project_id = 'prj_intentmeans' AND id = 'wrk_intentmeans_engineer' AND github_user_id = 12)
+  );
+`,
+  },
 ];
