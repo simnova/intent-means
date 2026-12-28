@@ -1,15 +1,25 @@
 # LAN Agent Identities and Private DMs
 
 This document describes the persistent agent identity registry and private
-direct-message (DM) channel added to the IntentMeans LAN coordinator.
+direct-message (DM) channel built into the IntentMeans LAN coordinator.
 
-The implementation lives in new files (no changes to `lan-team.ts` or the
-coordination/poll paths):
+The implementation is kernel-native:
 
-- `scripts/lan-agent-dm.mjs` — self-contained module exporting `attachAgentDm(server, { dataDir })`
+- `packages/kernel/src/lan-agent-dm.ts` — DM store, route logic, linked-agent
+  enrichment, and cache-token combination (typed, used by `LanTeamServer`)
+- `packages/kernel/src/lan-team.ts` — serves DM routes directly under
+  `/api/lan/projects/:projectId/...` and enriches task context/handoff responses
+  with `linkedAgents` (no external wrapper required)
+- `scripts/lan-agent-dm.mjs` — **compatibility shim** only: exports
+  `attachAgentDm(server, { dataDir })` with the same signature, but does not
+  wrap listeners or handle routes. It eagerly validates the DM store so a
+  corrupt/unreadable store still fails loudly at startup.
 - `scripts/lan-dm.mjs` — CLI for register/agents/link/send/inbox/thread
-- `scripts/lan-dm.test.mjs` — vitest coverage (real server on 127.0.0.1)
-- `scripts/lan-server.mjs` — small hook: `attachAgentDm(server, { dataDir })`
+- `scripts/lan-server.mjs` — still calls the shim for compatibility; the kernel
+  already serves the capability
+
+A plain `createLanTeamServer()` / `startLanTeamServer()` serves all DM routes
+and linked-agent context/handoff enrichment without `attachAgentDm`.
 
 ## Design
 

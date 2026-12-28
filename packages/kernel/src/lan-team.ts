@@ -33,6 +33,16 @@ import {
 } from './agent-discovery.js';
 import { hashToken, safeEqual } from './hash.js';
 import {
+  combinedDmCacheToken,
+  getAgentIdHeader,
+  getAgentSecret,
+  LanAgentDmStore,
+  linkedAgentsForTask,
+  parseLimit as parseDmLimit,
+  parseSince as parseDmSince,
+  parseWaitMs as parseDmWaitMs,
+} from './lan-agent-dm.js';
+import {
   assessTaskReadiness,
   assessTaskStall,
   computeProjectCoordinationStatus,
@@ -2051,10 +2061,10 @@ export class LanTeamServer {
   readonly modelDbDir: string | null;
   private readonly modelStore: LanModelStoreLike | null;
   private modelLinkRecords: Record<string, LanTaskLinks>;
+  private readonly agentDm: LanAgentDmStore;
 
   // Long-poll waiters for project events (notify on append).
   private readonly eventWaiters = new Set<() => void>();
-
   private notifyEventWaiters(): void {
     for (const wake of Array.from(this.eventWaiters)) {
       try {
@@ -2201,7 +2211,9 @@ export class LanTeamServer {
           ? new PgliteLanModelStore(resolvedDir, this.loadModelMap(options))
           : null;
     }
-
+    // Persistent agent identities + private DMs. Load eagerly so a corrupt store
+    // fails loudly at startup (never silently overwritten by later writes).
+    this.agentDm = new LanAgentDmStore(this.dataDir);
     const ownerChanged = this.ensureOwnerToken(options);
     if (ownerChanged || loaded.missing) {
       this.persistState();
@@ -2304,6 +2316,12 @@ export class LanTeamServer {
     } catch {
       // Older runtimes may not expose closeAllConnections.
     }
+    // Release long-poll DM inbox waiters so shutdown/tests don't hang.
+    try {
+      this.agentDm.close();
+    } catch {
+      // best effort
+    }
     // Close the read-only model copy (if opened) so another server process
     // may open the same LAN data dir afterwards (restart / rehearsal).
     if (this.modelStore !== null) {
@@ -2322,7 +2340,6 @@ export class LanTeamServer {
       });
     });
   }
-
   private nowMs(): number {
     return timeToMs(this.timeSource);
   }
@@ -4015,6 +4032,11 @@ export class LanTeamServer {
     tail: string[],
   ): Promise<void> {
     const { method } = ctx;
+    // Agent identity + private DM routes (kernel-native; /api/lan only).
+    if (ctx.segments[1] === 'lan' && (tail[0] === 'agents' || tail[0] === 'dm')) {
+      await this.handleAgentDmRoute(ctx, projectId, tail);
+      return;
+    }
     if (tail.length === 0 && method === 'GET') {
       this.requireAuth(ctx);
       sendJson(ctx.res, 200, { project: this.publicProject(this.requireProject(projectId)) });
@@ -5059,6 +5081,171 @@ export class LanTeamServer {
     return [...new Set(values.filter((v) => typeof v === 'string' && v !== ''))];
   }
 
+  private async handleAgentDmRoute(
+    ctx: RequestContext,
+    projectId: string,
+    tail: string[],
+  ): Promise<void> {
+    // Auth + project checks mirror the legacy wrapper (same codes/messages).
+    const principal = this.authenticate(ctx.req);
+    if (principal === null) {
+      sendJson(ctx.res, 401, {
+        error: 'UNAUTHORIZED',
+        message: 'A valid bearer token is required',
+      });
+      return;
+    }
+    if (this.findProject(projectId) === undefined) {
+      sendJson(ctx.res, 404, { error: 'NOT_FOUND', message: `Unknown project: ${projectId}` });
+      return;
+    }
+
+    const method = ctx.method;
+    const sendErr = (status: number, error: string, message: string): void => {
+      sendJson(ctx.res, status, { error, message });
+    };
+    const readDmBody = async (): Promise<Record<string, unknown> | null> => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of ctx.req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        total += buf.length;
+        if (total > 64 * 1024) {
+          throw new HttpError(413, {
+            error: 'PAYLOAD_TOO_LARGE',
+            message: 'Request body exceeds limit',
+          });
+        }
+        chunks.push(buf);
+      }
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (text === '') return {};
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        return parsed as Record<string, unknown>;
+      } catch {
+        throw new HttpError(400, { error: 'BAD_REQUEST', message: 'invalid json' });
+      }
+    };
+
+    try {
+      // /api/lan/projects/:p/agents
+      if (tail.length === 1 && tail[0] === 'agents') {
+        if (method !== 'GET') return sendErr(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+        const taskId = ctx.url.searchParams.get('taskId') || undefined;
+        const result = this.agentDm.listAgents(projectId, taskId || undefined);
+        sendJson(ctx.res, result.status, result.body);
+        return;
+      }
+      // /api/lan/projects/:p/agents/register
+      if (tail.length === 2 && tail[0] === 'agents' && tail[1] === 'register') {
+        if (method !== 'POST') return sendErr(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+        const body = await readDmBody();
+        if (!body) return sendErr(400, 'BAD_REQUEST', 'JSON object body required');
+        // Allow secret via header too.
+        if (typeof body.agentSecret !== 'string') {
+          const hs = getAgentSecret(ctx.req, null);
+          if (hs) (body as Record<string, unknown>)._agentSecret = hs;
+        } else {
+          (body as Record<string, unknown>)._agentSecret = body.agentSecret;
+        }
+        const result = this.agentDm.register(projectId, principal, body);
+        sendJson(ctx.res, result.status, result.body);
+        return;
+      }
+      // /api/lan/projects/:p/agents/:agentId/links
+      if (tail.length === 3 && tail[0] === 'agents' && tail[2] === 'links') {
+        if (method !== 'POST') return sendErr(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+        const agentId = tail[1] ?? '';
+        const body = await readDmBody();
+        if (!body) return sendErr(400, 'BAD_REQUEST', 'JSON object body required');
+        const secret = getAgentSecret(ctx.req, body);
+        const result = this.agentDm.linkTask(projectId, agentId, secret, body);
+        sendJson(ctx.res, result.status, result.body);
+        return;
+      }
+      // /api/lan/projects/:p/agents/:agentId
+      if (tail.length === 2 && tail[0] === 'agents') {
+        if (method !== 'GET') return sendErr(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+        const agentId = tail[1] ?? '';
+        const result = this.agentDm.getAgentPublic(projectId, agentId);
+        sendJson(ctx.res, result.status, result.body);
+        return;
+      }
+      // /api/lan/projects/:p/dm
+      if (tail.length === 1 && tail[0] === 'dm') {
+        if (method !== 'POST') return sendErr(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+        const body = await readDmBody();
+        if (!body) return sendErr(400, 'BAD_REQUEST', 'JSON object body required');
+        const secret = getAgentSecret(ctx.req, body);
+        const result = this.agentDm.sendDm(projectId, secret, body);
+        sendJson(ctx.res, result.status, result.body);
+        return;
+      }
+      // /api/lan/projects/:p/dm/inbox
+      if (tail.length === 2 && tail[0] === 'dm' && tail[1] === 'inbox') {
+        if (method !== 'GET') return sendErr(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+        const agentId = getAgentIdHeader(ctx.req);
+        if (!agentId) {
+          return sendErr(403, 'FORBIDDEN', 'X-IntentMeans-Agent header is required');
+        }
+        const secret = getAgentSecret(ctx.req, null);
+        if (!secret) {
+          return sendErr(403, 'FORBIDDEN', 'X-IntentMeans-Agent-Secret header is required');
+        }
+        const since = parseDmSince(ctx.url.searchParams.get('since'));
+        if (since === null)
+          return sendErr(400, 'INVALID_INPUT', 'since must be a non-negative integer');
+        const limit = parseDmLimit(ctx.url.searchParams.get('limit'));
+        if (limit === null)
+          return sendErr(400, 'INVALID_INPUT', 'limit must be a positive integer');
+        const waitMs = parseDmWaitMs(ctx.url.searchParams.get('waitMs'));
+        if (waitMs === null)
+          return sendErr(400, 'INVALID_INPUT', 'waitMs must be a non-negative integer');
+        this.agentDm.readInbox(
+          projectId,
+          agentId,
+          secret,
+          { since, limit, waitMs },
+          ctx.req,
+          ctx.res,
+        );
+        return;
+      }
+      // /api/lan/projects/:p/dm/threads/:threadId
+      if (tail.length === 3 && tail[0] === 'dm' && tail[1] === 'threads') {
+        if (method !== 'GET') return sendErr(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+        const agentId = getAgentIdHeader(ctx.req);
+        if (!agentId) {
+          return sendErr(403, 'FORBIDDEN', 'X-IntentMeans-Agent header is required');
+        }
+        const secret = getAgentSecret(ctx.req, null);
+        if (!secret) {
+          return sendErr(403, 'FORBIDDEN', 'X-IntentMeans-Agent-Secret header is required');
+        }
+        const threadId = tail[2] ?? '';
+        const result = this.agentDm.readThread(projectId, threadId, agentId, secret);
+        sendJson(ctx.res, result.status, result.body);
+        return;
+      }
+
+      sendErr(404, 'NOT_FOUND', 'Route not found');
+    } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(ctx.res, err.status, err.payload);
+        return;
+      }
+      if (err && typeof err === 'object' && (err as { status?: number }).status === 413) {
+        return sendErr(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds limit');
+      }
+      if (err && typeof err === 'object' && (err as { status?: number }).status === 400) {
+        return sendErr(400, 'BAD_REQUEST', (err as Error).message || 'Bad request');
+      }
+      return sendErr(500, 'INTERNAL_ERROR', 'Internal server error');
+    }
+  }
+
   private async handleTaskContext(
     ctx: RequestContext,
     projectId: string,
@@ -5271,10 +5458,25 @@ export class LanTeamServer {
       lastProgressAt: publicTask.lastProgressAt ?? null,
       pendingHandoffId: publicTask.pendingHandoff?.id ?? null,
     };
-    const cacheToken = createHash('sha256')
+    const kernelCacheToken = createHash('sha256')
       .update(JSON.stringify(stable))
       .digest('hex')
       .slice(0, 32);
+    // Linked agent identities are surfaced in context (no secrets/notes/DM content).
+    // The cache token is combined so a link/unlink/session change busts client caches.
+    let linkedAgents: ReturnType<typeof linkedAgentsForTask> = [];
+    try {
+      linkedAgents = linkedAgentsForTask(
+        this.agentDm.agentsForProject(projectId),
+        taskId,
+        publicTask,
+        projectId,
+      );
+    } catch {
+      // Never break context on augmentation failure.
+      linkedAgents = [];
+    }
+    const cacheToken = combinedDmCacheToken(kernelCacheToken, linkedAgents);
     const ifNoneMatch =
       ctx.url.searchParams.get('ifNoneMatch') ??
       ctx.url.searchParams.get('cacheToken') ??
@@ -5289,10 +5491,17 @@ export class LanTeamServer {
         unchanged: true,
         cacheToken,
         revision: cacheToken,
+        linkedAgents,
       });
       return;
     }
-    sendJson(ctx.res, 200, { ...payload, cacheToken, revision: cacheToken, unchanged: false });
+    sendJson(ctx.res, 200, {
+      ...payload,
+      cacheToken,
+      revision: cacheToken,
+      unchanged: false,
+      linkedAgents,
+    });
   }
 
   private async handleGetTaskLinks(
@@ -7184,9 +7393,26 @@ export class LanTeamServer {
       const publicTask = cloneJson(task);
       return { projectId, taskId: task.id, handoff, task: publicTask };
     });
+    try {
+      const linkedAgents = linkedAgentsForTask(
+        this.agentDm.agentsForProject(projectId),
+        taskId,
+        (result as Record<string, unknown>).task ?? {},
+        projectId,
+      );
+      (result as Record<string, unknown>).linkedAgents = linkedAgents;
+      const handoffObj = (result as Record<string, unknown>).handoff;
+      if (handoffObj && typeof handoffObj === 'object' && !Array.isArray(handoffObj)) {
+        (result as Record<string, unknown>).handoff = {
+          ...(handoffObj as Record<string, unknown>),
+          linkedAgents,
+        };
+      }
+    } catch {
+      // Never break handoff on augmentation failure.
+    }
     sendJson(ctx.res, 200, result);
   }
-
   private async handleProjectCoordinationStatus(
     ctx: RequestContext,
     projectId: string,
