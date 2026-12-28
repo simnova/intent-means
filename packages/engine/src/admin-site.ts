@@ -51,10 +51,13 @@ type AdminToken = {
   principal_role: PrincipalRole;
   github_login: string | null;
   github_user_id: number | null;
+  issued_by: string | null;
   expires_at: string;
   revoked_at: string | null;
   status: 'active' | 'revoked' | 'expired';
 };
+
+type CloserScope = { constraint_ids: string[]; surfaces: string[] };
 
 type AdminInvite = {
   id: string;
@@ -62,6 +65,7 @@ type AdminInvite = {
   github_login: string;
   github_user_id: number;
   role: PrincipalRole;
+  closer_scope: CloserScope | null;
   invited_by: string;
   created_at: string;
   expires_at: string;
@@ -70,6 +74,38 @@ type AdminInvite = {
   revoked_at: string | null;
   status: 'pending' | 'accepted' | 'revoked' | 'expired';
 };
+
+function parseCloserScope(raw: unknown): CloserScope {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'closer_scope requires constraint_ids[] and surfaces[]',
+    );
+  }
+  const scope = raw as { constraint_ids?: unknown; surfaces?: unknown };
+  if (
+    !Array.isArray(scope.constraint_ids) ||
+    !Array.isArray(scope.surfaces) ||
+    scope.constraint_ids.some((entry) => typeof entry !== 'string') ||
+    scope.surfaces.some((entry) => typeof entry !== 'string')
+  ) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'closer_scope requires constraint_ids[] and surfaces[]',
+    );
+  }
+  return {
+    constraint_ids: scope.constraint_ids as string[],
+    surfaces: scope.surfaces as string[],
+  };
+}
+
+function asCloserScopeOrNull(value: unknown): CloserScope | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return parseCloserScope(value);
+}
 
 type GithubUserResolver = {
   getUserByLogin(
@@ -310,7 +346,7 @@ export async function revokeMember(
 
 export async function listTokens(db: SqlClient, projectId: string): Promise<AdminToken[]> {
   const rows = await db.query(
-    `SELECT t.id, t.project_id, t.principal_id, t.expires_at, t.revoked_at,
+    `SELECT t.id, t.project_id, t.principal_id, t.issued_by, t.expires_at, t.revoked_at,
             p.role AS principal_role, p.github_login, p.github_user_id
      FROM tokens t
      JOIN principals p ON p.project_id = t.project_id AND p.id = t.principal_id
@@ -325,6 +361,7 @@ export async function listTokens(db: SqlClient, projectId: string): Promise<Admi
     principal_role: asString(row.principal_role) as PrincipalRole,
     github_login: asStringOrNull(row.github_login),
     github_user_id: asNumberOrNull(row.github_user_id),
+    issued_by: asStringOrNull(row.issued_by),
     expires_at: asIso(row.expires_at),
     revoked_at: asIsoOrNull(row.revoked_at),
     status: tokenStatus(row),
@@ -352,10 +389,11 @@ export async function issueTokenForPrincipal(
   const token = randomToken();
   const expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString();
   const id = randomId('tok');
+  const issuedBy = actorPrincipalId ?? null;
   await db.query(
-    `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [id, projectId, principalId, hashToken(token), expiresAt],
+    `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at, issued_by)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [id, projectId, principalId, hashToken(token), expiresAt, issuedBy],
   );
   await recordEvent(db, {
     projectId,
@@ -373,6 +411,7 @@ export async function issueTokenForPrincipal(
       principal_role: asString(principal.role) as PrincipalRole,
       github_login: asStringOrNull(principal.github_login),
       github_user_id: asNumberOrNull(principal.github_user_id),
+      issued_by: issuedBy,
       expires_at: expiresAt,
       revoked_at: null,
       status: 'active',
@@ -387,7 +426,7 @@ export async function revokeToken(
   actorPrincipalId?: string,
 ): Promise<AdminToken> {
   const rows = await db.query(
-    `SELECT t.id, t.project_id, t.principal_id, t.expires_at, t.revoked_at,
+    `SELECT t.id, t.project_id, t.principal_id, t.issued_by, t.expires_at, t.revoked_at,
             p.role AS principal_role, p.github_login, p.github_user_id
      FROM tokens t
      JOIN principals p ON p.project_id = t.project_id AND p.id = t.principal_id
@@ -421,6 +460,7 @@ export async function revokeToken(
     principal_role: asString(row.principal_role) as PrincipalRole,
     github_login: asStringOrNull(row.github_login),
     github_user_id: asNumberOrNull(row.github_user_id),
+    issued_by: asStringOrNull(row.issued_by),
     expires_at: asIso(row.expires_at),
     revoked_at: revokedAt,
     status: 'revoked',
@@ -429,7 +469,7 @@ export async function revokeToken(
 
 export async function listInvites(db: SqlClient, projectId: string): Promise<AdminInvite[]> {
   const rows = await db.query(
-    `SELECT id, project_id, github_login, github_user_id, role, invited_by, created_at, expires_at,
+    `SELECT id, project_id, github_login, github_user_id, role, closer_scope, invited_by, created_at, expires_at,
             accepted_at, accepted_principal_id, revoked_at
      FROM project_invites
      WHERE project_id = $1
@@ -442,6 +482,7 @@ export async function listInvites(db: SqlClient, projectId: string): Promise<Adm
     github_login: asString(row.github_login),
     github_user_id: asNumber(row.github_user_id),
     role: asString(row.role) as PrincipalRole,
+    closer_scope: asCloserScopeOrNull(row.closer_scope),
     invited_by: asString(row.invited_by),
     created_at: asIso(row.created_at),
     expires_at: asIso(row.expires_at),
@@ -459,6 +500,7 @@ export async function createInvite(
     invitedBy: string;
     role: PrincipalRole;
     githubLogin: string;
+    closerScope?: unknown;
     resolver: GithubUserResolver;
     oauthToken: string;
   },
@@ -466,6 +508,16 @@ export async function createInvite(
   const role = input.role;
   if (role !== 'owner' && role !== 'worker' && role !== 'delegated_closer') {
     throw new IntentMeansError('VALIDATION_ERROR', 'Invalid role');
+  }
+  let closerScope: CloserScope | null = null;
+  if (input.closerScope !== undefined && input.closerScope !== null) {
+    if (role !== 'delegated_closer') {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'closer_scope is only valid for delegated_closer invites',
+      );
+    }
+    closerScope = parseCloserScope(input.closerScope);
   }
   const user = await resolveGithubUser(input.resolver, input.oauthToken, input.githubLogin);
 
@@ -514,9 +566,19 @@ export async function createInvite(
     try {
       await tx.query(
         `INSERT INTO project_invites (
-          id, project_id, github_login, github_user_id, role, invited_by, created_at, expires_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [id, input.projectId, user.login, user.id, role, input.invitedBy, createdAt, expiresAt],
+          id, project_id, github_login, github_user_id, role, closer_scope, invited_by, created_at, expires_at
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)`,
+        [
+          id,
+          input.projectId,
+          user.login,
+          user.id,
+          role,
+          closerScope ? JSON.stringify(closerScope) : null,
+          input.invitedBy,
+          createdAt,
+          expiresAt,
+        ],
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -541,6 +603,7 @@ export async function createInvite(
       github_login: user.login,
       github_user_id: user.id,
       role,
+      closer_scope: closerScope,
       invited_by: input.invitedBy,
       created_at: createdAt,
       expires_at: expiresAt,
@@ -560,7 +623,7 @@ export async function revokeInvite(
 ): Promise<AdminInvite> {
   return db.transaction(async (tx) => {
     const rows = await tx.query(
-      `SELECT id, project_id, github_login, github_user_id, role, invited_by, created_at, expires_at,
+      `SELECT id, project_id, github_login, github_user_id, role, closer_scope, invited_by, created_at, expires_at,
               accepted_at, accepted_principal_id, revoked_at
        FROM project_invites WHERE project_id = $1 AND id = $2
        FOR UPDATE`,
@@ -601,6 +664,7 @@ export async function revokeInvite(
       github_login: asString(row.github_login),
       github_user_id: asNumber(row.github_user_id),
       role: asString(row.role) as PrincipalRole,
+      closer_scope: asCloserScopeOrNull(row.closer_scope),
       invited_by: asString(row.invited_by),
       created_at: asIso(row.created_at),
       expires_at: asIso(row.expires_at),
@@ -619,7 +683,7 @@ export async function acceptInvite(
 ): Promise<{ invite: AdminInvite; principal: AdminMember }> {
   return db.transaction(async (tx) => {
     const rows = await tx.query(
-      `SELECT id, project_id, github_login, github_user_id, role, invited_by, created_at, expires_at,
+      `SELECT id, project_id, github_login, github_user_id, role, closer_scope, invited_by, created_at, expires_at,
               accepted_at, accepted_principal_id, revoked_at
        FROM project_invites WHERE id = $1
        FOR UPDATE`,
@@ -644,6 +708,7 @@ export async function acceptInvite(
 
     const projectId = asString(row.project_id);
     const role = asString(row.role) as PrincipalRole;
+    const closerScope = asCloserScopeOrNull(row.closer_scope);
 
     // M2: an invite from a removed owner must not grant access.
     const inviterRows = await tx.query(
@@ -678,9 +743,16 @@ export async function acceptInvite(
 
     try {
       await tx.query(
-        `INSERT INTO principals (project_id, id, role, github_user_id, github_login)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [projectId, principalId, role, session.githubUserId, normalizeGithubLogin(session.login)],
+        `INSERT INTO principals (project_id, id, role, github_user_id, github_login, closer_scope)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [
+          projectId,
+          principalId,
+          role,
+          session.githubUserId,
+          normalizeGithubLogin(session.login),
+          closerScope ? JSON.stringify(closerScope) : null,
+        ],
       );
     } catch (error) {
       // Respect unique indexes (e.g. active owner/delegated_closer per GitHub user).
@@ -720,6 +792,7 @@ export async function acceptInvite(
       github_login: asString(row.github_login),
       github_user_id: invitedGithubUserId,
       role,
+      closer_scope: closerScope,
       invited_by: asString(row.invited_by),
       created_at: asIso(row.created_at),
       expires_at: asIso(row.expires_at),
@@ -749,7 +822,7 @@ export async function declineInvite(
 ): Promise<AdminInvite> {
   return db.transaction(async (tx) => {
     const rows = await tx.query(
-      `SELECT id, project_id, github_login, github_user_id, role, invited_by, created_at, expires_at,
+      `SELECT id, project_id, github_login, github_user_id, role, closer_scope, invited_by, created_at, expires_at,
               accepted_at, accepted_principal_id, revoked_at
        FROM project_invites WHERE id = $1
        FOR UPDATE`,
@@ -797,6 +870,7 @@ export async function declineInvite(
       github_login: asString(row.github_login),
       github_user_id: invitedGithubUserId,
       role: asString(row.role) as PrincipalRole,
+      closer_scope: asCloserScopeOrNull(row.closer_scope),
       invited_by: asString(row.invited_by),
       created_at: asIso(row.created_at),
       expires_at: asIso(row.expires_at),

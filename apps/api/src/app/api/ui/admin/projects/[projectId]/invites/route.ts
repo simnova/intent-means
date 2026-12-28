@@ -45,6 +45,7 @@ export async function POST(
         { status: 422 },
       );
     }
+    const closerScope = body.closer_scope;
     const runtime = await getRuntime();
     const owner = await requireProjectOwner(runtime.db, session, projectId);
     const invite = await createInvite(runtime.db, {
@@ -52,6 +53,7 @@ export async function POST(
       invitedBy: owner.principalId,
       role,
       githubLogin,
+      closerScope,
       resolver: runtime.github,
       oauthToken: session.oauthToken,
     });

@@ -221,12 +221,13 @@ async function issueToken(
   db: SqlClient,
   projectId: string,
   principalId: string,
+  issuedBy?: string | null,
 ): Promise<{ token: string; expiresAt: string }> {
   const token = randomToken();
   const expiresAt = new Date(Date.now() + TOKEN_TTL_MS).toISOString();
   await db.query(
-    `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at) VALUES ($1, $2, $3, $4, $5)`,
-    [randomId('tok'), projectId, principalId, hashToken(token), expiresAt],
+    `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at, issued_by) VALUES ($1, $2, $3, $4, $5, $6)`,
+    [randomId('tok'), projectId, principalId, hashToken(token), expiresAt, issuedBy ?? null],
   );
   return { token, expiresAt };
 }
@@ -271,7 +272,7 @@ async function createProject(
       [projectId, ownerId, user.id],
     );
   });
-  const issued = await issueToken(runtime.db, projectId, ownerId);
+  const issued = await issueToken(runtime.db, projectId, ownerId, ownerId);
   await recordEvent(runtime.db, {
     projectId,
     kind: 'profile_updated',
@@ -773,7 +774,7 @@ async function createPrincipal(
   const issued =
     body.issue_token === false
       ? null
-      : await issueToken(runtime.db, principal.projectId, principalId);
+      : await issueToken(runtime.db, principal.projectId, principalId, principal.principalId);
   return {
     principal_id: principalId,
     token: issued?.token,
@@ -791,11 +792,25 @@ async function revokePrincipal(
   const principalId = requireString(body, 'principal_id');
   return runtime.db.transaction(async (tx) => {
     const rows = await tx.query(
-      `SELECT github_user_id FROM principals WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
+      `SELECT role, github_user_id FROM principals WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
       [principal.projectId, principalId],
     );
-    if (!rows[0]) {
+    const row = rows[0];
+    if (!row) {
       throw new IntentMeansError('NOT_FOUND', 'Unknown principal');
+    }
+    const role = asString(row.role) as PrincipalRole;
+    if (role === 'owner') {
+      // Lock active owner rows so concurrent revocations cannot remove the last owner.
+      const owners = await tx.query(
+        `SELECT id FROM principals
+         WHERE project_id = $1 AND role = 'owner' AND revoked_at IS NULL
+         FOR UPDATE`,
+        [principal.projectId],
+      );
+      if (owners.length <= 1) {
+        throw new IntentMeansError('VALIDATION_ERROR', 'Cannot revoke the last active owner');
+      }
     }
     await tx.query(
       `UPDATE principals SET revoked_at = now() WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
@@ -810,7 +825,7 @@ async function revokePrincipal(
        WHERE project_id = $1 AND holder_id = $2 AND closed_at IS NULL`,
       [principal.projectId, principalId],
     );
-    const revokedGithubUserId = asNumberOrNull(rows[0].github_user_id);
+    const revokedGithubUserId = asNumberOrNull(row.github_user_id);
     if (revokedGithubUserId !== null) {
       await enqueuePrincipalPrs(tx, principal.projectId, revokedGithubUserId);
     }
@@ -833,7 +848,12 @@ async function issueTokenTool(
   if (!rows[0]) {
     throw new IntentMeansError('NOT_FOUND', 'Unknown principal');
   }
-  const issued = await issueToken(runtime.db, principal.projectId, principalId);
+  const issued = await issueToken(
+    runtime.db,
+    principal.projectId,
+    principalId,
+    principal.principalId,
+  );
   return { principal_id: principalId, token: issued.token, expires_at: issued.expiresAt };
 }
 

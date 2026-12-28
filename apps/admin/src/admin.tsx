@@ -259,6 +259,8 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const [issuedToken, setIssuedToken] = useState<{ token: string; warning: string } | null>(null);
   const [inviteLogin, setInviteLogin] = useState('');
   const [inviteRole, setInviteRole] = useState('worker');
+  const [inviteConstraintIds, setInviteConstraintIds] = useState('');
+  const [inviteSurfaces, setInviteSurfaces] = useState('');
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -361,8 +363,28 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     e.preventDefault();
     setError(null);
     try {
-      await createProjectInvite(projectId, { github_login: inviteLogin, role: inviteRole });
+      const body: {
+        github_login: string;
+        role: string;
+        closer_scope?: { constraint_ids: string[]; surfaces: string[] };
+      } = { github_login: inviteLogin, role: inviteRole };
+      if (inviteRole === 'delegated_closer') {
+        const constraintIds = inviteConstraintIds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const surfaces = inviteSurfaces
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (constraintIds.length > 0 || surfaces.length > 0) {
+          body.closer_scope = { constraint_ids: constraintIds, surfaces };
+        }
+      }
+      await createProjectInvite(projectId, body);
       setInviteLogin('');
+      setInviteConstraintIds('');
+      setInviteSurfaces('');
       await load();
     } catch (e) {
       setError(errorMessage(e));
@@ -554,6 +576,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                 <th>Token</th>
                 <th>Principal</th>
                 <th>Role</th>
+                <th>Issued by</th>
                 <th>Expires</th>
                 <th>Status</th>
                 <th>Action</th>
@@ -569,6 +592,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                   <td>
                     <RoleLabel role={t.principal_role} />
                   </td>
+                  <td className="mono">{t.issued_by ?? '—'}</td>
                   <td className="mono">{t.expires_at}</td>
                   <td>
                     <StatusLabel status={t.status} />
@@ -634,6 +658,24 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                 CREATE INVITE
               </button>
             </div>
+            {inviteRole === 'delegated_closer' ? (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                <input
+                  className="fi-input"
+                  value={inviteConstraintIds}
+                  onChange={(e) => setInviteConstraintIds(e.target.value)}
+                  placeholder="closer constraint ids (comma-separated)"
+                  data-testid="invite-closer-constraint-ids"
+                />
+                <input
+                  className="fi-input"
+                  value={inviteSurfaces}
+                  onChange={(e) => setInviteSurfaces(e.target.value)}
+                  placeholder="closer surfaces (comma-separated)"
+                  data-testid="invite-closer-surfaces"
+                />
+              </div>
+            ) : null}
           </form>
         ) : null}
         {!invitesError ? (

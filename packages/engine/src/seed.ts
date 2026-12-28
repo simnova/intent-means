@@ -47,14 +47,15 @@ type DemoTokens = {
 
 async function insertToken(runtime: Runtime, principalId: string, token: string): Promise<void> {
   await runtime.db.query(
-    `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at)
-     VALUES ($1, $2, $3, $4, $5)`,
+    `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at, issued_by)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
     [
       randomId('tok'),
       DEMO_PROJECT_ID,
       principalId,
       hashToken(token),
       new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+      null,
     ],
   );
 }
