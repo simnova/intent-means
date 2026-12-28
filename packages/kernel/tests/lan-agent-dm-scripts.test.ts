@@ -8,11 +8,16 @@ import { describe, expect, it } from 'vitest';
 // packages/kernel tests, so this wrapper runs that suite inside CI.
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
-describe('scripts/lan-dm.test.mjs + lan-dm-integration.test.mjs (agent identities, private DMs, launcher/inbox integration)', () => {
+describe('scripts/lan-dm*.test.mjs (agent identities, private DMs, launcher/inbox/context integration)', () => {
   it('passes', () => {
     const result = spawnSync(
       process.execPath,
-      ['--test', 'scripts/lan-dm.test.mjs', 'scripts/lan-dm-integration.test.mjs'],
+      [
+        '--test',
+        'scripts/lan-dm.test.mjs',
+        'scripts/lan-dm-integration.test.mjs',
+        'scripts/lan-dm-context.test.mjs',
+      ],
       {
         cwd: repoRoot,
         encoding: 'utf8',

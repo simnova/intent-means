@@ -327,12 +327,29 @@ returned visible seq.
   `lan-coord` progress/directives/handoffs for task coordination; use `lan-dm`
   for private agent-to-agent messages that should not burn group-chat tokens.
 
+## Linked agent identities in task context / handoffs
+
+Task context (`GET /api/lan/projects/:p/tasks/:t/context`, and `lan-coord context --json`)
+and handoff responses (`POST .../tasks/:t/handoff`, and `lan-coord handoff --json`) include
+`linkedAgents`: public registration metadata for agents linked to the task, plus registered
+agents whose id appears as the task's assigned/progress/handoff/execution agent (`reason` is
+`"linked"` and/or `"worked"`). Each entry contains only public fields (`agentId`, `dmHandle`,
+`displayName`, `harness`, `machine`, `nodeId`, `sessionId`, `lastSeenAt`, `updatedAt`,
+`linkedAt`, `reasons`, `dmHint`) — never secrets, `resumeHint`, link notes, or any DM body/
+metadata.
+
+For handoffs, `linkedAgents` is returned at the top level and inside the returned `handoff`
+packet (response copy only; not persisted into LAN state). For cached task-context reads, the
+wrapper combines the kernel cache token with the linked-agent view so a newly linked/registered
+agent invalidates an old client cache token; an `unchanged: true` response still carries the
+current `linkedAgents`.
+
 ## Tests
 
 Run (from repo root):
 
 ```sh
-node --test scripts/lan-dm.test.mjs scripts/lan-dm-integration.test.mjs
+node --test scripts/lan-dm.test.mjs scripts/lan-dm-integration.test.mjs scripts/lan-dm-context.test.mjs
 ```
 
 The tests start a real `LanTeamServer` on 127.0.0.1 port 0 with a temp data
