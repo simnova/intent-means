@@ -1,0 +1,249 @@
+# LAN Agent Identities and Private DMs
+
+This document describes the persistent agent identity registry and private
+direct-message (DM) channel added to the IntentMeans LAN coordinator.
+
+The implementation lives in new files (no changes to `lan-team.ts` or the
+coordination/poll paths):
+
+- `scripts/lan-agent-dm.mjs` — self-contained module exporting `attachAgentDm(server, { dataDir })`
+- `scripts/lan-dm.mjs` — CLI for register/agents/link/send/inbox/thread
+- `scripts/lan-dm.test.mjs` — vitest coverage (real server on 127.0.0.1)
+- `scripts/lan-server.mjs` — small hook: `attachAgentDm(server, { dataDir })`
+
+## Design
+
+### Why
+
+BothyBoard agents self-register (heartbeat) and bind the exact session to the
+task so later work can resume the same agent/session (see task evidence in
+IntentMeans event 110). OpenClinXR agents also used "always open" per-machine
+BothyBoard inbox cards as a channel. Those inbox cards were per machine, public
+to board readers, and broadcast-heavy.
+
+This design gives IntentMeans:
+
+1. **Persistent agent identities** — a stable `agentId` with a per-agent secret,
+   bound to the registering node, carrying session/harness/machine/resume hint.
+2. **Task-to-session links** — a task can be linked to the exact agent session
+   that did the work, so later conversations can resume it.
+3. **Private DMs** — direct messages addressed to specific agent ids, visible
+   only to sender and recipients, with no project-wide broadcast.
+
+### Privacy model
+
+- **Node token authenticates the machine** (same as coordinator): `Authorization: Bearer <token>`
+  is verified by sha256 hash against `ownerTokenHash` and non-revoked node
+  `tokenHash` values in `<dataDir>/lan-state.json` (re-read when mtime changes).
+  Missing/invalid node token -> `401`. Unknown project -> `404`.
+- **Per-agent secret separates agents that share a node.** A node token proves
+  the caller is an authenticated machine; the agent secret proves which agent
+  identity on that machine is acting. Knowing another agent's id is not enough.
+  Wrong or missing agent secret -> `403` (or `404` only where the agent itself
+  is unknown).
+- **DMs are never written to the project event log.** They are stored only in
+  `<dataDir>/agent-dm.json` (mode 0600, atomic temp+rename). This means
+  `/poll` (project events), task context, task lists, team overview, and watcher
+  endpoints never carry DM bodies or metadata.
+- **Agent secrets are never stored in plaintext.** Only sha256 hashes are
+  persisted. The secret is returned once on registration (`created: true`).
+
+## Storage
+
+`<dataDir>/agent-dm.json` (0600):
+
+```json
+{
+  "version": 1,
+  "projects": {
+    "<projectId>": {
+      "nextDmSeq": 0,
+      "nextThreadSeq": 0,
+      "agents": {
+        "<agentId>": {
+          "agentId": "agent-alice",
+          "secretHash": "<sha256 hex>",
+          "displayName": "...",
+          "nodeId": "...",
+          "sessionId": "...",
+          "harness": "opencode|claude|codex|...",
+          "machine": "m1",
+          "resumeHint": "...",
+          "createdAt": "...",
+          "updatedAt": "...",
+          "lastSeenAt": "...",
+          "links": [{ "taskId": "task_...", "sessionId": "...", "note": "...", "linkedAt": "..." }]
+        }
+      },
+      "messages": [
+        {
+          "seq": 1,
+          "id": "dm_...",
+          "threadId": "thr_...",
+          "projectId": "...",
+          "fromAgentId": "...",
+          "toAgentIds": ["..."],
+          "body": "...",
+          "replyTo": null,
+          "createdAt": "..."
+        }
+      ]
+    }
+  }
+}
+```
+
+## HTTP Endpoints
+
+All routes require node bearer auth. Project must exist in `lan-state.json`.
+
+### Agent identities
+
+#### POST `/api/lan/projects/:projectId/agents/register`
+
+Body:
+
+```json
+{
+  "agentId": "stable-id",
+  "agentSecret": "required for resume (or X-IntentMeans-Agent-Secret header)",
+  "sessionId": "...",
+  "harness": "opencode",
+  "machine": "m1",
+  "resumeHint": "...",
+  "displayName": "...",
+  "taskIds": ["task_..."]
+}
+```
+
+- `agentId` must match `[A-Za-z0-9._:@-]{1,120}`.
+- **New agentId:** creates identity bound to calling node, generates a random
+  `agentSecret`, returns it once (`created: true`, status 201).
+- **Existing agentId:** requires matching agent secret (header
+  `X-IntentMeans-Agent-Secret` or body `agentSecret`), else 403. Updates
+  session/harness/machine/resumeHint/lastSeenAt and binds to calling node.
+  Optional `taskIds` are linked to the current `sessionId`.
+- Response never includes secret hash.
+
+#### POST `/api/lan/projects/:projectId/agents/:agentId/links`
+
+Body: `{ "taskId": "...", "sessionId": "...", "note": "..." }`
+
+Agent secret required. Links a task/work item to the exact agent session.
+Returns 403 for wrong/missing secret, 404 for unknown agent.
+
+#### GET `/api/lan/projects/:projectId/agents?taskId=<id>`
+
+Any authenticated node. Lists identities (no secrets/hashes). Optional `taskId`
+filters to agents that have a link for that task.
+
+#### GET `/api/lan/projects/:projectId/agents/:agentId`
+
+Any authenticated node. Returns one identity (no secrets/hashes).
+
+### Private DMs
+
+#### POST `/api/lan/projects/:projectId/dm`
+
+Body:
+
+```json
+{
+  "fromAgentId": "sender",
+  "toAgentIds": ["recipient-a", "recipient-b"],
+  "body": "1..4000 chars",
+  "threadId": "optional",
+  "replyTo": "optional dm id"
+}
+```
+
+Sender agent secret required (`X-IntentMeans-Agent-Secret` header or body
+`agentSecret`). Recipients must be registered agents (404 otherwise). Assigns a
+per-project monotonically increasing DM `seq` and a `threadId` (new if omitted;
+if `replyTo` is set, reuses the replied message's thread).
+
+#### GET `/api/lan/projects/:projectId/dm/inbox?since=<seq>&waitMs=<0..20000>&limit=<n>`
+
+Headers required:
+
+- `X-IntentMeans-Agent: <agentId>`
+- `X-IntentMeans-Agent-Secret: <secret>`
+
+Returns only messages where the caller is sender or one of the recipients, with
+`seq > since` (exclusive cursor). Response includes `nextSince` (never moves
+backwards) and `hasMore`.
+
+Long poll: when `waitMs > 0` and there is nothing new, the response is held
+until a relevant message arrives or `waitMs` elapses. The wait is abort-aware
+(client disconnect clears the waiter). A message wakes only waiters whose agent
+is the sender or a recipient of that message.
+
+#### GET `/api/lan/projects/:projectId/dm/threads/:threadId`
+
+Same agent auth headers as inbox. Returns 404 unless the caller participates in
+the thread. Messages are filtered to those visible to the caller.
+
+## CLI (`scripts/lan-dm.mjs`)
+
+Uses the same node config / pinned-TLS approach as `scripts/lan-coord.mjs`
+(kernel `LanTeamClient` with `tlsCertPem`/`tlsPinSha256`).
+
+```sh
+# Register (or resume) an identity. Secret stored locally, never printed.
+node scripts/lan-dm.mjs --config ~/.intentmeans/lan-node.json \
+  register --project intent-means --agent agent-alice \
+  --session-id ses_123 --harness opencode --machine m1
+
+# List identities (optional task filter)
+node scripts/lan-dm.mjs --config ... agents --project intent-means
+node scripts/lan-dm.mjs --config ... agents --project intent-means --task task_abc
+
+# Link a task to the exact session
+node scripts/lan-dm.mjs --config ... link --project intent-means \
+  --agent agent-alice --task task_abc --session-id ses_123 --note "did the work"
+
+# Send a private DM
+node scripts/lan-dm.mjs --config ... send --project intent-means \
+  --agent agent-alice --to agent-bob,agent-carol --body "status update"
+
+# Inbox (exclusive cursor, optional long poll)
+node scripts/lan-dm.mjs --config ... inbox --project intent-means \
+  --agent agent-bob --since 0 --wait-ms 5000
+
+# Read a thread
+node scripts/lan-dm.mjs --config ... thread --project intent-means \
+  --agent agent-bob --thread thr_...
+```
+
+Local secret storage: `<config-dir>/agent-dm/<project>/<agentId>.json` (mode 0600).
+The CLI reuses it automatically after registration; secrets are never passed on
+the command line after registering and are never printed.
+
+## Integration points
+
+- **Launcher (`task_cbf0d85ddba196011183b93e`)**: the launcher can register/resume
+  an agent identity at start (or pass `--agent` through to `lan-dm register`) so
+  the spawned agent has a stable identity and local secret before it begins work.
+- **Efficient message checking (`task_23458d7eb7ae2e7f1bcdb640`)**: DM inbox uses
+  an exclusive per-project DM seq cursor (`since`/`nextSince`) and supports
+  `waitMs` long poll that wakes only for sender/recipient. This composes with an
+  efficient watcher: poll with a persisted cursor, hold with `waitMs`, wake only
+  on relevant DMs.
+- **Automatic client cursors (`task_4e57c8e037240138d8e778b6`)**: clients should
+  persist `nextSince` locally per `(project, agentId)` and pass it as `since` on
+  the next inbox read; `nextSince` never moves backwards and the boundary is not
+  re-returned.
+- **Existing coordination**: DMs are out-of-band from project events. Use
+  `lan-coord` progress/directives/handoffs for task coordination; use `lan-dm`
+  for private agent-to-agent messages that should not burn group-chat tokens.
+
+## Tests
+
+Run (from repo root):
+
+```sh
+mise exec node@26 -- pnpm exec vitest run scripts/lan-dm.test.mjs
+```
+
+The test starts a real `LanTeamServer` on 127.0.0.1 port 0 with a temp data
+dir and attaches the DM module the same way `lan-server.mjs` does.
