@@ -20,6 +20,12 @@ const {
   countClaimableTasks,
   parsePrUrlFromOutput,
   parseTeamArgs,
+  buildAgentCommand,
+  buildHeartbeatPayload,
+  classifyTaskTier,
+  defaultModelForAgent,
+  isTaskEligibleForTier,
+  selectNextTaskForTier,
   shouldScoutReplenish,
 } = lanTeam;
 
@@ -318,5 +324,210 @@ describe('lan-team.mjs scout and adaptive concurrency helpers', () => {
     });
     expect(wp).toContain('cd /tmp/wt || exit 1');
     expect(wp).toContain('task-complete --project intent-means --task task_abc');
+  });
+});
+
+describe('tiered manager delegation, runner command building, and heartbeat agentsCount', () => {
+  it('routes tier:engineering vs tier:small tasks cleanly and skips engineering tasks for opencode', () => {
+    const tasks = [
+      {
+        id: 't_eng_cap',
+        status: 'open',
+        priority: 80,
+        assignedNodeId: null,
+        requiredCapabilities: ['tier:engineering'],
+        preferredAgent: 'claude',
+        createdAt: '2026-12-28T12:00:00.000Z',
+      },
+      {
+        id: 't_eng_pref',
+        status: 'open',
+        priority: 75,
+        assignedNodeId: null,
+        preferredAgent: 'codex',
+        createdAt: '2026-12-28T12:01:00.000Z',
+      },
+      {
+        id: 't_small_cap',
+        status: 'open',
+        priority: 60,
+        assignedNodeId: null,
+        requiredCapabilities: ['tier:small'],
+        preferredAgent: 'opencode',
+        createdAt: '2026-12-28T12:02:00.000Z',
+      },
+      {
+        id: 't_small_untagged',
+        status: 'open',
+        priority: 50,
+        assignedNodeId: null,
+        createdAt: '2026-12-28T12:03:00.000Z',
+      },
+      {
+        id: 't_deferred',
+        status: 'deferred',
+        priority: 99,
+        assignedNodeId: null,
+        requiredCapabilities: ['tier:engineering'],
+      },
+    ];
+
+    expect(classifyTaskTier(tasks[0])).toBe('engineering');
+    expect(classifyTaskTier(tasks[1])).toBe('engineering');
+    expect(classifyTaskTier(tasks[2])).toBe('small');
+    expect(classifyTaskTier(tasks[3])).toBe('small');
+
+    expect(isTaskEligibleForTier(tasks[0], 'small')).toBe(false);
+    expect(isTaskEligibleForTier(tasks[0], 'engineering')).toBe(true);
+    expect(isTaskEligibleForTier(tasks[2], 'small')).toBe(true);
+    expect(isTaskEligibleForTier(tasks[2], 'engineering')).toBe(false);
+    expect(isTaskEligibleForTier(tasks[4], 'engineering')).toBe(false);
+
+    expect(countClaimableTasks(tasks)).toBe(4);
+    expect(countClaimableTasks(tasks, 'small')).toBe(2);
+    expect(countClaimableTasks(tasks, 'engineering')).toBe(2);
+
+    // Small-tier opencode worker picks t_small_cap and never touches t_eng_cap
+    expect(selectNextTaskForTier(tasks, 'small', 'opencode')?.id).toBe('t_small_cap');
+    // Engineering lead on claude prefers t_eng_cap; codex prefers t_eng_pref
+    expect(selectNextTaskForTier(tasks, 'engineering', 'claude')?.id).toBe('t_eng_cap');
+    expect(selectNextTaskForTier(tasks, 'engineering', 'codex')?.id).toBe('t_eng_pref');
+  });
+
+  it('builds non-interactive runner commands for claude, codex, cursor, and opencode', () => {
+    const claudeCmd = buildAgentCommand({
+      agentKind: 'claude',
+      model: 'claude-opus-5-6',
+      prompt: 'Do work',
+      cwd: '/tmp/wt',
+      homeDir: '/Users/patrick',
+    });
+    expect(claudeCmd.bin).toBe('/Users/patrick/.local/bin/claude');
+    expect(claudeCmd.args).toContain('--permission-mode');
+    expect(claudeCmd.args).toContain('bypassPermissions');
+    expect(claudeCmd.args).toContain('{"autoMemoryEnabled": false}');
+    expect(claudeCmd.args).toContain('claude-opus-5-6');
+    expect(claudeCmd.args).not.toContain('--bare');
+    expect(claudeCmd.deleteEnv).toEqual(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']);
+    expect(claudeCmd.envOverrides.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+
+    const codexCmd = buildAgentCommand({
+      agentKind: 'codex',
+      model: 'gpt-6.3-astra',
+      prompt: 'Do work',
+      cwd: '/tmp/wt',
+      homeDir: '/Users/patrick',
+    });
+    expect(codexCmd.bin).toBe('/Users/patrick/.local/bin/codex');
+    expect(codexCmd.args[0]).toBe('exec');
+    expect(codexCmd.args).toContain('--skip-git-repo-check');
+    expect(codexCmd.args).toContain('-C');
+    expect(codexCmd.args).toContain('/tmp/wt');
+    expect(codexCmd.args).toContain('--model');
+    expect(codexCmd.args).toContain('gpt-6.3-astra');
+    expect(codexCmd.args[codexCmd.args.length - 1]).toBe('Do work');
+
+    const cursorCmd = buildAgentCommand({
+      agentKind: 'cursor',
+      model: '',
+      prompt: 'Do work',
+      cwd: '/tmp/wt',
+      homeDir: '/Users/patrick',
+    });
+    expect(cursorCmd.bin).toBe('/Users/patrick/.local/bin/cursor-agent');
+    expect(cursorCmd.args).toContain('-p');
+    expect(cursorCmd.args).toContain('--trust');
+    expect(cursorCmd.args).toContain('--force');
+    expect(cursorCmd.args).toContain('--workspace');
+    expect(cursorCmd.args).toContain('/tmp/wt');
+    expect(cursorCmd.args[cursorCmd.args.length - 1]).toBe('Do work');
+
+    const opencodeDirenvCmd = buildAgentCommand({
+      agentKind: 'opencode',
+      model: defaultModelForAgent('opencode'),
+      prompt: 'Do small work',
+      cwd: '/tmp/wt',
+      direnvDir: '/Volumes/files/src/openclinxr',
+      homeDir: '/Users/patrick',
+    });
+    expect(opencodeDirenvCmd.bin).toBe('direnv');
+    expect(opencodeDirenvCmd.args.slice(0, 3)).toEqual([
+      'exec',
+      '/Volumes/files/src/openclinxr',
+      '/Users/patrick/.opencode/bin/opencode',
+    ]);
+  });
+
+  it('includes tiered delegation instructions in buildScoutPrompt', () => {
+    const sp = buildScoutPrompt({
+      project: 'intent-means',
+      missionText: '{"outcomes":[{"id":"O-1"}]}',
+      budget: 4,
+      configPath: '/tmp/cfg.json',
+      clientScriptPath: '/tmp/lan-client.mjs',
+      scoutAgent: 'codex',
+      engineeringAgent: 'codex',
+    });
+    expect(sp).toContain('--require-cap tier:small --prefer-agent opencode');
+    expect(sp).toContain('--require-cap tier:engineering --prefer-agent codex');
+  });
+
+  it('populates heartbeat agents from detectLocalAgents and reports activeAgentCount in capacity + server overview', async () => {
+    const mockKernel = {
+      detectLocalAgents: () => ({
+        agents: [
+          { id: 'claude', installed: true, signedIn: true, canDelegate: true },
+          { id: 'opencode', installed: true, signedIn: true, canDelegate: true },
+        ],
+      }),
+      readMachineCapacitySnapshot: () => ({
+        cpuCount: 10,
+        loadAvg1m: 2.5,
+        activeSlots: 0,
+        waitingJobs: 0,
+        quiesced: false,
+        pools: [],
+      }),
+    };
+    const payload = buildHeartbeatPayload({
+      kernel: mockKernel,
+      configuredAgents: ['opencode', 'claude'],
+      activeAgentCount: 3,
+      capabilities: ['tier:small', 'tier:engineering'],
+    });
+    expect(payload.agents).toHaveLength(2);
+    expect(payload.options.capacity.activeSlots).toBe(3);
+    expect(payload.options.capabilities).toEqual(['tier:small', 'tier:engineering']);
+
+    // Fallback when detectLocalAgents is unavailable synthesizes configured agents
+    const fallbackPayload = buildHeartbeatPayload({
+      kernel: {},
+      configuredAgents: ['opencode', 'codex', 'codex'],
+      activeAgentCount: 2,
+      capabilities: ['tier:small'],
+    });
+    expect(fallbackPayload.agents.map((a: { id: string }) => a.id)).toEqual(['opencode', 'codex']);
+    expect(fallbackPayload.options.capacity.activeSlots).toBe(2);
+
+    // End-to-end check against LanTeamServer overview
+    const dataDir = mkdtempSync(path.join(tmpdir(), 'im-team-hb-'));
+    tempDirs.push(dataDir);
+    const server = await startLanTeamServer({
+      dataDir,
+      port: 0,
+      projects: ['demo'],
+    });
+    servers.push(server);
+    const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+    const w = await joinWorker(server.url, ownerToken, 'tiered-node');
+    await w.client.heartbeat(payload.agents, payload.options);
+    const overview = await w.client.getTeamOverview();
+    const node = overview.nodes.items.find((n) => n.nodeId === w.nodeId);
+    expect(node?.agentsCount).toBe(2);
+    expect(node?.capacity?.activeSlots).toBe(3);
+    const nodes = await w.client.listNodes();
+    const fullNode = nodes.find((n) => n.nodeId === w.nodeId);
+    expect(fullNode?.capabilities).toContain('tier:small');
+    expect(fullNode?.capabilities).toContain('tier:engineering');
   });
 });
