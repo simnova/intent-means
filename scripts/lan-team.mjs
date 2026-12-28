@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 /**
- * IntentMeans persistent self-replenishing Scout + Adaptive Concurrency Supervisor.
+ * IntentMeans persistent self-replenishing Manager/Scout + Tiered Adaptive Supervisor.
+ *
+ * Supports tiered teams where non-Go AI subscriptions (Claude, Codex, Cursor)
+ * act as managers/scouts and core engineering leads (tier:engineering), while
+ * delegating small, well-bounded tasks (tier:small) to free/cheap OpenCode Go
+ * builder workers.
  *
  * Subcommands:
- *   supervise  Continuously heartbeats the node, runs intent-to-task scouts when
- *              claimable work drops below a low-water mark, and manages an adaptive
- *              pool of autonomous CLI builder workers in isolated git worktrees.
- *   scout      Run a single scout replenishment pass for one project.
+ *   supervise  Continuously heartbeats the node, runs manager/scout replenishment
+ *              when claimable work drops below a low-water mark, and manages
+ *              tiered pools of autonomous CLI builder workers in isolated worktrees.
+ *   scout      Run a single manager/scout replenishment pass for one project.
  *   status     Print the latest supervisor-status.json snapshot.
  */
 
@@ -28,12 +33,18 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
+export const ENGINEERING_AGENTS = Object.freeze(['claude', 'codex', 'cursor']);
+const ENGINEERING_AGENT_SET = new Set(ENGINEERING_AGENTS);
+
 export const DEFAULT_SUPERVISOR_OPTIONS = Object.freeze({
   agent: 'opencode',
   opencodeModel: 'opencode-go/iceman-contributor-free',
   claudeModel: 'claude-opus-5-6',
+  codexModel: '',
+  cursorModel: '',
   minWorkers: 1,
   maxWorkers: 3,
+  engineeringWorkers: 0,
   lowWaterMark: 4,
   maxOpenTasks: 8,
   scoutCooldownMs: 300_000,
@@ -46,6 +57,19 @@ export const DEFAULT_SUPERVISOR_OPTIONS = Object.freeze({
   maxLoadPerCpu: 0.85,
   scaleUpCooldownMs: 90_000,
 });
+
+export function defaultModelForAgent(agentKind) {
+  switch (String(agentKind || '').toLowerCase()) {
+    case 'claude':
+      return DEFAULT_SUPERVISOR_OPTIONS.claudeModel;
+    case 'codex':
+      return DEFAULT_SUPERVISOR_OPTIONS.codexModel;
+    case 'cursor':
+      return DEFAULT_SUPERVISOR_OPTIONS.cursorModel;
+    default:
+      return DEFAULT_SUPERVISOR_OPTIONS.opencodeModel;
+  }
+}
 
 function expandHome(rawPath) {
   if (typeof rawPath !== 'string') return rawPath;
@@ -74,6 +98,17 @@ function splitCsv(raw) {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function normalizeCapList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const norm = item.trim().toLowerCase();
+    if (norm && !out.includes(norm)) out.push(norm);
+  }
+  return out;
 }
 
 /**
@@ -135,19 +170,79 @@ export function parseTeamArgs(argv) {
 }
 
 /**
+ * Classify a task into 'engineering' (kept by non-Go subscription leads) or
+ * 'small' (delegated to free/cheap OpenCode Go workers).
+ */
+export function classifyTaskTier(task) {
+  if (!task || typeof task !== 'object') return 'small';
+  const caps = normalizeCapList([
+    ...(Array.isArray(task.requiredCapabilities) ? task.requiredCapabilities : []),
+    ...(Array.isArray(task.capabilities) ? task.capabilities : []),
+    ...(Array.isArray(task.tags) ? task.tags : []),
+  ]);
+  if (caps.includes('tier:engineering')) return 'engineering';
+  if (caps.includes('tier:small')) return 'small';
+  const reqAgent = typeof task.requiredAgent === 'string' ? task.requiredAgent.toLowerCase() : '';
+  if (ENGINEERING_AGENT_SET.has(reqAgent)) return 'engineering';
+  const prefAgent =
+    typeof task.preferredAgent === 'string' ? task.preferredAgent.toLowerCase() : '';
+  if (ENGINEERING_AGENT_SET.has(prefAgent)) return 'engineering';
+  return 'small';
+}
+
+/**
+ * Return true if a task is open, unassigned, ready, and matches the requested tier.
+ */
+export function isTaskEligibleForTier(task, tier) {
+  if (!task || typeof task !== 'object') return false;
+  if (task.status !== 'open' && task.status !== 'pending') return false;
+  if (task.assignedNodeId !== null && task.assignedNodeId !== undefined) return false;
+  if (task.ready === false) return false;
+  if (!tier) return true;
+  return classifyTaskTier(task) === tier;
+}
+
+/**
+ * Select the highest-priority claimable task for a given tier and agentKind.
+ */
+export function selectNextTaskForTier(tasks, tier, agentKind = '') {
+  if (!Array.isArray(tasks)) return null;
+  const normalizedAgent = String(agentKind || '').toLowerCase();
+  const candidates = tasks.filter((task) => {
+    if (!isTaskEligibleForTier(task, tier)) return false;
+    const reqAgent = typeof task.requiredAgent === 'string' ? task.requiredAgent.toLowerCase() : '';
+    if (reqAgent && normalizedAgent && reqAgent !== normalizedAgent) return false;
+    return true;
+  });
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const aPref =
+      normalizedAgent && String(a.preferredAgent || '').toLowerCase() === normalizedAgent ? 1 : 0;
+    const bPref =
+      normalizedAgent && String(b.preferredAgent || '').toLowerCase() === normalizedAgent ? 1 : 0;
+    if (aPref !== bPref) return bPref - aPref;
+    const aPri = typeof a.priority === 'number' ? a.priority : 0;
+    const bPri = typeof b.priority === 'number' ? b.priority : 0;
+    if (aPri !== bPri) return bPri - aPri;
+    const aCreated = Date.parse(a.createdAt || '') || 0;
+    const bCreated = Date.parse(b.createdAt || '') || 0;
+    return aCreated - bCreated;
+  });
+  return candidates[0];
+}
+
+/**
  * Count tasks that are genuinely open and eligible for autonomous claiming
  * (excludes deferred, hold, claimed, completed, failed, cancelled, assigned,
- * and ready === false tasks).
+ * and ready === false tasks). Optionally filters by tier ('small' | 'engineering').
  */
-export function countClaimableTasks(tasks) {
+export function countClaimableTasks(tasks, tier) {
   if (!Array.isArray(tasks)) return 0;
   let count = 0;
   for (const task of tasks) {
-    if (!task || typeof task !== 'object') continue;
-    if (task.status !== 'open' && task.status !== 'pending') continue;
-    if (task.assignedNodeId !== null && task.assignedNodeId !== undefined) continue;
-    if (task.ready === false) continue;
-    count += 1;
+    if (isTaskEligibleForTier(task, tier)) {
+      count += 1;
+    }
   }
   return count;
 }
@@ -275,7 +370,184 @@ export function parsePrUrlFromOutput(text) {
 }
 
 /**
- * Build the prompt for the read-only intent-to-task scout agent.
+ * Build the executable, arguments, and environment overrides for a CLI agent runner.
+ * Supports: claude, codex, cursor, and opencode.
+ */
+export function buildAgentCommand({
+  agentKind,
+  model = '',
+  prompt,
+  cwd,
+  direnvDir = '',
+  homeDir = homedir(),
+}) {
+  const kind = String(agentKind || 'opencode').toLowerCase();
+  const envOverrides = {
+    MISE_TRUSTED_CONFIG_PATHS: cwd,
+  };
+  const deleteEnv = [];
+
+  if (kind === 'claude') {
+    deleteEnv.push('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN');
+    envOverrides.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
+    const args = [
+      '-p',
+      prompt,
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--permission-mode',
+      'bypassPermissions',
+      '--settings',
+      '{"autoMemoryEnabled": false}',
+    ];
+    if (model) {
+      args.push('--model', model);
+    }
+    return {
+      bin: path.join(homeDir, '.local', 'bin', 'claude'),
+      args,
+      envOverrides,
+      deleteEnv,
+    };
+  }
+
+  if (kind === 'codex') {
+    const args = [
+      'exec',
+      '--skip-git-repo-check',
+      '--ephemeral',
+      '--color',
+      'never',
+      '-s',
+      'danger-full-access',
+      '-c',
+      'approval_policy="never"',
+      '-C',
+      cwd,
+    ];
+    if (model) {
+      args.push('--model', model);
+    }
+    args.push(prompt);
+    return {
+      bin: path.join(homeDir, '.local', 'bin', 'codex'),
+      args,
+      envOverrides,
+      deleteEnv,
+    };
+  }
+
+  if (kind === 'cursor') {
+    const args = ['-p', '--trust', '--force', '--output-format', 'text', '--workspace', cwd];
+    if (model) {
+      args.push('--model', model);
+    }
+    args.push(prompt);
+    return {
+      bin: path.join(homeDir, '.local', 'bin', 'cursor-agent'),
+      args,
+      envOverrides,
+      deleteEnv,
+    };
+  }
+
+  const opencodeBin = path.join(homeDir, '.opencode', 'bin', 'opencode');
+  const resolvedModel = model || DEFAULT_SUPERVISOR_OPTIONS.opencodeModel;
+  if (direnvDir) {
+    return {
+      bin: 'direnv',
+      args: [
+        'exec',
+        direnvDir,
+        opencodeBin,
+        '--standalone',
+        'run',
+        '--auto',
+        '--model',
+        resolvedModel,
+        prompt,
+      ],
+      envOverrides,
+      deleteEnv,
+    };
+  }
+  return {
+    bin: opencodeBin,
+    args: ['--standalone', 'run', '--auto', '--model', resolvedModel, prompt],
+    envOverrides,
+    deleteEnv,
+  };
+}
+
+/**
+ * Build the arguments for client.heartbeat(agents, options) with accurate
+ * discovered agents, active concurrent agent slot count, and tier capabilities.
+ */
+export function buildHeartbeatPayload({
+  kernel,
+  configuredAgents = [],
+  activeAgentCount = 0,
+  capabilities = [],
+  cpuCount = cpus().length || 1,
+  load1m = loadavg()[0] || 0,
+}) {
+  let agents = [];
+  if (kernel && typeof kernel.detectLocalAgents === 'function') {
+    try {
+      const report = kernel.detectLocalAgents();
+      if (Array.isArray(report?.agents)) {
+        agents = report.agents;
+      } else if (Array.isArray(report)) {
+        agents = report;
+      }
+    } catch {
+      agents = [];
+    }
+  }
+  if (agents.length === 0 && Array.isArray(configuredAgents) && configuredAgents.length > 0) {
+    const seen = new Set();
+    for (const id of configuredAgents) {
+      if (typeof id !== 'string' || !id.trim()) continue;
+      const norm = id.trim().toLowerCase();
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      agents.push({ id: norm, installed: true, signedIn: true, canDelegate: true });
+    }
+  }
+
+  let capacity;
+  if (kernel && typeof kernel.readMachineCapacitySnapshot === 'function') {
+    try {
+      capacity = {
+        ...kernel.readMachineCapacitySnapshot(),
+        activeSlots: activeAgentCount,
+      };
+    } catch {
+      capacity = undefined;
+    }
+  }
+  if (!capacity) {
+    capacity = {
+      cpuCount,
+      loadAvg1m: load1m,
+      activeSlots: activeAgentCount,
+      waitingJobs: 0,
+      quiesced: false,
+      pools: [],
+    };
+  }
+
+  const normalizedCaps = normalizeCapList(capabilities);
+  const options = {
+    capacity,
+    ...(normalizedCaps.length > 0 ? { capabilities: normalizedCaps } : {}),
+  };
+  return { agents, options };
+}
+
+/**
+ * Build the prompt for the read-only Engineering Manager / Intent-to-Task Scout agent.
  */
 export function buildScoutPrompt({
   project,
@@ -288,24 +560,31 @@ export function buildScoutPrompt({
   configPath,
   clientScriptPath,
   repoRoot = '',
+  scoutAgent = 'claude',
+  engineeringAgent = 'claude',
 }) {
   const openSummary =
     openTasks.length === 0
       ? '(none)'
       : openTasks
           .map(
-            (t) => `- [${t.id}] (p=${t.priority ?? 0}, intent=${t.intentId ?? 'none'}) ${t.title}`,
+            (t) =>
+              `- [${t.id}] (p=${t.priority ?? 0}, tier=${classifyTaskTier(t)}, intent=${t.intentId ?? 'none'}) ${t.title}`,
           )
           .join('\n');
   const deferredSummary =
     deferredTasks.length === 0
       ? '(none)'
       : deferredTasks.map((t) => `- [${t.id}] (${t.status}) ${t.title}`).join('\n');
+  const engPreferred =
+    engineeringAgent || (ENGINEERING_AGENT_SET.has(scoutAgent) ? scoutAgent : 'claude');
 
   return [
-    `You are an autonomous Intent-to-Task Scout for project "${project}" in IntentMeans.`,
+    `You are an autonomous Engineering Manager & Intent-to-Task Scout (${scoutAgent}) for project "${project}" in IntentMeans.`,
     'Your job is to inspect the project Intent hierarchy, recent git commits, open PRs, and existing tasks,',
-    `then create up to ${budget} small, concrete, non-overlapping, measurable, intent-linked tasks for builder workers.`,
+    `then create up to ${budget} concrete, non-overlapping, measurable, intent-linked tasks and route each task to the right tier:`,
+    '- **Delegated Small Tasks (tier:small -> OpenCode Go):** single-file fixes, narrow unit tests, doc/config/cache tweaks, lint/type hygiene, small CLI ergonomics.',
+    `- **Core Engineering / Large Tasks (tier:engineering -> ${engPreferred} / non-Go subscription lead):** multi-package refactors, architecture changes, subtle concurrency/Metal/kernel bugs, complex cross-module design.`,
     '',
     '## Hard Rules',
     '- DO NOT edit, create, or delete any files in any git repository. You are read-only on code.',
@@ -314,9 +593,14 @@ export function buildScoutPrompt({
     '- Never create hardware-gated tasks (e.g. Quest 3 headset tests) as open claimable tasks.',
     '- Each task should be completable in a single focused PR with clear acceptance criteria and test verification.',
     '- Prefer tasks that touch non-overlapping files/modules so parallel builder workers do not conflict.',
+    '- Create mostly tier:small delegated tasks so the OpenCode Go pool stays productive, and create at most 1 tier:engineering task per pass when genuine core engineering work is needed.',
     '',
     '## How to Create Each Task',
-    `Run: node ${clientScriptPath} --config ${configPath} task-create --project ${project} --intent <INTENT_ID> --priority <30-80> --title "<concise title>" --description "<clear goal, files/module hints, acceptance criteria, and test command>"`,
+    '### For a small task delegated to OpenCode Go:',
+    `node ${clientScriptPath} --config ${configPath} task-create --project ${project} --intent <INTENT_ID> --priority <30-75> --require-cap tier:small --prefer-agent opencode --title "<concise title>" --description "<clear goal, files/module hints, acceptance criteria, and test command>"`,
+    '',
+    `### For a large / core engineering task kept for non-Go subscription leads (${engPreferred}):`,
+    `node ${clientScriptPath} --config ${configPath} task-create --project ${project} --intent <INTENT_ID> --priority <55-85> --require-cap tier:engineering --prefer-agent ${engPreferred} --title "<concise title>" --description "<clear goal, architecture/files hints, acceptance criteria, and test command>"`,
     '',
     repoRoot
       ? `## Local Repo (read-only inspection via git -C ${repoRoot} or reading files)
@@ -338,7 +622,7 @@ ${repoRoot}`
     '## Currently Open PRs',
     openPrs || '(none)',
     '',
-    `Create between 2 and ${budget} high-value, non-overlapping tasks now, then print a short summary of the task IDs you created.`,
+    `Create between 2 and ${budget} high-value, non-overlapping, tier-classified tasks now, then print a short summary of the task IDs and tiers you created.`,
   ]
     .filter((line) => line !== undefined)
     .join('\n');
@@ -356,16 +640,18 @@ export function buildWorkerPrompt({
   machine,
   workerId,
   agentKind,
+  tier = 'small',
   configPath,
   clientScriptPath,
   coordScriptPath,
 }) {
   return [
-    `You are autonomous builder worker ${workerId} (${agentKind} on ${machine}) executing an IntentMeans task.`,
+    `You are autonomous builder worker ${workerId} (${agentKind}, tier=${tier} on ${machine}) executing an IntentMeans task.`,
     '',
     '## Assignment',
     `- Project: ${project}`,
     `- Task ID: ${task.id}`,
+    `- Tier: ${tier}`,
     `- Intent ID: ${task.intentId ?? 'none'}`,
     `- Title: ${task.title}`,
     `- Isolated Worktree: ${worktreePath}`,
@@ -388,11 +674,11 @@ export function buildWorkerPrompt({
     '2. Implement the smallest, cleanest fix/feature that fully satisfies the task and its parent Intent.',
     '3. Add or update unit/integration tests and run targeted tests, typecheck, and lint until green.',
     '4. Commit your changes on your branch, push to origin, and open a GitHub PR with gh pr create.',
-    `5. Record progress and link the PR in IntentMeans:`,
+    '5. Record progress and link the PR in IntentMeans:',
     `   node ${coordScriptPath} progress --config ${configPath} --project ${project} --task ${task.id} --stage pr_opened --machine ${machine} --agent ${agentKind} --summary "Opened PR <URL>"`,
     `   node ${clientScriptPath} --config ${configPath} task-link --project ${project} --task ${task.id} --prs "<PR_URL>"`,
     `   node ${clientScriptPath} --config ${configPath} task-complete --project ${project} --task ${task.id} --summary "Implemented and opened PR <PR_URL>; tests passed."`,
-    '6. If you uncover concrete adjacent follow-up work, file it in IntentMeans with task-create linked to the same --intent.',
+    '6. If you uncover concrete adjacent follow-up work, file it in IntentMeans with task-create linked to the same --intent (use --require-cap tier:small --prefer-agent opencode for small delegated work, or --require-cap tier:engineering for complex engineering work).',
     '7. If you cannot complete the task cleanly, release it with a clear --reason using task-release.',
   ]
     .filter(Boolean)
@@ -443,54 +729,17 @@ function safeExec(cmd, args, cwd) {
 function spawnCliAgent({ agentKind, model, prompt, cwd, logPath, direnvDir }) {
   mkdirSync(path.dirname(logPath), { recursive: true });
   const logFd = openSync(logPath, 'a');
+  const cmd = buildAgentCommand({ agentKind, model, prompt, cwd, direnvDir });
   const env = {
     ...process.env,
     PATH: `${homedir()}/.local/bin:${homedir()}/.opencode/bin:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`,
-    MISE_TRUSTED_CONFIG_PATHS: cwd,
+    ...cmd.envOverrides,
   };
-
-  let bin;
-  let args;
-  if (agentKind === 'claude') {
-    delete env.ANTHROPIC_API_KEY;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
-    bin = path.join(homedir(), '.local', 'bin', 'claude');
-    args = [
-      '-p',
-      prompt,
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--permission-mode',
-      'bypassPermissions',
-      '--settings',
-      '{"autoMemoryEnabled": false}',
-      '--model',
-      model,
-    ];
-  } else {
-    const opencodeBin = path.join(homedir(), '.opencode', 'bin', 'opencode');
-    if (direnvDir) {
-      bin = 'direnv';
-      args = [
-        'exec',
-        direnvDir,
-        opencodeBin,
-        '--standalone',
-        'run',
-        '--auto',
-        '--model',
-        model,
-        prompt,
-      ];
-    } else {
-      bin = opencodeBin;
-      args = ['--standalone', 'run', '--auto', '--model', model, prompt];
-    }
+  for (const key of cmd.deleteEnv) {
+    delete env[key];
   }
 
-  const child = spawn(bin, args, {
+  const child = spawn(cmd.bin, cmd.args, {
     cwd,
     env,
     stdio: ['ignore', logFd, logFd],
@@ -519,21 +768,27 @@ async function runOneScout({
   budget,
   configPath,
   baseDir,
-  scoutModel,
-  direnvDir,
-  scoutTimeoutMs,
+  scoutAgent = 'opencode',
+  scoutModel = DEFAULT_SUPERVISOR_OPTIONS.opencodeModel,
+  engineeringAgent = '',
+  direnvDir = '',
+  scoutTimeoutMs = DEFAULT_SUPERVISOR_OPTIONS.scoutTimeoutMs,
   log,
 }) {
   const clientScriptPath = path.join(REPO_ROOT, 'scripts', 'lan-client.mjs');
   let missionText = '';
   try {
-    const model = await client.getProjectModel(project);
+    const model =
+      typeof client.getModel === 'function'
+        ? await client.getModel(project)
+        : await client.getProjectModel(project);
     missionText = JSON.stringify(
       {
-        project: model?.project ?? project,
-        intents: model?.intents ?? model?.outcomes ?? [],
-        outcomes: model?.outcomes ?? [],
+        project: model?.projectId ?? model?.project ?? project,
+        intent: model?.intent ?? null,
+        outcomes: model?.outcomes ?? model?.intent?.outcomes ?? [],
         constraints: model?.constraints ?? [],
+        boundedContexts: model?.boundedContexts ?? [],
       },
       null,
       2,
@@ -571,6 +826,8 @@ async function runOneScout({
     configPath,
     clientScriptPath,
     repoRoot,
+    scoutAgent,
+    engineeringAgent,
   });
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
@@ -581,11 +838,13 @@ async function runOneScout({
   writeFileSync(promptPath, prompt, 'utf8');
   const logPath = path.join(baseDir, 'logs', `scout-${project}-${ts}.log`);
 
-  log(`scout[${project}]: starting (budget=${budget}, model=${scoutModel}, log=${logPath})`);
+  log(
+    `scout[${project}]: starting (budget=${budget}, agent=${scoutAgent}, model=${scoutModel || 'default'}, log=${logPath})`,
+  );
 
   return new Promise((resolve) => {
     const child = spawnCliAgent({
-      agentKind: 'opencode',
+      agentKind: scoutAgent,
       model: scoutModel,
       prompt,
       cwd: scoutCwd,
@@ -617,13 +876,22 @@ async function runSupervisor(parsed) {
     !booleans.has('no-scout') && (booleans.has('scout') || values['scout-projects'] !== undefined);
   const scoutProjects =
     splitCsv(values['scout-projects']).length > 0 ? splitCsv(values['scout-projects']) : projects;
+
   const agentKind = values.agent || DEFAULT_SUPERVISOR_OPTIONS.agent;
-  const model =
-    values.model ||
-    (agentKind === 'claude'
-      ? DEFAULT_SUPERVISOR_OPTIONS.claudeModel
-      : DEFAULT_SUPERVISOR_OPTIONS.opencodeModel);
-  const scoutModel = values['scout-model'] || DEFAULT_SUPERVISOR_OPTIONS.opencodeModel;
+  const model = values.model ?? defaultModelForAgent(agentKind);
+
+  const engineeringAgent = values['engineering-agent'] || '';
+  const engineeringModel =
+    values['engineering-model'] ?? (engineeringAgent ? defaultModelForAgent(engineeringAgent) : '');
+  const engineeringWorkers = parseIntFlag(
+    values['engineering-workers'],
+    'engineering-workers',
+    engineeringAgent ? 1 : DEFAULT_SUPERVISOR_OPTIONS.engineeringWorkers,
+  );
+
+  const scoutAgent = values['scout-agent'] || engineeringAgent || agentKind;
+  const scoutModel = values['scout-model'] ?? defaultModelForAgent(scoutAgent);
+
   const direnvDir = values['direnv-dir'] ? expandHome(values['direnv-dir']) : '';
   const baseDir = path.resolve(
     expandHome(values['base-dir'] || path.join(homedir(), '.intentmeans', 'team-supervisor')),
@@ -639,6 +907,22 @@ async function runSupervisor(parsed) {
     DEFAULT_SUPERVISOR_OPTIONS.maxWorkers,
   );
   let currentTarget = parseIntFlag(values['initial-workers'], 'initial-workers', minWorkers);
+
+  const explicitCaps = normalizeCapList(splitCsv(values.cap));
+  const allowSmallPool =
+    maxWorkers > 0 && (explicitCaps.length === 0 || explicitCaps.includes('tier:small'));
+  const allowEngineeringPool =
+    Boolean(engineeringAgent) &&
+    engineeringWorkers > 0 &&
+    (explicitCaps.length === 0 || explicitCaps.includes('tier:engineering'));
+
+  const capabilities = normalizeCapList([
+    ...explicitCaps,
+    ...(allowSmallPool ? ['tier:small'] : []),
+    ...(allowEngineeringPool ? ['tier:engineering'] : []),
+  ]);
+  const configuredAgents = [agentKind, engineeringAgent, scoutAgent].filter(Boolean);
+
   const lowWaterMark = parseIntFlag(
     values['low-water-mark'],
     'low-water-mark',
@@ -712,6 +996,14 @@ async function runSupervisor(parsed) {
   const recentOutcomes = []; // { atMs, ok, conflict }
   let stopping = false;
 
+  const countActiveByTier = (tier) => {
+    let n = 0;
+    for (const w of activeWorkers.values()) {
+      if (w.tier === tier) n += 1;
+    }
+    return n;
+  };
+
   const pruneOutcomes = (nowMs) => {
     const cutoff = nowMs - 30 * 60_000;
     while (recentOutcomes.length > 0 && recentOutcomes[0].atMs < cutoff) {
@@ -722,12 +1014,21 @@ async function runSupervisor(parsed) {
   const saveStatus = () => {
     const cpuCount = cpus().length || 1;
     const load1m = loadavg()[0] || 0;
+    const activeSmallCount = countActiveByTier('small');
+    const activeEngineeringCount = countActiveByTier('engineering');
+    const activeAgentCount = activeWorkers.size + (activeScout ? 1 : 0);
     writeStatusAtomic(statusPath, {
       pid: process.pid,
       machine,
       nodeId: nodeConfig.nodeId,
       agentKind,
       model,
+      engineeringAgent: engineeringAgent || null,
+      engineeringModel: engineeringModel || null,
+      engineeringWorkers,
+      scoutAgent,
+      scoutModel: scoutModel || null,
+      capabilities,
       projects,
       scoutEnabled,
       scoutProjects,
@@ -738,8 +1039,14 @@ async function runSupervisor(parsed) {
       cpuCount,
       load1m,
       activeWorkerCount: activeWorkers.size,
+      activeSmallCount,
+      activeEngineeringCount,
+      activeAgentCount,
       activeWorkers: [...activeWorkers.values()].map((w) => ({
         workerId: w.workerId,
+        tier: w.tier,
+        agentKind: w.agentKind,
+        model: w.model,
         pid: w.pid,
         project: w.project,
         taskId: w.taskId,
@@ -756,24 +1063,20 @@ async function runSupervisor(parsed) {
 
   const sendHeartbeat = async () => {
     try {
-      const report = kernel.detectCodingAgents ? kernel.detectCodingAgents() : [];
-      const capacity = kernel.readMachineCapacitySnapshot
-        ? kernel.readMachineCapacitySnapshot()
-        : {
-            cpuCount: cpus().length || 1,
-            loadAvg1m: loadavg()[0] || 0,
-            activeSlots: activeWorkers.size,
-            waitingJobs: 0,
-            quiesced: false,
-            pools: [],
-          };
-      await client.heartbeat(report, { capacity });
+      const activeAgentCount = activeWorkers.size + (activeScout ? 1 : 0);
+      const { agents, options } = buildHeartbeatPayload({
+        kernel,
+        configuredAgents,
+        activeAgentCount,
+        capabilities,
+      });
+      await client.heartbeat(agents, options);
     } catch (err) {
       log(`heartbeat warning: ${err?.message || err}`);
     }
   };
 
-  const launchWorker = async (project, task) => {
+  const launchWorker = async (project, task, { tier, workerAgentKind, workerModel }) => {
     const repoRoot = repos[project];
     if (!repoRoot || !existsSync(repoRoot)) {
       log(`worker skip: no local repo configured for ${project}, releasing ${task.id}`);
@@ -784,7 +1087,8 @@ async function runSupervisor(parsed) {
     }
 
     workerSeq += 1;
-    const workerId = `${machine}-w${workerSeq}`;
+    const tierTag = tier === 'engineering' ? 'eng' : 'w';
+    const workerId = `${machine}-${tierTag}${workerSeq}`;
     const shortId = String(task.id)
       .replace(/^task_/, '')
       .slice(0, 8);
@@ -825,7 +1129,8 @@ async function runSupervisor(parsed) {
       branchName,
       machine,
       workerId,
-      agentKind,
+      agentKind: workerAgentKind,
+      tier,
       configPath,
       clientScriptPath,
       coordScriptPath,
@@ -835,8 +1140,8 @@ async function runSupervisor(parsed) {
     const logPath = path.join(baseDir, 'logs', `${workerId}-${project}-${shortId}.log`);
 
     const child = spawnCliAgent({
-      agentKind,
-      model,
+      agentKind: workerAgentKind,
+      model: workerModel,
       prompt,
       cwd: worktreePath,
       logPath,
@@ -856,6 +1161,9 @@ async function runSupervisor(parsed) {
 
     const entry = {
       workerId,
+      tier,
+      agentKind: workerAgentKind,
+      model: workerModel || null,
       pid: child.pid,
       project,
       taskId: task.id,
@@ -868,7 +1176,7 @@ async function runSupervisor(parsed) {
     activeWorkers.set(workerId, entry);
     saveStatus();
     log(
-      `started ${workerId} pid=${child.pid} ${project}/${task.id} branch=${branchName} log=${logPath}`,
+      `started ${workerId} (tier=${tier}, agent=${workerAgentKind}) pid=${child.pid} ${project}/${task.id} branch=${branchName} log=${logPath}`,
     );
 
     child.once('close', async (code) => {
@@ -904,12 +1212,18 @@ async function runSupervisor(parsed) {
             if (ghPr?.startsWith('https://github.com/')) prUrl = ghPr;
           }
           if (prUrl) {
-            await client
-              .setTaskLinks(project, task.id, { prUrls: [prUrl], merge: true })
-              .catch(() => {});
+            if (typeof client.linkTask === 'function') {
+              await client
+                .linkTask(project, task.id, { prUrls: [prUrl], merge: true })
+                .catch(() => {});
+            } else if (typeof client.putTaskLinks === 'function') {
+              await client
+                .putTaskLinks(project, task.id, { prUrls: [prUrl], merge: true })
+                .catch(() => {});
+            }
             await client
               .completeTask(project, task.id, {
-                summary: `Autonomous worker ${workerId} opened PR ${prUrl} (exit=${code}).`,
+                summary: `Autonomous worker ${workerId} (${workerAgentKind}/${tier}) opened PR ${prUrl} (exit=${code}).`,
               })
               .catch(() => {});
             ok = true;
@@ -917,7 +1231,7 @@ async function runSupervisor(parsed) {
           } else {
             await client
               .releaseTask(project, task.id, {
-                reason: `Autonomous worker ${workerId} exited (code=${code}) without opening a PR.`,
+                reason: `Autonomous worker ${workerId} (${workerAgentKind}/${tier}) exited (code=${code}) without opening a PR.`,
               })
               .catch(() => {});
             log(`worker ${workerId} released ${project}/${task.id} (exit=${code}, no PR)`);
@@ -937,12 +1251,54 @@ async function runSupervisor(parsed) {
     });
   };
 
+  const claimAndLaunchTier = async ({
+    tasksByProject,
+    tier,
+    targetCount,
+    workerAgentKind,
+    workerModel,
+  }) => {
+    const cap = tier === 'engineering' ? 'tier:engineering' : 'tier:small';
+    while (countActiveByTier(tier) < targetCount && !stopping) {
+      let claimedAny = false;
+      for (const project of projects) {
+        if (countActiveByTier(tier) >= targetCount) break;
+        if (!repos[project]) continue;
+        const projectTasks = tasksByProject.get(project) || [];
+        const candidate = selectNextTaskForTier(projectTasks, tier, workerAgentKind);
+        if (!candidate) continue;
+        try {
+          const claimedTask = await client.claimTask(project, candidate.id, {
+            agentId: workerAgentKind,
+            capabilities: [cap],
+            leaseMs,
+          });
+          candidate.status = 'claimed';
+          candidate.assignedNodeId = nodeConfig.nodeId;
+          claimedAny = true;
+          await launchWorker(project, claimedTask?.task || claimedTask || candidate, {
+            tier,
+            workerAgentKind,
+            workerModel,
+          });
+        } catch (err) {
+          candidate.status = 'claimed';
+          log(`claimTask[${project}/${candidate.id}] (${tier}) skipped: ${err?.message || err}`);
+        }
+      }
+      if (!claimedAny) break;
+    }
+  };
+
   const tick = async () => {
     if (stopping) return;
     const nowMs = Date.now();
     pruneOutcomes(nowMs);
 
-    let totalClaimable = 0;
+    const tasksByProject = new Map();
+    let totalSmallClaimable = 0;
+    let totalEngineeringClaimable = 0;
+
     for (const project of projects) {
       let tasks = [];
       try {
@@ -952,8 +1308,9 @@ async function runSupervisor(parsed) {
         log(`listTasks[${project}] warning: ${err?.message || err}`);
         continue;
       }
-      const claimable = countClaimableTasks(tasks);
-      totalClaimable += claimable;
+      tasksByProject.set(project, tasks);
+      totalSmallClaimable += countClaimableTasks(tasks, 'small');
+      totalEngineeringClaimable += countClaimableTasks(tasks, 'engineering');
 
       if (scoutEnabled && !activeScout && scoutProjects.includes(project)) {
         const decision = shouldScoutReplenish({
@@ -966,7 +1323,13 @@ async function runSupervisor(parsed) {
         });
         if (decision.shouldRun) {
           lastScoutByProject.set(project, nowMs);
-          activeScout = { project, startedAt: new Date().toISOString(), budget: decision.budget };
+          activeScout = {
+            project,
+            agentKind: scoutAgent,
+            model: scoutModel || null,
+            startedAt: new Date().toISOString(),
+            budget: decision.budget,
+          };
           saveStatus();
           runOneScout({
             client,
@@ -975,7 +1338,9 @@ async function runSupervisor(parsed) {
             budget: decision.budget,
             configPath,
             baseDir,
+            scoutAgent,
             scoutModel,
+            engineeringAgent,
             direnvDir,
             scoutTimeoutMs,
             log,
@@ -989,13 +1354,14 @@ async function runSupervisor(parsed) {
       }
     }
 
+    const activeSmallCount = countActiveByTier('small');
     const recentSuccesses = recentOutcomes.filter((o) => o.ok).length;
     const recentFailures = recentOutcomes.filter((o) => !o.ok).length;
     const recentConflicts = recentOutcomes.filter((o) => o.conflict).length;
     const decision = computeAdaptiveTargetConcurrency({
       currentTarget,
-      activeWorkers: activeWorkers.size,
-      claimableTasks: totalClaimable,
+      activeWorkers: activeSmallCount,
+      claimableTasks: totalSmallClaimable,
       minWorkers,
       maxWorkers,
       load1m: loadavg()[0] || 0,
@@ -1010,7 +1376,7 @@ async function runSupervisor(parsed) {
     });
     if (decision.nextTarget !== currentTarget) {
       log(
-        `adaptive concurrency: ${currentTarget} -> ${decision.nextTarget} (${decision.action}: ${decision.reason}, claimable=${totalClaimable}, active=${activeWorkers.size})`,
+        `adaptive concurrency (small): ${currentTarget} -> ${decision.nextTarget} (${decision.action}: ${decision.reason}, smallClaimable=${totalSmallClaimable}, engClaimable=${totalEngineeringClaimable}, activeSmall=${activeSmallCount})`,
       );
       currentTarget = decision.nextTarget;
       if (decision.action === 'scale_up') {
@@ -1019,29 +1385,31 @@ async function runSupervisor(parsed) {
     }
     lastScaleReason = decision.reason;
 
-    while (activeWorkers.size < currentTarget && !stopping) {
-      let claimedAny = false;
-      for (const project of projects) {
-        if (activeWorkers.size >= currentTarget) break;
-        if (!repos[project]) continue;
-        try {
-          const res = await client.claimNextTask(project, { agentId: agentKind, leaseMs });
-          if (res?.claimed && res.task) {
-            claimedAny = true;
-            await launchWorker(project, res.task);
-          }
-        } catch (err) {
-          log(`claimNextTask[${project}] warning: ${err?.message || err}`);
-        }
-      }
-      if (!claimedAny) break;
+    if (allowEngineeringPool) {
+      await claimAndLaunchTier({
+        tasksByProject,
+        tier: 'engineering',
+        targetCount: engineeringWorkers,
+        workerAgentKind: engineeringAgent,
+        workerModel: engineeringModel,
+      });
+    }
+
+    if (allowSmallPool) {
+      await claimAndLaunchTier({
+        tasksByProject,
+        tier: 'small',
+        targetCount: currentTarget,
+        workerAgentKind: agentKind,
+        workerModel: model,
+      });
     }
 
     saveStatus();
   };
 
   log(
-    `supervisor starting pid=${process.pid} machine=${machine} agent=${agentKind} model=${model} projects=[${projects.join(',')}] workers=${currentTarget} (min=${minWorkers}, max=${maxWorkers}) scout=${scoutEnabled}`,
+    `supervisor starting pid=${process.pid} machine=${machine} small=${agentKind}(${model || 'default'}) engineering=${engineeringAgent || 'none'}(${engineeringModel || 'default'}, slots=${engineeringWorkers}) scout=${scoutEnabled ? `${scoutAgent}(${scoutModel || 'default'})` : 'off'} caps=[${capabilities.join(',')}] projects=[${projects.join(',')}] smallWorkers=${currentTarget} (min=${minWorkers}, max=${maxWorkers})`,
   );
   await sendHeartbeat();
   const hbInterval = setInterval(() => {
@@ -1068,7 +1436,32 @@ async function runSupervisor(parsed) {
 async function main(argv) {
   const parsed = parseTeamArgs(argv);
   if (parsed.booleans.has('help') || !parsed.command) {
-    console.log('Usage: node scripts/lan-team.mjs <supervise|scout|status> [options]');
+    console.log(
+      [
+        'Usage: node scripts/lan-team.mjs <supervise|scout|status> [options]',
+        '',
+        'Supervise options:',
+        '  --config <path>              Path to LAN node config JSON',
+        '  --machine <name>             Machine label (e.g. m1, m4)',
+        '  --projects <p1,p2,...>       Comma-separated IntentMeans project IDs',
+        '  --repo <project>=<path>      Repeatable local repo mapping',
+        '  --agent <opencode|claude|codex|cursor>  Small-task worker agent (default: opencode)',
+        '  --model <model>              Small-task worker model',
+        '  --engineering-agent <agent>  Non-Go lead agent for tier:engineering tasks',
+        '  --engineering-model <model>  Model for tier:engineering lead agent',
+        '  --engineering-workers <n>    Concurrent engineering lead slots (default: 1 when --engineering-agent set)',
+        '  --scout / --no-scout         Enable/disable manager/scout replenishment',
+        '  --scout-projects <p1,p2>     Projects this node scouts (default: --projects)',
+        '  --scout-agent <agent>        Manager/scout agent (default: --engineering-agent or --agent)',
+        '  --scout-model <model>        Manager/scout model',
+        '  --cap <c1,c2>                Explicit capability filter (e.g. tier:small,tier:engineering)',
+        '  --direnv-dir <path>          Optional direnv directory for opencode',
+        '  --base-dir <path>            Worktrees, prompts, logs, and status directory',
+        '  --min-workers <n>            Minimum small-task concurrency (default: 1)',
+        '  --initial-workers <n>        Initial small-task concurrency',
+        '  --max-workers <n>            Maximum small-task concurrency (default: 3)',
+      ].join('\n'),
+    );
     return;
   }
   if (parsed.command === 'status') {
@@ -1096,10 +1489,14 @@ async function main(argv) {
       ),
     );
     const budget = parseIntFlag(parsed.values.budget, 'budget', 3);
+    const engineeringAgent = parsed.values['engineering-agent'] || '';
+    const scoutAgent =
+      parsed.values['scout-agent'] ||
+      engineeringAgent ||
+      parsed.values.agent ||
+      DEFAULT_SUPERVISOR_OPTIONS.agent;
     const scoutModel =
-      parsed.values['scout-model'] ||
-      parsed.values.model ||
-      DEFAULT_SUPERVISOR_OPTIONS.opencodeModel;
+      parsed.values['scout-model'] ?? parsed.values.model ?? defaultModelForAgent(scoutAgent);
     const direnvDir = parsed.values['direnv-dir'] ? expandHome(parsed.values['direnv-dir']) : '';
     const res = await runOneScout({
       client,
@@ -1108,7 +1505,9 @@ async function main(argv) {
       budget,
       configPath,
       baseDir,
+      scoutAgent,
       scoutModel,
+      engineeringAgent,
       direnvDir,
       scoutTimeoutMs: DEFAULT_SUPERVISOR_OPTIONS.scoutTimeoutMs,
       log: (m) => console.log(m),
