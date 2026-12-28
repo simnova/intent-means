@@ -4159,6 +4159,7 @@ export class LanTeamServer {
         const ranked = isTruthy(params.get('ranked'));
         const suitable = isTruthy(params.get('suitable'));
         const staleOnly = isTruthy(params.get('stale'));
+        const unlinkedOnly = isTruthy(params.get('unlinked'));
         const stalledOnly = isTruthy(params.get('stalled'));
         const unackedOnly = isTruthy(params.get('unacked'));
         const noProgressMsParam = params.get('noProgressMs');
@@ -4224,6 +4225,13 @@ export class LanTeamServer {
         }
         if (staleOnly) {
           tasks = tasks.filter((task) => this.isTaskStale(task));
+        }
+        if (unlinkedOnly) {
+          // Unlinked: no intentId recorded on the task (null, absent, or blank).
+          tasks = tasks.filter((task) => {
+            const linked = task.intentId;
+            return typeof linked !== 'string' || linked.trim() === '';
+          });
         }
         if (stalledOnly) {
           const stallOpts = this.parseStallThresholdParams(noProgressMsParam, unackedMsParam);

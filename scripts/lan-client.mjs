@@ -71,9 +71,10 @@ Commands:
       [--proposal-kind <intent|high_risk_means>] [--target-decision <id>] [--json]
       Propose an intent change (or a high-risk means change against
       --target-decision) for human owner approval.
-  tasks --project <p> [--status <s>] [--ranked] [--suitable] [--stale] [--intent <id>] [--cap <c1,c2>] [--json]
+  tasks --project <p> [--status <s>] [--ranked] [--suitable] [--stale] [--unlinked] [--intent <id>] [--cap <c1,c2>] [--json]
       List shared queue tasks for a project. --stale lists only claimed
-      tasks whose lease has expired.
+      tasks whose lease has expired. --unlinked lists only tasks with no
+      linked intent (intentId null or empty).
   task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d> | --description-file <path>] [--json]
       Warns on stderr when --intent is omitted. JSON stdout stays machine-readable.
       Create a ranked shared task tied to an intent.
@@ -313,6 +314,7 @@ const BOOLEAN_FLAGS = new Set([
   'ranked',
   'suitable',
   'stale',
+  'unlinked',
   'release',
   'failed',
   'merge',
@@ -327,7 +329,7 @@ const COMMAND_BOOLEAN_VALUES = {
   inbox: new Set(['full', 'exclude-self', 'quiet']),
   watch: new Set(['full', 'exclude-self', 'quiet']),
   'task-context': new Set(['full']),
-  tasks: new Set(['ranked', 'suitable', 'stale', 'full', 'cached']),
+  tasks: new Set(['ranked', 'suitable', 'stale', 'unlinked', 'full', 'cached']),
 };
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
@@ -2141,6 +2143,7 @@ async function main() {
       ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
       ...(values.agent !== undefined ? { agentId: values.agent } : {}),
       ...(booleans.has('stale') ? { stale: true } : {}),
+      ...(booleans.has('unlinked') ? { unlinked: true } : {}),
     };
     const scope = cursorScopeKey(project, {
       command: 'tasks',
@@ -2173,6 +2176,7 @@ async function main() {
     if (booleans.has('ranked') || booleans.has('suitable')) params.set('ranked', '1');
     if (booleans.has('suitable')) params.set('suitable', '1');
     if (options.stale === true) params.set('stale', 'true');
+    if (options.unlinked === true) params.set('unlinked', 'true');
     if (options.capabilities)
       params.set('capabilities', parseCommaList('cap', values.cap).join(','));
     if (options.agentId) params.set('agents', String(options.agentId));
