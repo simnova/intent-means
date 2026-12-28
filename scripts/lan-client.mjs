@@ -84,13 +84,22 @@ Commands:
       Atomically claim the highest-ranked suitable open task.
   task-claim --project <p> --task <id> [--agent <a>] [--cap <c1,c2>] [--lease-ms <ms>] [--json]
       Atomically claim a specific open task.
-  task-complete --project <p> --task <id> [--summary <s>] [--failed] [--json]
-      Complete (or fail) a claimed task.
-  task-update --project <p> --task <id> --intent <intentId> [--expected-version <n>] [--json]
+  task-complete --project <p> --task <id> [--summary <s> | --summary-file <path>] [--failed] [--json]
+      Complete (or fail with --failed) a claimed task. --summary-file reads a
+      multi-line markdown result summary from a file (at most 2000 characters).
+      Pass only one of --summary or --summary-file.
+  task-update --project <p> --task <id> [--intent <intentId>] [--description <d> | --description-file <path>]
+      [--expected-version <n>] [--json]
       Link a task to an intent by updating its intentId. The intent must exist in the project.
+      --description/--description-file replaces the task description (for example
+      multi-line markdown goal and success criteria, at most 4000 characters).
+      At least one of --intent or --description/--description-file is required;
+      pass only one of --description or --description-file.
       --expected-version is optional; the current task version is read when omitted.
-  task-release --project <p> --task <id> [--reason <r>] [--json]
-      Release a claimed task back to the open queue.
+  task-release --project <p> --task <id> [--reason <r> | --reason-file <path>] [--json]
+      Release a claimed task back to the open queue. --reason-file reads a
+      multi-line markdown release reason from a file (at most 2000 characters).
+      Pass only one of --reason or --reason-file.
   task-renew --project <p> --task <id> [--lease-ms <ms>] [--json]
       Renew the lease on a claimed task (claiming node only).
   task-reclaim --project <p> --task <id> [--agent <a>] [--lease-ms <ms>] [--release] [--json]
@@ -200,6 +209,8 @@ const VALUE_ALIASES = new Map([
   ['kind', 'kind'],
   ['summary', 'summary'],
   ['message', 'summary'],
+  ['summary-file', 'summary-file'],
+  ['summaryFile', 'summary-file'],
   ['symbols', 'symbols'],
   ['since', 'since'],
   ['since-seq', 'since'],
@@ -238,6 +249,8 @@ const VALUE_ALIASES = new Map([
   ['task-id', 'task'],
   ['taskId', 'task'],
   ['reason', 'reason'],
+  ['reason-file', 'reason-file'],
+  ['reasonFile', 'reason-file'],
   ['outcome', 'outcome'],
   ['outcome-id', 'outcome'],
   ['outcomes', 'outcomes'],
@@ -495,6 +508,7 @@ const COMMAND_VALUES = {
     'project',
     'task',
     'summary',
+    'summary-file',
   ]),
   'task-update': new Set([
     'config',
@@ -505,8 +519,19 @@ const COMMAND_VALUES = {
     'task',
     'intent',
     'version',
+    'rationale',
+    'description-file',
   ]),
-  'task-release': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task', 'reason']),
+  'task-release': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'reason',
+    'reason-file',
+  ]),
   'task-renew': new Set(['config', 'server', 'tls-pin', 'tls-cert', 'project', 'task', 'lease-ms']),
   'task-reclaim': new Set([
     'config',
@@ -1090,6 +1115,26 @@ function readTextFileOption(filePath, flag) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new UsageError(`Cannot read --${flag} ${filePath}: ${detail}`);
   }
+}
+
+const MAX_TASK_SUMMARY_LENGTH = 2000;
+
+// Resolve an optional inline text flag or its --<flag>-file counterpart.
+// Multi-line markdown from files is preserved verbatim.
+function resolveTextFileOption(values, { inlineKey, inlineFlag, fileFlag, label, maxLength }) {
+  const hasInline = values[inlineKey] !== undefined;
+  const hasFile = values[fileFlag] !== undefined;
+  if (hasInline && hasFile) {
+    throw new UsageError(`Pass only one of --${inlineFlag} or --${fileFlag}`);
+  }
+  if (!hasInline && !hasFile) return undefined;
+  const raw = hasFile ? readTextFileOption(values[fileFlag], fileFlag) : values[inlineKey];
+  if (maxLength !== undefined && raw.length > maxLength) {
+    throw new UsageError(
+      `${label} is ${raw.length} characters; must be at most ${maxLength} characters. Shorten the ${label}${hasFile ? ` in --${fileFlag}` : ''}.`,
+    );
+  }
+  return raw;
 }
 
 function resolveDescriptionOption(values) {
@@ -2335,7 +2380,14 @@ async function main() {
   if (command === 'task-update') {
     const project = requireValue(values, 'project');
     const taskId = requireValue(values, 'task');
-    const intent = requireValue(values, 'intent');
+    const description = resolveDescriptionOption(values);
+    const intent =
+      values.intent !== undefined && values.intent.trim() !== '' ? values.intent : undefined;
+    if (intent === undefined && description === undefined) {
+      throw new UsageError(
+        'Missing required option: --intent <intentId> or --description <d> / --description-file <path>',
+      );
+    }
     let expectedVersion;
     if (values.version !== undefined) {
       expectedVersion = parsePositiveInteger('expected-version', values.version);
@@ -2349,14 +2401,20 @@ async function main() {
       }
     }
     const task = await client.updateTask(project, taskId, {
-      intentId: intent,
+      ...(intent !== undefined ? { intentId: intent } : {}),
+      ...(description !== undefined ? { description } : {}),
       expectedVersion,
     });
     if (asJson) {
       console.log(JSON.stringify({ ...task, task }, null, 2));
     } else {
       printTaskHuman(task, 'Updated task');
-      console.log(`  intentId: ${sanitizeTerminal(task.intentId ?? '')}`);
+      if (intent !== undefined) {
+        console.log(`  intentId: ${sanitizeTerminal(task.intentId ?? '')}`);
+      }
+      if (description !== undefined) {
+        console.log(`  description: ${sanitizeTerminal(task.description ?? description)}`);
+      }
     }
     return;
   }
@@ -2364,10 +2422,15 @@ async function main() {
   if (command === 'task-complete') {
     const project = requireValue(values, 'project');
     const taskId = requireValue(values, 'task');
+    const summary = resolveTextFileOption(values, {
+      inlineKey: 'summary',
+      inlineFlag: 'summary',
+      fileFlag: 'summary-file',
+      label: 'summary',
+      maxLength: MAX_TASK_SUMMARY_LENGTH,
+    });
     const task = await client.completeTask(project, taskId, {
-      ...(values.summary !== undefined
-        ? { summary: values.summary, resultSummary: values.summary }
-        : {}),
+      ...(summary !== undefined ? { summary, resultSummary: summary } : {}),
       ...(booleans.has('failed') ? { status: 'failed' } : {}),
     });
     if (asJson) {
@@ -2381,8 +2444,15 @@ async function main() {
   if (command === 'task-release') {
     const project = requireValue(values, 'project');
     const taskId = requireValue(values, 'task');
+    const reason = resolveTextFileOption(values, {
+      inlineKey: 'reason',
+      inlineFlag: 'reason',
+      fileFlag: 'reason-file',
+      label: 'reason',
+      maxLength: MAX_TASK_SUMMARY_LENGTH,
+    });
     const task = await client.releaseTask(project, taskId, {
-      ...(values.reason !== undefined ? { reason: values.reason } : {}),
+      ...(reason !== undefined ? { reason } : {}),
     });
     if (asJson) {
       console.log(JSON.stringify({ ...task, task }, null, 2));
