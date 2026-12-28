@@ -18,12 +18,17 @@ const USAGE = `Usage:
 Commands:
   agents [--json]
       Detect locally installed & signed-in coding agents (offline).
-  heartbeat [--with-capacity] [--lock-root <dir>] [--cap <c1,c2>] [--json]
+  heartbeat [--with-capacity] [--lock-root <dir>] [--cap <c1,c2>]
+    [--interval <sec>] [--renew-tasks <proj:taskId,...>] [--json]
       Re-detect local agents and heartbeat to the coordinator. With
       --with-capacity, also attach a lightweight machine capacity snapshot
       (slot pools, CPU/memory/disk, quiesce state) read from --lock-root;
       the snapshot carries no slot tokens, labels, or credentials. With
       --cap, also advertise extra node capabilities for task suitability.
+      Without --interval/--renew-tasks this stays a one-shot heartbeat.
+      With --renew-tasks, renew the lease of each listed claimed task (owned
+      by this node) after the heartbeat; with --interval, repeat the
+      heartbeat (and any renewals) every <sec> seconds until interrupted.
   nodes [--json]
       List all joined nodes and their advertised agents.
   projects [--json]
@@ -121,7 +126,14 @@ Options:
                     resolved IntentMeans/OpenClinXR lock root).
   --cap <c1,c2>     heartbeat/tasks/task-claim-next/task-claim: comma-separated
                     node capabilities to advertise or filter by.
-  --json            Print machine-readable JSON.
+  --interval <sec>  heartbeat only: repeat the heartbeat every <sec> seconds
+                    (clamped to at least 1s) until Ctrl-C/SIGTERM or repeated
+                    heartbeat failures; omit for a one-shot heartbeat.
+  --renew-tasks <p:t,...>
+                    heartbeat only: comma-separated proj:taskId pairs whose
+                    claimed-task leases this node renews on each heartbeat.
+  --json            Print machine-readable JSON. In heartbeat --interval
+                    mode, one JSON tick summary is printed per line.
   -h, --help        Show this help.
 `;
 
@@ -144,6 +156,11 @@ const VALUE_ALIASES = new Map([
   ['lease-ms', 'lease-ms'],
   ['leaseMs', 'lease-ms'],
   ['lease_ms', 'lease-ms'],
+  ['interval', 'interval'],
+  ['interval-sec', 'interval'],
+  ['intervalSec', 'interval'],
+  ['renew-tasks', 'renew-tasks'],
+  ['renewTasks', 'renew-tasks'],
   ['worktree', 'worktree'],
   ['agent', 'agent'],
   ['agent-id', 'agent'],
@@ -267,7 +284,16 @@ const COMMAND_BOOLEAN_VALUES = {
 };
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
-  heartbeat: new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root', 'cap']),
+  heartbeat: new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'lock-root',
+    'cap',
+    'interval',
+    'renew-tasks',
+  ]),
   nodes: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   projects: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
   overview: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
@@ -830,6 +856,32 @@ function parseLeaseMsFlag(values) {
     : undefined;
 }
 
+function parseIntervalMsFlag(values) {
+  if (values.interval === undefined) {
+    return undefined;
+  }
+  const raw = values.interval.trim();
+  if (!/^\d+(\.\d+)?$/.test(raw) || Number(raw) <= 0) {
+    throw new UsageError(
+      `Invalid --interval: expected a positive number of seconds, got ${values.interval}`,
+    );
+  }
+  // The kernel loop clamps this to its safe bounds (>= 1000ms).
+  return Math.round(Number(raw) * 1000);
+}
+
+function parseRenewTasksFlag(raw) {
+  return parseCommaList('renew-tasks', raw).map((entry) => {
+    const separator = entry.indexOf(':');
+    const projectId = separator > 0 ? entry.slice(0, separator).trim() : '';
+    const taskId = separator > 0 ? entry.slice(separator + 1).trim() : '';
+    if (projectId === '' || taskId === '') {
+      throw new UsageError(`Invalid --renew-tasks entry "${entry}": expected <project>:<taskId>`);
+    }
+    return { projectId, taskId };
+  });
+}
+
 // Strip ANSI escape sequences and replace terminal control characters
 // (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted server-supplied
 // strings (node/agent names, event kind/summary, ...) cannot forge extra
@@ -936,6 +988,39 @@ function printAgentsHuman(report) {
   }
   for (const agent of agents) {
     console.log(agentLine(agent));
+  }
+}
+
+function printHeartbeatTickHuman(summary, report) {
+  const result =
+    summary.heartbeatResult !== null && typeof summary.heartbeatResult === 'object'
+      ? summary.heartbeatResult
+      : undefined;
+  if (summary.heartbeatOk) {
+    console.log(
+      `Heartbeat ok at ${sanitizeTerminal(result?.serverTime ?? summary.finishedAt)}`.trimEnd(),
+    );
+  } else {
+    console.log(
+      `Heartbeat failed at ${sanitizeTerminal(summary.finishedAt)}: ${sanitizeTerminal(summary.error ?? 'unknown error')}`,
+    );
+  }
+  if (summary.attemptedCount > 0 || summary.failedCount > 0) {
+    console.log(
+      `Lease renewals: ${sanitizeTerminal(summary.renewedCount)} renewed, ${sanitizeTerminal(summary.failedCount)} failed`,
+    );
+    for (const failure of summary.failedTasks ?? []) {
+      console.log(
+        `  failed ${sanitizeTerminal(failure.projectId)}:${sanitizeTerminal(failure.taskId)}: ${sanitizeTerminal(failure.error)}`,
+      );
+    }
+  }
+  if (report !== undefined) {
+    if (result?.node !== undefined) {
+      printAgentsHuman({ ...report, agents: result.node.agents ?? report.agents });
+    } else {
+      printAgentsHuman(report);
+    }
   }
 }
 
@@ -1261,32 +1346,109 @@ async function main() {
   const { client } = makeClient(kernel, values);
 
   if (command === 'heartbeat') {
-    const report = detectReport(kernel);
-    const capacity = booleans.has('with-capacity')
-      ? kernel.readMachineCapacitySnapshot({
-          ...(typeof values['lock-root'] === 'string' && values['lock-root'].trim() !== ''
-            ? { lockRoot: path.resolve(expandHome(values['lock-root'].trim())) }
-            : {}),
-        })
-      : undefined;
-    const capabilities = values.cap !== undefined ? parseCommaList('cap', values.cap) : undefined;
-    const heartbeatOptions = {
-      ...(capacity !== undefined ? { capacity } : {}),
-      ...(capabilities !== undefined ? { capabilities } : {}),
-    };
-    const result =
-      capacity !== undefined || capabilities !== undefined
-        ? await client.heartbeat(report.agents, heartbeatOptions)
-        : await client.heartbeat(report.agents);
-    if (asJson) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      console.log(`Heartbeat ok at ${sanitizeTerminal(result.serverTime ?? '')}`.trimEnd());
-      if (result.node !== undefined) {
-        printAgentsHuman({ ...report, agents: result.node.agents ?? report.agents });
+    const renewTasks =
+      values['renew-tasks'] !== undefined ? parseRenewTasksFlag(values['renew-tasks']) : undefined;
+    const intervalMs = parseIntervalMsFlag(values);
+    if (renewTasks === undefined && intervalMs === undefined) {
+      // Default one-shot heartbeat, unchanged.
+      const report = detectReport(kernel);
+      const capacity = booleans.has('with-capacity')
+        ? kernel.readMachineCapacitySnapshot({
+            ...(typeof values['lock-root'] === 'string' && values['lock-root'].trim() !== ''
+              ? { lockRoot: path.resolve(expandHome(values['lock-root'].trim())) }
+              : {}),
+          })
+        : undefined;
+      const capabilities = values.cap !== undefined ? parseCommaList('cap', values.cap) : undefined;
+      const heartbeatOptions = {
+        ...(capacity !== undefined ? { capacity } : {}),
+        ...(capabilities !== undefined ? { capabilities } : {}),
+      };
+      const result =
+        capacity !== undefined || capabilities !== undefined
+          ? await client.heartbeat(report.agents, heartbeatOptions)
+          : await client.heartbeat(report.agents);
+      if (asJson) {
+        console.log(JSON.stringify(result, null, 2));
       } else {
-        printAgentsHuman(report);
+        console.log(`Heartbeat ok at ${sanitizeTerminal(result.serverTime ?? '')}`.trimEnd());
+        if (result.node !== undefined) {
+          printAgentsHuman({ ...report, agents: result.node.agents ?? report.agents });
+        } else {
+          printAgentsHuman(report);
+        }
       }
+      return;
+    }
+    if (
+      typeof kernel.runHeartbeatTick !== 'function' ||
+      typeof kernel.createHeartbeatLoop !== 'function'
+    ) {
+      throw new Error(
+        'The built kernel does not expose the LAN heartbeat loop helpers. ' +
+          'Build the kernel first: pnpm --filter @intentmeans/kernel build',
+      );
+    }
+    const capabilities = values.cap !== undefined ? parseCommaList('cap', values.cap) : undefined;
+    const readCapacity = () =>
+      kernel.readMachineCapacitySnapshot({
+        ...(typeof values['lock-root'] === 'string' && values['lock-root'].trim() !== ''
+          ? { lockRoot: path.resolve(expandHome(values['lock-root'].trim())) }
+          : {}),
+      });
+    // Extra deps spread last so callers can override the per-tick agent
+    // factory (the one-shot path reuses its already-detected report).
+    const makeHeartbeatDeps = (extra = {}) => ({
+      client,
+      agents: () => detectReport(kernel).agents,
+      ...(booleans.has('with-capacity') ? { getCapacity: readCapacity } : {}),
+      ...(capabilities !== undefined ? { capabilities } : {}),
+      ...(renewTasks !== undefined ? { activeTasks: renewTasks } : {}),
+      ...extra,
+    });
+    if (intervalMs === undefined) {
+      const report = detectReport(kernel);
+      const summary = await kernel.runHeartbeatTick(makeHeartbeatDeps({ agents: report.agents }));
+      if (asJson) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        printHeartbeatTickHuman(summary, report);
+      }
+      if (!summary.heartbeatOk || summary.failedCount > 0) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+    const controller = new AbortController();
+    const onInterrupt = () => controller.abort();
+    process.once('SIGINT', onInterrupt);
+    process.once('SIGTERM', onInterrupt);
+    try {
+      const loop = kernel.createHeartbeatLoop(
+        makeHeartbeatDeps({
+          intervalMs,
+          signal: controller.signal,
+          onTick: (summary) => {
+            if (asJson) {
+              console.log(JSON.stringify(summary));
+            } else {
+              printHeartbeatTickHuman(summary);
+            }
+          },
+        }),
+      );
+      const result = await loop;
+      if (result.stoppedByMaxConsecutiveFailures) {
+        process.exitCode = 1;
+        if (!asJson) {
+          console.error('Error: Heartbeat loop stopped after repeated heartbeat failures');
+        }
+      } else if (!asJson) {
+        console.log(`Heartbeat loop stopped after ${result.ticks} tick(s)`);
+      }
+    } finally {
+      process.removeListener('SIGINT', onInterrupt);
+      process.removeListener('SIGTERM', onInterrupt);
     }
     return;
   }
