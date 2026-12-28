@@ -733,4 +733,267 @@ describe('LAN CLI summary files, length errors, and intent linking', () => {
     assert.notEqual(missing.status, 0);
     assert.match(missing.stderr, /^Error: \[[A-Z_]+\] .*\(status 404\)/m);
   });
+
+  async function createAndClaim(title) {
+    const task = await owner.createTask('intent-means', {
+      title,
+      intentId: 'intent:prj_intentmeans',
+    });
+    const claimed = await runClient([
+      '--config',
+      workerCfg,
+      'task-claim',
+      '--project',
+      'intent-means',
+      '--task',
+      task.id,
+      '--agent',
+      'opencode',
+      '--json',
+    ]);
+    assert.equal(claimed.status, 0, claimed.stderr);
+    return task.id;
+  }
+
+  it('completes a task from task-complete --summary-file with multi-line markdown', async () => {
+    const taskId = await createAndClaim('lan-client summary file task');
+    const summaryPath = path.join(tmpDir, 'lan-client-complete.md');
+    const markdown = '## Result\n\n- Merged PR #64\n- **3/3** checks green\n';
+    writeFileSync(summaryPath, markdown);
+    const done = await runClient([
+      '--config',
+      workerCfg,
+      'task-complete',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--summary-file',
+      summaryPath,
+      '--json',
+    ]);
+    assert.equal(done.status, 0, done.stderr);
+    const body = JSON.parse(done.stdout);
+    const stored = body.resultSummary ?? body.task?.resultSummary ?? '';
+    assert.equal(stored, markdown.trimEnd());
+    assert.equal(body.status ?? body.task?.status, 'completed');
+  });
+
+  it('fails a task from task-complete --failed --summary-file', async () => {
+    const taskId = await createAndClaim('lan-client failed summary file task');
+    const summaryPath = path.join(tmpDir, 'lan-client-failed.md');
+    writeFileSync(summaryPath, 'Failed approach\nsecond line\n');
+    const done = await runClient([
+      '--config',
+      workerCfg,
+      'task-complete',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--failed',
+      '--summary-file',
+      summaryPath,
+      '--json',
+    ]);
+    assert.equal(done.status, 0, done.stderr);
+    const body = JSON.parse(done.stdout);
+    assert.equal(body.status ?? body.task?.status, 'failed');
+    assert.match(String(body.resultSummary ?? body.task?.resultSummary ?? ''), /second line/);
+  });
+
+  it('rejects task-complete --summary with --summary-file and a missing summary file with exit 2', async () => {
+    const summaryPath = path.join(tmpDir, 'lan-client-both.md');
+    writeFileSync(summaryPath, 'from file');
+    const both = await runClient([
+      '--config',
+      workerCfg,
+      'task-complete',
+      '--project',
+      'intent-means',
+      '--task',
+      'task_missing',
+      '--summary',
+      'inline',
+      '--summary-file',
+      summaryPath,
+    ]);
+    assert.equal(both.status, 2);
+    assert.match(both.stderr, /Pass only one of --summary or --summary-file/);
+
+    const missing = await runClient([
+      '--config',
+      workerCfg,
+      'task-complete',
+      '--project',
+      'intent-means',
+      '--task',
+      'task_missing',
+      '--summary-file',
+      path.join(tmpDir, 'does-not-exist.md'),
+    ]);
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /Cannot read --summary-file: .*does-not-exist\.md was not found/);
+  });
+
+  it('releases a task with task-release --reason-file and rejects conflicts and missing files', async () => {
+    const taskId = await createAndClaim('lan-client release reason file task');
+    const reasonPath = path.join(tmpDir, 'lan-client-release.md');
+    writeFileSync(reasonPath, 'Blocked on review\n- waiting for CI\n');
+    const released = await runClient([
+      '--config',
+      workerCfg,
+      'task-release',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--reason-file',
+      reasonPath,
+      '--json',
+    ]);
+    assert.equal(released.status, 0, released.stderr);
+    const body = JSON.parse(released.stdout);
+    assert.equal(body.status ?? body.task?.status, 'open');
+
+    const both = await runClient([
+      '--config',
+      workerCfg,
+      'task-release',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--reason',
+      'inline',
+      '--reason-file',
+      reasonPath,
+    ]);
+    assert.equal(both.status, 2);
+    assert.match(both.stderr, /Pass only one of --reason or --reason-file/);
+
+    const missing = await runClient([
+      '--config',
+      workerCfg,
+      'task-release',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--reason-file',
+      path.join(tmpDir, 'no-such-reason.md'),
+    ]);
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /Cannot read --reason-file: .*no-such-reason\.md was not found/);
+  });
+
+  it('updates a task description from task-update --description-file with multi-line markdown', async () => {
+    const created = await runClient([
+      '--config',
+      workerCfg,
+      'task-create',
+      '--project',
+      'intent-means',
+      '--title',
+      'lan-client update description file task',
+      '--intent',
+      'intent:prj_intentmeans',
+      '--json',
+    ]);
+    assert.equal(created.status, 0, created.stderr);
+    const taskId = JSON.parse(created.stdout).id;
+    const descriptionPath = path.join(tmpDir, 'lan-client-update-description.md');
+    const markdown =
+      '## Goal\nUpdate descriptions from files.\n\n## Success criteria\n- Multi-line markdown preserved\n';
+    writeFileSync(descriptionPath, markdown);
+    const updated = await runClient([
+      '--config',
+      workerCfg,
+      'task-update',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--description-file',
+      descriptionPath,
+      '--json',
+    ]);
+    assert.equal(updated.status, 0, updated.stderr);
+    const body = JSON.parse(updated.stdout);
+    assert.equal(body.description ?? body.task?.description, markdown.trimEnd());
+    assert.equal(body.intentId ?? body.task?.intentId, 'intent:prj_intentmeans');
+
+    const inline = await runClient([
+      '--config',
+      workerCfg,
+      'task-update',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--description',
+      'inline description',
+      '--intent',
+      'OUT-A',
+      '--json',
+    ]);
+    assert.equal(inline.status, 0, inline.stderr);
+    const inlineBody = JSON.parse(inline.stdout);
+    assert.equal(inlineBody.description ?? inlineBody.task?.description, 'inline description');
+    assert.equal(inlineBody.intentId ?? inlineBody.task?.intentId, 'OUT-A');
+
+    const both = await runClient([
+      '--config',
+      workerCfg,
+      'task-update',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--description',
+      'inline',
+      '--description-file',
+      descriptionPath,
+    ]);
+    assert.equal(both.status, 2);
+    assert.match(both.stderr, /Pass only one of --description or --description-file/);
+
+    const missing = await runClient([
+      '--config',
+      workerCfg,
+      'task-update',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--description-file',
+      path.join(tmpDir, 'no-such-description.md'),
+    ]);
+    assert.equal(missing.status, 2);
+    assert.match(
+      missing.stderr,
+      /Cannot read --description-file: .*no-such-description\.md was not found/,
+    );
+
+    const neither = await runClient([
+      '--config',
+      workerCfg,
+      'task-update',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+    ]);
+    assert.equal(neither.status, 2);
+    assert.match(neither.stderr, /Missing required option: --intent/);
+  });
+
+  it('documents file-backed task lifecycle flags in lan-client --help', async () => {
+    const help = await runClient(['--help']);
+    assert.equal(help.status, 0, help.stderr);
+    const text = help.stdout + help.stderr;
+    assert.match(text, /task-complete .*--summary-file <path>/);
+    assert.match(text, /task-release .*--reason-file <path>/);
+    assert.match(text, /task-update .*--description-file <path>/);
+  });
 });
