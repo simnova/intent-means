@@ -14,6 +14,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
+import { attachAgentDm } from './lan-agent-dm.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-server.mjs serve [--host 127.0.0.1] [--lan] [--tls] [--no-tls]
@@ -654,6 +655,7 @@ async function runServe(values, booleans) {
       ? { modelDb: path.resolve(expandHome(modelDbRaw.trim())) }
       : {}),
   });
+  attachAgentDm(server, { dataDir });
   try {
     await server.listen();
   } catch (error) {
