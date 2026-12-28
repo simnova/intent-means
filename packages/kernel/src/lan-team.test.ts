@@ -529,7 +529,8 @@ describe('projects, intents, and proposals', () => {
     });
     expect(forbidden.status).toBe(403);
     expect(forbidden.body.error).toBe('FORBIDDEN_ROLE');
-    expect(forbidden.body.message).toBe('Intent changes require human owner approval');
+    expect(forbidden.body.message).toContain('Intent changes require human owner approval');
+    expect(forbidden.body.message).toContain('intent-proposals');
   });
 
   it('lets the owner create/update intents with optimistic versioning', async () => {
