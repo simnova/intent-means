@@ -9,7 +9,14 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 if command -v mise >/dev/null 2>&1; then
-  PNPM="mise exec node@26.15.1 -- pnpm"
+  # Run the packageManager-pinned pnpm via corepack to avoid mise pnpm shims that
+  # fail when no global pnpm version is configured ("No version is set for shim: pnpm").
+  if mise exec node@26.15.1 -- sh -c 'command -v corepack' >/dev/null 2>&1; then
+    PNPM="mise exec node@26.15.1 -- corepack pnpm"
+  else
+    # Fallback: npx is bundled with node and avoids the pnpm shim.
+    PNPM="mise exec node@26.15.1 -- npx --yes pnpm@10.33.4"
+  fi
 else
   PNPM="pnpm"
 fi
