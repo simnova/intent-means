@@ -1546,6 +1546,11 @@ function taskMentionsDeferred(task) {
   return /\bdefer(?:red|ral)?\b/.test(hay);
 }
 
+function taskIsDeferredStatus(task) {
+  const status = asString(task?.status)?.toLowerCase();
+  return status === 'deferred' || status === 'hold';
+}
+
 async function handleAudit(server, req, res, dataDir, projectId) {
   const tasks = listTasksFromState(dataDir, projectId);
   if (!getProjectFromState(dataDir, projectId)) {
@@ -1578,7 +1583,7 @@ async function handleAudit(server, req, res, dataDir, projectId) {
       resolved: resolution.resolved === true,
       via: resolution.via ?? null,
       legacyLabel: resolution.legacyLabel ?? null,
-      deferred: taskMentionsDeferred(task),
+      deferred: taskIsDeferredStatus(task) || taskMentionsDeferred(task),
     });
   }
   sendJson(res, 200, { projectId, tasks: items, count: items.length });
