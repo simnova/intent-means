@@ -792,8 +792,8 @@ function allocateQueueSequence(dir: string): number {
       }
     }
   }
-  // Extremely unlikely contention fallback: still produce a sortable name.
-  return Date.now();
+  // Do not invent a sequence: a wall-clock fallback would reorder waiters.
+  throw new MachineCoordinatorError('Could not allocate queue sequence in ' + dir);
 }
 
 function makeQueueTicket(
