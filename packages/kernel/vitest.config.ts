@@ -2,6 +2,7 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
+    coverage: { provider: 'v8' },
     environment: 'node',
     include: ['tests/**/*.test.ts', 'src/**/*.test.ts'],
     // Many kernel tests spawn git/node subprocesses, start LAN HTTP servers, or

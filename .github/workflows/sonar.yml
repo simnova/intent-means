@@ -14,7 +14,7 @@ jobs:
   sonarcloud:
     name: SonarQube Cloud Analysis
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     # Fork PRs do not receive repository secrets such as SONAR_TOKEN.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -32,7 +32,54 @@ jobs:
             exit 1
           fi
 
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Package tests import built workspace outputs, and the API SPA test
+      # reads the built admin assets.
+      - name: Build packages required by tests
+        run: |
+          pnpm exec turbo run build --filter='./packages/*'
+          pnpm --filter @intentmeans/admin build
+
+      - name: Generate Vitest lcov coverage
+        run: |
+          set -euo pipefail
+          for d in apps/admin apps/api packages/architecture-rules packages/db packages/engine packages/github packages/kernel; do
+            echo "Coverage: $d"
+            (cd "$d" && pnpm test --coverage --coverage.provider=v8 --coverage.reporter=lcov --coverage.reportsDirectory=coverage)
+            if [ -s "$d/coverage/lcov.info" ]; then
+              # Vitest writes SF paths relative to the package. Prefix them so
+              # SonarQube Cloud can match repository-relative source paths.
+              awk -v prefix="$d/" '
+                /^SF:/ {
+                  path = substr($0, 4)
+                  if (path !~ /^\// && index(path, prefix) != 1) {
+                    print "SF:" prefix path
+                    next
+                  }
+                }
+                { print }
+              ' "$d/coverage/lcov.info" > "$d/coverage/lcov.prefixed.info"
+              mv "$d/coverage/lcov.prefixed.info" "$d/coverage/lcov.info"
+            fi
+          done
+          echo "Generated lcov reports:"
+          find . -name lcov.info -not -path '*/node_modules/*' -print
+
       - name: SonarQube Cloud Scan
         uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6
+        with:
+          args: >
+            -Dsonar.qualitygate.wait=true
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
