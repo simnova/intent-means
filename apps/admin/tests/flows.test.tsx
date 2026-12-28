@@ -224,7 +224,9 @@ describe('IntentMeans admin persona flows', () => {
 
   it('renders bounded contexts on the state map and glossary on the charter', async () => {
     renderAt('/map');
-    expect(await screen.findByTestId('bounded-contexts')).toHaveTextContent('exam-encounter');
+    // The map renders the bounded-contexts section before console state loads, so wait for the data.
+    const boundedContexts = await screen.findByTestId('bounded-contexts');
+    await waitFor(() => expect(boundedContexts).toHaveTextContent('exam-encounter'));
     expect(screen.getByTestId('bounded-contexts')).toHaveTextContent('learner-xr-runtime');
     expect(screen.getByTestId('crossed-contexts')).toHaveTextContent('learner-xr-runtime');
     renderAt('/owner/settle');
