@@ -1205,10 +1205,10 @@ describe('LanTeamClient', () => {
     });
     const patchedTask = await client.updateTask('openclinxr', task.id, {
       expectedVersion: 1,
-      status: 'done',
+      status: 'completed',
       resultSummary: 'Finished',
     });
-    expect(patchedTask.status).toBe('done');
+    expect(patchedTask.status).toBe('completed');
 
     const proposal = await client.proposeIntent('openclinxr', {
       title: 'Worker idea',
