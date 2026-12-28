@@ -226,6 +226,124 @@ describe('machine slot coordination', () => {
     expect(typeof usageLines[0]?.heldMs).toBe('number');
   });
 
+  it('keeps same-millisecond queue tickets in enqueue order (regression: fixed clock)', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const fixedNow = 1_700_000_000_000;
+    const options = {
+      lockRoot: root,
+      env: {} as NodeJS.ProcessEnv,
+      poolSizes: { heavy: 1 },
+      now: () => fixedNow,
+      pollIntervalMs: 5,
+      waitTimeoutMs: 2000,
+    };
+
+    // Hold the only slot so all waiters queue up at the same millisecond.
+    writeHolder(root, 'heavy', 0, {
+      pid: process.pid,
+      hostname: hostname(),
+      startedAt: new Date(fixedNow).toISOString(),
+      cwd: '/holder',
+      label: 'holder',
+      token: 'holder-token',
+    });
+
+    const events: string[] = [];
+    const labels = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth'];
+    const waiters: Promise<void>[] = [];
+    for (let index = 0; index < labels.length; index += 1) {
+      if (index > 0) {
+        await delay(15);
+      }
+      const label = labels[index] ?? `label-${index}`;
+      waiters.push(
+        withMachineSlot(
+          'heavy',
+          label,
+          async () => {
+            events.push(label);
+          },
+          options,
+        ),
+      );
+    }
+
+    // Ensure all tickets are enqueued before releasing the holder.
+    await delay(40);
+    const queueDir = path.join(root, 'heavy', 'queue');
+    const names = existsSync(queueDir)
+      ? readdirSync(queueDir).filter((name) => name.endsWith('.json'))
+      : [];
+    expect(names).toHaveLength(labels.length);
+    // All tickets share the same millisecond (the fixed clock).
+    for (const name of names) {
+      expect(name.startsWith(`${String(fixedNow).padStart(13, '0')}-`)).toBe(true);
+      // New format includes a monotonic sequence segment: <ms>-<seq>-<pid>-<uuid>.json
+      // (legacy same-ms names lacked seq and sorted by random UUID).
+      expect(name).toMatch(/^\d{13}-\d+-\d+-[0-9a-f-]{36}\.json$/);
+    }
+
+    rmSync(path.join(root, 'heavy', 'slot-0.json'), { force: true });
+    await Promise.all(waiters);
+
+    expect(events).toEqual(labels);
+  });
+
+  it('reads legacy queue ticket file names alongside new-format tickets', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const fixedNow = 1_700_000_000_000;
+    const options = {
+      lockRoot: root,
+      env: {} as NodeJS.ProcessEnv,
+      poolSizes: { heavy: 1 },
+      now: () => fixedNow,
+      pollIntervalMs: 5,
+      waitTimeoutMs: 500,
+    };
+
+    // Legacy live ticket blocks acquisition (proves it was read as a live waiter).
+    const queueDir = path.join(root, 'heavy', 'queue');
+    mkdirSync(queueDir, { recursive: true });
+    const ms = String(fixedNow - 1000).padStart(13, '0');
+    const legacyName = `${ms}-${process.pid}-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json`;
+    writeFileSync(
+      path.join(queueDir, legacyName),
+      `${JSON.stringify({
+        pid: process.pid,
+        hostname: hostname(),
+        createdAt: new Date(fixedNow - 1000).toISOString(),
+        label: 'legacy-holder',
+        cwd: '/legacy',
+      })}\n`,
+      'utf8',
+    );
+
+    await expect(
+      withMachineSlot('heavy', 'blocked', async () => undefined, options),
+    ).rejects.toBeInstanceOf(MachineSlotTimeoutError);
+
+    // Legacy dead ticket is pruned (proves it was read and classified).
+    rmSync(path.join(queueDir, legacyName), { force: true });
+    const deadLegacy = `${ms}-${deadPid()}-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.json`;
+    writeFileSync(
+      path.join(queueDir, deadLegacy),
+      `${JSON.stringify({
+        pid: deadPid(),
+        hostname: hostname(),
+        createdAt: new Date(fixedNow - 1000).toISOString(),
+        label: 'legacy-dead',
+        cwd: '/legacy',
+      })}\n`,
+      'utf8',
+    );
+
+    await withMachineSlot('heavy', 'after-dead-legacy', async () => undefined, {
+      ...options,
+      waitTimeoutMs: 1000,
+    });
+    expect(existsSync(path.join(queueDir, deadLegacy))).toBe(false);
+  });
+
   it('reads a pre-existing OpenClinXR holder, blocks, then runs after it is removed', async () => {
     const root = path.join(makeTmpRoot(), 'locks');
     const options = {
@@ -254,7 +372,7 @@ describe('machine slot coordination', () => {
     await delay(40);
     expect(ran).toBe(false);
     const queueDir = path.join(root, 'heavy', 'queue');
-    const ticketNames = readdirSync(queueDir);
+    const ticketNames = readdirSync(queueDir).filter((name) => name.endsWith('.json'));
     expect(ticketNames).toHaveLength(1);
     expect(ticketNames[0]).toMatch(/^\d{13}-\d+-[0-9a-f-]+\.json$/);
     const ticket = JSON.parse(
