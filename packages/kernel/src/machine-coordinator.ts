@@ -820,15 +820,126 @@ function publishSeqCounter(seqPath: string, n: number): void {
   }
 }
 
-/** Removes markers strictly below the current highest marker, which is always kept. */
-function compactSeqMarkers(markerDir: string): void {
+const SEQ_ISSUED_LOG = '.issued';
+const SEQ_TEST_PAUSE_ENV = 'INTENTMEANS_QUEUE_SEQ_TEST_PAUSE_DIR';
+
+interface IssuedSeqLog {
+  /** Every number at or below the floor was issued before the log existed. */
+  floor: number;
+  issued: Set<number>;
+  max: number;
+}
+
+function readIssuedSeqLog(markerDir: string): IssuedSeqLog | null {
+  let raw: string;
+  try {
+    raw = readFileSync(path.join(markerDir, SEQ_ISSUED_LOG), 'utf8');
+  } catch {
+    return null;
+  }
+  let floor = 0;
+  let max = 0;
+  const issued = new Set<number>();
+  for (const line of raw.split('\n')) {
+    const text = line.trim();
+    if (text.startsWith('floor ')) {
+      const parsed = Number.parseInt(text.slice(6), 10);
+      if (Number.isSafeInteger(parsed) && parsed > floor) {
+        floor = parsed;
+      }
+      continue;
+    }
+    if (!/^\d+$/.test(text)) {
+      continue;
+    }
+    const parsed = Number.parseInt(text, 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      issued.add(parsed);
+      if (parsed > max) {
+        max = parsed;
+      }
+    }
+  }
+  return { floor, issued, max: Math.max(max, floor) };
+}
+
+/**
+ * Creates the issued-number log once. Its floor is the high-water mark observed at
+ * creation, so numbers issued (and compacted away) before the log existed still
+ * count as issued.
+ */
+function ensureIssuedSeqLog(markerDir: string, seqPath: string): IssuedSeqLog {
+  const existing = readIssuedSeqLog(markerDir);
+  if (existing) {
+    return existing;
+  }
+  const markers = listSeqMarkers(markerDir);
+  const highestMarker = markers.length > 0 ? Math.max(...markers) : 0;
+  const floor = Math.max(readSeqCounter(seqPath), highestMarker);
+  const logPath = path.join(markerDir, SEQ_ISSUED_LOG);
+  const draft = path.join(markerDir, `.draft-issued-${process.pid}-${randomUUID()}`);
+  try {
+    writeFileSync(draft, `floor ${floor}\n`, { encoding: 'utf8', flag: 'wx' });
+    try {
+      linkSync(draft, logPath);
+    } catch (error) {
+      if (errCode(error) !== 'EEXIST') {
+        throw error;
+      }
+    }
+  } finally {
+    rmSync(draft, { force: true });
+  }
+  return readIssuedSeqLog(markerDir) ?? { floor, issued: new Set<number>(), max: floor };
+}
+
+function wasSeqIssued(log: IssuedSeqLog, n: number): boolean {
+  return n <= log.floor || log.issued.has(n);
+}
+
+/**
+ * Test-only scheduling gate: when INTENTMEANS_QUEUE_SEQ_TEST_PAUSE_DIR is set, an
+ * allocator signals `arrived` after computing its candidate and waits for
+ * `release`, which lets a test pause one allocator between reading the
+ * high-water mark and claiming its number. Unset in normal operation.
+ */
+function pauseForSeqTestGate(): void {
+  const gateDir = process.env[SEQ_TEST_PAUSE_ENV];
+  if (!gateDir) {
+    return;
+  }
+  try {
+    writeFileSync(path.join(gateDir, 'arrived'), `${process.pid}\n`, 'utf8');
+  } catch {
+    return;
+  }
+  const release = path.join(gateDir, 'release');
+  const deadline = Date.now() + 20_000;
+  while (!existsSync(release) && Date.now() < deadline) {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    } catch {
+      const until = Date.now() + 5;
+      while (Date.now() < until) {
+        // Busy-wait fallback.
+      }
+    }
+  }
+}
+
+/**
+ * Removes logged markers strictly below the current highest marker, which is
+ * always kept. A marker that is not yet recorded in the issued log belongs to an
+ * allocator that has claimed it but not finished, so it is left in place.
+ */
+function compactSeqMarkers(markerDir: string, log: IssuedSeqLog): void {
   const markers = listSeqMarkers(markerDir);
   if (markers.length < 2) {
     return;
   }
   const highest = Math.max(...markers);
   for (const marker of markers) {
-    if (marker < highest) {
+    if (marker < highest && wasSeqIssued(log, marker)) {
       try {
         rmSync(path.join(markerDir, seqMarkerName(marker)), { force: true });
       } catch {
@@ -849,20 +960,38 @@ function compactSeqMarkers(markerDir: string): void {
  * let two allocators write the same sequence. A leftover `.seq.lock` is ignored.
  * The legacy `.seq` counter is still read (so upgrades continue from it) and
  * written monotonically for older readers.
+ *
+ * Compaction removes markers below the highest one, so a marker's absence does
+ * not prove its number was never issued: an allocator paused after computing its
+ * candidate can resume after that marker was compacted and re-create it. Every
+ * issued number is therefore recorded in the append-only `.seq.d/.issued` log
+ * before it is returned, and a successful claim of a number already in the log is
+ * rejected and retried from the current high-water mark.
  */
 function allocateQueueSequence(dir: string): number {
   mkdirSync(dir, { recursive: true });
   const seqPath = path.join(dir, '.seq');
   const markerDir = path.join(dir, SEQ_MARKER_DIR);
   mkdirSync(markerDir, { recursive: true });
+  const logPath = path.join(markerDir, SEQ_ISSUED_LOG);
   for (let attempt = 0; attempt < 10_000; attempt += 1) {
+    let log = ensureIssuedSeqLog(markerDir, seqPath);
     const markers = listSeqMarkers(markerDir);
     const highestMarker = markers.length > 0 ? Math.max(...markers) : 0;
-    const next = Math.max(readSeqCounter(seqPath), highestMarker) + 1;
+    const next = Math.max(readSeqCounter(seqPath), highestMarker, log.max) + 1;
+    pauseForSeqTestGate();
     if (tryCreateSeqMarker(markerDir, next)) {
-      publishSeqCounter(seqPath, next);
-      compactSeqMarkers(markerDir);
-      return next;
+      // Re-read: the number may have been issued and compacted while we were paused.
+      log = readIssuedSeqLog(markerDir) ?? log;
+      if (wasSeqIssued(log, next)) {
+        // Lost a claim to an already issued number; recompute from the high-water mark.
+      } else {
+        appendFileSync(logPath, `${next}\n`, 'utf8');
+        publishSeqCounter(seqPath, next);
+        log.issued.add(next);
+        compactSeqMarkers(markerDir, log);
+        return next;
+      }
     }
     // Lost the race for this number; brief backoff, then recompute the high-water mark.
     try {

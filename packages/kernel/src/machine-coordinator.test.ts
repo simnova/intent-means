@@ -374,6 +374,73 @@ describe('machine slot coordination', () => {
     await Promise.all(children);
   }, 30_000);
 
+  it('rejects a stale candidate resumed after its marker was issued and compacted (deterministic gate)', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const fixedNow = 1_700_000_000_000;
+    writeHolder(root, 'heavy', 0, {
+      pid: process.pid,
+      hostname: hostname(),
+      startedAt: new Date(fixedNow).toISOString(),
+      cwd: '/holder',
+      label: 'holder',
+      token: 'holder-token',
+    });
+    const queueDir = path.join(root, 'heavy', 'queue');
+    mkdirSync(queueDir, { recursive: true });
+    writeFileSync(path.join(queueDir, '.seq'), '10\n', 'utf8');
+    const gateDir = path.join(makeTmpRoot(), 'gate');
+    mkdirSync(gateDir, { recursive: true });
+    const moduleUrl = new URL('./machine-coordinator.ts', import.meta.url).href;
+    const childScript = (label: string, count: number): string => `
+      const { withMachineSlot } = await import(${JSON.stringify(moduleUrl)});
+      const options = { lockRoot: ${JSON.stringify(root)}, env: {}, poolSizes: { heavy: 1 }, now: () => ${fixedNow}, pollIntervalMs: 5, waitTimeoutMs: 25000 };
+      const pending = [];
+      for (let i = 0; i < ${count}; i += 1) {
+        pending.push(withMachineSlot('heavy', '${label}-' + i, async () => undefined, options));
+      }
+      await Promise.all(pending);
+    `;
+    const ticketSeqs = (): number[] =>
+      readdirSync(queueDir)
+        .filter((name) => /^\d{13}-\d+-\d+-[0-9a-f-]{36}\.json$/.test(name))
+        .map((name) => Number(name.split('-')[1]))
+        .sort((a, b) => a - b);
+    const waitFor = async (predicate: () => boolean, ms: number): Promise<void> => {
+      const deadline = Date.now() + ms;
+      while (!predicate() && Date.now() < deadline) {
+        await delay(10);
+      }
+    };
+
+    // Paused allocator computes its candidate (11) and stops before claiming it.
+    const paused = runNodeScriptAsync(
+      `process.env.INTENTMEANS_QUEUE_SEQ_TEST_PAUSE_DIR = ${JSON.stringify(gateDir)};\n${childScript('paused', 1)}`,
+    );
+    await waitFor(() => existsSync(path.join(gateDir, 'arrived')), 15_000);
+    expect(existsSync(path.join(gateDir, 'arrived'))).toBe(true);
+    expect(ticketSeqs()).toEqual([]);
+
+    // Other allocators issue 11 and 12; compaction removes marker 11.
+    const others = [
+      runNodeScriptAsync(childScript('other-a', 1)),
+      runNodeScriptAsync(childScript('other-b', 1)),
+    ];
+    await waitFor(() => ticketSeqs().length >= 2, 15_000);
+    expect(ticketSeqs()).toEqual([11, 12]);
+    const markersWhilePaused = readdirSync(path.join(queueDir, '.seq.d')).filter((name) =>
+      /^\d{16}$/.test(name),
+    );
+    expect(markersWhilePaused).toEqual(['0000000000000012']);
+
+    // Resume the paused allocator: its stale claim of 11 must be rejected.
+    writeFileSync(path.join(gateDir, 'release'), 'go\n', 'utf8');
+    await waitFor(() => ticketSeqs().length >= 3, 15_000);
+    expect(ticketSeqs()).toEqual([11, 12, 13]);
+
+    rmSync(path.join(root, 'heavy', 'slot-0.json'), { force: true });
+    await Promise.all([paused, ...others]);
+  }, 40_000);
+
   it('keeps sequences unique and increasing when the legacy .seq counter is lost or regresses', async () => {
     const root = path.join(makeTmpRoot(), 'locks');
     const fixedNow = 1_700_000_000_000;
