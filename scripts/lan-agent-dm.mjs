@@ -26,6 +26,7 @@ import {
   writeSync,
 } from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_DM_BODY = 4000;
@@ -839,6 +840,299 @@ function getAgentIdHeader(req) {
   return undefined;
 }
 
+// --- Task-context / handoff augmentation helpers (no DM content, no secrets) ---
+
+async function readBodyBuffer(req, maxBytes = MAX_BODY_BYTES) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      const err = new Error(`Request body exceeds ${maxBytes} bytes`);
+      err.status = 413;
+      err.code = 'PAYLOAD_TOO_LARGE';
+      throw err;
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+function makeReplayReq(req, body) {
+  const r = new Readable({ read() {} });
+  r.push(body);
+  r.push(null);
+  r.method = req.method;
+  r.url = req.url;
+  r.headers = req.headers;
+  r.httpVersion = req.httpVersion;
+  r.httpVersionMajor = req.httpVersionMajor;
+  r.httpVersionMinor = req.httpVersionMinor;
+  r.socket = req.socket;
+  r.connection = req.connection;
+  r.ip = req.ip;
+  return r;
+}
+
+function captureResponse() {
+  const chunks = [];
+  const headers = new Map();
+  let statusCode = 200;
+  let statusMessage = '';
+  const cap = {
+    headersSent: false,
+    writableEnded: false,
+    statusCode: 200,
+    statusMessage: '',
+    setHeader(k, v) {
+      headers.set(String(k).toLowerCase(), v);
+    },
+    getHeader(k) {
+      return headers.get(String(k).toLowerCase());
+    },
+    removeHeader(k) {
+      headers.delete(String(k).toLowerCase());
+    },
+    writeHead(code, msg, hdrs) {
+      statusCode = code;
+      cap.statusCode = code;
+      if (typeof msg === 'object' && msg !== null) {
+        hdrs = msg;
+        statusMessage = '';
+        cap.statusMessage = '';
+      } else {
+        statusMessage = typeof msg === 'string' ? msg : '';
+        cap.statusMessage = statusMessage;
+      }
+      if (hdrs && typeof hdrs === 'object') {
+        for (const [k, v] of Object.entries(hdrs)) headers.set(String(k).toLowerCase(), v);
+      }
+    },
+    write(chunk, _enc, cb) {
+      if (chunk !== undefined && chunk !== null)
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      if (typeof cb === 'function') cb();
+      return true;
+    },
+    end(chunk, _enc, cb) {
+      if (typeof chunk === 'function') {
+        cb = chunk;
+        chunk = undefined;
+      }
+      if (chunk !== undefined && chunk !== null)
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      this.writableEnded = true;
+      if (typeof cb === 'function') cb();
+    },
+    result() {
+      const code = typeof cap.statusCode === 'number' ? cap.statusCode : statusCode;
+      const msg = typeof cap.statusMessage === 'string' ? cap.statusMessage : statusMessage;
+      return { statusCode: code, statusMessage: msg, headers, body: Buffer.concat(chunks) };
+    },
+  };
+  return cap;
+}
+
+function waitForEnd(captured, timeoutMs = 10000) {
+  if (captured.writableEnded) return Promise.resolve();
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const tick = () => {
+      if (captured.writableEnded) return resolve();
+      if (Date.now() - started > timeoutMs) return resolve();
+      setTimeout(tick, 5);
+    };
+    tick();
+  });
+}
+
+function forwardCaptured(realRes, captured) {
+  if (realRes.headersSent || realRes.writableEnded) return;
+  const { statusCode, statusMessage, headers, body } = captured.result();
+  const hdrsObj = {};
+  for (const [k, v] of headers.entries()) {
+    if (k === 'content-length') continue;
+    hdrsObj[k] = v;
+  }
+  hdrsObj['content-length'] = body.length;
+  if (typeof realRes.writeHead === 'function') {
+    try {
+      realRes.writeHead(statusCode, statusMessage || undefined, hdrsObj);
+    } catch {
+      realRes.statusCode = statusCode;
+      if (statusMessage) realRes.statusMessage = statusMessage;
+      for (const [k, v] of Object.entries(hdrsObj)) realRes.setHeader(k, v);
+    }
+  } else {
+    realRes.statusCode = statusCode;
+    if (statusMessage) realRes.statusMessage = statusMessage;
+    for (const [k, v] of Object.entries(hdrsObj)) realRes.setHeader(k, v);
+  }
+  realRes.end(body);
+}
+
+function parseTaskContextOrHandoffRoute(urlPath, method) {
+  // Match /api/(lan|v1)/projects/:projectId/tasks/:taskId/(context|handoff)
+  const m = /^\/api\/(lan|v1)\/projects\/([^/]+)\/tasks\/([^/]+)\/(context|handoff)$/.exec(urlPath);
+  if (!m) return null;
+  let projectId;
+  let taskId;
+  try {
+    projectId = decodeURIComponent(m[2]);
+    taskId = decodeURIComponent(m[3]);
+  } catch {
+    projectId = m[2];
+    taskId = m[3];
+  }
+  const kind = m[4];
+  if (kind === 'context' && method === 'GET') {
+    return { kind: 'context', projectId, taskId };
+  }
+  if (kind === 'handoff' && method === 'POST') {
+    return { kind: 'handoff', projectId, taskId };
+  }
+  return null;
+}
+
+function normalizeAgentIdValue(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
+/**
+ * Compute public linked-agent entries for a task. NEVER includes secrets,
+ * resumeHint, link notes, or any DM content/metadata.
+ */
+function linkedAgentsForTask(agents, taskId, task, projectId) {
+  const list = Array.isArray(agents) ? agents : [];
+  const byId = new Map();
+  for (const a of list) {
+    if (!a || typeof a !== 'object') continue;
+    const id = normalizeAgentIdValue(a.agentId);
+    if (!id) continue;
+    byId.set(id, a);
+  }
+
+  // Collect reasons and session hints per agentId (only for registered agents).
+  const info = new Map(); // agentId -> { reasons:Set, sessionId:string|null, linkedAt:string|null }
+
+  const ensure = (agentId) => {
+    if (!agentId || !byId.has(agentId)) return null;
+    let e = info.get(agentId);
+    if (!e) {
+      e = { reasons: new Set(), sessionId: null, linkedAt: null };
+      info.set(agentId, e);
+    }
+    return e;
+  };
+
+  // Linked agents (explicit task links).
+  for (const agent of list) {
+    if (!agent || typeof agent !== 'object') continue;
+    const agentId = normalizeAgentIdValue(agent.agentId);
+    if (!agentId) continue;
+    const links = Array.isArray(agent.links) ? agent.links : [];
+    for (const link of links) {
+      if (!link || typeof link !== 'object') continue;
+      if (link.taskId !== taskId) continue;
+      const e = ensure(agentId);
+      if (!e) continue;
+      e.reasons.add('linked');
+      if (e.linkedAt == null && typeof link.linkedAt === 'string') e.linkedAt = link.linkedAt;
+      // Use link sessionId if non-null, else agent sessionId.
+      const linkSession =
+        typeof link.sessionId === 'string' && link.sessionId.trim() !== '' ? link.sessionId : null;
+      if (linkSession) e.sessionId = linkSession;
+    }
+  }
+
+  // Worked agents (from task fields). Only registered identities count.
+  const t = task && typeof task === 'object' ? task : {};
+  const worked = (value, reason) => {
+    const id = normalizeAgentIdValue(value);
+    if (!id) return;
+    const e = ensure(id);
+    if (!e) return;
+    e.reasons.add(reason);
+  };
+  worked(t.assignedAgent, 'worked');
+  if (Array.isArray(t.progress)) {
+    for (const p of t.progress) {
+      if (p && typeof p === 'object') worked(p.agent, 'worked');
+    }
+  }
+  if (Array.isArray(t.handoffs)) {
+    for (const h of t.handoffs) {
+      if (!h || typeof h !== 'object') continue;
+      worked(h.fromAgent, 'worked');
+      worked(h.toAgent, 'worked');
+    }
+  }
+  const pending = t.pendingHandoff;
+  if (pending && typeof pending === 'object') {
+    worked(pending.fromAgent, 'worked');
+    worked(pending.toAgent, 'worked');
+  }
+  const execution = t.execution;
+  if (execution && typeof execution === 'object') {
+    worked(execution.agent, 'worked');
+  }
+
+  const out = [];
+  for (const [agentId, meta] of info.entries()) {
+    const agent = byId.get(agentId);
+    if (!agent) continue;
+    const reasons = [...meta.reasons].sort();
+    const sessionId =
+      meta.sessionId ??
+      (typeof agent.sessionId === 'string' && agent.sessionId.trim() !== ''
+        ? agent.sessionId
+        : null);
+    out.push({
+      agentId,
+      dmHandle: agentId,
+      displayName: typeof agent.displayName === 'string' ? agent.displayName : null,
+      harness: typeof agent.harness === 'string' ? agent.harness : null,
+      machine: typeof agent.machine === 'string' ? agent.machine : null,
+      nodeId: typeof agent.nodeId === 'string' ? agent.nodeId : null,
+      sessionId,
+      lastSeenAt: typeof agent.lastSeenAt === 'string' ? agent.lastSeenAt : null,
+      updatedAt: typeof agent.updatedAt === 'string' ? agent.updatedAt : null,
+      linkedAt: meta.linkedAt ?? null,
+      reasons,
+      dmHint: `node scripts/lan-dm.mjs --config <your-node-config> send --project ${projectId} --agent <yourAgentId> --to ${agentId} --body "<message>"`,
+    });
+  }
+  out.sort((a, b) => a.agentId.localeCompare(b.agentId));
+  return out;
+}
+
+function combinedDmCacheToken(kernelCacheToken, linkedAgents) {
+  const base = typeof kernelCacheToken === 'string' ? kernelCacheToken : '';
+  return createHash('sha256')
+    .update(base + '|' + JSON.stringify(linkedAgents))
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function stripCacheTokenFromReq(reqUrl) {
+  const url = new URL(reqUrl, 'http://127.0.0.1');
+  url.searchParams.delete('cacheToken');
+  url.searchParams.delete('ifNoneMatch');
+  return url.pathname + (url.search ? url.search : '');
+}
+
+function cloneHeadersWithoutIfNoneMatch(headers) {
+  const out = { ...(headers || {}) };
+  delete out['if-none-match'];
+  delete out['if-none-match'.toLowerCase()];
+  // Node lowercases incoming headers, but be safe.
+  for (const k of Object.keys(out)) {
+    if (k.toLowerCase() === 'if-none-match') delete out[k];
+  }
+  return out;
+}
+
 function parseDmRoute(urlPath) {
   // /api/lan/projects/:projectId/...
   const prefix = '/api/lan/projects/';
@@ -878,6 +1172,181 @@ function parseDmRoute(urlPath) {
   return null;
 }
 
+async function handleAugmentedRoute(
+  route,
+  req,
+  res,
+  rawUrl,
+  url,
+  originalListeners,
+  httpServer,
+  store,
+) {
+  const method = (req.method || 'GET').toUpperCase();
+  const originalSearch = url.searchParams;
+  const clientTokenRaw =
+    originalSearch.get('cacheToken') ??
+    originalSearch.get('ifNoneMatch') ??
+    req.headers['if-none-match'];
+  const clientToken =
+    typeof clientTokenRaw === 'string' && clientTokenRaw.trim() !== ''
+      ? clientTokenRaw
+          .replace(/^W\/"|"$/g, '')
+          .replace(/^"|"$/g, '')
+          .trim()
+      : null;
+
+  let body = Buffer.alloc(0);
+  if (method !== 'GET' && method !== 'HEAD') {
+    body = await readBodyBuffer(req);
+  }
+
+  // For context GET, strip cache token so kernel returns full body (we own caching).
+  let replayUrl = rawUrl;
+  let replayHeaders = req.headers;
+  if (route.kind === 'context' && clientToken) {
+    replayUrl = stripCacheTokenFromReq(rawUrl);
+    replayHeaders = cloneHeadersWithoutIfNoneMatch(req.headers);
+  }
+
+  const replayReq = makeReplayReq(req, body);
+  replayReq.url = replayUrl;
+  replayReq.headers = replayHeaders;
+
+  const captured = captureResponse();
+  for (const l of originalListeners) l.call(httpServer, replayReq, captured);
+  await waitForEnd(captured);
+
+  const cap = captured.result();
+  const ct = String(cap.headers.get('content-type') || '').toLowerCase();
+  const isJson = ct.includes('application/json');
+  if (cap.statusCode !== 200 || !isJson) {
+    forwardCaptured(res, captured);
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cap.body.toString('utf8'));
+  } catch {
+    forwardCaptured(res, captured);
+    return;
+  }
+  if (!isPlainObject(parsed)) {
+    forwardCaptured(res, captured);
+    return;
+  }
+
+  try {
+    if (route.kind === 'context') {
+      augmentContextResponse(parsed, route, store, clientToken);
+    } else if (route.kind === 'handoff') {
+      augmentHandoffResponse(parsed, route, store);
+    } else {
+      forwardCaptured(res, captured);
+      return;
+    }
+  } catch {
+    // Never break context/handoff on augmentation failure.
+    forwardCaptured(res, captured);
+    return;
+  }
+
+  // Send augmented response. Drop etag (token is in body); fix content-length.
+  const out = Buffer.from(`${JSON.stringify(parsed)}\n`);
+  if (res.headersSent || res.writableEnded) return;
+  const hdrsObj = {};
+  for (const [k, v] of cap.headers.entries()) {
+    const lk = k.toLowerCase();
+    if (lk === 'content-length' || lk === 'etag') continue;
+    hdrsObj[k] = v;
+  }
+  hdrsObj['content-type'] = 'application/json; charset=utf-8';
+  hdrsObj['cache-control'] = 'no-store';
+  hdrsObj['content-length'] = out.length;
+  const statusCode = cap.statusCode;
+  const statusMessage = cap.statusMessage;
+  if (typeof res.writeHead === 'function') {
+    try {
+      res.writeHead(statusCode, statusMessage || undefined, hdrsObj);
+    } catch {
+      res.statusCode = statusCode;
+      if (statusMessage) res.statusMessage = statusMessage;
+      for (const [k, v] of Object.entries(hdrsObj)) res.setHeader(k, v);
+    }
+  } else {
+    res.statusCode = statusCode;
+    if (statusMessage) res.statusMessage = statusMessage;
+    for (const [k, v] of Object.entries(hdrsObj)) res.setHeader(k, v);
+  }
+  res.end(out);
+}
+
+function agentsForProjectReadOnly(store, projectId) {
+  const p = store?.state?.projects?.[projectId];
+  if (!p || typeof p !== 'object' || !p.agents || typeof p.agents !== 'object') return [];
+  return Object.values(p.agents);
+}
+
+function augmentContextResponse(parsed, route, store, clientToken) {
+  // Kernel should have returned full body because we stripped the token.
+  // If it still returned unchanged:true without a task, we cannot compute linked agents safely.
+  if (parsed.unchanged === true) {
+    // Nothing to augment with; leave as-is.
+    return;
+  }
+  const task =
+    parsed.task && typeof parsed.task === 'object' && !Array.isArray(parsed.task)
+      ? parsed.task
+      : null;
+  const agents = agentsForProjectReadOnly(store, route.projectId);
+  const linkedAgents = linkedAgentsForTask(agents, route.taskId, task ?? {}, route.projectId);
+  const kernelToken =
+    typeof parsed.cacheToken === 'string'
+      ? parsed.cacheToken
+      : typeof parsed.revision === 'string'
+        ? parsed.revision
+        : '';
+  const combinedToken = combinedDmCacheToken(kernelToken, linkedAgents);
+
+  if (clientToken && clientToken === combinedToken) {
+    // Client already has this exact context+links view.
+    // Return unchanged but include linkedAgents (and keep mission wrapper able to add missionBrief).
+    const projectId = typeof parsed.projectId === 'string' ? parsed.projectId : route.projectId;
+    const taskId = typeof parsed.taskId === 'string' ? parsed.taskId : route.taskId;
+    // Replace body with minimal unchanged shape plus linkedAgents.
+    for (const k of Object.keys(parsed)) {
+      if (k !== 'projectId' && k !== 'taskId') delete parsed[k];
+    }
+    parsed.projectId = projectId;
+    parsed.taskId = taskId;
+    parsed.unchanged = true;
+    parsed.cacheToken = combinedToken;
+    parsed.revision = combinedToken;
+    parsed.linkedAgents = linkedAgents;
+    return;
+  }
+
+  parsed.linkedAgents = linkedAgents;
+  parsed.cacheToken = combinedToken;
+  parsed.revision = combinedToken;
+  parsed.unchanged = false;
+}
+
+function augmentHandoffResponse(parsed, route, store) {
+  const task =
+    parsed.task && typeof parsed.task === 'object' && !Array.isArray(parsed.task)
+      ? parsed.task
+      : null;
+  const agents = agentsForProjectReadOnly(store, route.projectId);
+  const linkedAgents = linkedAgentsForTask(agents, route.taskId, task ?? {}, route.projectId);
+  parsed.linkedAgents = linkedAgents;
+  if (parsed.handoff && typeof parsed.handoff === 'object' && !Array.isArray(parsed.handoff)) {
+    // Response copy only; do not persist.
+    parsed.handoff = { ...parsed.handoff, linkedAgents };
+  }
+}
+
 export function attachAgentDm(server, options = {}) {
   const dataDir = options.dataDir;
   if (typeof dataDir !== 'string' || dataDir === '') {
@@ -907,6 +1376,20 @@ export function attachAgentDm(server, options = {}) {
       }
       const route = parseDmRoute(url.pathname);
       if (!route) {
+        const augmentRoute = parseTaskContextOrHandoffRoute(url.pathname, method);
+        if (augmentRoute) {
+          await handleAugmentedRoute(
+            augmentRoute,
+            req,
+            res,
+            rawUrl,
+            url,
+            originalListeners,
+            httpServer,
+            store,
+          );
+          return;
+        }
         for (const l of originalListeners) l.call(httpServer, req, res);
         return;
       }
