@@ -33,6 +33,25 @@ import {
 } from './agent-discovery.js';
 import { hashToken, safeEqual } from './hash.js';
 import {
+  assessTaskStall,
+  computeProjectCoordinationStatus,
+  DEFAULT_NO_PROGRESS_STALL_MS,
+  DEFAULT_UNACKED_DIRECTIVE_STALL_MS,
+  getUnackedDirectives,
+  isTaskDirectiveKind,
+  mergeExecutionContext,
+  normalizeStringList,
+  type ProjectCoordinationStatus,
+  summarizeTaskCoordination,
+  type TaskDirective,
+  type TaskDirectiveKind,
+  type TaskExecutionContext,
+  type TaskExecutionPatch,
+  type TaskHandoffPacket,
+  type TaskProgressEntry,
+  type TaskStallAssessment,
+} from './lan-coordination.js';
+import {
   DEFAULT_LAN_MODEL_MAP,
   emptyLanTaskLinks,
   extractGithubPullRequestUrls,
@@ -228,6 +247,12 @@ export interface LanTaskRecord {
   leaseMs: number | null;
   leaseExpiresAt: string | null;
   stale: boolean;
+  execution?: TaskExecutionContext | null;
+  lastProgressAt?: string | null;
+  progress?: TaskProgressEntry[];
+  directives?: TaskDirective[];
+  handoffs?: TaskHandoffPacket[];
+  pendingHandoff?: TaskHandoffPacket | null;
   version: number;
   createdBy: string;
   createdAt: string;
@@ -2811,6 +2836,24 @@ export class LanTeamServer {
     if (record.assignedNodeId === undefined) {
       record.assignedNodeId = null;
     }
+    if (record.execution === undefined) {
+      record.execution = null;
+    }
+    if (typeof record.lastProgressAt !== 'string' || record.lastProgressAt.trim() === '') {
+      record.lastProgressAt = null;
+    }
+    if (!Array.isArray(record.progress)) {
+      record.progress = [];
+    }
+    if (!Array.isArray(record.directives)) {
+      record.directives = [];
+    }
+    if (!Array.isArray(record.handoffs)) {
+      record.handoffs = [];
+    }
+    if (record.pendingHandoff === undefined) {
+      record.pendingHandoff = null;
+    }
     this.refreshTaskStale(task);
     return task;
   }
@@ -4034,6 +4077,10 @@ export class LanTeamServer {
         const ranked = isTruthy(params.get('ranked'));
         const suitable = isTruthy(params.get('suitable'));
         const staleOnly = isTruthy(params.get('stale'));
+        const stalledOnly = isTruthy(params.get('stalled'));
+        const unackedOnly = isTruthy(params.get('unacked'));
+        const noProgressMsParam = params.get('noProgressMs');
+        const unackedMsParam = params.get('unackedMs');
         const statusParam = params.get('status');
         const intentParam = params.get('intentId');
         const minPriorityParam = params.get('minPriority');
@@ -4096,6 +4143,20 @@ export class LanTeamServer {
         if (staleOnly) {
           tasks = tasks.filter((task) => this.isTaskStale(task));
         }
+        if (stalledOnly) {
+          const stallOpts = this.parseStallThresholdParams(noProgressMsParam, unackedMsParam);
+          tasks = tasks.filter(
+            (task) =>
+              assessTaskStall(task, {
+                nowMs: this.nowMs(),
+                staleLease: this.isTaskStale(task),
+                ...stallOpts,
+              }).stalled,
+          );
+        }
+        if (unackedOnly) {
+          tasks = tasks.filter((task) => getUnackedDirectives(task.directives).length > 0);
+        }
         if (suitable && matchCtx !== null) {
           tasks = tasks.filter((task) => isTaskSuitableForNode(task, matchCtx as TaskMatchContext));
         }
@@ -4147,6 +4208,44 @@ export class LanTeamServer {
         await this.handlePatchTask(ctx, projectId, taskId);
         return;
       }
+    }
+    if (
+      tail.length === 2 &&
+      tail[0] === 'coordination' &&
+      (tail[1] === 'status' || tail[1] === 'stalled') &&
+      method === 'GET'
+    ) {
+      await this.handleProjectCoordinationStatus(ctx, projectId);
+      return;
+    }
+    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'progress' && method === 'POST') {
+      await this.handleTaskProgress(ctx, projectId, tail[1] ?? '');
+      return;
+    }
+    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'directives') {
+      const taskId = tail[1] ?? '';
+      if (method === 'POST') {
+        await this.handleIssueTaskDirective(ctx, projectId, taskId);
+        return;
+      }
+      if (method === 'GET') {
+        await this.handleListTaskDirectives(ctx, projectId, taskId);
+        return;
+      }
+    }
+    if (
+      tail.length === 5 &&
+      tail[0] === 'tasks' &&
+      tail[2] === 'directives' &&
+      tail[4] === 'ack' &&
+      method === 'POST'
+    ) {
+      await this.handleAckTaskDirective(ctx, projectId, tail[1] ?? '', tail[3] ?? '');
+      return;
+    }
+    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'handoff' && method === 'POST') {
+      await this.handleHandoffTask(ctx, projectId, tail[1] ?? '');
+      return;
     }
     if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'context' && method === 'GET') {
       await this.handleTaskContext(ctx, projectId, tail[1] ?? '');
@@ -4806,6 +4905,21 @@ export class LanTeamServer {
       watchPaths: outcomes.flatMap((outcome) =>
         Array.isArray(outcome.watchPaths) ? outcome.watchPaths : [],
       ),
+      execution: publicTask.execution ?? null,
+      lastProgressAt: publicTask.lastProgressAt ?? null,
+      progress: publicTask.progress ?? [],
+      directives: publicTask.directives ?? [],
+      unackedDirectives: getUnackedDirectives(publicTask.directives),
+      handoffs: publicTask.handoffs ?? [],
+      pendingHandoff: publicTask.pendingHandoff ?? null,
+      stall: assessTaskStall(publicTask, {
+        nowMs: this.nowMs(),
+        staleLease: this.isTaskStale(task),
+      }),
+      coordination: summarizeTaskCoordination(publicTask, {
+        nowMs: this.nowMs(),
+        staleLease: this.isTaskStale(task),
+      }),
     });
   }
 
@@ -5991,6 +6105,7 @@ export class LanTeamServer {
       task.claimedAt = now;
       task.leaseMs = leaseMs;
       task.leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+      this.applyClaimCoordination(task, body, principal, now);
       this.refreshTaskStale(task);
       task.version += 1;
       task.updatedAt = now;
@@ -6005,6 +6120,7 @@ export class LanTeamServer {
           priority: task.priority,
           leaseMs: task.leaseMs,
           leaseExpiresAt: task.leaseExpiresAt,
+          execution: task.execution ?? null,
           version: task.version,
         },
         principal,
@@ -6057,6 +6173,7 @@ export class LanTeamServer {
       task.claimedAt = now;
       task.leaseMs = leaseMs;
       task.leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+      this.applyClaimCoordination(task, body, principal, now);
       this.refreshTaskStale(task);
       task.version += 1;
       task.updatedAt = now;
@@ -6071,6 +6188,7 @@ export class LanTeamServer {
           priority: task.priority,
           leaseMs: task.leaseMs,
           leaseExpiresAt: task.leaseExpiresAt,
+          execution: task.execution ?? null,
           version: task.version,
         },
         principal,
@@ -6079,6 +6197,544 @@ export class LanTeamServer {
       return { ...claimedTask, task: claimedTask, projectId };
     });
     sendJson(ctx.res, 200, result);
+  }
+
+  private parseStallThresholdParams(
+    noProgressMsRaw: string | null,
+    unackedMsRaw: string | null,
+  ): { noProgressMs: number; unackedDirectiveMs: number } {
+    const parsePositive = (raw: string | null, fallback: number, name: string): number => {
+      if (raw === null || raw.trim() === '') {
+        return fallback;
+      }
+      const parsed = Number(raw.trim());
+      if (!Number.isFinite(parsed) || parsed < 1_000) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `${name} must be a number >= 1000`,
+        });
+      }
+      return Math.floor(parsed);
+    };
+    return {
+      noProgressMs: parsePositive(noProgressMsRaw, DEFAULT_NO_PROGRESS_STALL_MS, 'noProgressMs'),
+      unackedDirectiveMs: parsePositive(
+        unackedMsRaw,
+        DEFAULT_UNACKED_DIRECTIVE_STALL_MS,
+        'unackedMs',
+      ),
+    };
+  }
+
+  private extractExecutionPatch(body: Record<string, unknown>): TaskExecutionPatch | null {
+    const nested =
+      typeof body.execution === 'object' && body.execution !== null
+        ? (body.execution as Record<string, unknown>)
+        : {};
+    const pick = (keys: readonly string[], maxLen = 500): string | null | undefined => {
+      for (const source of [nested, body]) {
+        for (const key of keys) {
+          if (key in source && source[key] !== undefined) {
+            const val = source[key];
+            if (val === null) {
+              return null;
+            }
+            if (typeof val !== 'string') {
+              throw new HttpError(400, {
+                error: 'VALIDATION_ERROR',
+                message: `${key} must be a string or null`,
+              });
+            }
+            if (val.length > maxLen) {
+              throw new HttpError(400, {
+                error: 'VALIDATION_ERROR',
+                message: `${key} must be at most ${maxLen} characters`,
+              });
+            }
+            return val;
+          }
+        }
+      }
+      return undefined;
+    };
+    const patch: TaskExecutionPatch = {
+      branch: pick(['branch', 'gitBranch'], 240),
+      worktree: pick(['worktree', 'worktreePath', 'cwd'], 500),
+      machine: pick(['machine', 'machineLabel', 'machineId'], 200),
+      hostname: pick(['hostname', 'host'], 200),
+      commitSha: pick(['commitSha', 'commit', 'sha'], 120),
+      prUrl: pick(['prUrl', 'pr', 'pullRequestUrl'], 500),
+    };
+    if (
+      patch.branch === undefined &&
+      patch.worktree === undefined &&
+      patch.machine === undefined &&
+      patch.hostname === undefined &&
+      patch.commitSha === undefined &&
+      patch.prUrl === undefined
+    ) {
+      return null;
+    }
+    return patch;
+  }
+
+  private applyClaimCoordination(
+    task: LanTaskRecord,
+    body: Record<string, unknown>,
+    principal: Principal,
+    now: string,
+  ): void {
+    const patch = this.extractExecutionPatch(body);
+    if (patch !== null) {
+      task.execution = mergeExecutionContext(task.execution, patch, now);
+    }
+    if (task.pendingHandoff) {
+      task.pendingHandoff.acceptedAt = now;
+      task.pendingHandoff.acceptedBy = task.assignedAgent ?? principal.nodeId;
+      task.pendingHandoff.acceptedByNodeId = principal.nodeId;
+      const stored = task.handoffs?.find((h) => h.id === task.pendingHandoff?.id);
+      if (stored) {
+        stored.acceptedAt = now;
+        stored.acceptedBy = task.pendingHandoff.acceptedBy;
+        stored.acceptedByNodeId = principal.nodeId;
+      }
+      if (!task.execution && task.pendingHandoff.execution) {
+        task.execution = cloneJson(task.pendingHandoff.execution);
+      }
+      task.pendingHandoff = null;
+    }
+  }
+
+  private async handleTaskProgress(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      this.ensureTaskDefaults(task);
+      if (task.status !== 'claimed') {
+        throw new HttpError(409, {
+          error: 'TASK_NOT_CLAIMED',
+          message: 'Progress can only be recorded on a claimed task',
+          task,
+        });
+      }
+      if (
+        principal.role !== 'owner' &&
+        task.assignedNodeId !== null &&
+        task.assignedNodeId !== principal.nodeId
+      ) {
+        throw new HttpError(403, {
+          error: 'FORBIDDEN',
+          message: 'Only the claiming node or owner can record task progress',
+          task,
+        });
+      }
+      const summary = this.boundedStringField(
+        body,
+        ['summary', 'message', 'note'],
+        'summary',
+        2000,
+      );
+      if (summary === undefined || summary.trim() === '') {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'summary is required',
+        });
+      }
+      const stage = this.boundedStringField(body, ['stage', 'phase'], 'stage', 120) ?? null;
+      const agent =
+        this.boundedStringField(body, ['agent', 'agentId'], 'agent', 160) ??
+        task.assignedAgent ??
+        null;
+      let percent: number | null = null;
+      if (body.percent !== undefined && body.percent !== null) {
+        const parsed = typeof body.percent === 'number' ? body.percent : Number(body.percent);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+          throw new HttpError(400, {
+            error: 'VALIDATION_ERROR',
+            message: 'percent must be between 0 and 100',
+          });
+        }
+        percent = Math.round(parsed);
+      }
+      const blockers = normalizeStringList(body.blockers, 20, 400);
+      const now = this.nowIso();
+      const patch = this.extractExecutionPatch(body);
+      if (patch !== null) {
+        task.execution = mergeExecutionContext(task.execution, patch, now);
+      }
+      if (body.renewLeaseMs !== undefined && body.renewLeaseMs !== null) {
+        const leaseMs = this.parseTaskLeaseMs(
+          { leaseMs: body.renewLeaseMs },
+          task.leaseMs ?? undefined,
+        );
+        task.leaseMs = leaseMs;
+        task.leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+      }
+      const history = task.progress ?? [];
+      const entry: TaskProgressEntry = {
+        id: `prog_${randomBytes(8).toString('hex')}`,
+        seq: history.length > 0 ? (history[history.length - 1]?.seq ?? 0) + 1 : 1,
+        stage,
+        summary: summary.trim(),
+        percent,
+        blockers,
+        execution: task.execution ? cloneJson(task.execution) : null,
+        agent,
+        nodeId: principal.nodeId,
+        createdAt: now,
+      };
+      history.push(entry);
+      if (history.length > 100) {
+        history.splice(0, history.length - 100);
+      }
+      task.progress = history;
+      task.lastProgressAt = now;
+      this.refreshTaskStale(task);
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_progress',
+        {
+          taskId: task.id,
+          progressId: entry.id,
+          seq: entry.seq,
+          stage: entry.stage,
+          summary: entry.summary,
+          percent: entry.percent,
+          blockers: entry.blockers,
+          execution: task.execution ?? null,
+          agent: entry.agent,
+          version: task.version,
+        },
+        principal,
+      );
+      const publicTask = cloneJson(task);
+      const unackedDirectives = getUnackedDirectives(publicTask.directives);
+      const stall = assessTaskStall(publicTask, {
+        nowMs: this.nowMs(),
+        staleLease: this.isTaskStale(task),
+      });
+      return {
+        projectId,
+        taskId: task.id,
+        progress: entry,
+        execution: publicTask.execution ?? null,
+        unackedDirectives,
+        stall,
+        task: publicTask,
+      };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private async handleIssueTaskDirective(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      this.ensureTaskDefaults(task);
+      const summary = this.boundedStringField(
+        body,
+        ['summary', 'message', 'directive'],
+        'summary',
+        2000,
+      );
+      if (summary === undefined || summary.trim() === '') {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'summary is required',
+        });
+      }
+      const kindRaw =
+        this.boundedStringField(body, ['kind', 'type'], 'kind', 64) ?? 'direction_change';
+      if (!isTaskDirectiveKind(kindRaw)) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `Invalid directive kind: ${kindRaw}`,
+        });
+      }
+      const details =
+        this.boundedStringField(body, ['details', 'body', 'context'], 'details', 8000) ?? null;
+      const issuedBy =
+        this.boundedStringField(body, ['issuedBy', 'from', 'agent'], 'issuedBy', 160) ??
+        principal.nodeId;
+      const requiresAck = body.requiresAck === undefined ? true : Boolean(body.requiresAck);
+      const now = this.nowIso();
+      const directives = task.directives ?? [];
+      const directive: TaskDirective = {
+        id: `dir_${randomBytes(8).toString('hex')}`,
+        seq: directives.length > 0 ? (directives[directives.length - 1]?.seq ?? 0) + 1 : 1,
+        kind: kindRaw,
+        summary: summary.trim(),
+        details,
+        requiresAck,
+        issuedBy,
+        issuedByNodeId: principal.nodeId,
+        createdAt: now,
+        acknowledgedAt: null,
+        acknowledgedBy: null,
+        acknowledgedByNodeId: null,
+        ackNote: null,
+      };
+      directives.push(directive);
+      if (directives.length > 100) {
+        directives.splice(0, directives.length - 100);
+      }
+      task.directives = directives;
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_directive',
+        {
+          taskId: task.id,
+          directiveId: directive.id,
+          seq: directive.seq,
+          kind: directive.kind,
+          summary: directive.summary,
+          requiresAck: directive.requiresAck,
+          issuedBy: directive.issuedBy,
+          version: task.version,
+        },
+        principal,
+      );
+      const publicTask = cloneJson(task);
+      return {
+        projectId,
+        taskId: task.id,
+        directive,
+        unackedDirectives: getUnackedDirectives(publicTask.directives),
+        task: publicTask,
+      };
+    });
+    sendJson(ctx.res, 201, result);
+  }
+
+  private async handleListTaskDirectives(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    const task = this.findTask(project, taskId);
+    this.ensureTaskDefaults(task);
+    const unackedOnly =
+      ctx.url.searchParams.get('unacked') === '1' ||
+      (ctx.url.searchParams.get('unacked') ?? '').toLowerCase() === 'true';
+    const all = cloneJson(task.directives ?? []);
+    const directives = unackedOnly ? getUnackedDirectives(all) : all;
+    sendJson(ctx.res, 200, {
+      projectId,
+      taskId: task.id,
+      directives,
+      unackedCount: getUnackedDirectives(all).length,
+      totalCount: all.length,
+    });
+  }
+
+  private async handleAckTaskDirective(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+    directiveId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      this.ensureTaskDefaults(task);
+      const directive = (task.directives ?? []).find((entry) => entry.id === directiveId);
+      if (directive === undefined) {
+        throw new HttpError(404, {
+          error: 'DIRECTIVE_NOT_FOUND',
+          message: 'Task directive was not found',
+        });
+      }
+      const note =
+        this.boundedStringField(body, ['note', 'summary', 'response'], 'note', 2000) ?? null;
+      const agent =
+        this.boundedStringField(body, ['agent', 'agentId', 'acknowledgedBy'], 'agent', 160) ??
+        task.assignedAgent ??
+        principal.nodeId;
+      const now = this.nowIso();
+      if (directive.acknowledgedAt === null) {
+        directive.acknowledgedAt = now;
+        directive.acknowledgedBy = agent;
+        directive.acknowledgedByNodeId = principal.nodeId;
+        directive.ackNote = note;
+      } else if (note !== null) {
+        directive.ackNote = note;
+      }
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_directive_acked',
+        {
+          taskId: task.id,
+          directiveId: directive.id,
+          acknowledgedBy: directive.acknowledgedBy,
+          acknowledgedAt: directive.acknowledgedAt,
+          ackNote: directive.ackNote,
+          version: task.version,
+        },
+        principal,
+      );
+      const publicTask = cloneJson(task);
+      return {
+        projectId,
+        taskId: task.id,
+        directive: cloneJson(directive),
+        unackedDirectives: getUnackedDirectives(publicTask.directives),
+        task: publicTask,
+      };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private async handleHandoffTask(
+    ctx: RequestContext,
+    projectId: string,
+    taskId: string,
+  ): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const body = bodyRecord(await this.readBody(ctx));
+    const result = this.commitMutation(() => {
+      const project = this.requireProject(projectId);
+      const task = this.findTask(project, taskId);
+      this.ensureTaskDefaults(task);
+      if (task.status !== 'claimed') {
+        throw new HttpError(409, {
+          error: 'TASK_NOT_CLAIMED',
+          message: 'Only a claimed task can be handed off',
+          task,
+        });
+      }
+      if (
+        principal.role !== 'owner' &&
+        task.assignedNodeId !== null &&
+        task.assignedNodeId !== principal.nodeId
+      ) {
+        throw new HttpError(403, {
+          error: 'FORBIDDEN',
+          message: 'Only the claiming node or owner can hand off this task',
+          task,
+        });
+      }
+      const summary = this.boundedStringField(body, ['summary', 'message'], 'summary', 4000);
+      if (summary === undefined || summary.trim() === '') {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: 'summary is required for handoff',
+        });
+      }
+      const reason = this.boundedStringField(body, ['reason'], 'reason', 1000) ?? null;
+      const toAgent =
+        this.boundedStringField(body, ['toAgent', 'targetAgent'], 'targetAgent', 160) ?? null;
+      const toNodeId =
+        this.boundedStringField(body, ['toNodeId', 'targetNodeId'], 'targetNodeId', 160) ?? null;
+      const fromAgent =
+        this.boundedStringField(body, ['fromAgent', 'agent', 'agentId'], 'agent', 160) ??
+        task.assignedAgent ??
+        null;
+      const nextSteps = normalizeStringList(body.nextSteps ?? body.next_steps, 25, 400);
+      const blockers = normalizeStringList(body.blockers, 20, 400);
+      const now = this.nowIso();
+      const patch = this.extractExecutionPatch(body);
+      if (patch !== null) {
+        task.execution = mergeExecutionContext(task.execution, patch, now);
+      }
+      const handoffs = task.handoffs ?? [];
+      const handoff: TaskHandoffPacket = {
+        id: `hoff_${randomBytes(8).toString('hex')}`,
+        seq: handoffs.length > 0 ? (handoffs[handoffs.length - 1]?.seq ?? 0) + 1 : 1,
+        fromAgent,
+        fromNodeId: principal.nodeId,
+        toAgent,
+        toNodeId,
+        reason,
+        summary: summary.trim(),
+        nextSteps,
+        blockers,
+        execution: task.execution ? cloneJson(task.execution) : null,
+        createdAt: now,
+        acceptedAt: null,
+        acceptedBy: null,
+        acceptedByNodeId: null,
+      };
+      handoffs.push(handoff);
+      if (handoffs.length > 50) {
+        handoffs.splice(0, handoffs.length - 50);
+      }
+      task.handoffs = handoffs;
+      task.pendingHandoff = cloneJson(handoff);
+      task.status = 'open';
+      task.assignedAgent = null;
+      task.assignedNodeId = null;
+      task.claimedAt = null;
+      task.leaseMs = null;
+      task.leaseExpiresAt = null;
+      if (toAgent !== null && CODING_AGENT_IDS.has(toAgent)) {
+        task.preferredAgent = toAgent as CodingAgentId;
+      }
+      this.refreshTaskStale(task);
+      task.version += 1;
+      task.updatedAt = now;
+      this.appendProjectEvent(
+        project,
+        'task_handoff',
+        {
+          taskId: task.id,
+          handoffId: handoff.id,
+          fromAgent: handoff.fromAgent,
+          toAgent: handoff.toAgent,
+          toNodeId: handoff.toNodeId,
+          reason: handoff.reason,
+          summary: handoff.summary,
+          nextSteps: handoff.nextSteps,
+          execution: handoff.execution,
+          version: task.version,
+        },
+        principal,
+      );
+      const publicTask = cloneJson(task);
+      return { projectId, taskId: task.id, handoff, task: publicTask };
+    });
+    sendJson(ctx.res, 200, result);
+  }
+
+  private async handleProjectCoordinationStatus(
+    ctx: RequestContext,
+    projectId: string,
+  ): Promise<void> {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    for (const task of project.tasks) {
+      this.ensureTaskDefaults(task);
+    }
+    const thresholds = this.parseStallThresholdParams(
+      ctx.url.searchParams.get('noProgressMs'),
+      ctx.url.searchParams.get('unackedMs'),
+    );
+    const status = computeProjectCoordinationStatus(projectId, project.tasks, {
+      nowMs: this.nowMs(),
+      ...thresholds,
+    });
+    sendJson(ctx.res, 200, status);
   }
 
   private async handleCompleteTask(
@@ -7491,6 +8147,144 @@ export class LanTeamClient {
       body: input,
     });
     return this.unwrap<LanModelEvidence>(result, 'evidence');
+  }
+
+  async recordTaskProgress(
+    projectId: string,
+    taskId: string,
+    input: {
+      summary: string;
+      stage?: string;
+      percent?: number;
+      blockers?: string[];
+      branch?: string | null;
+      worktree?: string | null;
+      machine?: string | null;
+      hostname?: string | null;
+      commitSha?: string | null;
+      prUrl?: string | null;
+      agent?: string;
+      renewLeaseMs?: number;
+    },
+  ): Promise<{
+    projectId: string;
+    taskId: string;
+    progress: TaskProgressEntry;
+    execution: TaskExecutionContext | null;
+    unackedDirectives: TaskDirective[];
+    stall: TaskStallAssessment;
+    task: LanTaskRecord;
+  }> {
+    return this.request(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/progress`),
+      { method: 'POST', body: input },
+    );
+  }
+
+  async issueTaskDirective(
+    projectId: string,
+    taskId: string,
+    input: {
+      summary: string;
+      kind?: TaskDirectiveKind;
+      details?: string;
+      requiresAck?: boolean;
+      issuedBy?: string;
+    },
+  ): Promise<{
+    projectId: string;
+    taskId: string;
+    directive: TaskDirective;
+    unackedDirectives: TaskDirective[];
+    task: LanTaskRecord;
+  }> {
+    return this.request(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/directives`),
+      { method: 'POST', body: input },
+    );
+  }
+
+  async listTaskDirectives(
+    projectId: string,
+    taskId: string,
+    options: { unacked?: boolean } = {},
+  ): Promise<{
+    projectId: string;
+    taskId: string;
+    directives: TaskDirective[];
+    unackedCount: number;
+    totalCount: number;
+  }> {
+    const query = options.unacked ? '?unacked=true' : '';
+    return this.request(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/directives${query}`),
+    );
+  }
+
+  async ackTaskDirective(
+    projectId: string,
+    taskId: string,
+    directiveId: string,
+    input: { note?: string; agent?: string } = {},
+  ): Promise<{
+    projectId: string;
+    taskId: string;
+    directive: TaskDirective;
+    unackedDirectives: TaskDirective[];
+    task: LanTaskRecord;
+  }> {
+    return this.request(
+      this.projectPath(
+        projectId,
+        `/tasks/${encodeURIComponent(taskId)}/directives/${encodeURIComponent(directiveId)}/ack`,
+      ),
+      { method: 'POST', body: input },
+    );
+  }
+
+  async handoffTask(
+    projectId: string,
+    taskId: string,
+    input: {
+      summary: string;
+      reason?: string;
+      nextSteps?: string[];
+      blockers?: string[];
+      targetAgent?: string;
+      targetNodeId?: string;
+      branch?: string | null;
+      worktree?: string | null;
+      machine?: string | null;
+      hostname?: string | null;
+      commitSha?: string | null;
+      prUrl?: string | null;
+      agent?: string;
+    },
+  ): Promise<{
+    projectId: string;
+    taskId: string;
+    handoff: TaskHandoffPacket;
+    task: LanTaskRecord;
+  }> {
+    return this.request(
+      this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/handoff`),
+      { method: 'POST', body: input },
+    );
+  }
+
+  async getProjectCoordinationStatus(
+    projectId: string,
+    options: { noProgressMs?: number; unackedMs?: number } = {},
+  ): Promise<ProjectCoordinationStatus> {
+    const params = new URLSearchParams();
+    if (options.noProgressMs !== undefined) {
+      params.set('noProgressMs', String(options.noProgressMs));
+    }
+    if (options.unackedMs !== undefined) {
+      params.set('unackedMs', String(options.unackedMs));
+    }
+    const qs = params.toString();
+    return this.request(this.projectPath(projectId, `/coordination/status${qs ? `?${qs}` : ''}`));
   }
 
   async revokeNode(nodeId: string): Promise<TeamNode> {
