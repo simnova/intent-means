@@ -84,15 +84,9 @@ function parseSymbols(clause: string | null): string[] | 'ALL' {
     .map((s) => s.replace(/^type\s+/, '').trim())
     .map((s) => {
       const parts = s.split(/\s+as\s+/);
-      return parts.length > 1 ? parts[1]!.trim() : parts[0]!.trim();
+      return parts[0]!.trim();
     })
     .filter(Boolean);
-}
-
-function pkgFromSpec(spec: string): string | null {
-  const m = spec.match(/^@intentmeans\/([^/]+)/);
-  if (!m?.[1]) return null;
-  return m[1]!;
 }
 
 // Collect public exported symbols from entrypoints.
@@ -101,8 +95,10 @@ for (const name of packageNames) {
   const ep = path.join(ROOT, 'packages', name, 'src', 'index.ts');
   if (fs.existsSync(ep)) entrypoints.push(ep);
 }
-const apiEntry = path.join(ROOT, 'apps', 'api', 'src', 'index.ts');
-if (fs.existsSync(apiEntry)) entrypoints.push(apiEntry);
+for (const name of appNames) {
+  const ep = path.join(ROOT, 'apps', name, 'src', 'index.ts');
+  if (fs.existsSync(ep)) entrypoints.push(ep);
+}
 
 function collectExportedSymbols(file: string): string[] {
   const content = fs.readFileSync(file, 'utf8');
@@ -112,7 +108,7 @@ function collectExportedSymbols(file: string): string[] {
   )) {
     if (m[1]) symbols.add(m[1]);
   }
-  for (const m of content.matchAll(/export\s*\{([^}]*)\}/g)) {
+  for (const m of content.matchAll(/export\s*(?:type\s*)?\{([^}]*)\}/g)) {
     for (const part of (m[1] ?? '').split(',')) {
       const s = part.trim();
       if (!s) continue;
@@ -121,6 +117,10 @@ function collectExportedSymbols(file: string): string[] {
       const name = parts.length > 1 ? parts[1]?.trim() : parts[0]?.trim();
       if (name) symbols.add(name);
     }
+  }
+  for (const m of content.matchAll(/export\s+\*\s+from\s+['"](\.[^'"]+)['"]/g)) {
+    const target = path.resolve(path.dirname(file), m[1]!.replace(/\.js$/, '.ts'));
+    for (const name of collectExportedSymbols(target)) symbols.add(name);
   }
   return [...symbols];
 }
@@ -131,8 +131,8 @@ for (const ep of entrypoints) {
   let pkgName: string | null = null;
   const pm = ep.match(/\/packages\/([^/]+)\/src\/index\.ts$/);
   if (pm) pkgName = `@intentmeans/${pm[1]}`;
-  const am = ep.match(/\/apps\/api\/src\/index\.ts$/);
-  if (am) pkgName = '@intentmeans/api';
+  const am = ep.match(/\/apps\/([^/]+)\/src\/index\.ts$/);
+  if (am) pkgName = `@intentmeans/${am[1]}`;
   if (!pkgName) continue;
   packageExportedSymbols[pkgName] = collectExportedSymbols(ep);
 }
@@ -152,7 +152,8 @@ for (const name of appNames) {
 }
 const filteredNonTest = nonTestFiles.filter((f) => !isTestFile(f));
 
-const testFiles: string[] = [];
+// Tests can also sit beside the source they cover, or beside a script.
+const testFiles: string[] = nonTestFiles.filter(isTestFile);
 for (const name of packageNames) {
   testFiles.push(...walk(path.join(ROOT, 'packages', name, 'tests'), EXT));
 }
@@ -160,45 +161,81 @@ for (const name of appNames) {
   testFiles.push(...walk(path.join(ROOT, 'apps', name, 'tests'), EXT));
 }
 
+// Exports that nothing outside their package used when this rule was introduced. Only ever
+// remove names from this file: a new export needs a consumer.
+const UNUSED_EXPORTS_FILE = path.resolve(__dirname, 'unused-exports.json');
+
+// Tests of helpers the package does not export. Only ever remove entries.
+const INTERNAL_TESTS = new Set(['packages/kernel/src/lan-coordination.test.ts']);
+
+/** Some test fixtures hold import statements as text; those name files that do not exist. */
+const isFixtureText = (file: string, resolved: string) =>
+  isTestFile(file) &&
+  !['', '.ts', '.tsx'].some((ext) =>
+    fs.existsSync(ext === '' ? resolved : resolved.replace(/\.js$/, '') + ext),
+  );
+
+const relative = (file: string) => path.relative(ROOT, file).split(path.sep).join('/');
+
+function stripComments(content: string): string {
+  return content.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+}
+
+/**
+ * Names of `pkg`'s exports that `content` uses. A static import names them. A file that loads the
+ * whole package (`import()`, `import * as`, or a path to its build) uses the exports it mentions.
+ */
+function usedExports(content: string, pkg: string): Set<string> {
+  const used = new Set<string>();
+  let whole = false;
+  for (const { spec, clause } of parseSpecifiers(content)) {
+    if (spec !== pkg) continue;
+    const syms = parseSymbols(clause);
+    if (syms === 'ALL') whole = true;
+    else for (const s of syms) used.add(s);
+  }
+  const dir = pkg.replace('@intentmeans/', '');
+  const byPath = new RegExp(
+    `packages/${dir}/(?:dist|src)/|'packages',\\s*'${dir}',\\s*'(?:dist|src)'`,
+  );
+  if (whole || byPath.test(content)) {
+    const words = new Set(stripComments(content).match(/[\w$]+/g) ?? []);
+    for (const name of packageExportedSymbols[pkg] ?? []) if (words.has(name)) used.add(name);
+  }
+  return used;
+}
+
 describe('Architecture rules', () => {
-  it('A: no test-only public exports', () => {
-    const nonTestConsumers: Record<string, Set<string>> = {};
-    const testConsumers: Record<string, Set<string>> = {};
+  it('A: every public export is used by non-test code outside its package', () => {
+    const unused: Record<string, string[]> = {};
     for (const pkg of packageNamesFull) {
-      nonTestConsumers[pkg] = new Set();
-      testConsumers[pkg] = new Set();
-    }
-
-    function record(file: string, isTest: boolean) {
-      const content = fs.readFileSync(file, 'utf8');
-      for (const { spec, clause } of parseSpecifiers(content)) {
-        const short = pkgFromSpec(spec);
-        if (!short) continue;
-        const pkg = `@intentmeans/${short}`;
-        if (!(pkg in packageExportedSymbols)) continue;
-        if (CONFIG_PACKAGES.has(pkg)) continue;
-        const syms = parseSymbols(clause);
-        const target = (isTest ? testConsumers[pkg] : nonTestConsumers[pkg])!;
-        if (syms === 'ALL') {
-          for (const s of packageExportedSymbols[pkg] ?? []) target.add(s);
-        } else {
-          for (const s of syms) target.add(s);
-        }
+      const used = new Set<string>();
+      const own = entrypoints.find((ep) =>
+        ep.includes(`/${pkg.replace('@intentmeans/', '')}/src/`),
+      );
+      const ownRoot = own ? workspaceRoot(own) : null;
+      for (const file of filteredNonTest) {
+        if (ownRoot !== null && workspaceRoot(file) === ownRoot) continue;
+        for (const name of usedExports(fs.readFileSync(file, 'utf8'), pkg)) used.add(name);
       }
+      const names = (packageExportedSymbols[pkg] ?? []).filter((name) => !used.has(name)).sort();
+      if (names.length > 0) unused[pkg] = names;
     }
-
-    for (const f of filteredNonTest) record(f, false);
-    for (const f of testFiles) record(f, true);
-
+    const known = JSON.parse(fs.readFileSync(UNUSED_EXPORTS_FILE, 'utf8')) as Record<
+      string,
+      string[]
+    >;
     const violations: string[] = [];
-    for (const pkg of packageNamesFull) {
-      for (const sym of packageExportedSymbols[pkg] ?? []) {
-        if (
-          (testConsumers[pkg]?.has(sym) ?? false) &&
-          !(nonTestConsumers[pkg]?.has(sym) ?? false)
-        ) {
-          violations.push(`${pkg}: ${sym} is imported by tests but has no non-test consumer`);
-        }
+    for (const pkg of new Set([...Object.keys(unused), ...Object.keys(known)])) {
+      const now = new Set(unused[pkg] ?? []);
+      const before = new Set(known[pkg] ?? []);
+      for (const name of now) {
+        if (!before.has(name))
+          violations.push(`${pkg}: ${name} is exported but only its own package or tests use it`);
+      }
+      for (const name of before) {
+        if (!now.has(name))
+          violations.push(`${pkg}: ${name} is used or gone; remove it from unused-exports.json`);
       }
     }
     expect(violations).toEqual([]);
@@ -217,7 +254,12 @@ describe('Architecture rules', () => {
           const resolved = path.resolve(path.dirname(file), spec);
           const fileRoot = workspaceRoot(file);
           const resolvedRoot = workspaceRoot(resolved);
-          if (fileRoot && resolvedRoot && fileRoot !== resolvedRoot) {
+          if (
+            fileRoot &&
+            resolvedRoot &&
+            fileRoot !== resolvedRoot &&
+            !isFixtureText(file, resolved)
+          ) {
             violations.push(`${file}: relative import crosses workspace boundary -> ${spec}`);
           }
         }
@@ -241,24 +283,17 @@ describe('Architecture rules', () => {
     expect(violations).toEqual([]);
   });
 
-  it('C: tests do not import internal ../src files', () => {
-    const violations: string[] = [];
+  it('C: tests do not import internal src files', () => {
+    const importing = new Set<string>();
     for (const file of testFiles) {
-      const content = fs.readFileSync(file, 'utf8');
-      for (const { spec } of parseSpecifiers(content)) {
+      for (const { spec } of parseSpecifiers(fs.readFileSync(file, 'utf8'))) {
         if (!spec.startsWith('.')) continue;
         const resolved = path.resolve(path.dirname(file), spec);
-        // internal if resolves into a src directory of a workspace package/app
-        if (
-          /\/packages\/[^/]+\/src(\/|$)/.test(resolved) ||
-          /\/apps\/[^/]+\/src(\/|$)/.test(resolved)
-        ) {
-          // only flag if the test belongs to same package (internal)
-          violations.push(`${file}: imports internal src file -> ${spec}`);
-        }
+        const inSource = /\/(?:packages|apps)\/[^/]+\/src(\/|$)/.test(resolved);
+        if (inSource && !isFixtureText(file, resolved)) importing.add(relative(file));
       }
     }
-    expect(violations).toEqual([]);
+    expect([...importing].sort()).toEqual([...INTERNAL_TESTS].sort());
   });
 
   it('C: no circular dependencies (archunit)', async () => {

@@ -1,14 +1,14 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
 import {
   analyzeReachability,
   EVIDENCE_TIER_RANK,
   extractStaticDependencies,
   isTestOrNonRuntimePath,
   summarizeEvidenceTiers,
-} from './evidence-reachability.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it } from 'vitest';
 
 const tempRoots: string[] = [];
 

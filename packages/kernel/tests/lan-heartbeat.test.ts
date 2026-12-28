@@ -1,4 +1,3 @@
-import { describe, expect, it, vi } from 'vitest';
 import {
   createHeartbeatLoop,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -9,13 +8,14 @@ import {
   type HeartbeatTickContext,
   type HeartbeatTickSummary,
   MAX_HEARTBEAT_INTERVAL_MS,
+  type MachineCapacitySnapshot,
   MIN_HEARTBEAT_INTERVAL_MS,
   normalizeHeartbeatIntervalMs,
   normalizeHeartbeatTasks,
   normalizeMaxConsecutiveFailures,
   runHeartbeatTick,
-} from './lan-heartbeat.js';
-import type { MachineCapacitySnapshot } from './machine-coordinator.js';
+} from '@intentmeans/kernel';
+import { describe, expect, it, vi } from 'vitest';
 
 const capacityFixture: MachineCapacitySnapshot = {
   updatedAt: '2026-12-28T00:00:00.000Z',

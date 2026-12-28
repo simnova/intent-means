@@ -11,7 +11,6 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
 import {
   addPersistentProtectedPaths,
   cleanupManagedWorktrees,
@@ -20,7 +19,8 @@ import {
   removePersistentProtectedPaths,
   resolveProtectedWorktreesFile,
   scanManagedWorktrees,
-} from './worktree-cleanup.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it } from 'vitest';
 
 const tmpRoots: string[] = [];
 

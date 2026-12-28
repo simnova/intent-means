@@ -11,7 +11,6 @@ import {
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildSlotChildEnv,
   computeJobWidth,
@@ -22,7 +21,8 @@ import {
   runCommandWithMachineSlot,
   withMachineSlot,
   withQuiesce,
-} from './machine-coordinator.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it } from 'vitest';
 
 const tmpRoots: string[] = [];
 
@@ -328,7 +328,7 @@ describe('machine slot coordination', () => {
     const old = new Date(Date.now() - 120_000);
     utimesSync(staleLock, old, old);
 
-    const moduleUrl = new URL('./machine-coordinator.ts', import.meta.url).href;
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
     const childCount = 4;
     const perChild = 4;
     const children: Promise<string>[] = [];
@@ -390,7 +390,7 @@ describe('machine slot coordination', () => {
     writeFileSync(path.join(queueDir, '.seq'), '10\n', 'utf8');
     const gateDir = path.join(makeTmpRoot(), 'gate');
     mkdirSync(gateDir, { recursive: true });
-    const moduleUrl = new URL('./machine-coordinator.ts', import.meta.url).href;
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
     const childScript = (label: string, count: number): string => `
       const { withMachineSlot } = await import(${JSON.stringify(moduleUrl)});
       const options = { lockRoot: ${JSON.stringify(root)}, env: {}, poolSizes: { heavy: 1 }, now: () => ${fixedNow}, pollIntervalMs: 5, waitTimeoutMs: 25000 };

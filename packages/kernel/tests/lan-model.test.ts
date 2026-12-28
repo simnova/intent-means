@@ -2,9 +2,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
+import {
+  createPgliteLanModelStore,
+  type LanTeamServer,
+  parseLanModelMap,
+  startLanTeamServer,
+} from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createPgliteLanModelStore, parseLanModelMap } from './lan-model.js';
-import { type LanTeamServer, startLanTeamServer } from './lan-team.js';
 
 const tmpRoots: string[] = [];
 const servers: LanTeamServer[] = [];

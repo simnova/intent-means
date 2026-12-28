@@ -4,9 +4,9 @@ import { request as httpRequest } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { type AgentDiscoveryReport, assertNoSecretsInReport } from './agent-discovery.js';
 import {
+  type AgentDiscoveryReport,
+  assertNoSecretsInReport,
   computeCertFingerprintSha256,
   createLanServer,
   createLanTeamServer,
@@ -21,13 +21,14 @@ import {
   LanTeamError,
   type LanTeamServer,
   type LanTeamServerOptions,
+  type MachineCapacitySnapshot,
   normalizeCertFingerprintSha256,
   pinnedFetch,
   pinnedHttpsRequest,
   startLanServer,
   startLanTeamServer,
-} from './lan-team.js';
-import type { MachineCapacitySnapshot } from './machine-coordinator.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it } from 'vitest';
 
 const tmpRoots: string[] = [];
 const servers: LanTeamServer[] = [];

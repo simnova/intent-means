@@ -8,6 +8,7 @@
         "../../apps/*/src/**",
         "../../apps/*/tests/**",
         "../../src/**",
+        "../../scripts/**",
         "tests/**",
         "vitest.config.ts",
         "package.json"

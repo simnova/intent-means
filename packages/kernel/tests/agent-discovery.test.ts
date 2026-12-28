@@ -1,13 +1,13 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
 import {
   type AgentProbeDeps,
   assertNoSecretsInReport,
   type CodingAgentId,
   detectLocalAgents,
-} from './agent-discovery.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it } from 'vitest';
 
 const HOME = '/home/tester';
 const NOW = '2026-12-27T00:00:00.000Z';

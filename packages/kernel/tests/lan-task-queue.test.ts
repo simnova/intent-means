@@ -1,19 +1,21 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { CodingAgentId } from './agent-discovery.js';
 import {
+  type CodingAgentId,
   compareTasksByRank,
   deriveNodeCapabilities,
   isTaskOpen,
   isTaskSuitableForNode,
+  LanTeamClient,
+  type LanTeamServer,
   normalizeCapabilities,
   type RankableTask,
   rankTasks,
+  startLanTeamServer,
   type TaskMatchContext,
-} from './lan-task-queue.js';
-import { LanTeamClient, type LanTeamServer, startLanTeamServer } from './lan-team.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it } from 'vitest';
 
 const tmpRoots: string[] = [];
 const servers: LanTeamServer[] = [];
