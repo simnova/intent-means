@@ -488,7 +488,86 @@ describe('lan agent DM (scripts/lan-agent-dm.mjs)', () => {
       },
     );
     assert.ok(!after2.data.messages.some((m) => m.seq === s2));
-    assert.equal(after2.data.nextSince, s2); // never moves backwards
+    // never moves backwards; may advance to latest DM seq when no visible messages remain
+    assert.equal(after2.data.nextSince >= s2, true);
+  });
+
+  it('advances nextSince past invisible messages when page is not truncated', async () => {
+    const regA = await postJson(
+      `${server.url}/api/lan/projects/intent-means/agents/register`,
+      workerToken,
+      { agentId: 'skip-a' },
+    );
+    const _regB = await postJson(
+      `${server.url}/api/lan/projects/intent-means/agents/register`,
+      workerToken,
+      { agentId: 'skip-b' },
+    );
+    const regC = await postJson(
+      `${server.url}/api/lan/projects/intent-means/agents/register`,
+      workerToken,
+      { agentId: 'skip-c' },
+    );
+    const aSec = regA.data.agentSecret;
+    const cSec = regC.data.agentSecret;
+
+    // Baseline C cursor
+    const base = await getJson(
+      `${server.url}/api/lan/projects/intent-means/dm/inbox?since=0`,
+      workerToken,
+      {
+        'X-IntentMeans-Agent': 'skip-c',
+        'X-IntentMeans-Agent-Secret': cSec,
+      },
+    );
+    assert.equal(base.status, 200);
+    const baseSince = base.data.nextSince;
+
+    // Send DM between A and B only (invisible to C)
+    const invisible = await postJson(
+      `${server.url}/api/lan/projects/intent-means/dm`,
+      workerToken,
+      { fromAgentId: 'skip-a', toAgentIds: ['skip-b'], body: 'invisible-to-c' },
+      { 'X-IntentMeans-Agent-Secret': aSec },
+    );
+    assert.equal(invisible.status, 201);
+    const invisibleSeq = invisible.data.message.seq;
+    assert.ok(invisibleSeq > baseSince);
+
+    // C polls: should see nothing but nextSince should advance past invisible seq (no truncation).
+    const polled = await getJson(
+      `${server.url}/api/lan/projects/intent-means/dm/inbox?since=${baseSince}`,
+      workerToken,
+      {
+        'X-IntentMeans-Agent': 'skip-c',
+        'X-IntentMeans-Agent-Secret': cSec,
+      },
+    );
+    assert.equal(polled.status, 200);
+    assert.equal(polled.data.messages.length, 0);
+    assert.equal(polled.data.hasMore, false);
+    assert.equal(polled.data.nextSince >= invisibleSeq, true);
+
+    // A later visible message must still be returned.
+    const visible = await postJson(
+      `${server.url}/api/lan/projects/intent-means/dm`,
+      workerToken,
+      { fromAgentId: 'skip-a', toAgentIds: ['skip-c'], body: 'visible-to-c' },
+      { 'X-IntentMeans-Agent-Secret': aSec },
+    );
+    assert.equal(visible.status, 201);
+    const visibleSeq = visible.data.message.seq;
+    const polled2 = await getJson(
+      `${server.url}/api/lan/projects/intent-means/dm/inbox?since=${polled.data.nextSince}`,
+      workerToken,
+      {
+        'X-IntentMeans-Agent': 'skip-c',
+        'X-IntentMeans-Agent-Secret': cSec,
+      },
+    );
+    assert.equal(polled2.status, 200);
+    assert.ok(polled2.data.messages.some((m) => m.seq === visibleSeq && m.body === 'visible-to-c'));
+    assert.ok(!polled2.data.messages.some((m) => m.body === 'invisible-to-c'));
   });
 
   it('long poll wakes on DM to recipient and NOT for DM between other agents', async () => {

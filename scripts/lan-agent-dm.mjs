@@ -700,6 +700,12 @@ class AgentDmStore {
         break;
       }
     }
+    // When not truncated, advance to the latest DM seq in the project so quiet
+    // agents skip rescanning invisible messages. Never move backwards / never
+    // skip a visible message (hasMore means there is still a visible one).
+    if (!hasMore && typeof p.nextDmSeq === 'number' && p.nextDmSeq > nextSince) {
+      nextSince = p.nextDmSeq;
+    }
     return { messages: out, nextSince, hasMore };
   }
 

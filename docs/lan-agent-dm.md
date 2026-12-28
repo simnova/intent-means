@@ -219,20 +219,110 @@ Local secret storage: `<config-dir>/agent-dm/<project>/<agentId>.json` (mode 060
 The CLI reuses it automatically after registration; secrets are never passed on
 the command line after registering and are never printed.
 
+## CLI inbox cursors (automatic)
+
+`lan-dm.mjs inbox` persists the DM cursor per `(node, agent identity, project)`
+in the config dir state (same cursor store family as `lan-state.mjs`, but a
+separate DM scope/file). It advances the cursor only after output is delivered
+(at-least-once). Flags:
+
+- `--since <seq>` overrides the saved cursor (explicit read).
+- `--full` reads from 0 but still advances the cursor after delivery.
+- default (no `--since`, no `--full`) uses the saved cursor, or 0 on first run.
+
+DM cursor files are separate from project event cursor files.
+
+## Coordinator inbox/watch DM integration
+
+`lan-coord.mjs inbox` and `lan-coord.mjs watch` can concurrently long-poll the
+project event inbox and the private DM inbox:
+
+- `--dm-agent <id>` enables DM polling for that agent identity.
+- If `--dm-agent` is not set, DM polling is auto-enabled when
+  `INTENTMEANS_AGENT_ID` is present in the environment (the launcher sets it).
+- `--no-dm` disables DM polling even when `INTENTMEANS_AGENT_ID` is set.
+
+When enabled, the command races a project event long-poll and a DM inbox
+long-poll (bounded by the same wait window) and returns as soon as either side
+has something new. The other outstanding request is aborted when feasible.
+DMs are returned in a separate `dm` field (`messages`, `nextSince`, cursor
+state) and are **never** published into project events. A DM wake is not a claim
+and never modifies tasks.
+
+If the local agent secret is missing, the command reports a clear DM error in
+the `dm` field but still returns project events.
+
+DM cursors are persisted per `(node, agent identity, project)` in a separate DM
+cursor state file and advanced only after delivery (at-least-once).
+
+## Launcher integration (`lan-coord.mjs launch`)
+
+`launch` registers or resumes a stable DM agent identity before starting the
+worker (non-fatal: registration errors are reported in the JSON result and the
+launch proceeds). The local secret is stored in the same location/format as
+`lan-dm.mjs` (`<config-dir>/agent-dm/<project>/<agentId>.json`, mode 0600), so
+`lan-dm.mjs` commands work for the launched identity afterwards.
+
+- Default identity: deterministic `<harness>-<taskId>` (sanitized). Override
+  with `--identity <id>`.
+- Fresh session ids are pre-assigned when supported and recorded on the identity
+  and as a task->session link:
+  - `opencode`: generated `ses_<random>` passed as `--session <id>` (OpenCode
+    creates the session if it does not exist).
+  - `claude`: generated UUID passed as `--session-id <uuid>` for a new
+    conversation.
+  - `grok`: generated UUID passed as `--session-id <uuid>` for a new
+    conversation; `--resume <id>` keeps the existing `-s <id> -w` resume path.
+  - `codex`: cannot preset; after exit the launcher best-effort scans the Codex
+    sessions root for the newest `rollout-*.jsonl` whose `session_meta.payload.cwd`
+    matches the launch cwd and captures `payload.id`. The sessions root can be
+    overridden with `INTENTMEANS_CODEX_SESSIONS_DIR` (useful for tests). If not
+    found, session is left null and the launch is not failed.
+- `--resume <id>` keeps using the provided session id.
+- The child receives `INTENTMEANS_AGENT_ID` and `INTENTMEANS_SESSION_ID` (when
+  known) in its environment. The bootstrap prompt tells the agent its identity
+  and includes the DM inbox command:
+  `node scripts/lan-dm.mjs --config "$INTENTMEANS_CONFIG" inbox --project <p> --agent <identity> --json`.
+- Dry-run does not register, does not write secrets, and does not claim. It may
+  show the planned identity/session.
+- The launch JSON result includes `identity`, `sessionId`, and `registration`
+  status (never the secret).
+
+## Env controls (launch)
+
+To handle inherited environment issues safely (for example an expired
+`OPENCODE_API_KEY` breaking `opencode run --model opencode-go/...`), `launch`
+supports explicit env controls. Values are never printed; the launch result
+lists only variable names.
+
+- `--unset-env VAR1,VAR2` removes named inherited variables from the child
+  environment.
+- `--env-from <dotenv-file>` loads `KEY=VALUE` lines from a file into the child
+  environment (overrides inherited values). Supports optional `export ` prefix,
+  ignores comments/blank lines, and accepts optional single/double quotes.
+
+Do not hardcode secret paths; pass the file explicitly when needed.
+
+## DM nextSince semantics
+
+Inbox reads use an exclusive cursor (`since` means "after this seq"). The server
+returns `nextSince` that never moves backwards and never skips a visible
+message. When a returned page is not truncated (`hasMore` is false), `nextSince`
+may advance to the latest DM seq in the project so quiet agents skip rescanning
+invisible messages; when `hasMore` is true, `nextSince` stays at the last
+returned visible seq.
+
 ## Integration points
 
-- **Launcher (`task_cbf0d85ddba196011183b93e`)**: the launcher can register/resume
-  an agent identity at start (or pass `--agent` through to `lan-dm register`) so
-  the spawned agent has a stable identity and local secret before it begins work.
-- **Efficient message checking (`task_23458d7eb7ae2e7f1bcdb640`)**: DM inbox uses
-  an exclusive per-project DM seq cursor (`since`/`nextSince`) and supports
-  `waitMs` long poll that wakes only for sender/recipient. This composes with an
-  efficient watcher: poll with a persisted cursor, hold with `waitMs`, wake only
-  on relevant DMs.
-- **Automatic client cursors (`task_4e57c8e037240138d8e778b6`)**: clients should
-  persist `nextSince` locally per `(project, agentId)` and pass it as `since` on
-  the next inbox read; `nextSince` never moves backwards and the boundary is not
-  re-returned.
+- **Launcher**: `lan-coord.mjs launch` registers/resumes identity, pre-assigns a
+  session id where possible, passes `INTENTMEANS_AGENT_ID`/`INTENTMEANS_SESSION_ID`,
+  and includes the DM inbox command in the bootstrap prompt.
+- **Efficient message checking**: DM inbox uses an exclusive per-project DM seq
+  cursor (`since`/`nextSince`) and supports `waitMs` long poll that wakes only
+  for sender/recipient.
+- **Automatic client cursors**: `lan-dm.mjs inbox` and coord inbox/watch DM side
+  persist `nextSince` per `(node, agent identity, project)` and advance only
+  after delivery.
 - **Existing coordination**: DMs are out-of-band from project events. Use
   `lan-coord` progress/directives/handoffs for task coordination; use `lan-dm`
   for private agent-to-agent messages that should not burn group-chat tokens.
@@ -242,8 +332,8 @@ the command line after registering and are never printed.
 Run (from repo root):
 
 ```sh
-mise exec node@26 -- pnpm exec vitest run scripts/lan-dm.test.mjs
+node --test scripts/lan-dm.test.mjs scripts/lan-dm-integration.test.mjs
 ```
 
-The test starts a real `LanTeamServer` on 127.0.0.1 port 0 with a temp data
-dir and attaches the DM module the same way `lan-server.mjs` does.
+The tests start a real `LanTeamServer` on 127.0.0.1 port 0 with a temp data
+dir and attach the DM module the same way `lan-server.mjs` does.

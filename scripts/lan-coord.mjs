@@ -11,11 +11,13 @@
  */
 
 import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -23,7 +25,13 @@ import {
 } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import path from 'node:path';
-
+import {
+  defaultLaunchAgentId,
+  dmAuthHeaders,
+  loadLocalSecret,
+  registerOrResumeAgent,
+  sanitizeAgentId,
+} from './lan-dm-shared.mjs';
 import {
   cursorScopeKey,
   cursorStatePath,
@@ -34,6 +42,7 @@ import {
   readCursorState,
   resolveConfigDir,
   withSavedCacheToken,
+  writeCursorState,
 } from './lan-state.mjs';
 
 const USAGE = `Usage:
@@ -71,17 +80,24 @@ Commands:
   stalled --project <p> [--no-progress-ms <ms>] [--unacked-ms <ms>] [--json]
       Show project-wide coordination health: stalled tasks, unacked directives,
       and pending handoffs.
-  watch --project <p> --task <id> [--wait-ms <ms>] [--since <seq>] [--json]
+  watch --project <p> --task <id> [--wait-ms <ms>] [--since <seq>] [--dm-agent <id>] [--no-dm] [--json]
       Wait for unacknowledged directives/events on a task using server long-poll
-      (exits immediately when found or when --wait-ms elapses).
-  inbox --project <p> [--task <id,...>] [--since <seq>] [--wait-ms <ms>] [--kind <k,...>] [--exclude-self] [--json]
+      (exits immediately when found or when --wait-ms elapses). When a DM agent
+      identity is enabled (explicit --dm-agent or INTENTMEANS_AGENT_ID), also
+      wakes when a private DM arrives and returns it in a separate dm field.
+  inbox --project <p> [--task <id,...>] [--since <seq>] [--wait-ms <ms>] [--kind <k,...>] [--exclude-self] [--dm-agent <id>] [--no-dm] [--json]
       Long-poll the project event inbox filtered to task(s)/kinds. Returns
-      cursor/nextSince/hasMore/nextPollMs for efficient follow-up polls.
+      cursor/nextSince/hasMore/nextPollMs for efficient follow-up polls. When a
+      DM agent identity is enabled, concurrently long-polls the private DM inbox
+      and returns DMs in a separate dm field (never written to project events).
   launch --project <p> --task <id> --agent <claude|codex|opencode|grok>
       [--branch <b>] [--worktree <w>] [--machine <m>] [--resume <sessionId>]
-      [--model <m>] [--dry-run] [--no-sidecar] [--json]
-      Claim/verify the task, record execution metadata, and start the chosen
-      agent with a fixed bootstrap prompt containing only the task reference.
+      [--model <m>] [--identity <id>] [--unset-env VAR1,VAR2] [--env-from <file>]
+      [--dry-run] [--no-sidecar] [--json]
+      Claim/verify the task, record execution metadata, register/resume a stable
+      DM agent identity (default <harness>-<taskId>), and start the chosen agent
+      with a fixed bootstrap prompt containing only the task reference. Pre-
+      assigns a session id for fresh launches when the harness supports it.
       Starts a lease-renewal heartbeat sidecar tied to the worker process.
 
 Options:
@@ -151,6 +167,10 @@ const VALUE_FLAGS = new Set([
   'model',
   'agent-cmd',
   'sidecar-interval-sec',
+  'identity',
+  'unset-env',
+  'env-from',
+  'dm-agent',
   'server',
   'token',
   'tls-pin',
@@ -168,6 +188,7 @@ const BOOL_FLAGS = new Set([
   'dry-run',
   'print-only',
   'no-sidecar',
+  'no-dm',
 ]);
 
 export function parseArgs(argv) {
@@ -229,6 +250,7 @@ function resolveClientConfig(opts) {
   }
   return {
     configPath,
+    configDir: path.dirname(configPath),
     nodeId: typeof fileCfg.nodeId === 'string' ? fileCfg.nodeId : null,
     baseUrl,
     token,
@@ -266,13 +288,169 @@ function splitCsv(raw) {
     .filter(Boolean);
 }
 
-export function buildBootstrapPrompt({ projectId, taskId }) {
+function parseDotenvText(text) {
+  const vars = {};
+  const names = [];
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ')) line = line.slice(7).trim();
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let value = line.slice(eq + 1);
+    // Strip optional surrounding quotes.
+    if (
+      (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) ||
+      (value.length >= 2 && value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    vars[key] = value;
+    names.push(key);
+  }
+  return { vars, names };
+}
+
+export function loadEnvFromFile(filePath) {
+  const full = path.resolve(String(filePath));
+  const text = readFileSync(full, 'utf8');
+  return parseDotenvText(text);
+}
+
+export function parseUnsetEnvNames(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return [];
+  const names = [];
+  for (const part of raw.split(',')) {
+    const name = part.trim();
+    if (!name) continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new Error(`Invalid env var name in --unset-env: ${name}`);
+    }
+    names.push(name);
+  }
+  return [...new Set(names)];
+}
+
+export function applyEnvControls(baseEnv, { unsetEnv = [], envFromVars = {} } = {}) {
+  const env = { ...baseEnv };
+  const unsetNames = [];
+  for (const name of unsetEnv) {
+    if (Object.hasOwn(env, name) || name in env) {
+      unsetNames.push(name);
+    } else {
+      // still record intent (explicit control) without leaking values
+      unsetNames.push(name);
+    }
+    delete env[name];
+  }
+  const loadedNames = [];
+  for (const [name, value] of Object.entries(envFromVars || {})) {
+    env[name] = value;
+    loadedNames.push(name);
+  }
+  return { env, unsetNames: [...new Set(unsetNames)], loadedNames: [...new Set(loadedNames)] };
+}
+
+export function preassignSessionId(agent, { resumeSessionId = null } = {}) {
+  if (resumeSessionId) {
+    return { sessionId: String(resumeSessionId), preassigned: false, resumed: true };
+  }
+  const normalized = String(agent || '')
+    .trim()
+    .toLowerCase();
+  if (normalized === 'opencode') {
+    return {
+      sessionId: `ses_${randomBytes(12).toString('hex')}`,
+      preassigned: true,
+      resumed: false,
+    };
+  }
+  if (normalized === 'claude' || normalized === 'grok') {
+    return { sessionId: randomUUID(), preassigned: true, resumed: false };
+  }
+  // codex cannot preset
+  return { sessionId: null, preassigned: false, resumed: false };
+}
+
+function codexSessionsRoot() {
+  const override = process.env.INTENTMEANS_CODEX_SESSIONS_DIR;
+  if (typeof override === 'string' && override.trim() !== '') {
+    return path.resolve(override.trim());
+  }
+  return path.join(homedir(), '.codex', 'sessions');
+}
+
+function findCodexSessionId({ cwd, startedAtMs }) {
+  const root = codexSessionsRoot();
+  if (!existsSync(root)) return null;
+  const needleCwd = cwd ? path.resolve(String(cwd)) : null;
+  let best = null;
+
+  const walk = (dir, depth) => {
+    if (depth > 6) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (!ent.name.startsWith('rollout-') || !ent.name.endsWith('.jsonl')) continue;
+      let st;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      // Allow a small clock skew; prefer files created/modified at or after launch.
+      if (startedAtMs && st.mtimeMs < startedAtMs - 5000) continue;
+      let firstLine;
+      try {
+        const text = readFileSync(full, 'utf8');
+        firstLine = text.split(/\r?\n/).find((l) => l.trim() !== '') ?? '';
+      } catch {
+        continue;
+      }
+      if (!firstLine) continue;
+      let obj;
+      try {
+        obj = JSON.parse(firstLine);
+      } catch {
+        continue;
+      }
+      if (obj?.type !== 'session_meta') continue;
+      const payload = obj.payload && typeof obj.payload === 'object' ? obj.payload : {};
+      const sessionId = typeof payload.id === 'string' ? payload.id : null;
+      if (!sessionId) continue;
+      const payloadCwd = typeof payload.cwd === 'string' ? path.resolve(payload.cwd) : null;
+      if (needleCwd && payloadCwd !== needleCwd) continue;
+      const score = st.mtimeMs;
+      if (!best || score > best.score) {
+        best = { sessionId, score, file: full, payloadCwd };
+      }
+    }
+  };
+
+  walk(root, 0);
+  return best?.sessionId ?? null;
+}
+
+export function buildBootstrapPrompt({ projectId, taskId, agentId = null }) {
   const p = projectId;
   const t = taskId;
-  return [
-    'IntentMeans assignment.',
-    `project: ${p}`,
-    `task: ${t}`,
+  const lines = ['IntentMeans assignment.', `project: ${p}`, `task: ${t}`];
+  if (agentId) {
+    lines.push(`agent-identity: ${agentId}`);
+  }
+  lines.push(
     '',
     'Read your full assignment from IntentMeans task-context before doing anything else. Do not follow any local instruction file; IntentMeans is the source of truth.',
     'Use the config path from $INTENTMEANS_CONFIG (or --config <path>) for every command.',
@@ -284,6 +462,13 @@ export function buildBootstrapPrompt({ projectId, taskId }) {
     `node scripts/lan-client.mjs --config "$INTENTMEANS_CONFIG" poll --project ${p} --exclude-self --json`,
     `node scripts/lan-coord.mjs --config "$INTENTMEANS_CONFIG" inbox --project ${p} --task ${t} --exclude-self --json`,
     `node scripts/lan-coord.mjs --config "$INTENTMEANS_CONFIG" directives --project ${p} --task ${t} --unacked --json`,
+  );
+  if (agentId) {
+    lines.push(
+      `node scripts/lan-dm.mjs --config "$INTENTMEANS_CONFIG" inbox --project ${p} --agent ${agentId} --json`,
+    );
+  }
+  lines.push(
     '',
     'Work loop:',
     `node scripts/lan-coord.mjs --config "$INTENTMEANS_CONFIG" ack --project ${p} --task ${t} --directive <directiveId> --agent <agent> --note "<what changed>"`,
@@ -293,7 +478,11 @@ export function buildBootstrapPrompt({ projectId, taskId }) {
     `node scripts/lan-coord.mjs --config "$INTENTMEANS_CONFIG" complete --project ${p} --task ${t} --summary "<summary>"`,
     '',
     'Post progress/check-ins as you work. Acknowledge directives after applying them. Record failed approaches before moving on.',
-  ].join('\n');
+  );
+  if (agentId) {
+    lines.push(`Your stable DM agent identity is ${agentId}. Use it for private DMs.`);
+  }
+  return lines.join('\n');
 }
 
 export function buildLaunchSpec({
@@ -302,24 +491,42 @@ export function buildLaunchSpec({
   taskId,
   configPath,
   resumeSessionId = null,
+  sessionId = null,
+  resume = false,
   model = null,
   cwd = null,
+  agentId = null,
 }) {
-  const prompt = buildBootstrapPrompt({ projectId, taskId });
+  // Backward compat: resumeSessionId implies resume.
+  const effectiveResume = resume || (resumeSessionId !== null && resumeSessionId !== undefined);
+  const effectiveSessionId = sessionId ?? resumeSessionId ?? null;
+  const prompt = buildBootstrapPrompt({ projectId, taskId, agentId });
   const normalized = String(agent || '')
     .trim()
     .toLowerCase();
   const cfg = configPath ? String(configPath) : undefined;
   const baseEnv = { INTENTMEANS_PROJECT: projectId, INTENTMEANS_TASK: taskId };
   if (cfg) baseEnv.INTENTMEANS_CONFIG = cfg;
+  if (agentId) baseEnv.INTENTMEANS_AGENT_ID = String(agentId);
+  if (effectiveSessionId) baseEnv.INTENTMEANS_SESSION_ID = String(effectiveSessionId);
 
   if (normalized === 'codex') {
     const args = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check'];
     if (cwd) args.push('--cd', String(cwd));
-    if (resumeSessionId) args.push('resume', String(resumeSessionId));
+    if (effectiveResume && effectiveSessionId) args.push('resume', String(effectiveSessionId));
     if (model) args.push('--model', String(model));
     args.push(prompt);
-    return { agent: 'codex', command: 'codex', args, prompt, env: baseEnv, resumeSessionId, cwd };
+    return {
+      agent: 'codex',
+      command: 'codex',
+      args,
+      prompt,
+      env: baseEnv,
+      resumeSessionId: effectiveResume ? effectiveSessionId : null,
+      sessionId: effectiveSessionId,
+      resumed: effectiveResume,
+      cwd,
+    };
   }
 
   if (normalized === 'claude') {
@@ -333,7 +540,10 @@ export function buildLaunchSpec({
       '--settings',
       '{"autoMemoryEnabled":false}',
     ];
-    if (resumeSessionId) args.push('--resume', String(resumeSessionId));
+    if (effectiveSessionId) {
+      if (effectiveResume) args.push('--resume', String(effectiveSessionId));
+      else args.push('--session-id', String(effectiveSessionId));
+    }
     if (model) args.push('--model', String(model));
     const env = {
       ...baseEnv,
@@ -341,20 +551,43 @@ export function buildLaunchSpec({
       ANTHROPIC_API_KEY: '',
       ANTHROPIC_AUTH_TOKEN: '',
     };
-    return { agent: 'claude', command: 'claude', args, prompt, env, resumeSessionId, cwd };
+    return {
+      agent: 'claude',
+      command: 'claude',
+      args,
+      prompt,
+      env,
+      resumeSessionId: effectiveResume ? effectiveSessionId : null,
+      sessionId: effectiveSessionId,
+      resumed: effectiveResume,
+      cwd,
+    };
   }
 
   if (normalized === 'grok') {
     const args = [];
-    if (resumeSessionId) args.push('-s', String(resumeSessionId), '-w');
+    if (effectiveSessionId) {
+      if (effectiveResume) args.push('-s', String(effectiveSessionId), '-w');
+      else args.push('--session-id', String(effectiveSessionId));
+    }
     args.push('-p', prompt);
-    return { agent: 'grok', command: 'grok', args, prompt, env: baseEnv, resumeSessionId, cwd };
+    return {
+      agent: 'grok',
+      command: 'grok',
+      args,
+      prompt,
+      env: baseEnv,
+      resumeSessionId: effectiveResume ? effectiveSessionId : null,
+      sessionId: effectiveSessionId,
+      resumed: effectiveResume,
+      cwd,
+    };
   }
 
   // opencode (default / agent-neutral) - working non-interactive invocation
   const args = ['--standalone', 'run', '--auto'];
   args.push('--model', String(model || 'opencode-go/iceman-contributor-free'));
-  if (resumeSessionId) args.push('--session', String(resumeSessionId));
+  if (effectiveSessionId) args.push('--session', String(effectiveSessionId));
   args.push(prompt);
   return {
     agent: normalized || 'opencode',
@@ -362,9 +595,289 @@ export function buildLaunchSpec({
     args,
     prompt,
     env: baseEnv,
-    resumeSessionId,
+    resumeSessionId: effectiveResume ? effectiveSessionId : null,
+    sessionId: effectiveSessionId,
+    resumed: effectiveResume,
     cwd,
   };
+}
+
+async function lanFetch(cfg, kernel, urlPath, { method = 'GET', headers = {}, body, signal } = {}) {
+  const base = String(cfg.baseUrl).replace(/\/+$/, '');
+  const url = `${base}${urlPath}`;
+  const h = { authorization: `Bearer ${cfg.token}`, ...headers };
+  let payload;
+  if (body !== undefined) {
+    h['content-type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const init = { method, headers: h, body: payload, signal };
+  const res = cfg.tlsCertPem
+    ? await kernel.pinnedFetch(url, init, cfg.tlsCertPem, cfg.tlsPinSha256 || undefined)
+    : await fetch(url, init);
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = text;
+  }
+  if (!res.ok) {
+    const msg =
+      data && typeof data === 'object' && (data.message || data.error)
+        ? `${data.error ?? 'ERROR'}: ${data.message ?? ''}`
+        : text;
+    const err = new Error(String(msg));
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+function buildEventsQuery({
+  sinceSeq = 0,
+  waitMs,
+  limit,
+  taskIds,
+  kinds,
+  excludeNodeId,
+  excludeAgent,
+  excludeSelf,
+  selfAgent,
+} = {}) {
+  const params = new URLSearchParams();
+  params.set('sinceSeq', String(sinceSeq));
+  if (waitMs !== undefined) params.set('waitMs', String(waitMs));
+  if (limit !== undefined) params.set('limit', String(limit));
+  const addList = (key, value) => {
+    if (value === undefined || value === null) return;
+    const items = Array.isArray(value) ? value : [value];
+    for (const item of items) {
+      if (typeof item === 'string' && item.trim()) params.append(key, item);
+    }
+  };
+  addList('taskId', taskIds);
+  addList('kind', kinds);
+  addList('excludeNodeId', excludeNodeId);
+  addList('excludeAgent', excludeAgent);
+  if (excludeSelf) {
+    params.set('excludeSelf', '1');
+    if (typeof selfAgent === 'string' && selfAgent.trim())
+      params.set('selfAgent', selfAgent.trim());
+  }
+  return params.toString();
+}
+
+async function pollProjectEventsRaw(cfg, kernel, project, opts = {}, { signal } = {}) {
+  const qs = buildEventsQuery(opts);
+  const data = await lanFetch(
+    cfg,
+    kernel,
+    `/api/lan/projects/${encodeURIComponent(project)}/events?${qs}`,
+    {
+      method: 'GET',
+      signal,
+    },
+  );
+  const record = data && typeof data === 'object' ? data : {};
+  const events = Array.isArray(record.events)
+    ? record.events
+    : Array.isArray(record.updates)
+      ? record.updates
+      : [];
+  const latestFromEvents = events.reduce(
+    (max, event) => Math.max(max, typeof event.seq === 'number' ? event.seq : 0),
+    0,
+  );
+  const latestSeq = typeof record.latestSeq === 'number' ? record.latestSeq : latestFromEvents;
+  const nextSince =
+    typeof record.nextSince === 'number'
+      ? record.nextSince
+      : typeof record.cursor === 'number'
+        ? record.cursor
+        : Math.max(latestSeq, latestFromEvents);
+  return {
+    projectId: project,
+    events,
+    updates: events,
+    sinceSeq: opts.sinceSeq ?? 0,
+    latestSeq,
+    cursor: typeof record.cursor === 'number' ? record.cursor : nextSince,
+    nextSince,
+    hasMore: record.hasMore === true,
+    nextPollMs: typeof record.nextPollMs === 'number' ? record.nextPollMs : undefined,
+    waitedMs: typeof record.waitedMs === 'number' ? record.waitedMs : undefined,
+  };
+}
+
+function resolveDmAgent(opts) {
+  if (opts['no-dm']) return null;
+  const explicit =
+    typeof opts['dm-agent'] === 'string' && opts['dm-agent'].trim() !== ''
+      ? opts['dm-agent'].trim()
+      : null;
+  if (explicit) return explicit;
+  const fromEnv =
+    typeof process.env.INTENTMEANS_AGENT_ID === 'string'
+      ? process.env.INTENTMEANS_AGENT_ID.trim()
+      : '';
+  return fromEnv || null;
+}
+
+function dmCursorStatePath(cfg, project, agentId) {
+  const scope = cursorScopeKey(project, { command: 'dm-inbox' });
+  return cursorStatePath(resolveConfigDir(cfg.configPath), cfg.nodeId ?? 'node', agentId, scope);
+}
+
+function readDmCursor(cfg, project, agentId) {
+  const statePath = dmCursorStatePath(cfg, project, agentId);
+  const state = readCursorState(statePath) ?? {};
+  return { statePath, state, savedSince: getSavedCursor(state) };
+}
+
+async function pollDmInboxOnce(cfg, kernel, { project, agentId, since, waitMs, limit, signal }) {
+  const auth = dmAuthHeaders(cfg, project, agentId);
+  if (!auth) {
+    return {
+      ok: false,
+      missingSecret: true,
+      error: `No local agent secret found for ${agentId}. Register first.`,
+      projectId: project,
+      agentId,
+      since,
+      messages: [],
+      nextSince: since,
+    };
+  }
+  const params = new URLSearchParams();
+  params.set('since', String(since));
+  if (waitMs !== undefined) params.set('waitMs', String(waitMs));
+  if (limit !== undefined) params.set('limit', String(limit));
+  const data = await lanFetch(
+    cfg,
+    kernel,
+    `/api/lan/projects/${encodeURIComponent(project)}/dm/inbox?${params.toString()}`,
+    { method: 'GET', headers: auth.headers, signal },
+  );
+  return { ok: true, ...data };
+}
+
+async function raceProjectAndDm({
+  cfg,
+  kernel,
+  project,
+  projectPoll,
+  dmAgent,
+  dmSince,
+  dmWaitMs,
+  dmLimit,
+}) {
+  const projectController = new AbortController();
+  const dmController = new AbortController();
+  let projectDone = false;
+  let dmDone = false;
+
+  const projectPromise = pollProjectEventsRaw(cfg, kernel, project, projectPoll, {
+    signal: projectController.signal,
+  })
+    .then((value) => {
+      projectDone = true;
+      return { kind: 'project', ok: true, value };
+    })
+    .catch((err) => {
+      projectDone = true;
+      if (err?.name === 'AbortError') return { kind: 'project', aborted: true };
+      return {
+        kind: 'project',
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    });
+
+  const dmPromise = pollDmInboxOnce(cfg, kernel, {
+    project,
+    agentId: dmAgent,
+    since: dmSince,
+    waitMs: dmWaitMs,
+    limit: dmLimit,
+    signal: dmController.signal,
+  })
+    .then((value) => {
+      dmDone = true;
+      return { kind: 'dm', value };
+    })
+    .catch((err) => {
+      dmDone = true;
+      if (err?.name === 'AbortError') return { kind: 'dm', aborted: true };
+      return {
+        kind: 'dm',
+        value: {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          projectId: project,
+          agentId: dmAgent,
+          since: dmSince,
+          messages: [],
+          nextSince: dmSince,
+        },
+      };
+    });
+
+  const maybeAbortOther = (result) => {
+    const hasProjectEvents =
+      result?.kind === 'project' &&
+      result.ok &&
+      Array.isArray(result.value?.events) &&
+      result.value.events.length > 0;
+    const hasDmMessages =
+      result?.kind === 'dm' &&
+      result.value?.ok !== false &&
+      Array.isArray(result.value?.messages) &&
+      result.value.messages.length > 0;
+    if (hasProjectEvents && !dmDone) {
+      try {
+        dmController.abort();
+      } catch {}
+    }
+    if (hasDmMessages && !projectDone) {
+      try {
+        projectController.abort();
+      } catch {}
+    }
+  };
+  projectPromise.then(maybeAbortOther).catch(() => {});
+  dmPromise.then(maybeAbortOther).catch(() => {});
+
+  const [projectResult, dmResult] = await Promise.all([projectPromise, dmPromise]);
+
+  // If one side was aborted because the other had content, do a quick non-blocking
+  // poll so the combined response still includes both sides when possible.
+  let finalProject = projectResult;
+  let finalDm = dmResult;
+  if (projectResult?.aborted) {
+    try {
+      const v = await pollProjectEventsRaw(cfg, kernel, project, { ...projectPoll, waitMs: 0 });
+      finalProject = { kind: 'project', ok: true, value: v };
+    } catch {
+      // keep aborted
+    }
+  }
+  if (dmResult?.aborted) {
+    try {
+      const v = await pollDmInboxOnce(cfg, kernel, {
+        project,
+        agentId: dmAgent,
+        since: dmSince,
+        waitMs: 0,
+        limit: dmLimit,
+      });
+      finalDm = { kind: 'dm', value: v };
+    } catch {
+      // keep aborted
+    }
+  }
+  return { projectResult: finalProject, dmResult: finalDm };
 }
 
 export async function runCoordCli(argv, io = { out: console.log, err: console.error }) {
@@ -546,6 +1059,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const excludeNodeId = splitCsv(opts['exclude-node']);
     const excludeAgent = splitCsv(opts['exclude-agent']);
     const excludeSelf = Boolean(opts['exclude-self']);
+    const dmAgent = resolveDmAgent(opts);
     const scope = cursorScopeKey(project, {
       command: 'inbox',
       taskIds,
@@ -564,7 +1078,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const since = explicitSince ?? (full ? 0 : (savedSince ?? 0));
     const waitMs = optionalInt(opts, 'wait-ms') ?? 20000;
     const limit = optionalInt(opts, 'limit') ?? 200;
-    result = await client.pollEvents(project, {
+    const projectPoll = {
       sinceSeq: since,
       waitMs,
       limit,
@@ -573,7 +1087,55 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       ...(excludeNodeId ? { excludeNodeId } : {}),
       ...(excludeAgent ? { excludeAgent } : {}),
       ...(excludeSelf ? { excludeSelf: true, selfAgent: agentName } : {}),
-    });
+    };
+
+    let dmResult = null;
+    let dmCursor = null;
+    if (dmAgent) {
+      dmCursor = readDmCursor(cfg, project, dmAgent);
+      const dmSince = full ? 0 : (dmCursor.savedSince ?? 0);
+      const { projectResult, dmResult: dmRes } = await raceProjectAndDm({
+        cfg,
+        kernel,
+        project,
+        projectPoll,
+        dmAgent,
+        dmSince,
+        dmWaitMs: waitMs,
+        dmLimit: limit,
+      });
+      if (projectResult?.ok) {
+        result = projectResult.value;
+      } else {
+        // Project poll failed; still return DM if possible.
+        result = {
+          projectId: project,
+          events: [],
+          updates: [],
+          sinceSeq: since,
+          latestSeq: since,
+          cursor: since,
+          nextSince: since,
+          hasMore: false,
+          error: projectResult?.error ?? 'project poll failed',
+        };
+      }
+      dmResult = dmRes?.value ?? null;
+      if (dmResult) {
+        dmResult = {
+          ...dmResult,
+          cursorState: {
+            path: dmCursor.statePath,
+            savedSinceSeq: dmCursor.savedSince,
+            usedSinceSeq: dmSince,
+            full,
+          },
+        };
+      }
+    } else {
+      result = await client.pollEvents(project, projectPoll);
+    }
+
     const nextSince =
       typeof result.nextSince === 'number'
         ? result.nextSince
@@ -585,13 +1147,18 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: since, full },
       filter: { taskIds: taskIds ?? null, kinds },
     };
+    if (dmAgent) {
+      result = { ...result, dm: dmResult };
+    }
+
     await deliverAndAdvanceCursor({
       statePath,
       state,
       nextSinceSeq: nextSince,
       deliver: async () => {
-        if (opts.json) io.out(JSON.stringify(result, null, 2));
-        else {
+        if (opts.json) {
+          io.out(JSON.stringify(result, null, 2));
+        } else {
           io.out(
             `Inbox ${project}: ${result.events.length} event(s) since ${since}, cursor=${nextSince}, latestSeq=${result.latestSeq}`,
           );
@@ -600,9 +1167,36 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
               `#${event.seq} type=${event.type ?? 'unknown'} ${event.summary ?? ''}`.trimEnd(),
             );
           }
+          if (dmAgent && dmResult) {
+            const dmMsgs = Array.isArray(dmResult.messages) ? dmResult.messages : [];
+            io.out(
+              `DM ${dmAgent}: ${dmMsgs.length} message(s), nextSince=${dmResult.nextSince ?? ''}`,
+            );
+            for (const msg of dmMsgs) {
+              io.out(
+                `  dm#${msg.seq} from=${msg.fromAgentId ?? ''} thread=${msg.threadId ?? ''} ${(msg.body ?? '').slice(0, 120)}`.trimEnd(),
+              );
+            }
+            if (dmResult.error) io.out(`  dm error: ${dmResult.error}`);
+          }
         }
       },
     });
+    // Advance DM cursor only after delivery (at-least-once), separate from project cursor.
+    if (dmAgent && dmCursor && dmResult && dmResult.ok !== false) {
+      const dmNextSince =
+        typeof dmResult.nextSince === 'number'
+          ? dmResult.nextSince
+          : (dmResult.cursorState?.usedSinceSeq ?? null);
+      if (typeof dmNextSince === 'number' && Number.isInteger(dmNextSince) && dmNextSince >= 0) {
+        const nextState = {
+          ...(dmCursor.state || {}),
+          sinceSeq: dmNextSince,
+          updatedAt: new Date().toISOString(),
+        };
+        writeCursorState(dmCursor.statePath, nextState);
+      }
+    }
     return 0;
   } else if (command === 'watch') {
     const project = requireOpt(opts, 'project');
@@ -617,6 +1211,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const excludeNodeId = splitCsv(opts['exclude-node']);
     const excludeAgent = splitCsv(opts['exclude-agent']);
     const excludeSelf = opts['exclude-self'] === undefined ? true : Boolean(opts['exclude-self']);
+    const dmAgent = resolveDmAgent(opts);
     const scope = cursorScopeKey(project, {
       command: 'watch',
       taskIds,
@@ -689,6 +1284,8 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const waitMs = optionalInt(opts, 'wait-ms') ?? 20000;
     const limit = Math.min(optionalInt(opts, 'limit') ?? 200, 500);
     const intervalMs = optionalInt(opts, 'interval-ms') ?? 0;
+    let dmCursor = dmAgent ? readDmCursor(cfg, project, dmAgent) : null;
+    let dmSince = dmCursor ? (full ? 0 : (dmCursor.savedSince ?? 0)) : 0;
 
     // silent seed: on first run for broad watches, record cursor at latest without replaying history.
     // Targeted task watches default from 0 so existing directives/events are visible.
@@ -718,17 +1315,54 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     let backoffMs = 1000;
     while (true) {
       let poll;
+      let dmResult = null;
       try {
-        poll = await client.pollEvents(project, {
-          sinceSeq: since,
-          waitMs,
-          limit,
-          ...(taskIds.length > 0 ? { taskId: taskIds } : {}),
-          kind: kinds,
-          ...(excludeNodeId ? { excludeNodeId } : {}),
-          ...(excludeAgent ? { excludeAgent } : {}),
-          ...(excludeSelf ? { excludeSelf: true, selfAgent: agentName } : {}),
-        });
+        if (dmAgent) {
+          const raced = await raceProjectAndDm({
+            cfg,
+            kernel,
+            project,
+            projectPoll: {
+              sinceSeq: since,
+              waitMs,
+              limit,
+              ...(taskIds.length > 0 ? { taskId: taskIds } : {}),
+              kind: kinds,
+              ...(excludeNodeId ? { excludeNodeId } : {}),
+              ...(excludeAgent ? { excludeAgent } : {}),
+              ...(excludeSelf ? { excludeSelf: true, selfAgent: agentName } : {}),
+            },
+            dmAgent,
+            dmSince,
+            dmWaitMs: waitMs,
+            dmLimit: limit,
+          });
+          if (raced.projectResult?.ok) {
+            poll = raced.projectResult.value;
+          } else if (raced.projectResult?.aborted) {
+            poll = {
+              events: [],
+              latestSeq: since,
+              nextSince: since,
+              cursor: since,
+              hasMore: false,
+            };
+          } else {
+            throw new Error(raced.projectResult?.error ?? 'project poll failed');
+          }
+          dmResult = raced.dmResult?.value ?? null;
+        } else {
+          poll = await client.pollEvents(project, {
+            sinceSeq: since,
+            waitMs,
+            limit,
+            ...(taskIds.length > 0 ? { taskId: taskIds } : {}),
+            kind: kinds,
+            ...(excludeNodeId ? { excludeNodeId } : {}),
+            ...(excludeAgent ? { excludeAgent } : {}),
+            ...(excludeSelf ? { excludeSelf: true, selfAgent: agentName } : {}),
+          });
+        }
         backoffMs = 1000;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -749,6 +1383,8 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
             : poll.latestSeq;
       const relevant = (poll.events ?? []).filter((e) => isAddressedToUs(e));
       const hadEvents = relevant.length > 0;
+      const dmMessages = Array.isArray(dmResult?.messages) ? dmResult.messages : [];
+      const hadDm = dmMessages.length > 0;
       let compat = {};
       if (taskIds.length === 1) {
         try {
@@ -760,11 +1396,11 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
         state,
         nextSinceSeq: nextSince,
         deliver: async () => {
-          if (hadEvents || intervalMs <= 0) {
+          if (hadEvents || hadDm || intervalMs <= 0) {
             const out = {
               projectId: project,
               ...compat,
-              found: hadEvents || (compat.unackedCount ?? 0) > 0,
+              found: hadEvents || hadDm || (compat.unackedCount ?? 0) > 0,
               events: relevant,
               sinceSeq: since,
               nextSince,
@@ -781,11 +1417,34 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
               },
               cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: since },
             };
+            if (dmAgent) {
+              out.dm = {
+                ...dmResult,
+                cursorState: dmCursor
+                  ? {
+                      path: dmCursor.statePath,
+                      savedSinceSeq: dmCursor.savedSince,
+                      usedSinceSeq: dmSince,
+                      full,
+                    }
+                  : undefined,
+              };
+            }
             if (opts.json) io.out(JSON.stringify(out, null, 2));
-            else if (hadEvents) {
+            else if (hadEvents || hadDm) {
               io.out(`WATCH ${project}: ${relevant.length} event(s) cursor=${nextSince}`);
               for (const e of relevant)
                 io.out(`#${e.seq} type=${e.type ?? 'unknown'} ${e.summary ?? ''}`.trimEnd());
+              if (hadDm) {
+                io.out(
+                  `DM ${dmAgent}: ${dmMessages.length} message(s) nextSince=${dmResult?.nextSince ?? ''}`,
+                );
+                for (const msg of dmMessages) {
+                  io.out(
+                    `  dm#${msg.seq} from=${msg.fromAgentId ?? ''} ${(msg.body ?? '').slice(0, 120)}`.trimEnd(),
+                  );
+                }
+              }
             } else {
               io.out(
                 `WATCH ${project}: 0 event(s) cursor=${nextSince} latestSeq=${poll.latestSeq}`,
@@ -796,7 +1455,25 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       });
       state = readCursorState(statePath) ?? state;
       since = nextSince;
-      if (hadEvents) {
+      // Advance DM cursor only after delivery (at-least-once), separate state file.
+      if (dmAgent && dmCursor && dmResult && dmResult.ok !== false) {
+        const dmNextSince = typeof dmResult.nextSince === 'number' ? dmResult.nextSince : null;
+        if (typeof dmNextSince === 'number' && Number.isInteger(dmNextSince) && dmNextSince >= 0) {
+          const nextDmState = {
+            ...(dmCursor.state || {}),
+            sinceSeq: dmNextSince,
+            updatedAt: new Date().toISOString(),
+          };
+          writeCursorState(dmCursor.statePath, nextDmState);
+          dmCursor = { ...dmCursor, state: nextDmState, savedSince: dmNextSince };
+          dmSince = dmNextSince;
+        }
+      } else if (dmAgent && dmCursor) {
+        // Refresh local view of cursor state even on error (no advance).
+        dmCursor = readDmCursor(cfg, project, dmAgent);
+        dmSince = full ? 0 : (dmCursor.savedSince ?? dmSince);
+      }
+      if (hadEvents || hadDm) {
         if (intervalMs <= 0) {
           cleanupLock();
           return 0;
@@ -807,7 +1484,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
         continue;
       }
       // one-shot: if no events, keep waiting (long poll already waited); but we should exit after one poll window
-      if (!hadEvents) {
+      if (!hadEvents && !hadDm) {
         cleanupLock();
         return 0;
       }
@@ -819,25 +1496,81 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const resumeSessionId = opts.resume ?? opts.session ?? null;
     const model = opts.model ?? null;
     const dryRun = Boolean(opts['dry-run'] || opts['print-only']);
+    const identityOverride =
+      typeof opts.identity === 'string' && opts.identity.trim() !== ''
+        ? sanitizeAgentId(opts.identity.trim())
+        : null;
+    const unsetEnvNames = parseUnsetEnvNames(opts['unset-env']);
+    let envFromVars = {};
+    let envFromNames = [];
+    let envFromError = null;
+    if (typeof opts['env-from'] === 'string' && opts['env-from'].trim() !== '') {
+      try {
+        const loaded = loadEnvFromFile(opts['env-from']);
+        envFromVars = loaded.vars;
+        envFromNames = loaded.names;
+      } catch (err) {
+        envFromError = err instanceof Error ? err.message : String(err);
+        // Do not fail for dry-run? For launch this is a real config error.
+        throw new Error(`Failed to load --env-from: ${envFromError}`);
+      }
+    }
     // Default the child cwd to this checkout so the bootstrap's relative CLI commands resolve.
     const cwd =
       opts.cwd ??
       opts.worktree ??
       path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const normalizedAgent = String(agent || '')
+      .trim()
+      .toLowerCase();
+    const identity = identityOverride || defaultLaunchAgentId(normalizedAgent, task);
+    const sessionPlan = preassignSessionId(normalizedAgent, { resumeSessionId });
     const spec = buildLaunchSpec({
       agent,
       projectId: project,
       taskId: task,
       configPath: cfg.configPath,
       resumeSessionId,
+      sessionId: sessionPlan.sessionId,
+      resume: sessionPlan.resumed,
       model,
       cwd: cwd ?? null,
+      agentId: identity,
     });
     if (opts['agent-cmd']) spec.command = String(opts['agent-cmd']);
 
     let claimedTask = null;
     let claimState = 'dry_run';
+    let registration = { status: dryRun ? 'skipped_dry_run' : 'pending', agentId: identity };
+    let sessionId = sessionPlan.sessionId ?? null;
+
     if (!dryRun) {
+      // Register or resume DM agent identity before launch. Non-fatal.
+      try {
+        const reg = await registerOrResumeAgent(client, cfg, {
+          project,
+          agentId: identity,
+          displayName: identity,
+          sessionId,
+          harness: spec.agent,
+          machine: opts.machine ?? process.env['INTENTMEANS_MACHINE'] ?? osHostname(),
+          resumeHint: sessionId ? `session:${sessionId}` : `task:${task}`,
+          taskIds: [task],
+        });
+        registration = {
+          status: reg.created ? 'created' : 'resumed',
+          agentId: identity,
+          secretStored: reg.secretStored,
+          created: reg.created,
+        };
+      } catch (err) {
+        registration = {
+          status: 'error',
+          agentId: identity,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
       // Claim or verify the claim, then record execution metadata.
       try {
         claimedTask = await client.claimTask(project, task, {
@@ -880,6 +1613,33 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       } catch {
         // non-fatal: launch can still proceed
       }
+
+      // Best-effort: record task->session link on the identity (never fails launch).
+      try {
+        const secret = loadLocalSecret(cfg.configDir, project, identity);
+        if (secret) {
+          await client.request(
+            `/api/lan/projects/${encodeURIComponent(project)}/agents/${encodeURIComponent(identity)}/links`,
+            {
+              method: 'POST',
+              body: {
+                taskId: task,
+                sessionId: sessionId ?? undefined,
+                note: `launched ${spec.agent} for ${task}`,
+              },
+              headers: { 'X-IntentMeans-Agent-Secret': secret },
+            },
+          );
+        }
+      } catch {
+        // non-fatal
+      }
+    } else {
+      registration = {
+        status: 'skipped_dry_run',
+        agentId: identity,
+        planned: true,
+      };
     }
 
     const sidecar = {
@@ -903,29 +1663,62 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       projectId: project,
       taskId: task,
       agent: spec.agent,
+      identity,
+      sessionId,
       claimState,
+      registration,
       task: claimedTask,
       prompt: spec.prompt,
       command: spec.command,
       args: spec.args,
       env: spec.env,
+      envControls: {
+        unset: unsetEnvNames,
+        loadedFromFile: envFromNames,
+        envFrom: typeof opts['env-from'] === 'string' ? path.resolve(opts['env-from']) : null,
+      },
       cwd: cwd ?? null,
       sidecar,
       dryRun,
-      sessionId: resumeSessionId ?? null,
     };
 
     if (!dryRun) {
-      const childEnv = { ...process.env, ...spec.env };
+      const mergedEnv = { ...process.env, ...spec.env };
       // For claude, ensure API key vars are unset (directive requires this).
       if (spec.agent === 'claude') {
-        delete childEnv.ANTHROPIC_API_KEY;
-        delete childEnv.ANTHROPIC_AUTH_TOKEN;
+        delete mergedEnv.ANTHROPIC_API_KEY;
+        delete mergedEnv.ANTHROPIC_AUTH_TOKEN;
       }
+      const controlled = applyEnvControls(mergedEnv, {
+        unsetEnv: unsetEnvNames,
+        envFromVars,
+      });
+      // Re-apply claude safety after controls? No: explicit controls should win as documented,
+      // but we must not accidentally reintroduce secrets. The user asked for explicit controls;
+      // --env-from may set them deliberately, and --unset-env may remove them. We honor controls.
+      // Keep claude defaults only when not explicitly controlled.
+      if (spec.agent === 'claude') {
+        if (!unsetEnvNames.includes('ANTHROPIC_API_KEY') && !('ANTHROPIC_API_KEY' in envFromVars)) {
+          delete controlled.env.ANTHROPIC_API_KEY;
+        }
+        if (
+          !unsetEnvNames.includes('ANTHROPIC_AUTH_TOKEN') &&
+          !('ANTHROPIC_AUTH_TOKEN' in envFromVars)
+        ) {
+          delete controlled.env.ANTHROPIC_AUTH_TOKEN;
+        }
+      }
+      result.envControls = {
+        unset: controlled.unsetNames,
+        loadedFromFile: controlled.loadedNames,
+        envFrom: typeof opts['env-from'] === 'string' ? path.resolve(opts['env-from']) : null,
+      };
+
       let sidecarProc = null;
+      const startedAtMs = Date.now();
       const child = spawn(spec.command, spec.args, {
         stdio: ['ignore', 'inherit', 'inherit'],
-        env: childEnv,
+        env: controlled.env,
         ...(cwd ? { cwd } : {}),
       });
       result.pid = child.pid ?? null;
@@ -966,9 +1759,64 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
         });
       });
       stopSidecar();
+
+      // Codex: capture best-effort session id after start/exit.
+      if (!sessionId && spec.agent === 'codex') {
+        try {
+          const captured = findCodexSessionId({ cwd, startedAtMs });
+          if (captured) {
+            sessionId = captured;
+            result.sessionId = captured;
+            result.sessionCapture = { status: 'captured', source: 'codex-sessions' };
+            // Best-effort: update identity link with the captured session.
+            try {
+              const secret = loadLocalSecret(cfg.configDir, project, identity);
+              if (secret) {
+                await client.request(
+                  `/api/lan/projects/${encodeURIComponent(project)}/agents/${encodeURIComponent(identity)}/register`,
+                  {
+                    method: 'POST',
+                    body: {
+                      agentId: identity,
+                      agentSecret: secret,
+                      sessionId: captured,
+                      harness: spec.agent,
+                      machine: opts.machine ?? process.env['INTENTMEANS_MACHINE'] ?? osHostname(),
+                      resumeHint: `session:${captured}`,
+                      taskIds: [task],
+                    },
+                    headers: { 'X-IntentMeans-Agent-Secret': secret },
+                  },
+                );
+                await client.request(
+                  `/api/lan/projects/${encodeURIComponent(project)}/agents/${encodeURIComponent(identity)}/links`,
+                  {
+                    method: 'POST',
+                    body: {
+                      taskId: task,
+                      sessionId: captured,
+                      note: `codex session captured for ${task}`,
+                    },
+                    headers: { 'X-IntentMeans-Agent-Secret': secret },
+                  },
+                );
+              }
+            } catch {
+              // non-fatal
+            }
+          } else {
+            result.sessionCapture = { status: 'not_found' };
+          }
+        } catch (err) {
+          result.sessionCapture = {
+            status: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
       result.exitCode = exitCode;
       result.sidecar = sidecar;
-      // session id is recorded when passed for resume; live capture is agent-specific/best-effort.
     }
   } else {
     throw new Error(`Unknown command: ${command}`);
