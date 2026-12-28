@@ -16,7 +16,8 @@
         "scripts/lan-client.mjs",
         "scripts/lan-model.mjs",
         "scripts/machine-coord.mjs",
-        "scripts/sync-parallel.mjs"
+        "scripts/sync-parallel.mjs",
+        "scripts/lan-coord.mjs"
       ],
       "ignoreDependencies": [
         "@electric-sql/pglite",
