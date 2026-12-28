@@ -738,8 +738,67 @@ function appendUsageLog(root: string, entry: Record<string, unknown>): void {
   }
 }
 
+function allocateQueueSequence(dir: string): number {
+  mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(dir, '.seq.lock');
+  const seqPath = path.join(dir, '.seq');
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    try {
+      mkdirSync(lockPath);
+    } catch (error) {
+      if (errCode(error) !== 'EEXIST') {
+        throw error;
+      }
+      try {
+        const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+        if (ageMs > 10_000) {
+          rmSync(lockPath, { recursive: true, force: true });
+        }
+      } catch {
+        // Lock may have been released while we inspected it.
+      }
+      // Brief backoff to avoid a tight spin under contention.
+      try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+      } catch {
+        const until = Date.now() + 2;
+        while (Date.now() < until) {
+          // Busy-wait fallback when Atomics.wait is unavailable.
+        }
+      }
+      continue;
+    }
+    try {
+      let current = 0;
+      try {
+        const raw = readFileSync(seqPath, 'utf8').trim();
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          current = parsed;
+        }
+      } catch {
+        // Missing or corrupt sequence file starts at 0.
+      }
+      const next = current + 1;
+      const tmp = `${seqPath}.tmp-${process.pid}-${randomUUID()}`;
+      writeFileSync(tmp, `${next}\n`, 'utf8');
+      renameSync(tmp, seqPath);
+      return next;
+    } finally {
+      try {
+        rmSync(lockPath, { recursive: true, force: true });
+      } catch {
+        // Best-effort lock release.
+      }
+    }
+  }
+  // Extremely unlikely contention fallback: still produce a sortable name.
+  return Date.now();
+}
+
 function makeQueueTicket(
   ctx: ResolvedContext,
+  dir: string,
   label: string,
   cwd: string,
 ): { ticket: QueueTicket; fileName: string } {
@@ -751,8 +810,13 @@ function makeQueueTicket(
     label,
     cwd,
   };
-  const padded = String(Math.trunc(now)).padStart(13, '0');
-  return { ticket, fileName: `${padded}-${process.pid}-${randomUUID()}.json` };
+  const paddedMs = String(Math.trunc(now)).padStart(13, '0');
+  const seq = allocateQueueSequence(dir);
+  const paddedSeq = String(Math.trunc(seq)).padStart(8, '0');
+  return {
+    ticket,
+    fileName: `${paddedMs}-${paddedSeq}-${process.pid}-${randomUUID()}.json`,
+  };
 }
 
 function enqueueTicket(
@@ -763,7 +827,7 @@ function enqueueTicket(
 ): { ticketPath: string; ticket: QueueTicket } {
   mkdirSync(dir, { recursive: true });
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const { ticket, fileName } = makeQueueTicket(ctx, label, cwd);
+    const { ticket, fileName } = makeQueueTicket(ctx, dir, label, cwd);
     const ticketPath = path.join(dir, fileName);
     if (atomicPublishJson(ticketPath, ticket)) {
       return { ticketPath, ticket };
@@ -791,12 +855,64 @@ function normalizeTicket(
   };
 }
 
+interface TicketSortKey {
+  ms: number;
+  seq: number;
+  pid: number;
+  name: string;
+}
+
+function parseTicketSortKey(fileName: string): TicketSortKey {
+  // New format: <ms13>-<seq>-<pid>-<uuid>.json
+  const next = /^(\d{13})-(\d+)-(\d+)-([0-9a-f-]{36})\.json$/.exec(fileName);
+  if (next) {
+    return {
+      ms: Number(next[1]),
+      seq: Number(next[2]),
+      pid: Number(next[3]),
+      name: fileName,
+    };
+  }
+  // Legacy format: <ms13>-<pid>-<uuid>.json (pre-sequence; UUID tie-break was random).
+  const legacy = /^(\d{13})-(\d+)-([0-9a-f-]{36})\.json$/.exec(fileName);
+  if (legacy) {
+    return {
+      ms: Number(legacy[1]),
+      seq: -1,
+      pid: Number(legacy[2]),
+      name: fileName,
+    };
+  }
+  // Unknown names sort last, but remain readable/visible.
+  return {
+    ms: Number.POSITIVE_INFINITY,
+    seq: Number.POSITIVE_INFINITY,
+    pid: Number.POSITIVE_INFINITY,
+    name: fileName,
+  };
+}
+
+function compareTicketFileNames(a: string, b: string): number {
+  const ka = parseTicketSortKey(a);
+  const kb = parseTicketSortKey(b);
+  if (ka.ms !== kb.ms) {
+    return ka.ms - kb.ms;
+  }
+  if (ka.seq !== kb.seq) {
+    return ka.seq - kb.seq;
+  }
+  if (ka.pid !== kb.pid) {
+    return ka.pid - kb.pid;
+  }
+  return ka.name.localeCompare(kb.name);
+}
+
 function listQueueTickets(dir: string, ctx: ResolvedContext): TicketClassification[] {
   let names: string[];
   try {
     names = readdirSync(dir)
       .filter((name) => name.endsWith('.json'))
-      .sort((a, b) => a.localeCompare(b));
+      .sort(compareTicketFileNames);
   } catch {
     return [];
   }
