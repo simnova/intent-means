@@ -24,6 +24,7 @@ const USAGE = `Usage:
       [--tls-pin sha256:<fingerprint>] [--data-dir <dir>] [--ttl 300] [--json]
   node scripts/lan-server.mjs nodes [--server <url>] [--tls-cert <base64url-der>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
   node scripts/lan-server.mjs status [--server <url>] [--tls-cert <base64url-der>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
+  node scripts/lan-server.mjs overview [--server <url>] [--tls-cert <base64url-der>] [--tls-pin sha256:<fp>] [--data-dir <dir>] [--json]
 
 Commands:
   serve        Start the LAN coordinator (default bind 127.0.0.1; --lan binds
@@ -36,6 +37,8 @@ Commands:
   pair create  Mint a short-lived, single-use pairing code for a new node.
   nodes        List registered team nodes and their advertised coding agents.
   status       Show health, projects, nodes, and active claims.
+  overview     Unified multi-Mac parallelism & health overview (nodes,
+               per-project task/claim/proposal counts, totals).
 
 Options:
   --host <host>            Bind host (default 127.0.0.1, or 0.0.0.0 with --lan).
@@ -117,6 +120,7 @@ const COMMAND_VALUES = {
   pair: new Set(['server', 'advertise-url', 'data-dir', 'ttl', 'port', 'tls-pin', 'tls-cert']),
   nodes: new Set(['server', 'data-dir', 'port', 'tls-pin', 'tls-cert']),
   status: new Set(['server', 'data-dir', 'port', 'tls-pin', 'tls-cert']),
+  overview: new Set(['server', 'data-dir', 'port', 'tls-pin', 'tls-cert']),
 };
 
 class UsageError extends Error {}
@@ -217,7 +221,7 @@ function parseArgs(argv) {
     const { values, booleans } = parseFlags(rest, 'pair');
     return { command: booleans.has('help') ? '__help' : 'pair', values, booleans };
   }
-  if (first === 'serve' || first === 'nodes' || first === 'status') {
+  if (first === 'serve' || first === 'nodes' || first === 'status' || first === 'overview') {
     const { values, booleans } = parseFlags(tail, first);
     return { command: booleans.has('help') ? '__help' : first, values, booleans };
   }
@@ -540,6 +544,67 @@ function printNodesHuman(nodes) {
   }
 }
 
+function printOverviewHuman(overview) {
+  console.log(`Team overview at ${sanitizeTerminal(overview?.generatedAt ?? '')}`.trimEnd());
+  const nodes = overview?.nodes ?? {};
+  const items = Array.isArray(nodes.items) ? nodes.items : [];
+  console.log(
+    `Nodes: ${sanitizeTerminal(nodes.total ?? items.length)} total, ${sanitizeTerminal(nodes.online ?? 0)} online, ${sanitizeTerminal(nodes.stale ?? 0)} stale`,
+  );
+  if (items.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const node of items) {
+      const label = sanitizeTerminal(node.label ?? node.nodeName ?? node.name ?? 'unknown-node');
+      const hostname = sanitizeTerminal(node.hostname ?? '');
+      console.log(
+        `  ${label}${hostname !== '' && hostname !== label ? ` (${hostname})` : ''} ` +
+          `(${sanitizeTerminal(node.nodeId ?? node.id)}) role=${sanitizeTerminal(node.role)} ` +
+          `agents=${sanitizeTerminal(node.agentsCount ?? 0)} stale=${node.stale ? 'true' : 'false'} ` +
+          `lastSeenAt=${sanitizeTerminal(node.lastSeenAt ?? '')}`.trimEnd(),
+      );
+      if (node.capacity !== undefined && node.capacity !== null) {
+        const capacity = node.capacity;
+        const pools = Array.isArray(capacity.pools)
+          ? capacity.pools
+              .map(
+                (pool) =>
+                  `${sanitizeTerminal(pool.pool)} ${sanitizeTerminal(pool.active)}/${sanitizeTerminal(pool.size)} active, ${sanitizeTerminal(pool.waiting)} waiting`,
+              )
+              .join('; ')
+          : '';
+        console.log(
+          `    capacity: cpu=${sanitizeTerminal(capacity.cpuCount)} load1m=${sanitizeTerminal(capacity.loadAvg1m)} ` +
+            `activeSlots=${sanitizeTerminal(capacity.activeSlots)} waiting=${sanitizeTerminal(capacity.waitingJobs)} ` +
+            `quiesced=${capacity.quiesced ? 'yes' : 'no'}${pools === '' ? '' : ` pools=[${pools}]`}`,
+        );
+      }
+    }
+  }
+  const projects = Array.isArray(overview?.projects) ? overview.projects : [];
+  console.log(`Projects (${projects.length}):`);
+  if (projects.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const project of projects) {
+      console.log(
+        `  ${sanitizeTerminal(project.projectId ?? project.id)} (${sanitizeTerminal(project.name ?? '')}): ` +
+          `open=${sanitizeTerminal(project.open ?? 0)} claimed=${sanitizeTerminal(project.claimed ?? 0)} ` +
+          `expiredLeases=${sanitizeTerminal(project.expiredLeases ?? 0)} completed=${sanitizeTerminal(project.completed ?? 0)} ` +
+          `failed=${sanitizeTerminal(project.failed ?? 0)} activeFileClaims=${sanitizeTerminal(project.activeFileClaims ?? 0)} ` +
+          `claimedFiles=${sanitizeTerminal(project.claimedFilesCount ?? 0)} openProposals=${sanitizeTerminal(project.openProposals ?? 0)} ` +
+          `latestSeq=${sanitizeTerminal(project.latestEventSeq ?? project.latestSeq ?? project.seq ?? 0)}`,
+      );
+    }
+  }
+  const totals = overview?.totals ?? {};
+  console.log(
+    `Totals: open=${sanitizeTerminal(totals.open ?? 0)} claimed=${sanitizeTerminal(totals.claimed ?? 0)} ` +
+      `expiredLeases=${sanitizeTerminal(totals.expiredLeases ?? 0)} completed=${sanitizeTerminal(totals.completed ?? 0)} ` +
+      `failed=${sanitizeTerminal(totals.failed ?? 0)} activeFileClaims=${sanitizeTerminal(totals.activeFileClaims ?? 0)}`,
+  );
+}
+
 async function runServe(values, booleans) {
   const port = values.port !== undefined ? parsePortValue(values.port) : 4310;
   const lan = booleans.has('lan');
@@ -772,6 +837,34 @@ async function runNodes(values, booleans) {
   printNodesHuman(nodes);
 }
 
+async function runOverview(values, booleans) {
+  const kernel = await loadKernel();
+  const dataDir = resolveDataDir(values);
+  const { serverUrl, tlsFingerprint, tlsCertPem } = resolveOwnerServer(values, kernel, dataDir);
+  assertOwnerTokenTransportAllowed(serverUrl);
+  const ownerToken = readOwnerToken(dataDir);
+  const client = new kernel.LanTeamClient({
+    serverUrl,
+    token: ownerToken,
+    nodeId: 'owner',
+    role: 'owner',
+    tlsFingerprint,
+    tlsCertPem,
+  });
+  let overview;
+  if (typeof client.getTeamOverview === 'function') {
+    overview = await client.getTeamOverview();
+  } else {
+    const result = await client.request('/api/team/overview');
+    overview = result?.overview ?? result;
+  }
+  if (booleans.has('json')) {
+    console.log(JSON.stringify({ ...overview, overview }, null, 2));
+    return;
+  }
+  printOverviewHuman(overview);
+}
+
 async function runStatus(values, booleans) {
   const kernel = await loadKernel();
   const dataDir = resolveDataDir(values);
@@ -881,6 +974,8 @@ async function main() {
     await runNodes(parsed.values, parsed.booleans);
   } else if (parsed.command === 'status') {
     await runStatus(parsed.values, parsed.booleans);
+  } else if (parsed.command === 'overview') {
+    await runOverview(parsed.values, parsed.booleans);
   } else {
     throw new UsageError(`Unknown command: ${parsed.command}`);
   }
