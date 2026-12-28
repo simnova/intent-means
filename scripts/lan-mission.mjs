@@ -664,9 +664,19 @@ function mergeHierarchy(dataDir, modelSummariesByProject) {
     if (merged[id]) {
       // allow overlay of parentId only for derived project intent nodes, and allow status/extra fields from stored?
       // "Stored overlay nodes may add a parent for a project intent node..."
-      if (merged[id].derived && merged[id].level === 'project') {
-        if (node.parentId && typeof node.parentId === 'string') {
-          merged[id] = { ...merged[id], parentId: node.parentId, parentOverlay: true };
+      if (merged[id].derived) {
+        if (
+          node.parentId &&
+          typeof node.parentId === 'string' &&
+          node.parentId !== merged[id].parentId
+        ) {
+          merged[id] = {
+            ...merged[id],
+            recordedParentId: merged[id].parentId ?? null,
+            parentId: node.parentId,
+            parentOverlay: true,
+            parentOverlayStatus: node.status ?? 'proposed',
+          };
         }
       }
       // do not override derived recorded content otherwise
@@ -939,7 +949,21 @@ function collectSuccessCriteria(node) {
 }
 
 function formatChainItem(node) {
-  return { id: node.id, level: node.level, title: nodeOneLine(node) };
+  const proposed = !node.derived && (node.status ?? 'proposed') !== 'recorded';
+  return {
+    id: node.id,
+    level: node.level,
+    title: nodeOneLine(node),
+    ...(proposed ? { status: node.status ?? 'proposed' } : {}),
+    ...(node.parentOverlay ? { parentOverlayStatus: node.parentOverlayStatus ?? 'proposed' } : {}),
+  };
+}
+
+function chainItemSuffix(item) {
+  const parts = [];
+  if (item.status) parts.push(item.status);
+  if (item.parentOverlayStatus) parts.push('parent link ' + item.parentOverlayStatus);
+  return parts.length ? ' (' + parts.join(', ') + ')' : '';
 }
 
 function buildBrief({ projectId, task, resolution, mergedNodes }) {
@@ -1005,7 +1029,7 @@ function renderBriefText(brief) {
     lines.push('');
     lines.push('Serves (most specific -> top):');
     for (const item of brief.chain) {
-      lines.push(`- [${item.level}] ${item.id}: ${item.title}`);
+      lines.push(`- [${item.level}] ${item.id}: ${item.title}${chainItemSuffix(item)}`);
     }
   }
   if (brief.purpose) {
@@ -1053,7 +1077,9 @@ function renderBriefText(brief) {
     if (tighter.chain.length > 0) {
       lines2.push('', 'Serves (most specific -> top):');
       for (const item of tighter.chain.slice(0, 8))
-        lines2.push(`- [${item.level}] ${item.id}: ${truncate(item.title, 120)}`);
+        lines2.push(
+          `- [${item.level}] ${item.id}: ${truncate(item.title, 120)}${chainItemSuffix(item)}`,
+        );
       if (tighter.chain.length > 8) lines2.push(`- +${tighter.chain.length - 8} more`);
     }
     if (tighter.purpose) {
@@ -1136,6 +1162,13 @@ function nodeToApi(node) {
     ...(node.modelProjectId ? { modelProjectId: node.modelProjectId } : {}),
     ...(node.intentVersion !== undefined ? { intentVersion: node.intentVersion } : {}),
     ...(node.outcome ? { outcome: node.outcome } : {}),
+    ...(node.parentOverlay
+      ? {
+          parentOverlay: true,
+          recordedParentId: node.recordedParentId ?? null,
+          parentOverlayStatus: node.parentOverlayStatus ?? 'proposed',
+        }
+      : {}),
     ...(node.createdAt ? { createdAt: node.createdAt } : {}),
     ...(node.updatedAt ? { updatedAt: node.updatedAt } : {}),
   };
@@ -1355,7 +1388,7 @@ async function handlePutNode(server, req, res, dataDir, nodeId, principal) {
     [nodeId]: { ...(merged[nodeId] ?? {}), ...incoming, derived: false },
   };
   // if node is derived project intent, this route must not overwrite derived content; but we only allow stored nodes.
-  const overlayOnly = merged[nodeId]?.derived === true && merged[nodeId]?.level === 'project';
+  const overlayOnly = merged[nodeId]?.derived === true;
   if (merged[nodeId]?.derived && !overlayOnly) {
     sendJson(res, 409, {
       error: 'DERIVED_NODE',
@@ -1387,7 +1420,7 @@ async function handlePutNode(server, req, res, dataDir, nodeId, principal) {
   const node = overlayOnly
     ? {
         id: nodeId,
-        level: 'project',
+        level: merged[nodeId].level,
         title: merged[nodeId].title,
         purpose: '',
         endState: '',
