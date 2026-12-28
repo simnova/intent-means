@@ -778,7 +778,9 @@ function resolveTaskIntent({ projectId, task, links, hierarchy, mergedNodes, der
   if (explicit && isRecord(explicit)) {
     const intentId = asString(explicit.intentId);
     if (intentId && isKnownNode(mergedNodes, intentId)) {
-      const isAutoDefault = asString(explicit.linkedBy) === 'mission-briefs-default';
+      const isAutoDefault =
+        asString(explicit.linkedBy) === 'mission-briefs-default' ||
+        asString(explicit.reason) === 'backfill default mission intent link';
       if (isAutoDefault) {
         const specific =
           (taskIntentId && isKnownNode(mergedNodes, taskIntentId) && taskIntentId) ||
