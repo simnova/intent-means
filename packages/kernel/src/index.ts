@@ -208,6 +208,7 @@ export {
   type FetchFn,
   isLoopbackHost,
   isPrivateLanHost,
+  isTaskDeferred,
   isTaskOpen,
   isTaskSuitableForNode,
   LAN_NODE_STALE_MS,

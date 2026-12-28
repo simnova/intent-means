@@ -334,9 +334,14 @@ const BOOLEAN_FLAGS = new Set([
   'failed',
   'merge',
   'replace',
+  'deferred',
+  'hold',
 ]);
 const COMMAND_BOOLEAN_VALUES = {
   heartbeat: new Set(['with-capacity']),
+  'task-create': new Set(['deferred', 'hold']),
+  'task-defer': new Set(['hold']),
+  'task-hold': new Set(['hold']),
   'task-complete': new Set(['failed']),
   'task-reclaim': new Set(['release']),
   'task-link': new Set(['merge', 'replace']),
@@ -474,6 +479,7 @@ const COMMAND_VALUES = {
     'require-agent',
     'prefer-agent',
     'files',
+    'status',
     'rationale',
     'description-file',
   ]),
@@ -518,9 +524,32 @@ const COMMAND_VALUES = {
     'project',
     'task',
     'intent',
+    'status',
     'version',
     'rationale',
     'description-file',
+  ]),
+  'task-defer': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'reason',
+    'reason-file',
+    'version',
+  ]),
+  'task-hold': new Set([
+    'config',
+    'server',
+    'tls-pin',
+    'tls-cert',
+    'project',
+    'task',
+    'reason',
+    'reason-file',
+    'version',
   ]),
   'task-release': new Set([
     'config',
@@ -2300,9 +2329,18 @@ async function main() {
         'Warning: task-create omitted --intent, so this task will have intentId null. Pass --intent <intentId> to link it to a parent intent, or link it later with task-update --project <project> --task <taskId> --intent <intentId>.',
       );
     }
+    const status =
+      values.status !== undefined && values.status.trim() !== ''
+        ? values.status.trim()
+        : booleans.has('hold')
+          ? 'hold'
+          : booleans.has('deferred')
+            ? 'deferred'
+            : undefined;
     const task = await client.createTask(project, {
       title,
       ...(values.intent !== undefined ? { intentId: values.intent } : {}),
+      ...(status !== undefined ? { status } : {}),
       ...(values.priority !== undefined
         ? { priority: parseInteger('priority', values.priority) }
         : {}),
@@ -2383,9 +2421,11 @@ async function main() {
     const description = resolveDescriptionOption(values);
     const intent =
       values.intent !== undefined && values.intent.trim() !== '' ? values.intent : undefined;
-    if (intent === undefined && description === undefined) {
+    const status =
+      values.status !== undefined && values.status.trim() !== '' ? values.status.trim() : undefined;
+    if (intent === undefined && description === undefined && status === undefined) {
       throw new UsageError(
-        'Missing required option: --intent <intentId> or --description <d> / --description-file <path>',
+        'Missing required option: --intent <intentId>, --status <status>, or --description <d> / --description-file <path>',
       );
     }
     let expectedVersion;
@@ -2402,6 +2442,7 @@ async function main() {
     }
     const task = await client.updateTask(project, taskId, {
       ...(intent !== undefined ? { intentId: intent } : {}),
+      ...(status !== undefined ? { status } : {}),
       ...(description !== undefined ? { description } : {}),
       expectedVersion,
     });
@@ -2412,9 +2453,48 @@ async function main() {
       if (intent !== undefined) {
         console.log(`  intentId: ${sanitizeTerminal(task.intentId ?? '')}`);
       }
+      if (status !== undefined) {
+        console.log(`  status: ${sanitizeTerminal(task.status ?? status)}`);
+      }
       if (description !== undefined) {
         console.log(`  description: ${sanitizeTerminal(task.description ?? description)}`);
       }
+    }
+    return;
+  }
+
+  if (command === 'task-defer' || command === 'task-hold') {
+    const project = requireValue(values, 'project');
+    const taskId = requireValue(values, 'task');
+    const targetStatus = command === 'task-hold' || booleans.has('hold') ? 'hold' : 'deferred';
+    const reason = resolveTextFileOption(values, {
+      inlineKey: 'reason',
+      inlineFlag: 'reason',
+      fileFlag: 'reason-file',
+      label: 'reason',
+      maxLength: MAX_TASK_SUMMARY_LENGTH,
+    });
+    let expectedVersion;
+    if (values.version !== undefined) {
+      expectedVersion = parsePositiveInteger('expected-version', values.version);
+    } else {
+      const context = await client.getTaskContext(project, taskId, { full: true });
+      const taskRecord =
+        context.task !== null && typeof context.task === 'object' ? context.task : context;
+      expectedVersion = taskRecord.version;
+      if (typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion)) {
+        throw new Error('Could not read the current task version; pass --expected-version <n>');
+      }
+    }
+    const task = await client.updateTask(project, taskId, {
+      status: targetStatus,
+      ...(reason !== undefined ? { resultSummary: reason } : {}),
+      expectedVersion,
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ...task, task }, null, 2));
+    } else {
+      printTaskHuman(task, targetStatus === 'hold' ? 'Held task' : 'Deferred task');
     }
     return;
   }
