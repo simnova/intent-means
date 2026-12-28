@@ -1,8 +1,57 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type { SqlClient } from '@intentmeans/db';
 import { hashToken, IntentMeansError, randomId, randomToken, safeEqual } from '@intentmeans/kernel';
 import { asIso, asNumber, asString } from './json.js';
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const ENC_PREFIX = 'enc:v1:';
+
+function sessionSecret(): string | null {
+  const secret = process.env.INTENTMEANS_SESSION_SECRET ?? process.env.GITHUB_CLIENT_SECRET ?? '';
+  return secret.length > 0 ? secret : null;
+}
+
+function sessionKey(secret: string): Buffer {
+  return createHash('sha256').update(secret).digest();
+}
+
+function encryptOauthToken(token: string): string {
+  const secret = sessionSecret();
+  if (!secret) {
+    return token;
+  }
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', sessionKey(secret), iv);
+  const ciphertext = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return ENC_PREFIX + Buffer.concat([iv, tag, ciphertext]).toString('base64');
+}
+
+function decryptOauthToken(value: string): string {
+  if (!value.startsWith(ENC_PREFIX)) {
+    return value;
+  }
+  const secret = sessionSecret();
+  if (!secret) {
+    throw new IntentMeansError('UNAUTHORIZED', 'Invalid UI session');
+  }
+  try {
+    const raw = Buffer.from(value.slice(ENC_PREFIX.length), 'base64');
+    if (raw.length < 12 + 16 + 1) {
+      throw new Error('ciphertext too short');
+    }
+    const iv = raw.subarray(0, 12);
+    const tag = raw.subarray(12, 28);
+    const ciphertext = raw.subarray(28);
+    const decipher = createDecipheriv('aes-256-gcm', sessionKey(secret), iv);
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return plaintext.toString('utf8');
+  } catch {
+    // Missing/changed secret or tampered ciphertext: treat as invalid session.
+    throw new IntentMeansError('UNAUTHORIZED', 'Invalid UI session');
+  }
+}
 
 type UiSession = {
   id: string;
@@ -12,16 +61,30 @@ type UiSession = {
   expiresAt: string;
 };
 
+async function purgeExpiredUiSessions(db: SqlClient): Promise<number> {
+  const rows = await db.query<{ id: string }>(
+    `DELETE FROM ui_sessions WHERE expires_at <= now() RETURNING id`,
+  );
+  return rows.length;
+}
+
 export async function createUiSession(
   db: SqlClient,
   input: { githubUserId: number; login: string; oauthToken: string },
 ): Promise<{ sessionId: string; expiresAt: string }> {
+  await purgeExpiredUiSessions(db);
   const sessionId = randomToken();
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
   await db.query(
     `INSERT INTO ui_sessions (id, github_user_id, login, oauth_token, expires_at)
      VALUES ($1, $2, $3, $4, $5)`,
-    [hashToken(sessionId), input.githubUserId, input.login, input.oauthToken, expiresAt],
+    [
+      hashToken(sessionId),
+      input.githubUserId,
+      input.login,
+      encryptOauthToken(input.oauthToken),
+      expiresAt,
+    ],
   );
   return { sessionId, expiresAt };
 }
@@ -30,19 +93,21 @@ export async function readUiSession(db: SqlClient, sessionId: string | null): Pr
   if (!sessionId) {
     throw new IntentMeansError('UNAUTHORIZED', 'Missing UI session');
   }
-  const rows = await db.query(`SELECT * FROM ui_sessions WHERE id = $1`, [hashToken(sessionId)]);
+  const hashed = hashToken(sessionId);
+  const rows = await db.query(`SELECT * FROM ui_sessions WHERE id = $1`, [hashed]);
   const row = rows[0];
   if (!row) {
     throw new IntentMeansError('UNAUTHORIZED', 'Invalid UI session');
   }
   if (new Date(asString(row.expires_at)).getTime() <= Date.now()) {
+    await db.query(`DELETE FROM ui_sessions WHERE id = $1`, [hashed]);
     throw new IntentMeansError('UNAUTHORIZED', 'Expired UI session');
   }
   return {
     id: asString(row.id),
     githubUserId: asNumber(row.github_user_id),
     login: asString(row.login),
-    oauthToken: asString(row.oauth_token),
+    oauthToken: decryptOauthToken(asString(row.oauth_token)),
     expiresAt: asIso(row.expires_at),
   };
 }

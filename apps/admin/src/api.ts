@@ -218,6 +218,7 @@ export type AdminToken = {
   principal_role: string;
   github_login: string | null;
   github_user_id: number | null;
+  issued_by: string | null;
   expires_at: string;
   revoked_at: string | null;
   status: 'active' | 'revoked' | 'expired';
@@ -228,6 +229,7 @@ export type AdminInvite = {
   github_login: string;
   github_user_id: number;
   role: string;
+  closer_scope: { constraint_ids: string[]; surfaces: string[] } | null;
   invited_by: string;
   created_at: string;
   expires_at: string;
@@ -309,7 +311,11 @@ export async function revokeProjectMember(
 
 export async function createProjectInvite(
   projectId: string,
-  body: { github_login: string; role: string },
+  body: {
+    github_login: string;
+    role: string;
+    closer_scope?: { constraint_ids: string[]; surfaces: string[] };
+  },
 ): Promise<{ invite: AdminInvite }> {
   return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/invites`, {
     method: 'POST',
