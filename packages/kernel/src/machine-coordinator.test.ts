@@ -75,6 +75,24 @@ function deadPid(): number {
   return 999_999;
 }
 
+function runNodeScriptAsync(script: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe' });
+    const chunks: Buffer[] = [];
+    const errors: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => errors.push(chunk));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      } else {
+        reject(new Error(`child exited with ${code}: ${Buffer.concat(errors).toString('utf8')}`));
+      }
+    });
+  });
+}
+
 function runNodeScript(script: string, env: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', script], { env, stdio: 'pipe' });
@@ -287,6 +305,126 @@ describe('machine slot coordination', () => {
     await Promise.all(waiters);
 
     expect(events).toEqual(labels);
+  });
+
+  it('never hands out duplicate sequences when a stale .seq.lock is left behind by a paused holder', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const fixedNow = 1_700_000_000_000;
+    writeHolder(root, 'heavy', 0, {
+      pid: process.pid,
+      hostname: hostname(),
+      startedAt: new Date(fixedNow).toISOString(),
+      cwd: '/holder',
+      label: 'holder',
+      token: 'holder-token',
+    });
+    const queueDir = path.join(root, 'heavy', 'queue');
+    mkdirSync(queueDir, { recursive: true });
+    // Legacy counter from before the marker-based allocator.
+    writeFileSync(path.join(queueDir, '.seq'), '10\n', 'utf8');
+    // Simulate a lock left by a holder that was paused for far longer than the old 10 s stale threshold.
+    const staleLock = path.join(queueDir, '.seq.lock');
+    mkdirSync(staleLock);
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(staleLock, old, old);
+
+    const moduleUrl = new URL('./machine-coordinator.ts', import.meta.url).href;
+    const childCount = 4;
+    const perChild = 4;
+    const children: Promise<string>[] = [];
+    for (let index = 0; index < childCount; index += 1) {
+      const script = `
+        const { withMachineSlot } = await import(${JSON.stringify(moduleUrl)});
+        const options = { lockRoot: ${JSON.stringify(root)}, env: {}, poolSizes: { heavy: 1 }, now: () => ${fixedNow}, pollIntervalMs: 5, waitTimeoutMs: 20000 };
+        const pending = [];
+        for (let i = 0; i < ${perChild}; i += 1) {
+          pending.push(withMachineSlot('heavy', 'child-${index}-' + i, async () => undefined, options));
+        }
+        process.stdout.write('queued');
+        await Promise.all(pending);
+      `;
+      children.push(runNodeScriptAsync(script));
+    }
+
+    const expected = childCount * perChild;
+    const ticketSeqs = (): number[] =>
+      readdirSync(queueDir)
+        .filter((name) => /^\d{13}-\d+-\d+-[0-9a-f-]{36}\.json$/.test(name))
+        .map((name) => Number(name.split('-')[1]));
+    const deadline = Date.now() + 15_000;
+    while (ticketSeqs().length < expected && Date.now() < deadline) {
+      await delay(25);
+    }
+    const seqs = ticketSeqs().sort((a, b) => a - b);
+    expect(seqs).toHaveLength(expected);
+    expect(new Set(seqs).size).toBe(expected);
+    // Continues from the legacy counter without reusing or skipping into duplicates.
+    expect(seqs).toEqual(Array.from({ length: expected }, (_, i) => 11 + i));
+    // The stale lock is ignored rather than fought over.
+    expect(existsSync(staleLock)).toBe(true);
+    // Legacy counter stays monotonic for older readers.
+    expect(Number(readFileSync(path.join(queueDir, '.seq'), 'utf8').trim())).toBe(10 + expected);
+    // Compaction keeps only the highest marker.
+    const markers = readdirSync(path.join(queueDir, '.seq.d')).filter((name) =>
+      /^\d{16}$/.test(name),
+    );
+    expect(markers).toEqual([String(10 + expected).padStart(16, '0')]);
+
+    rmSync(path.join(root, 'heavy', 'slot-0.json'), { force: true });
+    await Promise.all(children);
+  }, 30_000);
+
+  it('keeps sequences unique and increasing when the legacy .seq counter is lost or regresses', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const fixedNow = 1_700_000_000_000;
+    const options = {
+      lockRoot: root,
+      env: {} as NodeJS.ProcessEnv,
+      poolSizes: { heavy: 1 },
+      now: () => fixedNow,
+      pollIntervalMs: 5,
+      waitTimeoutMs: 5000,
+    };
+    writeHolder(root, 'heavy', 0, {
+      pid: process.pid,
+      hostname: hostname(),
+      startedAt: new Date(fixedNow).toISOString(),
+      cwd: '/holder',
+      label: 'holder',
+      token: 'holder-token',
+    });
+    const queueDir = path.join(root, 'heavy', 'queue');
+    const seqOf = (label: string): number => {
+      const name = readdirSync(queueDir).find((entry) => {
+        if (!entry.endsWith('.json')) return false;
+        const ticket = JSON.parse(readFileSync(path.join(queueDir, entry), 'utf8')) as {
+          label?: string;
+        };
+        return ticket.label === label;
+      });
+      expect(name).toBeDefined();
+      return Number((name ?? '').split('-')[1]);
+    };
+
+    const waiters: Promise<void>[] = [];
+    waiters.push(withMachineSlot('heavy', 'w1', async () => undefined, options));
+    await delay(30);
+    expect(seqOf('w1')).toBe(1);
+
+    // Lose the legacy counter entirely: the marker high-water mark must still advance.
+    rmSync(path.join(queueDir, '.seq'), { force: true });
+    waiters.push(withMachineSlot('heavy', 'w2', async () => undefined, options));
+    await delay(30);
+    expect(seqOf('w2')).toBe(2);
+
+    // Regress the legacy counter (as a racing legacy writer could): no reuse.
+    writeFileSync(path.join(queueDir, '.seq'), '0\n', 'utf8');
+    waiters.push(withMachineSlot('heavy', 'w3', async () => undefined, options));
+    await delay(30);
+    expect(seqOf('w3')).toBe(3);
+
+    rmSync(path.join(root, 'heavy', 'slot-0.json'), { force: true });
+    await Promise.all(waiters);
   });
 
   it('reads legacy queue ticket file names alongside new-format tickets', async () => {
