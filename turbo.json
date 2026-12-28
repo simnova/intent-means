@@ -62,7 +62,19 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/combine-insertions.mjs",
-        "$TURBO_ROOT$/scripts/integrate-parallel.mjs"
+        "$TURBO_ROOT$/scripts/integrate-parallel.mjs",
+        "$TURBO_ROOT$/scripts/lan-agent-dm.mjs",
+        "$TURBO_ROOT$/scripts/lan-cli-ergonomics.test.mjs",
+        "$TURBO_ROOT$/scripts/lan-client.mjs",
+        "$TURBO_ROOT$/scripts/lan-coord.mjs",
+        "$TURBO_ROOT$/scripts/lan-dm-context.test.mjs",
+        "$TURBO_ROOT$/scripts/lan-dm-integration.test.mjs",
+        "$TURBO_ROOT$/scripts/lan-dm-shared.mjs",
+        "$TURBO_ROOT$/scripts/lan-dm.mjs",
+        "$TURBO_ROOT$/scripts/lan-dm.test.mjs",
+        "$TURBO_ROOT$/scripts/lan-join.mjs",
+        "$TURBO_ROOT$/scripts/lan-mission.mjs",
+        "$TURBO_ROOT$/scripts/lan-state.mjs"
       ],
       "outputs": []
     },
