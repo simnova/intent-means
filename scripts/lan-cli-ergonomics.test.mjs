@@ -583,4 +583,154 @@ describe('LAN CLI summary files, length errors, and intent linking', () => {
     const help = await runClient(['--help']);
     assert.match(help.stdout, /--unlinked/);
   });
+
+  it('filters tasks by --intent <id>, trims the id, and combines with --status', async () => {
+    const a1 = await owner.request('/api/lan/projects/intent-means/tasks', {
+      method: 'POST',
+      body: { title: 'intent-filter OUT-A open', intentId: 'OUT-A' },
+    });
+    const root = await owner.request('/api/lan/projects/intent-means/tasks', {
+      method: 'POST',
+      body: { title: 'intent-filter root open', intentId: 'intent:prj_intentmeans' },
+    });
+    const a1Id = a1.id ?? a1.task.id;
+    const rootId = root.id ?? root.task.id;
+
+    const api = await owner.request('/api/lan/projects/intent-means/tasks?intentId=%20OUT-A%20');
+    const apiIds = api.tasks.map((task) => task.id);
+    assert.ok(apiIds.includes(a1Id));
+    assert.equal(apiIds.includes(rootId), false);
+    for (const task of api.tasks) assert.equal(task.intentId, 'OUT-A');
+
+    const cli = await runClient([
+      '--config',
+      workerCfg,
+      'tasks',
+      '--project',
+      'intent-means',
+      '--intent',
+      ' OUT-A ',
+      '--json',
+    ]);
+    assert.equal(cli.status, 0, cli.stderr);
+    const cliTasks = JSON.parse(cli.stdout).tasks;
+    const cliIds = cliTasks.map((task) => task.id);
+    assert.ok(cliIds.includes(a1Id));
+    assert.equal(cliIds.includes(rootId), false);
+    for (const task of cliTasks) assert.equal(task.intentId, 'OUT-A');
+
+    const claimed = await owner.request(
+      `/api/lan/projects/intent-means/tasks/${encodeURIComponent(a1Id)}/claim`,
+      { method: 'POST', body: {} },
+    );
+    assert.ok(claimed);
+    const openOnly = await runClient([
+      '--config',
+      ownerCfg,
+      'tasks',
+      '--project',
+      'intent-means',
+      '--intent',
+      'OUT-A',
+      '--status',
+      'open',
+      '--json',
+    ]);
+    assert.equal(openOnly.status, 0, openOnly.stderr);
+    const openTasks = JSON.parse(openOnly.stdout).tasks;
+    assert.equal(
+      openTasks.some((task) => task.id === a1Id),
+      false,
+    );
+    for (const task of openTasks) {
+      assert.equal(task.intentId, 'OUT-A');
+      assert.equal(task.status, 'open');
+    }
+    const claimedOnly = await owner.request(
+      '/api/lan/projects/intent-means/tasks?intentId=OUT-A&status=claimed',
+    );
+    assert.ok(claimedOnly.tasks.some((task) => task.id === a1Id));
+    for (const task of claimedOnly.tasks) {
+      assert.equal(task.intentId, 'OUT-A');
+      assert.equal(task.status, 'claimed');
+    }
+
+    const help = await runClient(['--help']);
+    assert.match(help.stdout, /--intent <id>/);
+    assert.match(help.stdout, /\?intentId=<id>/);
+  });
+
+  it('rejects combining intentId with unlinked=true (API 400 and CLI usage error)', async () => {
+    await assert.rejects(
+      owner.request('/api/lan/projects/intent-means/tasks?intentId=OUT-A&unlinked=true'),
+      (error) => {
+        assert.equal(error.status, 400);
+        assert.equal(error.body?.error, 'CONFLICTING_FILTERS');
+        assert.match(error.body?.message ?? '', /cannot be combined/);
+        return true;
+      },
+    );
+    // unlinked=false does not conflict with an intent filter.
+    const ok = await owner.request(
+      '/api/lan/projects/intent-means/tasks?intentId=OUT-A&unlinked=false',
+    );
+    for (const task of ok.tasks) assert.equal(task.intentId, 'OUT-A');
+
+    const cli = await runClient([
+      '--config',
+      workerCfg,
+      'tasks',
+      '--project',
+      'intent-means',
+      '--intent',
+      'OUT-A',
+      '--unlinked',
+      '--json',
+    ]);
+    assert.equal(cli.status, 2);
+    assert.match(cli.stderr, /--intent <id> and --unlinked cannot be combined/);
+    assert.equal(cli.stdout.trim(), '');
+  });
+
+  it('surfaces structured API error codes such as [UNKNOWN_INTENT] in CLI stderr', async () => {
+    const created = await runClient([
+      '--config',
+      workerCfg,
+      'task-create',
+      '--project',
+      'intent-means',
+      '--title',
+      'error code surfacing task',
+      '--intent',
+      'OUT-A',
+      '--json',
+    ]);
+    assert.equal(created.status, 0, created.stderr);
+    const taskId = JSON.parse(created.stdout).id ?? JSON.parse(created.stdout).task.id;
+    const unknown = await runClient([
+      '--config',
+      workerCfg,
+      'task-update',
+      '--project',
+      'intent-means',
+      '--task',
+      taskId,
+      '--intent',
+      'NO-SUCH-INTENT',
+    ]);
+    assert.equal(unknown.status, 1);
+    assert.match(unknown.stderr, /^Error: \[UNKNOWN_INTENT\] .*NO-SUCH-INTENT.*\(status 400\)/m);
+
+    const missing = await runClient([
+      '--config',
+      workerCfg,
+      'task-context',
+      '--project',
+      'intent-means',
+      '--task',
+      'task_does_not_exist',
+    ]);
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /^Error: \[[A-Z_]+\] .*\(status 404\)/m);
+  });
 });
