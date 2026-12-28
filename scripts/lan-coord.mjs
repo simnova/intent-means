@@ -55,7 +55,7 @@ Commands:
   claim --project <p> --task <id> [--agent <a>] [--branch <b>] [--worktree <w>]
       [--machine <m>] [--lease-ms <ms>] [--json]
       Claim a task and optionally record initial branch/worktree/machine.
-  progress --project <p> --task <id> --summary <s> [--stage <st>] [--percent <n>]
+  progress --project <p> --task <id> (--summary <s> | --summary-file <path>) [--stage <st>] [--percent <n>]
       [--branch <b>] [--worktree <w>] [--machine <m>] [--commit <sha>] [--pr <url>]
       [--blockers <b1,b2>] [--agent <a>] [--renew-lease-ms <ms>] [--json]
       Record progress and execution metadata; returns any unacked directives.
@@ -71,7 +71,7 @@ Commands:
       [--target-node <n>] [--branch <b>] [--worktree <w>] [--machine <m>]
       [--commit <sha>] [--pr <url>] [--agent <a>] [--json]
       Hand off a claimed task with structured context so another agent can pick up.
-  complete --project <p> --task <id> --summary <s> [--failed] [--json]
+  complete --project <p> --task <id> (--summary <s> | --summary-file <path>) [--failed] [--json]
       Complete (or fail) a claimed task.
   failed-approach --project <p> --task <id> --approach <a> --result <r> [--evidence <e>] [--agent <a>] [--json]
       Record an append-only failed approach (verified by read-back).
@@ -123,6 +123,7 @@ const VALUE_FLAGS = new Set([
   'task',
   'agent',
   'summary',
+  'summary-file',
   'stage',
   'percent',
   'branch',
@@ -257,6 +258,59 @@ function resolveClientConfig(opts) {
     tlsCertPem: opts['tls-cert'] || fileCfg.tlsCertPem || fileCfg.tlsCert,
     tlsPinSha256: opts['tls-pin'] || fileCfg.tlsPinSha256 || fileCfg.tlsPin,
   };
+}
+
+const MAX_COORD_SUMMARY_LENGTH = 2000;
+const MAX_TEXT_FILE_BYTES = 1024 * 1024;
+
+function readTextFileOption(filePath, flag) {
+  const resolved = path.resolve(filePath);
+  let stat;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    throw new Error(`Cannot read --${flag}: ${filePath} was not found`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Cannot read --${flag}: ${filePath} is not a file`);
+  }
+  if (stat.size > MAX_TEXT_FILE_BYTES) {
+    throw new Error(
+      `--${flag} ${filePath} is ${stat.size} bytes; refusing files larger than ${MAX_TEXT_FILE_BYTES} bytes`,
+    );
+  }
+  try {
+    return readFileSync(resolved, 'utf8');
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Cannot read --${flag} ${filePath}: ${detail}`);
+  }
+}
+
+function resolveSummaryOption(opts) {
+  const hasInline = typeof opts.summary === 'string';
+  const hasFile = typeof opts['summary-file'] === 'string';
+  if (hasInline && hasFile) {
+    throw new Error('Pass only one of --summary or --summary-file');
+  }
+  if (!hasInline && !hasFile) {
+    throw new Error('Missing required option: --summary or --summary-file');
+  }
+  const raw = hasFile ? readTextFileOption(opts['summary-file'], 'summary-file') : opts.summary;
+  const summary = raw.trim();
+  if (summary === '') {
+    throw new Error(
+      hasFile
+        ? `--summary-file ${opts['summary-file']} is empty`
+        : 'Missing required option: --summary',
+    );
+  }
+  if (summary.length > MAX_COORD_SUMMARY_LENGTH) {
+    throw new Error(
+      `summary is ${summary.length} characters; must be at most ${MAX_COORD_SUMMARY_LENGTH} characters. Shorten the summary${hasFile ? ' in --summary-file' : ''}.`,
+    );
+  }
+  return summary;
 }
 
 function requireOpt(opts, key) {
@@ -948,7 +1002,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
   } else if (command === 'progress') {
     const project = requireOpt(opts, 'project');
     const task = requireOpt(opts, 'task');
-    const summary = requireOpt(opts, 'summary');
+    const summary = resolveSummaryOption(opts);
     result = await client.recordTaskProgress(project, task, {
       summary,
       stage: opts.stage,
@@ -1008,7 +1062,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
   } else if (command === 'complete') {
     const project = requireOpt(opts, 'project');
     const task = requireOpt(opts, 'task');
-    const summary = requireOpt(opts, 'summary');
+    const summary = resolveSummaryOption(opts);
     result = await client.completeTask(project, task, {
       summary,
       failed: Boolean(opts.failed),

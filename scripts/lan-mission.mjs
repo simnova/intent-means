@@ -1921,6 +1921,105 @@ async function handleTaskCreateIntercept(
   }
 }
 
+function intentBelongsToProject(merged, derivedMeta, projectId, intentId) {
+  const node = merged[intentId];
+  if (!node) return false;
+  const projectNodeId = derivedMeta?.[projectId]?.projectIntentNodeId ?? null;
+  const listsProject = (candidate) =>
+    Array.isArray(candidate?.projects) && candidate.projects.includes(projectId);
+  if (listsProject(node)) return true;
+  if (projectNodeId && intentId === projectNodeId) return true;
+
+  // Descendant of this project's intent node.
+  const seen = new Set();
+  let cur = node;
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    if (projectNodeId && cur.id === projectNodeId) return true;
+    if (listsProject(cur)) return true;
+    cur = cur.parentId ? merged[cur.parentId] : null;
+  }
+
+  // Ancestor of this project's intent node (for example a company intent).
+  if (projectNodeId && merged[projectNodeId]) {
+    const ancestors = new Set();
+    let parent = merged[projectNodeId].parentId ?? null;
+    while (parent && !ancestors.has(parent)) {
+      if (parent === intentId) return true;
+      ancestors.add(parent);
+      parent = merged[parent]?.parentId ?? null;
+    }
+  }
+  return false;
+}
+
+function matchTaskPatch(method, segments) {
+  if (method !== 'PATCH' && method !== 'PUT') return null;
+  if (segments.length < 2) return null;
+  if (segments[0] !== 'api' || (segments[1] !== 'lan' && segments[1] !== 'v1')) return null;
+  const rest = segments.slice(2);
+  if (rest.length === 4 && rest[0] === 'projects' && rest[2] === 'tasks') {
+    return {
+      projectId: decodeURIComponent(rest[1]),
+      taskId: decodeURIComponent(rest[3]),
+    };
+  }
+  return null;
+}
+
+async function handleTaskPatchIntentValidation(
+  server,
+  req,
+  realRes,
+  dataDir,
+  projectId,
+  originalListeners,
+) {
+  let bodyBuf;
+  try {
+    bodyBuf = await readBodyBuffer(req);
+  } catch (err) {
+    sendJson(realRes, err?.statusCode === 413 ? 413 : 400, {
+      error: err?.code ?? 'INVALID_JSON',
+      message: err?.message ?? 'Invalid body',
+    });
+    return;
+  }
+
+  let parsed = null;
+  if (bodyBuf.length > 0) {
+    try {
+      parsed = JSON.parse(bodyBuf.toString('utf8'));
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (isRecord(parsed) && Object.hasOwn(parsed, 'intentId') && parsed.intentId !== null) {
+    const principal = requireAuth(dataDir, req, realRes);
+    if (!principal) return;
+    if (typeof parsed.intentId !== 'string') {
+      // Let the kernel return its existing type error.
+    } else {
+      const intentId = parsed.intentId.trim();
+      if (intentId !== '') {
+        const summaries = await loadModelSummariesForProjects(server, req, [projectId], dataDir);
+        const { merged, derivedMeta } = mergeHierarchy(dataDir, summaries);
+        if (!intentBelongsToProject(merged, derivedMeta, projectId, intentId)) {
+          sendJson(realRes, 400, {
+            error: 'UNKNOWN_INTENT',
+            message: `Intent node "${intentId}" was not found in project "${projectId}"`,
+          });
+          return;
+        }
+      }
+    }
+  }
+
+  const replayReq = makeReplayReq(req, bodyBuf);
+  callOriginal(originalListeners, replayReq, realRes);
+}
+
 export function attachMissionBriefs(server, { dataDir }) {
   if (!server?.server || typeof server.server.on !== 'function') return;
   const httpServer = server.server;
@@ -2001,6 +2100,20 @@ export function attachMissionBriefs(server, { dataDir }) {
           dataDir,
           ctxMatch.projectId,
           ctxMatch.taskId,
+          originalListeners,
+        );
+        return;
+      }
+
+      // Validate intentId on task PATCH/PUT against intents that belong to the project.
+      const patchMatch = matchTaskPatch(method, segments);
+      if (patchMatch) {
+        await handleTaskPatchIntentValidation(
+          server,
+          req,
+          res,
+          dataDir,
+          patchMatch.projectId,
           originalListeners,
         );
         return;
