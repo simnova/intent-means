@@ -19,6 +19,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeSync,
 } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import path from 'node:path';
@@ -632,12 +633,24 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     mkdirSync(path.dirname(lockPath), { recursive: true });
     try {
       if (existsSync(lockPath)) {
-        const st = statSync(lockPath);
-        // stale lock after 10 minutes
-        if (Date.now() - st.mtimeMs > 10 * 60 * 1000) rmSync(lockPath, { force: true });
+        // stale only when the recorded holder process is gone
+        let alive = false;
+        try {
+          const holder = Number(readFileSync(lockPath, 'utf8').trim());
+          if (Number.isInteger(holder) && holder > 0) {
+            try {
+              process.kill(holder, 0);
+              alive = true;
+            } catch {
+              alive = false;
+            }
+          }
+        } catch {}
+        if (!alive) rmSync(lockPath, { force: true });
       }
       // atomic create
       const fd = openSync(lockPath, 'wx');
+      writeSync(fd, String(process.pid));
       closeSync(fd);
     } catch {
       // lock held - exit quietly (single-flight)
@@ -693,7 +706,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const isAddressedToUs = (event) => {
       const p = event?.payload && typeof event.payload === 'object' ? event.payload : {};
       const targetAgent = p.targetAgent ?? p.toAgent ?? p.assignedAgent ?? null;
-      const targetNode = p.targetNodeId ?? p.targetNode ?? null;
+      const targetNode = p.toNodeId ?? p.targetNodeId ?? p.targetNode ?? null;
       // If handoff is addressed, only wake when it's for us (or unaddressed)
       if (event?.type === 'task_handoff' || event?.type?.startsWith?.('task_handoff')) {
         if (targetAgent && String(targetAgent) !== String(agentName)) return false;
@@ -806,7 +819,11 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const resumeSessionId = opts.resume ?? opts.session ?? null;
     const model = opts.model ?? null;
     const dryRun = Boolean(opts['dry-run'] || opts['print-only']);
-    const cwd = opts.cwd ?? opts.worktree ?? undefined;
+    // Default the child cwd to this checkout so the bootstrap's relative CLI commands resolve.
+    const cwd =
+      opts.cwd ??
+      opts.worktree ??
+      path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
     const spec = buildLaunchSpec({
       agent,
       projectId: project,
@@ -907,7 +924,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       }
       let sidecarProc = null;
       const child = spawn(spec.command, spec.args, {
-        stdio: 'inherit',
+        stdio: ['ignore', 'inherit', 'inherit'],
         env: childEnv,
         ...(cwd ? { cwd } : {}),
       });

@@ -1497,7 +1497,6 @@ describe('lan CLI scripts', () => {
         '--project',
         'openclinxr',
         '--ranked',
-        '--full',
       ]);
       assert.match(rankedHuman.stdout, /High priority GPU render/);
       assert.match(rankedHuman.stdout, /Low priority cleanup/);
@@ -1849,7 +1848,6 @@ describe('lan CLI scripts', () => {
         '--project',
         'openclinxr',
         '--stale',
-        '--full',
       ]);
       assert.match(staleHuman.stdout, /lease lifecycle task/);
       assert.match(staleHuman.stdout, /stale=true/);

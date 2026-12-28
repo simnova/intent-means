@@ -8,7 +8,15 @@
  * LanTeamClient. The `agents` command works offline without a config file.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -290,6 +298,7 @@ const VALUE_ALIASES = new Map([
 const GLOBAL_VALUE_FLAGS = new Set(['config', 'server', 'tls-pin', 'tls-cert', 'lock-root']);
 const BOOLEAN_FLAGS = new Set([
   'full',
+  'cached',
   'exclude-self',
   'quiet',
   'json',
@@ -312,7 +321,7 @@ const COMMAND_BOOLEAN_VALUES = {
   inbox: new Set(['full', 'exclude-self', 'quiet']),
   watch: new Set(['full', 'exclude-self', 'quiet']),
   'task-context': new Set(['full']),
-  tasks: new Set(['ranked', 'suitable', 'stale', 'full']),
+  tasks: new Set(['ranked', 'suitable', 'stale', 'full', 'cached']),
 };
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
@@ -1881,8 +1890,72 @@ async function main() {
       values['interval-ms'] !== undefined
         ? parseNonNegativeInteger('interval-ms', values['interval-ms'])
         : 0;
-    // Silent seed/baseline on first run: do not replay old history, just record cursor.
-    if (explicitSince === undefined && saved === null && !full) {
+    // Single-flight lock per node+agent+project+scope so detached watchers do not duplicate.
+    const lockPath = `${statePath}.lock`;
+    mkdirSync(path.dirname(lockPath), { recursive: true });
+    try {
+      if (existsSync(lockPath)) {
+        let alive = false;
+        try {
+          const holder = Number(readFileSync(lockPath, 'utf8').trim());
+          if (Number.isInteger(holder) && holder > 0) {
+            try {
+              process.kill(holder, 0);
+              alive = true;
+            } catch {
+              alive = false;
+            }
+          }
+        } catch {}
+        if (!alive) rmSync(lockPath, { force: true });
+      }
+      const fd = openSync(lockPath, 'wx');
+      writeSync(fd, String(process.pid));
+      closeSync(fd);
+    } catch {
+      const locked = {
+        projectId: project,
+        locked: true,
+        lockPath,
+        message: 'watch already running for this scope',
+      };
+      if (asJson) console.log(JSON.stringify(locked));
+      else console.log('watch: already running (' + lockPath + ')');
+      return;
+    }
+    const releaseLock = () => {
+      try {
+        rmSync(lockPath, { force: true });
+      } catch {}
+    };
+    process.once('exit', releaseLock);
+    process.once('SIGINT', () => {
+      releaseLock();
+      process.exit(130);
+    });
+    process.once('SIGTERM', () => {
+      releaseLock();
+      process.exit(143);
+    });
+    const addressedToUs = (event) => {
+      const p = event?.payload && typeof event.payload === 'object' ? event.payload : {};
+      if (String(event?.type ?? '').startsWith('task_handoff')) {
+        const targetAgent = p.toAgent ?? p.targetAgent ?? null;
+        const targetNode = p.toNodeId ?? p.targetNodeId ?? p.targetNode ?? null;
+        if (targetAgent && String(targetAgent) !== String(agentName)) return false;
+        if (targetNode && config.nodeId && String(targetNode) !== String(config.nodeId))
+          return false;
+      }
+      return true;
+    };
+    // Silent seed/baseline on first run for broad watches: do not replay old history.
+    // Targeted task watches start from 0 so directives issued before the watch are visible.
+    if (
+      explicitSince === undefined &&
+      saved === null &&
+      !full &&
+      !(taskIds && taskIds.length > 0)
+    ) {
       const seed = await client.pollEvents(project, { sinceSeq: 0, waitMs: 0, limit: 1 });
       sinceSeq = typeof seed.latestSeq === 'number' ? seed.latestSeq : 0;
       state = { ...(state || {}), sinceSeq, seededAt: new Date().toISOString() };
@@ -1926,7 +1999,8 @@ async function main() {
           : typeof result.cursor === 'number'
             ? result.cursor
             : result.latestSeq;
-      const hadEvents = result.events.length > 0;
+      const relevantEvents = (result.events ?? []).filter(addressedToUs);
+      const hadEvents = relevantEvents.length > 0;
       // Persist cursor only after delivery.
       await deliverAndAdvanceCursor({
         statePath,
@@ -1936,15 +2010,16 @@ async function main() {
           if (hadEvents || !booleans.has('quiet')) {
             const output = {
               ...result,
+              events: relevantEvents,
               cursorState: { path: statePath, usedSinceSeq: sinceSeq, nextSince },
             };
             if (asJson) console.log(JSON.stringify(output));
             else {
               if (hadEvents) {
                 console.log(
-                  `WATCH ${sanitizeTerminal(project)}: ${result.events.length} event(s) cursor=${sanitizeTerminal(nextSince)}`,
+                  `WATCH ${sanitizeTerminal(project)}: ${relevantEvents.length} event(s) cursor=${sanitizeTerminal(nextSince)}`,
                 );
-                for (const event of result.events) {
+                for (const event of relevantEvents) {
                   console.log(
                     `#${sanitizeTerminal(event.seq)} type=${sanitizeTerminal(event.type ?? 'unknown')} nodeId=${sanitizeTerminal(event.nodeId ?? 'unknown')} ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
                   );
@@ -2039,7 +2114,10 @@ async function main() {
     if (options.capabilities)
       params.set('capabilities', parseCommaList('cap', values.cap).join(','));
     if (options.agentId) params.set('agents', String(options.agentId));
-    if (!full && savedToken) params.set('cacheToken', savedToken);
+    // Backward compatible by default: existing callers always get the full list.
+    // Opt in to the unchanged short-circuit with --cached.
+    const useCached = booleans.has('cached') && !full;
+    if (useCached && savedToken) params.set('cacheToken', savedToken);
     const result = await client.request(
       `/api/lan/projects/${encodeURIComponent(project)}/tasks${params.toString() ? `?${params.toString()}` : ''}`,
     );
@@ -2065,7 +2143,7 @@ async function main() {
                 cursorState: {
                   path: statePath,
                   cacheKey,
-                  usedCacheToken: full ? null : savedToken,
+                  usedCacheToken: useCached ? savedToken : null,
                 },
               },
               null,

@@ -415,4 +415,50 @@ describe('bothy followups', () => {
     const ctx = await owner.getTaskContext(project, t.id);
     assert.equal(ctx.task.status, 'open');
   });
+
+  it('tasks stays backward compatible by default and supports opt-in --cached', async () => {
+    const project = 'intent-means';
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const execFileAsync = promisify(execFile);
+    const fs = await import('node:fs');
+    const dir = mkdtempSync(path.join(tmpdir(), 'im-tasks-cache-'));
+    const configPath = path.join(dir, 'config.json');
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ serverUrl: server.url, token: ownerToken, nodeId: 'node_tasks' }),
+    );
+    const run = async (extra) =>
+      JSON.parse(
+        (
+          await execFileAsync(
+            process.execPath,
+            [
+              'scripts/lan-client.mjs',
+              '--config',
+              configPath,
+              'tasks',
+              '--project',
+              project,
+              '--json',
+              ...extra,
+            ],
+            { encoding: 'utf8' },
+          )
+        ).stdout,
+      );
+    const first = await run([]);
+    const second = await run([]);
+    assert.ok(first.tasks.length > 0);
+    assert.equal(second.unchanged ?? false, false);
+    assert.equal(second.tasks.length, first.tasks.length);
+    // Default calls persisted the token, so an opt-in --cached read is unchanged.
+    const cached1 = await run(['--cached']);
+    assert.equal(cached1.unchanged, true);
+    assert.equal(cached1.tasks.length, 0);
+    const full = await run(['--cached', '--full']);
+    assert.equal(full.unchanged ?? false, false);
+    assert.equal(full.tasks.length, first.tasks.length);
+    rmSync(dir, { recursive: true, force: true });
+  });
 });
