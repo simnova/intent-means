@@ -1,5 +1,5 @@
 import { IntentMeansError } from './errors.js';
-import { globMatch, pathCoveredByPrefixes } from './paths.js';
+import { containsParentSegment, globMatch, pathCoveredByPrefixes } from './paths.js';
 
 type DomainModelStatus = 'active' | 'archived';
 
@@ -35,7 +35,7 @@ type CrossedBoundedContext = {
 };
 
 const SLUG = /^[a-z][a-z0-9-]{0,62}$/;
-const INVALID_GLOB = /(?:^\/|\/\/|\\|\0|\n|\r|:|\.\.)/;
+const INVALID_GLOB = /(?:^\/|\/\/|\\|\0|\n|\r|:)/;
 
 export function parseSlug(value: unknown, field: string): string {
   if (typeof value !== 'string' || !SLUG.test(value)) {
@@ -51,7 +51,7 @@ function parseWatchGlob(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.length === 0) {
     throw new IntentMeansError('VALIDATION_ERROR', `${field} must be a non-empty glob`);
   }
-  if (value.startsWith('./') || INVALID_GLOB.test(value)) {
+  if (value.startsWith('./') || containsParentSegment(value) || INVALID_GLOB.test(value)) {
     throw new IntentMeansError('VALIDATION_ERROR', `Invalid watch path glob: ${value}`);
   }
   return value;
