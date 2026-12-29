@@ -1,4 +1,4 @@
-import { createDb } from '@intentmeans/db';
+import { getDb } from '@intentmeans/db';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 afterEach(() => {
@@ -11,7 +11,7 @@ describe('production database selection', () => {
     vi.stubEnv('CURSOR_APP_ID', '');
     vi.stubEnv('DATABASE_URL', '');
     vi.stubEnv('NEXT_PHASE', '');
-    const db = await createDb();
+    const db = await getDb();
     expect(db).toBeTruthy();
     await db.close();
   });
@@ -19,9 +19,9 @@ describe('production database selection', () => {
   it('uses Postgres when DATABASE_URL is set', async () => {
     vi.stubEnv('NODE_ENV', 'production');
     vi.stubEnv('DATABASE_URL', 'postgres://localhost/intentmeans');
-    // createDb will try to create postgres client; connection may fail, but target selection happens before connect.
+    // getDb will try to create postgres client; connection may fail, but target selection happens before connect.
     // We only assert that it does not throw the missing-URL error.
-    await expect(createDb()).rejects.not.toThrow(/DATABASE_URL is not set/);
+    await expect(getDb()).rejects.not.toThrow(/DATABASE_URL is not set/);
   });
 
   it('refuses PGLite in production even when INTENTMEANS_USE_PGLITE is set', async () => {
@@ -30,7 +30,7 @@ describe('production database selection', () => {
     vi.stubEnv('DATABASE_URL', 'postgres://localhost/intentmeans');
     vi.stubEnv('INTENTMEANS_USE_PGLITE', '1');
     vi.stubEnv('NEXT_PHASE', '');
-    await expect(createDb()).rejects.toThrow(/PGLite is not allowed in production/);
+    await expect(getDb()).rejects.toThrow(/PGLite is not allowed in production/);
   });
 
   it('fails loudly in production when DATABASE_URL is missing', async () => {
@@ -39,7 +39,7 @@ describe('production database selection', () => {
     vi.stubEnv('DATABASE_URL', '');
     vi.stubEnv('INTENTMEANS_USE_PGLITE', '');
     vi.stubEnv('NEXT_PHASE', '');
-    await expect(createDb()).rejects.toThrow(/DATABASE_URL is not set/);
+    await expect(getDb()).rejects.toThrow(/DATABASE_URL is not set/);
   });
 
   it('fails on the published host when DATABASE_URL is missing', async () => {
@@ -48,7 +48,7 @@ describe('production database selection', () => {
     vi.stubEnv('DATABASE_URL', '');
     vi.stubEnv('INTENTMEANS_USE_PGLITE', '');
     vi.stubEnv('NEXT_PHASE', '');
-    await expect(createDb()).rejects.toThrow(/DATABASE_URL is not set/);
+    await expect(getDb()).rejects.toThrow(/DATABASE_URL is not set/);
   });
 
   it('allows a production build without DATABASE_URL so the host can rebuild', async () => {
@@ -57,17 +57,17 @@ describe('production database selection', () => {
     vi.stubEnv('DATABASE_URL', '');
     vi.stubEnv('INTENTMEANS_USE_PGLITE', '');
     vi.stubEnv('NEXT_PHASE', 'phase-production-build');
-    const db = await createDb();
+    const db = await getDb();
     expect(db).toBeTruthy();
     await db.close();
   });
 
-  it('createDb throws in production without DATABASE_URL', async () => {
+  it('getDb throws in production without DATABASE_URL', async () => {
     vi.stubEnv('NODE_ENV', 'production');
     vi.stubEnv('CURSOR_APP_ID', '');
     vi.stubEnv('DATABASE_URL', '');
     vi.stubEnv('INTENTMEANS_USE_PGLITE', '');
     vi.stubEnv('NEXT_PHASE', '');
-    await expect(createDb()).rejects.toThrow(/DATABASE_URL is not set/);
+    await expect(getDb()).rejects.toThrow(/DATABASE_URL is not set/);
   });
 });
