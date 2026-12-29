@@ -1,5 +1,4 @@
 import { createHmac } from 'node:crypto';
-import { createDb } from '@intentmeans/db';
 import {
   acceptInvite,
   createInvite,
@@ -13,6 +12,7 @@ import {
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -48,7 +48,7 @@ describe('new owner re-evaluates open PRs', () => {
   let closer2Session: { githubUserId: number; login: string; oauthToken: string };
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedUser('oauth-newowner', { id: 2, login: 'newowner' });
