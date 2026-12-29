@@ -149,86 +149,105 @@ export async function applyDefaultBranchCiEvent(
     checkUrl?: string;
   },
 ): Promise<{ alert: 'flipped_red' | 'consecutive_red' | null; health: RepoHealth }> {
-  const current = repoHealthFromRow(repo);
-  if (!event.headSha || event.headBranch !== asString(repo.default_branch)) {
-    return { alert: null, health: current };
-  }
-  if (event.checkName.startsWith('IntentMeans /')) {
-    return { alert: null, health: current };
-  }
-  const observed = conclusionHealth(event.conclusion);
-  if (!observed) {
-    return { alert: null, health: current };
-  }
+  // Re-read the row under a row lock inside one transaction: concurrent
+  // webhooks for the same SHA may have been dispatched with the same stale
+  // `repo` row, so state must be computed from the fresh row, not the argument.
+  return db.transaction(async (tx) => {
+    const rows = await tx.query(`SELECT * FROM project_repos WHERE id = $1 FOR UPDATE`, [
+      asString(repo.id),
+    ]);
+    const freshRepo = rows[0];
+    if (!freshRepo) {
+      return { alert: null, health: repoHealthFromRow(repo) };
+    }
+    const current = repoHealthFromRow(freshRepo);
+    if (!event.headSha || event.headBranch !== current.default_branch) {
+      return { alert: null, health: current };
+    }
+    if (event.checkName.startsWith('IntentMeans /')) {
+      return { alert: null, health: current };
+    }
+    const observed = conclusionHealth(event.conclusion);
+    if (!observed) {
+      return { alert: null, health: current };
+    }
 
-  const sameSha = current.default_branch_ci.last_checked_sha === event.headSha;
-  let failing = sameSha ? [...current.default_branch_ci.failing_checks] : [];
-  if (observed === 'red') {
-    failing = upsertFailingCheck(failing, {
-      name: event.checkName,
-      ...(event.checkUrl ? { url: event.checkUrl } : {}),
-    });
-  } else {
-    failing = removeFailingCheck(failing, event.checkName);
-  }
-  const nextStatus: CiHealthStatus = failing.length > 0 || observed === 'red' ? 'red' : 'green';
-  let consecutive = current.default_branch_ci.consecutive_red_count;
-  if (nextStatus === 'green') {
-    consecutive = 0;
-  } else if (!sameSha) {
-    consecutive =
-      current.default_branch_ci.status === 'red' && current.default_branch_ci.last_checked_sha
-        ? consecutive + 1
-        : 1;
-  } else if (current.default_branch_ci.status !== 'red') {
-    consecutive = Math.max(consecutive, 1);
-  }
+    const sameSha = current.default_branch_ci.last_checked_sha === event.headSha;
+    let failing = sameSha ? [...current.default_branch_ci.failing_checks] : [];
+    if (observed === 'red') {
+      failing = upsertFailingCheck(failing, {
+        name: event.checkName,
+        ...(event.checkUrl ? { url: event.checkUrl } : {}),
+      });
+    } else {
+      failing = removeFailingCheck(failing, event.checkName);
+    }
+    const nextStatus: CiHealthStatus = failing.length > 0 || observed === 'red' ? 'red' : 'green';
+    let consecutive = current.default_branch_ci.consecutive_red_count;
+    if (nextStatus === 'green') {
+      consecutive = 0;
+    } else if (!sameSha) {
+      consecutive =
+        current.default_branch_ci.status === 'red' && current.default_branch_ci.last_checked_sha
+          ? consecutive + 1
+          : 1;
+    } else if (current.default_branch_ci.status !== 'red') {
+      consecutive = Math.max(consecutive, 1);
+    }
 
-  const lastGreen =
-    nextStatus === 'green' ? event.headSha : current.default_branch_ci.last_green_sha;
-  await db.query(
-    `UPDATE project_repos
-     SET ci_health_status = $2,
-         ci_last_green_sha = $3,
-         ci_last_checked_sha = $4,
-         ci_consecutive_red_count = $5,
-         ci_failing_checks = $6::jsonb,
-         ci_health_updated_at = now()
-     WHERE id = $1`,
-    [asString(repo.id), nextStatus, lastGreen, event.headSha, consecutive, JSON.stringify(failing)],
-  );
-
-  const updatedRows = await db.query(`SELECT * FROM project_repos WHERE id = $1`, [
-    asString(repo.id),
-  ]);
-  const health = repoHealthFromRow(updatedRows[0] ?? repo);
-  let alert: 'flipped_red' | 'consecutive_red' | null = null;
-  if (nextStatus === 'red' && current.default_branch_ci.status !== 'red') {
-    alert = 'flipped_red';
-  } else if (
-    nextStatus === 'red' &&
-    !sameSha &&
-    health.default_branch_ci.consecutive_red_count >= 2
-  ) {
-    alert = 'consecutive_red';
-  }
-  if (alert) {
-    await db.query(
-      `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'ci_health_alert', $2, $3::jsonb)`,
+    const lastGreen =
+      nextStatus === 'green' ? event.headSha : current.default_branch_ci.last_green_sha;
+    await tx.query(
+      `UPDATE project_repos
+       SET ci_health_status = $2,
+           ci_last_green_sha = $3,
+           ci_last_checked_sha = $4,
+           ci_consecutive_red_count = $5,
+           ci_failing_checks = $6::jsonb,
+           ci_health_updated_at = now()
+       WHERE id = $1`,
       [
-        asString(repo.project_id),
+        asString(freshRepo.id),
+        nextStatus,
+        lastGreen,
         event.headSha,
-        JSON.stringify({
-          github_repo_id: asNumber(repo.github_repo_id),
-          default_branch: asString(repo.default_branch),
-          alert,
-          status: nextStatus,
-          consecutive_red_count: health.default_branch_ci.consecutive_red_count,
-          failing_checks: health.default_branch_ci.failing_checks,
-          last_checked_sha: event.headSha,
-        }),
+        consecutive,
+        JSON.stringify(failing),
       ],
     );
-  }
-  return { alert, health };
+
+    const updatedRows = await tx.query(`SELECT * FROM project_repos WHERE id = $1`, [
+      asString(freshRepo.id),
+    ]);
+    const health = repoHealthFromRow(updatedRows[0] ?? freshRepo);
+    let alert: 'flipped_red' | 'consecutive_red' | null = null;
+    if (nextStatus === 'red' && current.default_branch_ci.status !== 'red') {
+      alert = 'flipped_red';
+    } else if (
+      nextStatus === 'red' &&
+      !sameSha &&
+      health.default_branch_ci.consecutive_red_count >= 2
+    ) {
+      alert = 'consecutive_red';
+    }
+    if (alert) {
+      await tx.query(
+        `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'ci_health_alert', $2, $3::jsonb)`,
+        [
+          asString(freshRepo.project_id),
+          event.headSha,
+          JSON.stringify({
+            github_repo_id: asNumber(freshRepo.github_repo_id),
+            default_branch: current.default_branch,
+            alert,
+            status: nextStatus,
+            consecutive_red_count: health.default_branch_ci.consecutive_red_count,
+            failing_checks: health.default_branch_ci.failing_checks,
+            last_checked_sha: event.headSha,
+          }),
+        ],
+      );
+    }
+    return { alert, health };
+  });
 }
