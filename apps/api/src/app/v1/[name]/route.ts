@@ -9,7 +9,18 @@ export async function POST(
 ): Promise<Response> {
   try {
     const { name } = await context.params;
-    const body = await request.json().catch(() => ({}));
+    const text = await request.text();
+    let body: unknown = {};
+    if (text.trim() !== '') {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return Response.json(
+          { error: 'VALIDATION_ERROR', message: 'Invalid JSON body' },
+          { status: 400 },
+        );
+      }
+    }
     const result = await handleHttpTool(await getRuntime(), name, body, request.headers);
     if (result.status === 304) {
       return new Response(null, { status: 304, headers: result.headers });

@@ -3,6 +3,7 @@
   "extends": ["//"],
   "tasks": {
     "test": {
+      "dependsOn": ["build", "@intentmeans/admin#build"],
       "inputs": ["src/**", "tests/**", "vitest.config.ts", "package.json"]
     }
   }

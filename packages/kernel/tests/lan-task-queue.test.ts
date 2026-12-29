@@ -1,19 +1,9 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { LanTeamClient } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { CodingAgentId } from './agent-discovery.js';
-import {
-  compareTasksByRank,
-  deriveNodeCapabilities,
-  isTaskOpen,
-  isTaskSuitableForNode,
-  normalizeCapabilities,
-  type RankableTask,
-  rankTasks,
-  type TaskMatchContext,
-} from './lan-task-queue.js';
-import { LanTeamClient, type LanTeamServer, startLanTeamServer } from './lan-team.js';
+import { type LanTeamServer, startLanTeamServer } from './helpers/lan-server.js';
 
 const tmpRoots: string[] = [];
 const servers: LanTeamServer[] = [];
@@ -33,14 +23,14 @@ function makeDataDir(): string {
   return dir;
 }
 
-async function startTestServer(): Promise<{
+async function startTestServer(now?: () => number): Promise<{
   server: LanTeamServer;
   dataDir: string;
   url: string;
   ownerToken: string;
 }> {
   const dataDir = makeDataDir();
-  const server = await startLanTeamServer({ dataDir, port: 0 });
+  const server = await startLanTeamServer({ dataDir, port: 0, now });
   servers.push(server);
   const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
   return { server, dataDir, url: server.url, ownerToken };
@@ -83,7 +73,7 @@ async function api(
   return { status: response.status, body: parsed };
 }
 
-function agentStub(id: CodingAgentId, overrides: Record<string, unknown> = {}) {
+function agentStub(id: string, overrides: Record<string, unknown> = {}) {
   return {
     id,
     displayName: id,
@@ -137,199 +127,229 @@ async function setupProject(url: string, ownerToken: string, projectId = 'queue-
   expect([200, 201, 409]).toContain(created.status);
 }
 
-function makeTask(overrides: Partial<RankableTask> = {}): RankableTask {
+/** The capabilities a client reports for this input. */
+async function reportedCapabilities(raw: unknown): Promise<string[]> {
+  let sent: string[] | undefined;
+  const client = new LanTeamClient({
+    serverUrl: 'http://127.0.0.1:9',
+    token: 't',
+    nodeId: 'node_1',
+    fetchFn: async (_url, init) => {
+      sent = JSON.parse(String(init?.body)).capabilities;
+      return new Response('{}', { status: 200 });
+    },
+  });
+  await client.heartbeat([], { capabilities: raw as string[] });
+  return sent ?? [];
+}
+
+/** A server with one project, and shortcuts to add and list its tasks as the owner. */
+async function startQueue() {
+  let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+  const { url, ownerToken } = await startTestServer(() => nowMs);
+  await setupProject(url, ownerToken);
+  const tasksPath = '/api/lan/projects/queue-proj/tasks';
   return {
-    id: 'task_a',
-    status: 'open',
-    assignedNodeId: null,
-    intentId: null,
-    priority: 0,
-    requiredCapabilities: [],
-    requiredAgent: null,
-    preferredAgent: null,
-    createdAt: '2026-01-01T00:00:00.000Z',
-    ...overrides,
+    url,
+    ownerToken,
+    advanceClock: (ms: number) => {
+      nowMs += ms;
+    },
+    add: async (title: string, fields: Record<string, unknown> = {}): Promise<string> => {
+      const created = await api(url, tasksPath, {
+        method: 'POST',
+        token: ownerToken,
+        body: { title, ...fields },
+      });
+      expect(created.status).toBe(201);
+      return created.body.id as string;
+    },
+    list: async (query: string, token = ownerToken): Promise<string[]> => {
+      const listed = await api(url, `${tasksPath}?${query}`, { token });
+      expect(listed.status).toBe(200);
+      return (listed.body.tasks as Array<{ title: string }>).map((task) => task.title);
+    },
+    listIds: async (query: string): Promise<string[]> => {
+      const listed = await api(url, `${tasksPath}?${query}`, { token: ownerToken });
+      return (listed.body.tasks as Array<{ id: string }>).map((task) => task.id);
+    },
   };
 }
 
-function ctx(overrides: Partial<TaskMatchContext> = {}): TaskMatchContext {
-  return { nodeId: 'node_1', agents: ['claude'], capabilities: [], ...overrides };
-}
-
-describe('normalizeCapabilities', () => {
-  it('lowercases, trims, dedupes, and splits comma-separated strings', () => {
-    expect(normalizeCapabilities([' GPU ', 'gpu', 'Rust', 'go'])).toEqual(['gpu', 'rust', 'go']);
-    expect(normalizeCapabilities('GPU, rust ,go')).toEqual(['gpu', 'rust', 'go']);
-    expect(normalizeCapabilities(['a,b', 'c'])).toEqual(['a', 'b', 'c']);
+describe('capabilities a node reports', () => {
+  it('lowercases, trims, dedupes, and splits comma-separated strings', async () => {
+    expect(await reportedCapabilities([' GPU ', 'gpu', 'Rust', 'go'])).toEqual([
+      'gpu',
+      'rust',
+      'go',
+    ]);
+    expect(await reportedCapabilities('GPU, rust ,go')).toEqual(['gpu', 'rust', 'go']);
+    expect(await reportedCapabilities(['a,b', 'c'])).toEqual(['a', 'b', 'c']);
   });
 
-  it('drops invalid, empty, and overlong entries and caps at 32', () => {
-    expect(normalizeCapabilities(['', '  ', 'has space', 'bad!', 'ok-1', 'x'.repeat(65)])).toEqual([
-      'ok-1',
-    ]);
+  it('drops invalid, empty, and overlong entries and caps at 32', async () => {
+    expect(
+      await reportedCapabilities(['', '  ', 'has space', 'bad!', 'ok-1', 'x'.repeat(65)]),
+    ).toEqual(['ok-1']);
     const many = Array.from({ length: 40 }, (_, i) => `cap-${i}`);
-    const normalized = normalizeCapabilities(many);
+    const normalized = await reportedCapabilities(many);
     expect(normalized).toHaveLength(32);
     expect(normalized[0]).toBe('cap-0');
     expect(normalized[31]).toBe('cap-31');
   });
 
-  it('tolerates nullish and non-string input', () => {
-    expect(normalizeCapabilities(null)).toEqual([]);
-    expect(normalizeCapabilities(undefined)).toEqual([]);
-    expect(normalizeCapabilities([1, null, 'a', {}])).toEqual(['a']);
-    expect(normalizeCapabilities(42)).toEqual([]);
+  it('tolerates nullish and non-string input', async () => {
+    expect(await reportedCapabilities(null)).toEqual([]);
+    expect(await reportedCapabilities(undefined)).toEqual([]);
+    expect(await reportedCapabilities([1, null, 'a', {}])).toEqual(['a']);
+    expect(await reportedCapabilities(42)).toEqual([]);
   });
 
-  it('is flat and bounded: ignores nested entries without recursing', () => {
-    expect(normalizeCapabilities([['gpu'], 'rust'])).toEqual(['rust']);
-    expect(normalizeCapabilities([['gpu', ['nested']]])).toEqual([]);
-    expect(normalizeCapabilities(new Set(['GPU', 'rust']))).toEqual(['gpu', 'rust']);
+  it('is flat and bounded: ignores nested entries without recursing', async () => {
+    expect(await reportedCapabilities([['gpu'], 'rust'])).toEqual(['rust']);
+    expect(await reportedCapabilities([['gpu', ['nested']]])).toEqual([]);
+    expect(await reportedCapabilities(new Set(['GPU', 'rust']))).toEqual(['gpu', 'rust']);
     const cyclic: unknown[] = [];
     cyclic.push(cyclic);
-    expect(normalizeCapabilities(cyclic)).toEqual([]);
+    expect(await reportedCapabilities(cyclic)).toEqual([]);
     // Raw input is bounded before splitting and the result stays capped.
-    expect(normalizeCapabilities('a,'.repeat(5000))).toEqual(['a']);
-    expect(normalizeCapabilities(Array.from({ length: 5000 }, (_, i) => `cap${i}`))).toHaveLength(
-      32,
-    );
+    expect(await reportedCapabilities('a,'.repeat(5000))).toEqual(['a']);
+    expect(
+      await reportedCapabilities(Array.from({ length: 5000 }, (_, i) => `cap${i}`)),
+    ).toHaveLength(32);
   });
 
-  it('accepts the documented token characters', () => {
-    expect(normalizeCapabilities(['a.b', 'a_b', 'a:b', 'a-b', 'a1'])).toEqual([
-      'a.b',
-      'a_b',
-      'a:b',
-      'a-b',
-      'a1',
-    ]);
+  it('accepts the documented token characters', async () => {
+    const tokens = ['a.b', 'a_b', 'a:b', 'a-b', 'a1'];
+    expect(await reportedCapabilities(tokens)).toEqual(tokens);
   });
 });
 
-describe('isTaskOpen', () => {
-  it('treats open/pending unassigned tasks as open', () => {
-    expect(isTaskOpen(makeTask({ status: 'open' }))).toBe(true);
-    expect(isTaskOpen(makeTask({ status: 'pending' }))).toBe(true);
+describe('tasks open to a worker', { timeout: 20_000 }, () => {
+  it('treats open/pending unassigned tasks as open', async () => {
+    const queue = await startQueue();
+    await queue.add('open', { status: 'open' });
+    await queue.add('pending', { status: 'pending' });
+    expect((await queue.list('suitable=1')).sort()).toEqual(['open', 'pending']);
   });
 
-  it('rejects assigned or non-open statuses', () => {
-    expect(isTaskOpen(makeTask({ status: 'open', assignedNodeId: 'node_1' }))).toBe(false);
+  it('rejects assigned or non-open statuses', async () => {
+    const queue = await startQueue();
+    await queue.add('assigned', { assignedNodeId: 'node_1' });
     for (const status of ['claimed', 'in_progress', 'completed', 'failed', 'cancelled']) {
-      expect(isTaskOpen(makeTask({ status }))).toBe(false);
+      await queue.add(status, { status });
     }
+    expect(await queue.list('ranked=1')).toHaveLength(6);
+    expect(await queue.list('suitable=1')).toEqual([]);
   });
 });
 
-describe('deriveNodeCapabilities', () => {
-  it('combines signed-in and installed agents with node and extra capabilities', () => {
-    const node = {
-      agents: [
-        agentStub('claude'),
-        agentStub('codex', { signedIn: false }),
-        agentStub('grok', { installed: false }),
-        agentStub('opencode'),
-      ],
-      capabilities: ['GPU'],
-    };
-    expect(deriveNodeCapabilities(node, ['Rust', 'gpu'])).toEqual([
-      'claude',
-      'opencode',
-      'gpu',
-      'rust',
-    ]);
-  });
+describe('capabilities a node can use', { timeout: 20_000 }, () => {
+  /** Which of these single-capability tasks the server offers to a node. */
+  async function usable(
+    node: { agents?: unknown[]; capabilities?: string[] },
+    query: string,
+    wanted: string[],
+  ) {
+    const queue = await startQueue();
+    for (const capability of wanted) {
+      await queue.add(capability, { requiredCapabilities: [capability] });
+    }
+    const { token } = await joinWorker(queue.url, queue.ownerToken, 'worker', node);
+    return (await queue.list(`suitable=1${query}`, token)).sort();
+  }
 
-  it('counts bare agent stubs and string agent ids', () => {
-    expect(deriveNodeCapabilities({ agents: [{ id: 'cursor' }, 'grok'] })).toEqual([
-      'cursor',
-      'grok',
-    ]);
-  });
-
-  it('handles missing nodes and capabilities', () => {
-    expect(deriveNodeCapabilities(null)).toEqual([]);
-    expect(deriveNodeCapabilities(undefined, ['a'])).toEqual(['a']);
-    expect(deriveNodeCapabilities({})).toEqual([]);
-  });
-});
-
-describe('isTaskSuitableForNode', () => {
-  it('requires an open task', () => {
-    expect(isTaskSuitableForNode(makeTask({ status: 'claimed' }), ctx())).toBe(false);
-    expect(isTaskSuitableForNode(makeTask({ assignedNodeId: 'node_9' }), ctx())).toBe(false);
-    expect(isTaskSuitableForNode(makeTask({ status: 'pending' }), ctx())).toBe(true);
-  });
-
-  it('enforces requiredAgent against the context agents', () => {
-    const task = makeTask({ requiredAgent: 'codex' });
-    expect(isTaskSuitableForNode(task, ctx({ agents: ['claude'] }))).toBe(false);
-    expect(isTaskSuitableForNode(task, ctx({ agents: ['codex'] }))).toBe(true);
-  });
-
-  it('enforces every required capability via capabilities or agent union', () => {
-    const task = makeTask({ requiredCapabilities: ['gpu', 'claude'] });
-    expect(isTaskSuitableForNode(task, ctx({ capabilities: ['gpu'] }))).toBe(true);
-    expect(isTaskSuitableForNode(task, ctx({ capabilities: [] }))).toBe(false);
-    expect(
-      isTaskSuitableForNode(
-        makeTask({ requiredCapabilities: ['GPU'] }),
-        ctx({ capabilities: ['gpu'] }),
-      ),
-    ).toBe(true);
-  });
-});
-
-describe('compareTasksByRank and rankTasks', () => {
-  it('sorts by priority descending', () => {
-    const low = makeTask({ id: 'task_low', priority: -5 });
-    const high = makeTask({ id: 'task_high', priority: 10 });
-    expect(compareTasksByRank(low, high)).toBeGreaterThan(0);
-    expect(compareTasksByRank(high, low)).toBeLessThan(0);
-    expect(rankTasks([low, high]).map((t) => t.id)).toEqual(['task_high', 'task_low']);
-  });
-
-  it('ranks preferredAgent matches first within the same priority when ctx is given', () => {
-    const preferred = makeTask({ id: 'task_pref', priority: 1, preferredAgent: 'codex' });
-    const other = makeTask({ id: 'task_other', priority: 1, preferredAgent: 'claude' });
-    expect(
-      rankTasks([other, preferred], { suitableFor: ctx({ agents: ['codex'] }) }).map((t) => t.id),
-    ).toEqual(['task_pref', 'task_other']);
-    // Without a context the preferred agent does not influence ordering;
-    // identical priority/createdAt falls back to id order.
-    expect(rankTasks([preferred, other]).map((t) => t.id)).toEqual(['task_other', 'task_pref']);
-  });
-
-  it('breaks ties by createdAt ascending then id ascending', () => {
-    const a = makeTask({ id: 'task_b', createdAt: '2026-01-02T00:00:00.000Z' });
-    const b = makeTask({ id: 'task_a', createdAt: '2026-01-01T00:00:00.000Z' });
-    const c = makeTask({ id: 'task_c', createdAt: '2026-01-01T00:00:00.000Z' });
-    expect(rankTasks([a, c, b]).map((t) => t.id)).toEqual(['task_a', 'task_c', 'task_b']);
-  });
-
-  it('filters by status, intentId, minPriority, and suitability without mutating input', () => {
-    const tasks = [
-      makeTask({ id: 'task_1', intentId: 'intent_1', priority: 5 }),
-      makeTask({ id: 'task_2', intentId: 'intent_2', priority: 5, status: 'pending' }),
-      makeTask({ id: 'task_3', intentId: 'intent_1', priority: 1, status: 'completed' }),
-      makeTask({ id: 'task_4', intentId: null, priority: 9, requiredCapabilities: ['gpu'] }),
+  it('combines signed-in and installed agents with node and extra capabilities', async () => {
+    const agents = [
+      agentStub('claude'),
+      agentStub('codex', { signedIn: false }),
+      agentStub('grok', { installed: false }),
+      agentStub('opencode'),
     ];
-    const originalOrder = tasks.map((t) => t.id);
-    expect(rankTasks(tasks, { status: 'open' }).map((t) => t.id)).toContain('task_1');
-    expect(rankTasks(tasks, { status: ['open', 'pending'] }).map((t) => t.id)).toEqual(
-      expect.arrayContaining(['task_1', 'task_2']),
-    );
-    expect(rankTasks(tasks, { intentId: 'intent_1' }).map((t) => t.id)).toEqual(
-      expect.arrayContaining(['task_1', 'task_3']),
-    );
-    expect(rankTasks(tasks, { intentId: null }).map((t) => t.id)).not.toContain('task_1');
-    expect(rankTasks(tasks, { minPriority: 5 }).map((t) => t.id)).toEqual(
-      expect.arrayContaining(['task_1', 'task_2', 'task_4']),
-    );
     expect(
-      rankTasks(tasks, { suitableFor: ctx({ capabilities: ['gpu'] }) }).map((t) => t.id),
-    ).toEqual(expect.arrayContaining(['task_1', 'task_2', 'task_4']));
-    expect(rankTasks(tasks, { suitableFor: ctx() }).map((t) => t.id)).not.toContain('task_4');
-    expect(tasks.map((t) => t.id)).toEqual(originalOrder);
+      await usable({ agents, capabilities: ['GPU'] }, '&capabilities=Rust,gpu', [
+        'claude',
+        'codex',
+        'grok',
+        'opencode',
+        'gpu',
+        'rust',
+      ]),
+    ).toEqual(['claude', 'gpu', 'opencode', 'rust']);
+  });
+
+  it('counts bare agent stubs but not entries that are no agent record', async () => {
+    expect(
+      await usable({ agents: [{ id: 'cursor' }, 'grok'] }, '', ['cursor', 'grok', 'codex']),
+    ).toEqual(['cursor']);
+  });
+
+  it('handles missing agents and capabilities', async () => {
+    expect(await usable({ agents: [] }, '', ['a', 'claude'])).toEqual([]);
+    expect(await usable({ agents: [] }, '&capabilities=a', ['a', 'claude'])).toEqual(['a']);
+  });
+});
+
+describe('tasks suited to a node', { timeout: 20_000 }, () => {
+  it('enforces requiredAgent against the agents asking', async () => {
+    const queue = await startQueue();
+    await queue.add('codex-only', { requiredAgent: 'codex' });
+    expect(await queue.list('suitable=1&agents=claude')).toEqual([]);
+    expect(await queue.list('suitable=1&agents=codex')).toEqual(['codex-only']);
+  });
+
+  it('enforces every required capability via capabilities or agent union', async () => {
+    const queue = await startQueue();
+    await queue.add('both', { requiredCapabilities: ['gpu', 'claude'] });
+    await queue.add('upper-case', { requiredCapabilities: ['GPU'] });
+    expect((await queue.list('suitable=1&agents=claude&capabilities=gpu')).sort()).toEqual([
+      'both',
+      'upper-case',
+    ]);
+    expect(await queue.list('suitable=1&agents=claude')).toEqual([]);
+  });
+});
+
+describe('task ranking', { timeout: 20_000 }, () => {
+  it('sorts by priority descending', async () => {
+    const queue = await startQueue();
+    await queue.add('low', { priority: -5 });
+    await queue.add('high', { priority: 10 });
+    expect(await queue.list('ranked=1')).toEqual(['high', 'low']);
+  });
+
+  it('ranks preferredAgent matches first within the same priority when agents are given', async () => {
+    const queue = await startQueue();
+    await queue.add('other', { priority: 1, preferredAgent: 'claude' });
+    queue.advanceClock(1000);
+    await queue.add('preferred', { priority: 1, preferredAgent: 'codex' });
+    expect(await queue.list('ranked=1&agents=codex')).toEqual(['preferred', 'other']);
+    // Without agents the preference does not influence ordering.
+    expect(await queue.list('ranked=1')).toEqual(['other', 'preferred']);
+  });
+
+  it('breaks ties by createdAt ascending then id ascending', async () => {
+    const queue = await startQueue();
+    const first = [await queue.add('a'), await queue.add('b'), await queue.add('c')].sort();
+    queue.advanceClock(1000);
+    const later = await queue.add('d');
+    expect(await queue.listIds('ranked=1')).toEqual([...first, later]);
+  });
+
+  it('filters by status, intentId, minPriority, and suitability', async () => {
+    const queue = await startQueue();
+    await queue.add('task_1', { intentId: 'intent_1', priority: 5 });
+    await queue.add('task_2', { intentId: 'intent_2', priority: 5, status: 'pending' });
+    await queue.add('task_3', { intentId: 'intent_1', priority: 1, status: 'completed' });
+    await queue.add('task_4', { priority: 9, requiredCapabilities: ['gpu'] });
+    const sorted = async (query: string) => (await queue.list(`ranked=1&${query}`)).sort();
+    expect(await sorted('status=open')).toEqual(['task_1', 'task_4']);
+    expect(await sorted('status=open,pending')).toEqual(['task_1', 'task_2', 'task_4']);
+    expect(await sorted('intentId=intent_1')).toEqual(['task_1', 'task_3']);
+    expect(await sorted('intentId=null')).toEqual(['task_4']);
+    expect(await sorted('minPriority=5')).toEqual(['task_1', 'task_2', 'task_4']);
+    expect(await sorted('suitable=1&capabilities=gpu')).toEqual(['task_1', 'task_2', 'task_4']);
+    expect(await sorted('suitable=1')).toEqual(['task_1', 'task_2']);
   });
 });
 

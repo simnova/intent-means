@@ -135,6 +135,8 @@ function throughputForTasks(tasks, nowMs) {
   let expiredLeases = 0;
   let completed = 0;
   let failed = 0;
+  let deferred = 0;
+  let hold = 0;
   for (const task of tasks) {
     const status = typeof task.status === 'string' ? task.status : '';
     if (status === 'open') {
@@ -148,9 +150,14 @@ function throughputForTasks(tasks, nowMs) {
       completed += 1;
     } else if (status === 'failed') {
       failed += 1;
+    } else if (status === 'deferred') {
+      deferred += 1;
+    } else if (status === 'hold') {
+      hold += 1;
     }
   }
   const total = tasks.length;
+  const activeTotal = total - deferred - hold;
   return {
     total,
     open,
@@ -158,7 +165,9 @@ function throughputForTasks(tasks, nowMs) {
     expiredLeases,
     completed,
     failed,
-    completionRatePct: total === 0 ? 0 : round2((completed / total) * 100),
+    deferred,
+    hold,
+    completionRatePct: activeTotal === 0 ? 0 : round2((completed / activeTotal) * 100),
   };
 }
 
@@ -413,6 +422,8 @@ function aggregateAgentModels(projects) {
         expiredLeases: 0,
         completed: 0,
         failed: 0,
+        deferred: 0,
+        hold: 0,
       };
       current.total += group.total;
       current.open += group.open;
@@ -420,14 +431,19 @@ function aggregateAgentModels(projects) {
       current.expiredLeases += group.expiredLeases;
       current.completed += group.completed;
       current.failed += group.failed;
+      current.deferred += group.deferred ?? 0;
+      current.hold += group.hold ?? 0;
       merged.set(group.agent, current);
     }
   }
   return [...merged.values()]
-    .map((group) => ({
-      ...group,
-      completionRatePct: group.total === 0 ? 0 : round2((group.completed / group.total) * 100),
-    }))
+    .map((group) => {
+      const activeTotal = group.total - group.deferred - group.hold;
+      return {
+        ...group,
+        completionRatePct: activeTotal === 0 ? 0 : round2((group.completed / activeTotal) * 100),
+      };
+    })
     .sort((a, b) => {
       if (b.total !== a.total) {
         return b.total - a.total;
@@ -1087,7 +1103,8 @@ function throughputText(metrics) {
   return (
     `${metrics.total} task(s): open ${metrics.open}, claimed ${metrics.claimed} ` +
     `(expired leases ${metrics.expiredLeases}), completed ${metrics.completed}, ` +
-    `failed ${metrics.failed}; completion ${metrics.completionRatePct}%`
+    `failed ${metrics.failed}, deferred ${metrics.deferred}, hold ${metrics.hold}; ` +
+    `completion ${metrics.completionRatePct}%`
   );
 }
 
@@ -1205,6 +1222,8 @@ function mdThroughputCells(metrics) {
     metrics.expiredLeases,
     metrics.completed,
     metrics.failed,
+    metrics.deferred,
+    metrics.hold,
     `${metrics.completionRatePct}%`,
   ];
 }
@@ -1239,9 +1258,9 @@ export function formatMarkdownReport(report) {
   lines.push('## Throughput');
   lines.push('');
   lines.push(
-    '| Scope | Total | Open | Claimed | Expired leases | Completed | Failed | Completion rate |',
+    '| Scope | Total | Open | Claimed | Expired leases | Completed | Failed | Deferred | Hold | Completion rate |',
   );
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
   for (const project of report.projects) {
     lines.push(
       `| ${mdProjectLabel(project.projectId, project.projectName)} | ${mdThroughputCells(project.throughput).join(' | ')} |`,
@@ -1315,9 +1334,9 @@ export function formatMarkdownReport(report) {
   lines.push('## Agent/model breakdown');
   lines.push('');
   lines.push(
-    '| Scope | Agent/model | Total | Open | Claimed | Expired leases | Completed | Failed | Completion rate |',
+    '| Scope | Agent/model | Total | Open | Claimed | Expired leases | Completed | Failed | Deferred | Hold | Completion rate |',
   );
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
   let agentRows = 0;
   for (const project of report.projects) {
     for (const group of project.agentModels) {
@@ -1334,7 +1353,7 @@ export function formatMarkdownReport(report) {
     agentRows += 1;
   }
   if (agentRows === 0) {
-    lines.push('| — | — | 0 | 0 | 0 | 0 | 0 | 0 | 0% |');
+    lines.push('| — | — | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0% |');
   }
   return lines.join('\n');
 }

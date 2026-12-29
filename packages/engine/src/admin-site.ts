@@ -374,49 +374,52 @@ export async function issueTokenForPrincipal(
   principalId: string,
   actorPrincipalId?: string,
 ): Promise<{ token: string; token_record: AdminToken }> {
-  const rows = await db.query(
-    `SELECT id, role, github_login, github_user_id, revoked_at
-     FROM principals WHERE project_id = $1 AND id = $2`,
-    [projectId, principalId],
-  );
-  const principal = rows[0];
-  if (!principal) {
-    throw new IntentMeansError('NOT_FOUND', 'Member not found');
-  }
-  if (asIsoOrNull(principal.revoked_at)) {
-    throw new IntentMeansError('VALIDATION_ERROR', 'Cannot issue a token for a revoked member');
-  }
-  const token = randomToken();
-  const expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString();
-  const id = randomId('tok');
-  const issuedBy = actorPrincipalId ?? null;
-  await db.query(
-    `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at, issued_by)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
-    [id, projectId, principalId, hashToken(token), expiresAt, issuedBy],
-  );
-  await recordEvent(db, {
-    projectId,
-    kind: 'admin_token_issued',
-    refId: id,
-    principalId: actorPrincipalId ?? null,
-    payload: { target_principal_id: principalId },
+  return db.transaction(async (tx) => {
+    const rows = await tx.query(
+      `SELECT id, role, github_login, github_user_id, revoked_at
+       FROM principals WHERE project_id = $1 AND id = $2
+       FOR UPDATE`,
+      [projectId, principalId],
+    );
+    const principal = rows[0];
+    if (!principal) {
+      throw new IntentMeansError('NOT_FOUND', 'Member not found');
+    }
+    if (asIsoOrNull(principal.revoked_at)) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'Cannot issue a token for a revoked member');
+    }
+    const token = randomToken();
+    const expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString();
+    const id = randomId('tok');
+    const issuedBy = actorPrincipalId ?? null;
+    await tx.query(
+      `INSERT INTO tokens (id, project_id, principal_id, token_hash, expires_at, issued_by)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [id, projectId, principalId, hashToken(token), expiresAt, issuedBy],
+    );
+    await recordEvent(tx, {
+      projectId,
+      kind: 'admin_token_issued',
+      refId: id,
+      principalId: actorPrincipalId ?? null,
+      payload: { target_principal_id: principalId },
+    });
+    return {
+      token,
+      token_record: {
+        id,
+        project_id: projectId,
+        principal_id: principalId,
+        principal_role: asString(principal.role) as PrincipalRole,
+        github_login: asStringOrNull(principal.github_login),
+        github_user_id: asNumberOrNull(principal.github_user_id),
+        issued_by: issuedBy,
+        expires_at: expiresAt,
+        revoked_at: null,
+        status: 'active' as const,
+      },
+    };
   });
-  return {
-    token,
-    token_record: {
-      id,
-      project_id: projectId,
-      principal_id: principalId,
-      principal_role: asString(principal.role) as PrincipalRole,
-      github_login: asStringOrNull(principal.github_login),
-      github_user_id: asNumberOrNull(principal.github_user_id),
-      issued_by: issuedBy,
-      expires_at: expiresAt,
-      revoked_at: null,
-      status: 'active',
-    },
-  };
 }
 
 export async function revokeToken(
@@ -425,46 +428,53 @@ export async function revokeToken(
   tokenId: string,
   actorPrincipalId?: string,
 ): Promise<AdminToken> {
-  const rows = await db.query(
-    `SELECT t.id, t.project_id, t.principal_id, t.issued_by, t.expires_at, t.revoked_at,
-            p.role AS principal_role, p.github_login, p.github_user_id
-     FROM tokens t
-     JOIN principals p ON p.project_id = t.project_id AND p.id = t.principal_id
-     WHERE t.project_id = $1 AND t.id = $2`,
-    [projectId, tokenId],
-  );
-  const row = rows[0];
-  if (!row) {
-    throw new IntentMeansError('NOT_FOUND', 'Token not found');
-  }
-  if (asIsoOrNull(row.revoked_at)) {
-    throw new IntentMeansError('VALIDATION_ERROR', 'Token is already revoked');
-  }
-  const revokedAt = new Date().toISOString();
-  await db.query(`UPDATE tokens SET revoked_at = $3 WHERE project_id = $1 AND id = $2`, [
-    projectId,
-    tokenId,
-    revokedAt,
-  ]);
-  await recordEvent(db, {
-    projectId,
-    kind: 'admin_token_revoked',
-    refId: tokenId,
-    principalId: actorPrincipalId ?? null,
-    payload: { target_principal_id: asString(row.principal_id) },
+  return db.transaction(async (tx) => {
+    const rows = await tx.query(
+      `SELECT t.id, t.project_id, t.principal_id, t.issued_by, t.expires_at, t.revoked_at,
+              p.role AS principal_role, p.github_login, p.github_user_id
+       FROM tokens t
+       JOIN principals p ON p.project_id = t.project_id AND p.id = t.principal_id
+       WHERE t.project_id = $1 AND t.id = $2
+       FOR UPDATE OF t`,
+      [projectId, tokenId],
+    );
+    const row = rows[0];
+    if (!row) {
+      throw new IntentMeansError('NOT_FOUND', 'Token not found');
+    }
+    if (asIsoOrNull(row.revoked_at)) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'Token is already revoked');
+    }
+    const revokedAt = new Date().toISOString();
+    const updated = await tx.query(
+      `UPDATE tokens SET revoked_at = $3
+       WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL
+       RETURNING id`,
+      [projectId, tokenId, revokedAt],
+    );
+    if (!updated[0]) {
+      throw new IntentMeansError('VALIDATION_ERROR', 'Token is already revoked');
+    }
+    await recordEvent(tx, {
+      projectId,
+      kind: 'admin_token_revoked',
+      refId: tokenId,
+      principalId: actorPrincipalId ?? null,
+      payload: { target_principal_id: asString(row.principal_id) },
+    });
+    return {
+      id: asString(row.id),
+      project_id: asString(row.project_id),
+      principal_id: asString(row.principal_id),
+      principal_role: asString(row.principal_role) as PrincipalRole,
+      github_login: asStringOrNull(row.github_login),
+      github_user_id: asNumberOrNull(row.github_user_id),
+      issued_by: asStringOrNull(row.issued_by),
+      expires_at: asIso(row.expires_at),
+      revoked_at: revokedAt,
+      status: 'revoked' as const,
+    };
   });
-  return {
-    id: asString(row.id),
-    project_id: asString(row.project_id),
-    principal_id: asString(row.principal_id),
-    principal_role: asString(row.principal_role) as PrincipalRole,
-    github_login: asStringOrNull(row.github_login),
-    github_user_id: asNumberOrNull(row.github_user_id),
-    issued_by: asStringOrNull(row.issued_by),
-    expires_at: asIso(row.expires_at),
-    revoked_at: revokedAt,
-    status: 'revoked',
-  };
 }
 
 export async function listInvites(db: SqlClient, projectId: string): Promise<AdminInvite[]> {
@@ -776,6 +786,10 @@ export async function acceptInvite(
     if (!updated[0]) {
       // Should not happen because row is locked, but keep it defensive.
       throw new IntentMeansError('VALIDATION_ERROR', 'Invite is no longer pending');
+    }
+
+    if (role === 'owner') {
+      await enqueuePrincipalPrs(tx, projectId, session.githubUserId);
     }
 
     await recordEvent(tx, {

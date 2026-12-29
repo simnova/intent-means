@@ -1,4 +1,10 @@
-import { getDb, isProductionRuntime, pingDb, readLastReconcileAt } from '@intentmeans/db';
+import {
+  getDb,
+  isProductionRuntime,
+  pingDb,
+  readLastReconcileAt,
+  resolveDatabaseTarget,
+} from '@intentmeans/db';
 import { githubConfigured } from './runtime';
 
 export type HealthReport = {
@@ -48,7 +54,7 @@ export async function getHealth(): Promise<HealthReport> {
     await pingDb(db);
     report.database = {
       ok: true,
-      backend: process.env.DATABASE_URL?.trim() ? 'postgres' : 'pglite',
+      backend: resolveDatabaseTarget().kind,
     };
     report.reconcile.last_success_at = await readLastReconcileAt(db);
   } catch (error) {

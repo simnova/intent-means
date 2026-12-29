@@ -1,5 +1,4 @@
 import { createHmac } from 'node:crypto';
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleWebhook,
@@ -13,6 +12,7 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const BEFORE = '1111111111111111111111111111111111111111';
 const AFTER = '2222222222222222222222222222222222222222';
@@ -68,7 +68,7 @@ describe('OpenCloudXR standalone seed', () => {
   let runtime: Runtime;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
