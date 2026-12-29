@@ -698,7 +698,10 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return false;
+      if (response.status === 404 || response.status === 422) {
+        return false;
+      }
+      throw new Error(`GitHub merged pull lookup failed: ${response.status}`);
     }
     const pulls = (await response.json()) as Array<{
       merged_at: string | null;
@@ -714,7 +717,10 @@ export class LiveGithubClient implements GithubClient {
         token,
       );
       if (!parentResponse.ok) {
-        continue;
+        if (parentResponse.status === 404 || parentResponse.status === 422) {
+          continue;
+        }
+        throw new Error(`GitHub merged pull lookup failed: ${parentResponse.status}`);
       }
       const parentPulls = (await parentResponse.json()) as Array<{
         merged_at: string | null;
@@ -861,7 +867,10 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return [];
+      if (response.status === 404 || response.status === 422) {
+        return [];
+      }
+      throw new Error(`GitHub commit parents lookup failed: ${response.status}`);
     }
     const body = (await response.json()) as { parents?: Array<{ sha: string }> };
     return (body.parents ?? []).map((parent) => parent.sha);
