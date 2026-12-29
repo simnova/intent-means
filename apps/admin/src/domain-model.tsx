@@ -48,6 +48,7 @@ export function UbiquitousLanguageList({ terms }: { terms: GlossaryTermView[] })
               {term.bounded_context_key ? ` · ${term.bounded_context_key}` : ' · SHARED KERNEL'}
             </div>
             <p>{term.definition}</p>
+            <p className="mono">Status: {term.status}</p>
             {term.examples.length > 0 ? (
               <div>
                 <p>Examples</p>

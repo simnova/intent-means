@@ -331,4 +331,47 @@ describe('UbiquitousLanguageList', () => {
     ).toBeNull();
     expect(within(withoutExamples).queryByText('Pin the decision to a SHA.')).toBeNull();
   });
+
+  it('shows each recorded status on its own article and does not infer active for blank input', async () => {
+    await openDomainModel({
+      terms: [
+        term({
+          term_key: 'intent',
+          canonical_term: 'Intent',
+          definition: 'The durable human-owned purpose recorded for a project.',
+          bounded_context_key: null,
+          status: 'draft',
+        }),
+        term({
+          status: 'deprecated',
+        }),
+        term({
+          term_key: 'product',
+          canonical_term: 'Product',
+          definition: 'An item offered for sale in the catalogue.',
+          bounded_context_key: 'ctx-catalog',
+          forbidden_aliases: [],
+          status: '',
+        }),
+      ],
+    });
+
+    const articles = screen.getAllByTestId('glossary-term');
+    const draft = articleContaining(articles, 'The durable human-owned purpose recorded');
+    const deprecated = articleContaining(articles, 'A customer commitment to buy');
+    const blank = articleContaining(articles, 'An item offered for sale');
+
+    expect(draft).toHaveTextContent('Status: draft');
+    expect(deprecated).toHaveTextContent('Status: deprecated');
+
+    // Each status stays with its own term.
+    expect(draft.textContent).not.toContain('deprecated');
+    expect(deprecated.textContent).not.toContain('draft');
+
+    // Blank input renders as recorded (empty), never inferred as active.
+    expect(blank).toHaveTextContent('Status:');
+    expect(blank.textContent).not.toMatch(/\bactive\b/i);
+    expect(draft.textContent).not.toMatch(/\bactive\b/i);
+    expect(deprecated.textContent).not.toMatch(/\bactive\b/i);
+  });
 });
