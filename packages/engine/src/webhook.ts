@@ -72,11 +72,13 @@ async function enqueuePullRequest(
   const base = asRecord(pull.base);
   const user = asRecord(pull.user);
   const headRepo = asRecord(head?.repo);
+  // GitHub sends head.repo: null after a fork is deleted. An omitted key is
+  // not that signal (older fixtures omit it), so only explicit null counts.
+  const headRepoExplicitlyNull = head !== null && 'repo' in head && head.repo === null;
   const merged = pull.merged === true;
   const state = pull.state === 'closed' ? (merged ? 'merged' : 'closed') : 'open';
   const githubRepoId = asNumber(repo.github_repo_id);
   const projectId = asString(repo.project_id);
-  const headRepoId = typeof headRepo?.id === 'number' ? headRepo.id : githubRepoId;
   const headSha = typeof head?.sha === 'string' ? head.sha : '';
   const headBranch = typeof head?.ref === 'string' ? head.ref : '';
   const baseBranch = typeof base?.ref === 'string' ? base.ref : asString(repo.default_branch);
@@ -84,9 +86,19 @@ async function enqueuePullRequest(
   const updatedAt = typeof pull.updated_at === 'string' ? pull.updated_at : null;
   const isPush = action === 'opened' || action === 'synchronize';
   const existing = await runtime.db.query(
-    `SELECT head_sha, pr_updated_at FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
+    `SELECT head_sha, head_repo_id, pr_updated_at FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
     [githubRepoId, prNumber],
   );
+  const existingHeadRepoId = existing[0] ? asNumber(existing[0].head_repo_id) : null;
+  // A deleted-fork PR (explicit null) must never become an in-repo PR: keep
+  // the fork repo id already stored, or use sentinel 0 (never a real repo id)
+  // when this PR is first seen with a deleted fork.
+  const headRepoId =
+    typeof headRepo?.id === 'number'
+      ? headRepo.id
+      : headRepoExplicitlyNull
+        ? (existingHeadRepoId ?? 0)
+        : githubRepoId;
   const existingHead = existing[0] ? asString(existing[0].head_sha) : null;
   const headChanged = !existing[0] || existingHead !== headSha;
   if (!headChanged && existing[0] && updatedAt && existing[0].pr_updated_at) {
