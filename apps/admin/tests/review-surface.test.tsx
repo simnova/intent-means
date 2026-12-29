@@ -1,5 +1,5 @@
 import { App, ReviewSurfaceBadge } from '@intentmeans/admin';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -105,10 +105,15 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
   it('requires an explicit surface choice, defaults to neither, and records web_reviewed from the UI', async () => {
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={['/closer/confirm']}>
+      <MemoryRouter initialEntries={['/closer']}>
         <App />
       </MemoryRouter>,
     );
+    await user.click(await screen.findByTestId('verdict-pass'));
+    fireEvent.change(screen.getByTestId('verdict-notes'), {
+      target: { value: 'Observed readable charts during this browser review.' },
+    });
+    await user.click(screen.getByTestId('review-confirm-verdict'));
 
     const seal = await screen.findByTestId('confirm-strike-seal');
     const webChoice = screen.getByTestId('review-surface-choice-web-reviewed');
@@ -132,6 +137,8 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
     expect(recorded?.body).toMatchObject({
       tier: 'real_surface_verdict',
       review_surface: 'web_reviewed',
+      result: 'pass',
+      summary: 'Observed readable charts during this browser review.',
     });
     await waitFor(() => {
       expect(screen.getByTestId('sealed-receipt')).toHaveClass('green');
@@ -141,10 +148,15 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
   it('records headset_worn only when the reviewer explicitly chooses it', async () => {
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={['/closer/confirm']}>
+      <MemoryRouter initialEntries={['/closer']}>
         <App />
       </MemoryRouter>,
     );
+    await user.click(await screen.findByTestId('verdict-pass'));
+    fireEvent.change(screen.getByTestId('verdict-notes'), {
+      target: { value: 'Observed smooth motion while wearing the headset.' },
+    });
+    await user.click(screen.getByTestId('review-confirm-verdict'));
     await user.click(await screen.findByTestId('review-surface-choice-headset-worn'));
     await user.click(screen.getByTestId('confirm-strike-seal'));
     await waitFor(() => {
