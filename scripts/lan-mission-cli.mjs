@@ -9,6 +9,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { sanitizeTerminal } from './lan-shared.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-mission-cli.mjs --config <node-config.json> brief --project <p> --task <id> [--text]
@@ -40,13 +41,28 @@ function stripTerminalEscapes(text) {
     const code = ch.codePointAt(0) ?? 0;
     if (code === 0x09 || code === 0x0a) {
       result += ch;
-    } else if (code >= 0x20 && code !== 0x7f) {
+    } else if (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)) {
       result += ch;
     }
-    // Other C0/DEL control characters (including ESC) are dropped, which
-    // also neutralizes any ANSI escape sequences into inert visible text.
+    // Other C0, DEL, and C1 (U+0080-U+009F) control characters (including
+    // ESC) are dropped, which also neutralizes any ANSI escape sequences
+    // into inert visible text.
   }
   return result;
+}
+
+// Single print helper for brief --text, shared by the plain-HTTP and the
+// pinned-TLS HTTPS branches so neither can print raw brief text.
+function printBriefText(text) {
+  console.log(stripTerminalEscapes(text));
+}
+
+// Single-line server-supplied fields (audit rows, error messages):
+// sanitizeTerminal consumes ANSI/OSC sequences and blanks C0/DEL (so a
+// hostile value cannot forge extra lines), and stripTerminalEscapes then
+// drops any C1 controls it leaves behind.
+function sanitizeField(value) {
+  return stripTerminalEscapes(sanitizeTerminal(value));
 }
 
 let kernelPromise;
@@ -322,14 +338,14 @@ async function cmdBrief(values, booleans) {
       const resp = await fetch(url, { headers: { authorization: `Bearer ${config.token}` } });
       const text = await resp.text();
       if (!resp.ok) throw new Error(text || `HTTP ${resp.status}`);
-      console.log(stripTerminalEscapes(text));
+      printBriefText(text);
       return;
     }
     // For https with pinned cert, fetch via kernel client would parse json; instead get JSON and print briefText.
     const brief = await client.request(
       `/api/lan/projects/${encodeURIComponent(project)}/tasks/${encodeURIComponent(task)}/brief`,
     );
-    console.log(brief?.briefText ?? JSON.stringify(brief, null, 2));
+    printBriefText(brief?.briefText ?? JSON.stringify(brief, null, 2));
     return;
   }
   const brief = await client.request(
@@ -349,15 +365,15 @@ async function cmdAudit(values, booleans) {
     return;
   }
   console.log(
-    `Intent audit for project ${project} (${result.count ?? result.tasks?.length ?? 0} tasks)`,
+    `Intent audit for project ${sanitizeField(project)} (${sanitizeField(result.count ?? result.tasks?.length ?? 0)} tasks)`,
   );
   for (const item of result.tasks ?? []) {
     const flags = [];
     if (item.deferred) flags.push('deferred');
     if (!item.resolved) flags.push('UNRESOLVED');
-    if (item.legacyLabel) flags.push(`legacy:${item.legacyLabel}`);
+    if (item.legacyLabel) flags.push(`legacy:${sanitizeField(item.legacyLabel)}`);
     console.log(
-      `- ${item.taskId} [${item.status ?? 'unknown'}] -> ${item.resolvedIntentId ?? '(none)'} via ${item.via ?? 'n/a'}${flags.length ? ` (${flags.join(', ')})` : ''}`,
+      `- ${sanitizeField(item.taskId)} [${sanitizeField(item.status ?? 'unknown')}] -> ${sanitizeField(item.resolvedIntentId ?? '(none)')} via ${sanitizeField(item.via ?? 'n/a')}${flags.length ? ` (${flags.join(', ')})` : ''}`,
     );
   }
 }
@@ -530,12 +546,14 @@ main()
   })
   .catch((err) => {
     if (err instanceof UsageError) {
-      console.error(err.message);
+      console.error(sanitizeField(err.message));
       console.error('');
       console.error(USAGE);
       process.exitCode = 2;
       return;
     }
-    console.error(err?.message ?? String(err));
+    // Error text may carry server-supplied HTTP error bodies verbatim
+    // (brief --text throws the raw response text); print it sanitized.
+    console.error(sanitizeField(err?.message ?? String(err)));
     process.exitCode = 1;
   });
