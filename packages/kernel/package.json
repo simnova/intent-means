@@ -16,7 +16,8 @@
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",
-    "canonicalize": "^5.1.0"
+    "canonicalize": "^5.1.0",
+    "oxc-parser": "^0.162.0"
   },
   "devDependencies": {
     "@intentmeans/config-rolldown": "workspace:*",
