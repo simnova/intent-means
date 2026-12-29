@@ -485,17 +485,22 @@ export async function handleWebhook(
         typeof mergeGroup?.base_ref === 'string'
           ? mergeGroup.base_ref.replace('refs/heads/', '')
           : asString(repo.default_branch);
+      const baseSha =
+        typeof mergeGroup?.base_sha === 'string' && mergeGroup.base_sha !== ''
+          ? mergeGroup.base_sha
+          : null;
       if (headSha) {
         await runtime.db.query(
-          `INSERT INTO merge_group_evaluations (github_repo_id, head_sha, project_id, base_branch, needs_eval, eval_generation, next_run_at)
-         VALUES ($1,$2,$3,$4,true,1,now())
+          `INSERT INTO merge_group_evaluations (github_repo_id, head_sha, project_id, base_branch, base_sha, needs_eval, eval_generation, next_run_at)
+         VALUES ($1,$2,$3,$4,$5,true,1,now())
          ON CONFLICT (github_repo_id, head_sha) DO UPDATE SET
             project_id = EXCLUDED.project_id,
             base_branch = EXCLUDED.base_branch,
+            base_sha = COALESCE(EXCLUDED.base_sha, merge_group_evaluations.base_sha),
            needs_eval = true,
            eval_generation = merge_group_evaluations.eval_generation + 1,
            next_run_at = now()`,
-          [asNumber(repo.github_repo_id), headSha, asString(repo.project_id), baseBranch],
+          [asNumber(repo.github_repo_id), headSha, asString(repo.project_id), baseBranch, baseSha],
         );
       }
     }

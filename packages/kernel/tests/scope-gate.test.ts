@@ -548,6 +548,41 @@ describe('evaluateMergeGroupGate', () => {
     ).toBe('success');
   });
 
+  it('treats every blocking constraint in the repo, and its decisions, as touched on a range gap', () => {
+    const watch = (id: string, patch: Partial<typeof constraint> = {}) => ({
+      ...constraint,
+      id,
+      watch_paths: [{ github_repo_id: REPO, prefix: 'docs/' }],
+      ...patch,
+    });
+    const input = group({
+      changedFiles: modified('other/a.ts'),
+      constraints: [
+        watch('C-block', { blocks_merge: true }),
+        watch('C-advisory', { blocks_merge: false }),
+        watch('C-retired', { blocks_merge: true, status: 'retired' }),
+        watch('C-elsewhere', {
+          blocks_merge: true,
+          watch_paths: [{ github_repo_id: REPO + 1, prefix: 'docs/' }],
+        }),
+      ],
+      decisions: [decision({ status: 'open', constraint_ids: ['C-block'] })],
+    });
+    expect(evaluateMergeGroupGate(input)).toMatchObject({
+      conclusion: 'success',
+      touchedConstraints: [],
+      matchedDecisionIds: [],
+    });
+    const gap = evaluateMergeGroupGate({ ...input, rangeGap: 'base unknown' });
+    expect(gap).toMatchObject({
+      conclusion: 'failure',
+      touchedConstraints: ['C-block'],
+      matchedDecisionIds: ['D-1'],
+    });
+    expect(gap.summary).toContain('RANGE incomplete: base unknown');
+    expect(gap.diagnosis).toContain('PROOF pending C-block');
+  });
+
   it('skips retired, orphaned, and non-overlapping decisions', () => {
     const docs = {
       ...constraint,

@@ -1,4 +1,5 @@
 import { recordReconcileSuccess } from '@intentmeans/db';
+import type { PullRequestFile } from '@intentmeans/github';
 import {
   type ChangedFile,
   decisionCertifiedPrefixes,
@@ -907,7 +908,9 @@ async function evaluateLeasedMergeGroup(
     | 'notify_only'
     | 'enforced'
     | 'unprotected';
+  const baseSha = asStringOrNull(row.base_sha);
   let files: ChangedFile[] = [];
+  let rangeGap: string | null = null;
   // biome-ignore lint/suspicious/noExplicitAny: eval state
   let project: any;
   // biome-ignore lint/suspicious/noExplicitAny: eval state
@@ -924,13 +927,27 @@ async function evaluateLeasedMergeGroup(
   const watchTreeShaByConstraint: Record<string, string> = {};
   const decisionTreeShaById: Record<string, string> = {};
   try {
-    const listed = await runtime.github.listCommitFiles(
-      asNumber(repo.installation_id),
-      asString(repo.repo_full_name),
-      headSha,
-    );
-    if (listed.length >= 3000) {
-      throw new Error('GITHUB_CAP_EXCEEDED');
+    const installationId = asNumber(repo.installation_id);
+    const repoFullName = asString(repo.repo_full_name);
+    let listed: PullRequestFile[];
+    if (baseSha) {
+      const compared = await runtime.github.compareCommits(
+        installationId,
+        repoFullName,
+        baseSha,
+        headSha,
+      );
+      listed = compared.files;
+      if (compared.truncated) {
+        rangeGap = `compare ${baseSha}...${headSha} was truncated at ${listed.length} files`;
+      }
+    } else {
+      // Without a base only the tip commit is visible; earlier commits are not.
+      listed = await runtime.github.listCommitFiles(installationId, repoFullName, headSha);
+      if (listed.length >= 3000) {
+        throw new Error('GITHUB_CAP_EXCEEDED');
+      }
+      rangeGap = 'merge group base is unknown, only the head commit was listed';
     }
     files = listed.map((file) => ({
       path: file.filename,
@@ -1043,6 +1060,7 @@ async function evaluateLeasedMergeGroup(
     githubRepoId,
     headSha,
     changedFiles: files,
+    rangeGap,
     profile,
     constraints: intent.constraints,
     // biome-ignore lint/suspicious/noExplicitAny: eval state
@@ -1066,11 +1084,19 @@ async function evaluateLeasedMergeGroup(
     outcomes: intent.outcomes,
   });
 
-  const mergeBlastRadius = await blastRadiusForPaths(
-    runtime.db,
-    projectId,
-    files.map((file) => file.path),
-  );
+  const mergeBlastRadius = {
+    ...(await blastRadiusForPaths(runtime.db, projectId, [
+      ...new Set(
+        files.flatMap((file) =>
+          file.status === 'renamed' && file.previous_path
+            ? [file.path, file.previous_path]
+            : [file.path],
+        ),
+      ),
+    ])),
+    // A rename contributes two paths but is one changed file.
+    changed_file_count: files.length,
+  };
 
   const cas = await runtime.db.query(
     `UPDATE merge_group_evaluations
