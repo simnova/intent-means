@@ -294,6 +294,7 @@ Agents announce personality and capabilities on `initialize` (`params.intentmean
 | `GITHUB_APP_PRIVATE_KEY`                    | GitHub App PEM private key (`\n` escaped)                                                                       |
 | `GITHUB_WEBHOOK_SECRET`                     | HMAC secret for `X-Hub-Signature-256` (required in production)                                                  |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth app credentials for hosted bootstrap                                                               |
+| `INTENTMEANS_SESSION_SECRET`                | Encrypts UI session OAuth tokens; falls back to `GITHUB_CLIENT_SECRET` if unset/blank; rotating signs users out |
 | `INTENTMEANS_OPERATOR_SECRET`               | Required in production for `create_project`                                                                     |
 | `CRON_SECRET`                               | Bearer secret for `/api/cron/reconcile` (required in production)                                                |
 
