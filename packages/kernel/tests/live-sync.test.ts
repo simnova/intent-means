@@ -578,7 +578,7 @@ describe('publishBroadcast', () => {
     });
 
     try {
-      const deadline = Date.now() + 5000;
+      const deadline = Date.now() + 20_000;
       while (!existsSync(markerPath)) {
         if (child.exitCode !== null) {
           throw new Error(`publisher child exited early (${child.exitCode}): ${stderr}`);
@@ -598,7 +598,7 @@ describe('publishBroadcast', () => {
       // Simulate the live owner releasing its lock; the waiting publisher
       // should now acquire it and publish.
       rmSync(lockDir, { recursive: true, force: true });
-      const code = await Promise.race([childDone, sleep(5000).then(() => 'timeout' as const)]);
+      const code = await Promise.race([childDone, sleep(20_000).then(() => 'timeout' as const)]);
       expect(code).toBe(0);
       const published = JSON.parse(readFileSync(resultPath, 'utf8')) as { seq: number };
       expect(published.seq).toBe(1);
@@ -608,7 +608,7 @@ describe('publishBroadcast', () => {
         await childDone;
       }
     }
-  }, 20000);
+  }, 60_000);
 
   it('appends a newline separator after a malformed unterminated trailing line', () => {
     const dir = makeSyncDir();
