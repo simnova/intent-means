@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
-import { createDb } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const MIGRATIONS_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -38,7 +38,7 @@ async function applyMigration(db: PGlite, id: string): Promise<void> {
 
 describe('PGLite migrations', () => {
   it('creates the 14 M0 tables', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const ids = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
     const idSet = new Set(ids.map((r) => r.id));
     expect(idSet).toContain('001_init.sql');
@@ -67,7 +67,7 @@ describe('PGLite migrations', () => {
   });
 
   it('supports SKIP LOCKED leasing primitives', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     await db.exec(`
       INSERT INTO projects (id, name, profile) VALUES ('prj_1', 'Demo', '{}'::jsonb);
       INSERT INTO project_repos (id, project_id, github_repo_id, installation_id, repo_full_name, default_branch)
@@ -95,7 +95,7 @@ describe('PGLite migrations', () => {
 
 describe('migration 004 group1 columns', () => {
   it('adds last_error, closed_by_pr and repo/head index', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const mg = await db.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns WHERE table_name = 'merge_group_evaluations'`,
     );
@@ -110,7 +110,7 @@ describe('migration 004 group1 columns', () => {
 
 describe('migration 006 api friction fixes', () => {
   it('adds evidence.summary column and registers the migration id', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const applied = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
     expect(applied.map((row) => row.id)).toContain('006_api_friction_fixes.sql');
     const columns = await db.query<{ column_name: string }>(

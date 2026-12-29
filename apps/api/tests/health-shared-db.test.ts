@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { getHealth, getRuntime } from '@intentmeans/api';
-import { createDb, readLastReconcileAt, recordReconcileSuccess } from '@intentmeans/db';
+import { getDb, readLastReconcileAt, recordReconcileSuccess } from '@intentmeans/db';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 afterEach(() => {
@@ -52,7 +52,7 @@ describe('health on the shared database', () => {
 
     await runtime.db.close();
 
-    const reopened = await createDb({ usePglite: true, pgliteDataDir: dir });
+    const reopened = await getDb();
     try {
       const rows = await reopened.query<{ id: string }>(
         `SELECT id FROM projects WHERE id = 'prj_health_shared'`,
