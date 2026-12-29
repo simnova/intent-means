@@ -1422,6 +1422,26 @@ async function claimBranchScope(
       } else if (holderFrozen && asString(existing[0].holder_id) === principal.principalId) {
         throw new IntentMeansError('FROZEN', 'Principal is frozen');
       } else {
+        let immutableField: string | null = null;
+        if (outcomeId !== asStringOrNull(existing[0].outcome_id)) {
+          immutableField = 'outcome_id';
+        } else if (
+          decisionId !== undefined &&
+          decisionId !== asStringOrNull(existing[0].decision_id)
+        ) {
+          immutableField = 'decision_id';
+        } else if (
+          contenderId !== undefined &&
+          contenderId !== asStringOrNull(existing[0].contender_id)
+        ) {
+          immutableField = 'contender_id';
+        }
+        if (immutableField) {
+          throw new IntentMeansError(
+            'VALIDATION_ERROR',
+            `${immutableField} is immutable on an open branch scope; release the scope first and re-claim it to change ${immutableField}`,
+          );
+        }
         const oldPaths = asJson<string[]>(existing[0].paths);
         const pathsChanged = JSON.stringify(oldPaths) !== JSON.stringify(paths);
         const oldAdvisory = asJson<string[]>(existing[0].advisory_paths ?? []);
