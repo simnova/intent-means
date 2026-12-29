@@ -301,3 +301,7 @@ Agents announce personality and capabilities on `initialize` (`params.intentmean
 `project_repos.enforcement_status` defaults to `notify_only`. After `set_enforcement_status('enforced')`, default-branch PRs post `failure` for `spill`, `fault`, or `pending` proof. Feature branches stay advisory.
 
 `set_enforcement_status('enforced')` returns `422 DEFAULT_BRANCH_UNPROTECTED` unless the default branch requires pull requests (classic protection or an active ruleset). `get_repo_status` and the Intent Capsule expose `default_branch_protection` and advisory `default_branch_ci`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
