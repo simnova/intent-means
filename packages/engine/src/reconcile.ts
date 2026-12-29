@@ -533,11 +533,19 @@ async function evaluateLeasedPr(
     headPushedAt: new Date(asIso(row.head_pushed_at)),
   });
 
-  const blastRadius = await blastRadiusForPaths(
-    runtime.db,
-    projectId,
-    files.map((file) => file.path),
-  );
+  const blastRadius = {
+    ...(await blastRadiusForPaths(runtime.db, projectId, [
+      ...new Set(
+        files.flatMap((file) =>
+          file.status === 'renamed' && file.previous_path
+            ? [file.path, file.previous_path]
+            : [file.path],
+        ),
+      ),
+    ])),
+    // A rename contributes two paths but is one changed file.
+    changed_file_count: files.length,
+  };
 
   const cas = await runtime.db.query(
     `UPDATE pr_evaluations
