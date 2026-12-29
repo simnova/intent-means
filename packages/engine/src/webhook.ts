@@ -260,19 +260,34 @@ async function handlePush(
     return false;
   };
 
-  let associated = await classify();
-  if (!associated) {
-    const retryMs = runtime.config.directPushRetryMs ?? 10_000;
-    if (retryMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, retryMs));
-    }
+  const recordPush = (kind: 'direct_push_fault' | 'direct_push_unverified') =>
+    runtime.db.query(
+      `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, $2, $3, $4::jsonb)`,
+      [
+        asString(repo.project_id),
+        kind,
+        after,
+        JSON.stringify({ github_repo_id: githubRepoId, after }),
+      ],
+    );
+
+  let associated: boolean;
+  try {
     associated = await classify();
+    if (!associated) {
+      const retryMs = runtime.config.directPushRetryMs ?? 10_000;
+      if (retryMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryMs));
+      }
+      associated = await classify();
+    }
+  } catch (error) {
+    // Leave a trace of the unclassified push; the delivery still fails.
+    await recordPush('direct_push_unverified');
+    throw error;
   }
   if (!associated) {
-    await runtime.db.query(
-      `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'direct_push_fault', $2, $3::jsonb)`,
-      [asString(repo.project_id), after, JSON.stringify({ github_repo_id: githubRepoId, after })],
-    );
+    await recordPush('direct_push_fault');
   }
 }
 

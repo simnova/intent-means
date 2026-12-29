@@ -1,9 +1,9 @@
 import { createHmac, generateKeyPairSync } from 'node:crypto';
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, handleWebhook, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient, LiveGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const REPO = 'simnova/demo';
 const TIP = 'a'.repeat(40);
@@ -30,7 +30,7 @@ describe('direct push classification during a GitHub outage', () => {
       adminUsers: [1],
       installationId: 22,
     });
-    runtime = createRuntime(await createDb({ usePglite: true }), github, {
+    runtime = createRuntime(await openTestDb(), github, {
       webhookSecret: 'webhook-secret',
       githubAppId: '99',
       autoReconcile: false,
@@ -73,6 +73,9 @@ describe('direct push classification during a GitHub outage', () => {
     outage = true;
     await expect(push()).rejects.toThrow('503');
     await expectFaults([]);
+    expect(await unverified()).toEqual([
+      { ref_id: TIP, payload: { github_repo_id: 11, after: TIP } },
+    ]);
     expect(await deliveryStatus()).toBe('failed');
 
     // GitHub recovers and the same delivery is redelivered: the pending-claim
@@ -134,6 +137,12 @@ describe('direct push classification during a GitHub outage', () => {
       `SELECT ref_id FROM events WHERE kind = 'direct_push_fault'`,
     );
     expect(faults.map((fault) => fault.ref_id)).toEqual(refIds);
+  }
+
+  async function unverified(): Promise<unknown[]> {
+    return runtime.db.query(
+      `SELECT ref_id, payload FROM events WHERE kind = 'direct_push_unverified'`,
+    );
   }
 
   async function deliveryStatus(): Promise<string> {
