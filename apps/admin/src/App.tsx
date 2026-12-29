@@ -923,13 +923,27 @@ function ConfirmPage(
         });
         const row = (response ?? {}) as Record<string, unknown>;
         const text = (value: unknown) => (typeof value === 'string' && value ? value : null);
+        const evidenceId = typeof row.evidence_id === 'string' ? row.evidence_id.trim() : '';
+        if (!evidenceId) {
+          note([
+            [
+              constraint.id,
+              {
+                status: 'failed',
+                message:
+                  'Evidence write was not confirmed: the server response did not include a usable evidence ID. Refresh the console before retrying.',
+              },
+            ],
+          ]);
+          continue;
+        }
         note([
           [
             constraint.id,
             {
               status: 'recorded',
               receipt: {
-                evidenceId: text(row.evidence_id),
+                evidenceId,
                 result,
                 summary: notes,
                 reviewSurface: text(row.review_surface) ?? reviewSurface,

@@ -283,20 +283,166 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
     expect(provenance.textContent).not.toContain('EV-2026-1225-041');
   });
 
-  it('after a fresh seal with no evidence_id returned invents no receipt ID', async () => {
-    recordEvidenceResponse = { ok: true };
+  it.each([
+    ['missing evidence_id', { ok: true, review_surface: 'web_reviewed' }],
+    ['empty evidence_id', { evidence_id: '', review_surface: 'web_reviewed' }],
+    ['whitespace-only evidence_id', { evidence_id: '   \n\t  ', review_surface: 'web_reviewed' }],
+    ['non-string evidence_id', { evidence_id: 42, review_surface: 'web_reviewed' }],
+    [
+      'malformed object evidence_id',
+      { evidence_id: { id: 'EV-BAD' }, review_surface: 'web_reviewed' },
+    ],
+  ])(
+    'treats a 2xx record_evidence response with %s as an unconfirmed write',
+    async (_label, response) => {
+      recordEvidenceResponse = response;
+      const user = userEvent.setup();
+      const card = await renderSealable(user);
+
+      await user.click(screen.getByTestId('review-surface-choice-web-reviewed'));
+      await user.click(screen.getByTestId('confirm-strike-seal'));
+
+      await waitFor(() => {
+        expect(card).toHaveTextContent('NOT RECORDED');
+      });
+
+      expect(card).not.toHaveClass('green');
+      expect(card).toHaveTextContent('Refresh the console before retrying');
+      expect(card).not.toHaveTextContent('receipt ');
+      expect(card.textContent).not.toMatch(/EV-/);
+      expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+
+      const summary = screen.getByTestId('seal-summary');
+      expect(summary).toHaveAttribute('role', 'alert');
+      expect(summary).toHaveTextContent('0 of 1 constraints recorded');
+      expect(summary).toHaveTextContent('Not recorded: CON-CLIN-03');
+      expect(summary).not.toHaveTextContent('1 of 1 constraints recorded');
+
+      const recorded = toolCalls.filter((call) => call.name === 'record_evidence');
+      expect(recorded).toHaveLength(1);
+      expect(screen.getByTestId('confirm-strike-seal')).toHaveTextContent(
+        'RETRY UNRECORDED CONSTRAINTS',
+      );
+    },
+  );
+
+  it('keeps valid sibling receipts recorded when another response lacks a usable evidence ID', async () => {
+    const localCalls: Array<{ name: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return json({ authenticated: false, dogfood: true, oauth_configured: false });
+        }
+        if (url.includes('/api/dev/bootstrap')) {
+          return json({
+            enabled: true,
+            project_id: 'prj_openclinxr',
+            personas: {
+              engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng' },
+              closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
+              owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
+            },
+          });
+        }
+        if (url.includes('/v1/get_console_state')) {
+          return json({
+            ...consoleState(),
+            viewer: {
+              ...consoleState().viewer,
+              closer_scope: {
+                constraint_ids: ['CON-CLIN-03', 'CON-CLIN-04'],
+                surfaces: ['quest3-webxr-runtime'],
+              },
+            },
+            pull_requests: [
+              {
+                ...consoleState().pull_requests[0],
+                triggered_constraints: [
+                  {
+                    id: 'CON-CLIN-03',
+                    invariant: 'comfort',
+                    touched: true,
+                    surface: 'quest3-webxr-runtime',
+                    requires_review_surface: null,
+                    accepted_kinds: ['trace'],
+                    watch_paths: ['apps/ui-xr/'],
+                    definition_sha256: 'def-3',
+                  },
+                  {
+                    id: 'CON-CLIN-04',
+                    invariant: 'latency',
+                    touched: true,
+                    surface: 'quest3-webxr-runtime',
+                    requires_review_surface: null,
+                    accepted_kinds: ['trace'],
+                    watch_paths: ['apps/ui-xr/'],
+                    definition_sha256: 'def-4',
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        if (url.includes('/v1/')) {
+          const name = url.split('/v1/')[1] ?? '';
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          localCalls.push({ name, body });
+          if (name === 'record_evidence') {
+            if (body.target_id === 'CON-CLIN-03') {
+              return json({ ok: true, review_surface: 'web_reviewed' }); // missing evidence_id
+            }
+            return json({ evidence_id: 'EV-REAL-44', review_surface: 'web_reviewed' });
+          }
+          return json({ ok: true });
+        }
+        return json({}, 404);
+      }),
+    );
+
     const user = userEvent.setup();
-    const card = await renderSealable(user);
+    openAdmin('/closer');
+    await user.click(await screen.findByTestId('cover-CON-CLIN-03'));
+    await user.click(screen.getByTestId('cover-CON-CLIN-04'));
+    await user.click(screen.getByTestId('verdict-pass'));
+    await user.type(screen.getByTestId('verdict-notes'), 'Fresh observation notes');
+    await user.click(screen.getByTestId('review-confirm-verdict'));
+    await screen.findByTestId('receipt-CON-CLIN-03');
 
     await user.click(screen.getByTestId('review-surface-choice-web-reviewed'));
     await user.click(screen.getByTestId('confirm-strike-seal'));
 
-    await waitFor(() => expect(card).toHaveClass('green'));
-    const provenance = screen.getByTestId('provenance-drawer-body');
-    expect(provenance).toHaveTextContent('result pass');
-    expect(provenance.textContent).not.toMatch(/EV-/);
-    expect(card.textContent).not.toMatch(/EV-/);
-    expect(card.textContent).not.toContain('EV-2026-1225-041');
+    const badCard = screen.getByTestId('receipt-CON-CLIN-03');
+    const goodCard = screen.getByTestId('receipt-CON-CLIN-04');
+
+    await waitFor(() => {
+      expect(badCard).toHaveTextContent('NOT RECORDED');
+      expect(goodCard).toHaveTextContent('receipt EV-REAL-44');
+    });
+
+    expect(badCard).not.toHaveClass('green');
+    expect(badCard).toHaveTextContent('Refresh the console before retrying');
+    expect(badCard.textContent).not.toMatch(/EV-/);
+    expect(within(badCard).queryByTestId('struck-verdict-stamp')).toBeNull();
+
+    await waitFor(() => expect(goodCard).toHaveClass('green'));
+    expect(goodCard).toHaveTextContent('receipt EV-REAL-44');
+    expect(goodCard).toHaveTextContent('result pass');
+
+    const summary = screen.getByTestId('seal-summary');
+    expect(summary).toHaveAttribute('role', 'alert');
+    expect(summary).toHaveTextContent('1 of 2 constraints recorded');
+    expect(summary).toHaveTextContent('Not recorded: CON-CLIN-03');
+
+    const recordCalls = localCalls.filter((call) => call.name === 'record_evidence');
+    expect(recordCalls).toHaveLength(2);
+    expect(recordCalls.map((call) => call.body.target_id)).toEqual(['CON-CLIN-03', 'CON-CLIN-04']);
+
+    // Existing SHA checks still happen before each write.
+    const confirmCalls = localCalls.filter((call) => call.name === 'confirm_human_verdict');
+    expect(confirmCalls).toHaveLength(2);
+    expect(confirmCalls.every((call) => call.body.expected_head_sha === PINNED_SHA)).toBe(true);
   });
 
   it('a newer fail overrides an older pass for the same repo, SHA, constraint and definition', async () => {

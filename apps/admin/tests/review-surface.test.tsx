@@ -86,7 +86,11 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
           const name = url.split('/v1/')[1] ?? '';
           const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
           toolCalls.push({ name, body });
-          return json({ ok: true });
+          return json(
+            name === 'record_evidence'
+              ? { evidence_id: 'EV-REVIEW-SURFACE-1', review_surface: body.review_surface }
+              : { ok: true },
+          );
         }
         return json({}, 404);
       }),
