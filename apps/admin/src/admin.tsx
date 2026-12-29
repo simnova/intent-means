@@ -67,6 +67,8 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
 
   const load = useCallback(async () => {
     if (!session?.authenticated) return;
@@ -118,8 +120,16 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function onSignOut() {
-    await signOut();
-    window.location.assign('/admin');
+    if (signingOut) return;
+    setSigningOut(true);
+    setSignOutError(null);
+    try {
+      await signOut();
+      window.location.assign('/admin');
+    } catch (e) {
+      setSignOutError(errorMessage(e));
+      setSigningOut(false);
+    }
   }
 
   async function onAccept(inviteId: string) {
@@ -154,9 +164,25 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
             (github_user_id {session.user?.github_user_id})
           </span>
         </p>
-        <button className="switch" type="button" onClick={onSignOut} data-testid="admin-sign-out">
+        <button
+          className="switch"
+          type="button"
+          onClick={() => void onSignOut()}
+          disabled={signingOut}
+          data-testid="admin-sign-out"
+        >
           SIGN OUT
         </button>
+        {signOutError ? (
+          <p
+            className="mono"
+            role="alert"
+            data-testid="admin-sign-out-error"
+            style={{ marginTop: 8 }}
+          >
+            {signOutError}
+          </p>
+        ) : null}
       </div>
 
       {error ? (
