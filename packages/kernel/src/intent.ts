@@ -18,6 +18,16 @@ function parseRequiresReviewSurface(value: unknown, field: string): ReviewSurfac
   return value as ReviewSurface;
 }
 
+function parseOptionalString(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new IntentMeansError('VALIDATION_ERROR', `${field} must be a string`);
+  }
+  return value;
+}
+
 function parseWatchPaths(value: unknown, field: string, required: boolean): RepoPath[] {
   if (value === undefined) {
     if (required) {
@@ -37,6 +47,12 @@ function parseWatchPaths(value: unknown, field: string, required: boolean): Repo
       throw new IntentMeansError(
         'VALIDATION_ERROR',
         `${field}[${index}] requires github_repo_id and prefix`,
+      );
+    }
+    if (!Number.isSafeInteger(row.github_repo_id) || row.github_repo_id <= 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `${field}[${index}].github_repo_id must be a positive safe integer`,
       );
     }
     return { github_repo_id: row.github_repo_id, prefix: normalizePrefix(row.prefix) };
@@ -115,6 +131,9 @@ export function parseOutcomes(input: unknown, profile: DomainProfile): Outcome[]
         `outcomes[${index}] requires id, observable, proof`,
       );
     }
+    if (row.id.trim() === '') {
+      throw new IntentMeansError('VALIDATION_ERROR', `outcomes[${index}].id must not be empty`);
+    }
     if (ids.has(row.id)) {
       throw new IntentMeansError('VALIDATION_ERROR', `duplicate outcome id ${row.id}`);
     }
@@ -124,12 +143,11 @@ export function parseOutcomes(input: unknown, profile: DomainProfile): Outcome[]
       throw new IntentMeansError('VALIDATION_ERROR', `outcomes[${index}].status is invalid`);
     }
     const watchPaths = parseWatchPaths(row.watch_paths, `outcomes[${index}].watch_paths`, false);
-    if (
-      typeof row.surface === 'string' &&
-      !profile.surfaces.some((surface) => surface.id === row.surface)
-    ) {
+    const surface = parseOptionalString(row.surface, `outcomes[${index}].surface`);
+    if (surface !== undefined && !profile.surfaces.some((item) => item.id === surface)) {
       throw new IntentMeansError('VALIDATION_ERROR', `outcomes[${index}].surface is unknown`);
     }
+    const rationale = parseOptionalString(row.rationale, `outcomes[${index}].rationale`);
     const outcome: Outcome = {
       id: row.id,
       definition_sha256: '',
@@ -140,11 +158,11 @@ export function parseOutcomes(input: unknown, profile: DomainProfile): Outcome[]
     if (watchPaths.length > 0) {
       outcome.watch_paths = watchPaths;
     }
-    if (typeof row.surface === 'string') {
-      outcome.surface = row.surface;
+    if (surface !== undefined) {
+      outcome.surface = surface;
     }
-    if (typeof row.rationale === 'string') {
-      outcome.rationale = row.rationale;
+    if (rationale !== undefined) {
+      outcome.rationale = rationale;
     }
     if (row.parent_outcome_id !== undefined && row.parent_outcome_id !== null) {
       if (typeof row.parent_outcome_id !== 'string' || row.parent_outcome_id.length === 0) {
@@ -231,6 +249,9 @@ export function parseConstraints(input: unknown, profile: DomainProfile): HardCo
         `constraints[${index}] requires id and invariant`,
       );
     }
+    if (row.id.trim() === '') {
+      throw new IntentMeansError('VALIDATION_ERROR', `constraints[${index}].id must not be empty`);
+    }
     if (ids.has(row.id)) {
       throw new IntentMeansError('VALIDATION_ERROR', `duplicate constraint id ${row.id}`);
     }
@@ -271,8 +292,9 @@ export function parseConstraints(input: unknown, profile: DomainProfile): HardCo
       blocks_merge: row.blocks_merge,
       status,
     };
-    if (typeof row.rationale === 'string') {
-      constraint.rationale = row.rationale;
+    const rationale = parseOptionalString(row.rationale, `constraints[${index}].rationale`);
+    if (rationale !== undefined) {
+      constraint.rationale = rationale;
     }
     const constraintReviewSurface = parseRequiresReviewSurface(
       row.requires_review_surface,

@@ -42,7 +42,7 @@ export type ManifestCoChangeWarning = Omit<
   message: string;
 };
 
-export interface CoChangeEvaluationResult {
+interface CoChangeEvaluationResult {
   warnings: CoChangeWarning[];
   paired_complete: string[];
 }
