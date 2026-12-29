@@ -193,16 +193,19 @@ export function resetBootstrapCache(): void {
 
 export async function fetchBootstrap(): Promise<Bootstrap | null> {
   if (!bootstrapPromise) {
-    bootstrapPromise = (async () => {
+    const request: Promise<Bootstrap | null> = (async () => {
       const response = await fetch('/api/dev/bootstrap');
       if (response.status === 404) {
         return null;
       }
       return (await parse(response)) as Bootstrap;
     })().catch((error: unknown) => {
-      bootstrapPromise = undefined;
+      if (bootstrapPromise === request) {
+        bootstrapPromise = undefined;
+      }
       throw error;
     });
+    bootstrapPromise = request;
   }
   return bootstrapPromise;
 }
