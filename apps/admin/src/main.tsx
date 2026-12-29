@@ -5,15 +5,20 @@ import { App } from './App';
 import { resetBootstrapCache } from './api';
 import './styles.css';
 
-export function mountAdmin(target: HTMLElement = document.getElementById('root') as HTMLElement) {
+/** Shows the admin app in `target` and returns a function that removes it again. */
+export function mountAdmin(
+  target: HTMLElement = document.getElementById('root') as HTMLElement,
+): () => void {
   resetBootstrapCache();
-  createRoot(target).render(
+  const root = createRoot(target);
+  root.render(
     <StrictMode>
       <BrowserRouter>
         <App />
       </BrowserRouter>
     </StrictMode>,
   );
+  return () => root.unmount();
 }
 
 if (typeof document !== 'undefined' && document.getElementById('root')) {
