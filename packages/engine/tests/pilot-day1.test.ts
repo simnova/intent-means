@@ -1,4 +1,3 @@
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -9,6 +8,7 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient, UnconfiguredGithubClient } from '@intentmeans/github';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const REPO_ID = 1230462619;
 const HEAD_SHA = 'd6478bb0d65129802af1dc2a8374d44ead462a52';
@@ -58,7 +58,7 @@ describe('A1/A2 pilot watch paths and capsule budget', () => {
   let workerToken: string;
 
   beforeAll(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
@@ -583,7 +583,7 @@ describe('A3 branch claims disabled and A4 telemetry', () => {
   let workerToken: string;
 
   beforeAll(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
@@ -861,7 +861,7 @@ describe('A5 web_reviewed separation in the engine', () => {
   let workerToken: string;
 
   beforeAll(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
@@ -1127,7 +1127,7 @@ describe('A6 smoke write paths without GitHub App credentials', () => {
     savedPrivateKey = process.env.GITHUB_APP_PRIVATE_KEY;
     delete process.env.GITHUB_APP_ID;
     delete process.env.GITHUB_APP_PRIVATE_KEY;
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new UnconfiguredGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,

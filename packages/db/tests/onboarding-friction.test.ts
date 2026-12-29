@@ -1,9 +1,9 @@
-import { createDb } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 describe('migration 005 onboarding friction', () => {
   it('applies on top of migrations 001-004 in PGLite', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const columns = await db.query<{ column_name: string; is_nullable: string }>(
       `SELECT column_name, is_nullable FROM information_schema.columns
        WHERE table_name = 'principals' AND column_name = 'github_user_id'`,
@@ -13,7 +13,7 @@ describe('migration 005 onboarding friction', () => {
   });
 
   it('allows a worker principal with NULL github_user_id', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     await db.exec(`INSERT INTO projects (id, name, profile) VALUES ('p1', 'Demo', '{}'::jsonb)`);
     await db.exec(
       `INSERT INTO principals (project_id, id, role, github_user_id) VALUES ('p1', 'w1', 'worker', NULL)`,
