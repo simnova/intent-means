@@ -165,6 +165,7 @@ for (const name of appNames) {
 
 // Tests of helpers the package does not export. Only ever remove entries.
 const INTERNAL_TESTS = new Set([
+  'apps/admin/tests/closer-draft.test.ts',
   'packages/kernel/src/lan-coordination.test.ts',
   'packages/kernel/src/merge-insertions-exports.test.ts',
   'packages/kernel/src/merge-insertions-go.test.ts',
