@@ -161,6 +161,7 @@ export {
   isTaskDeferred,
   isTaskOpen,
   isTaskSuitableForNode,
+  isTaskTerminalStatus,
   LAN_TASK_STATUSES,
   normalizeCapabilities,
   rankTasks,

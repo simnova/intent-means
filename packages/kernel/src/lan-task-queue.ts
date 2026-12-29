@@ -167,6 +167,10 @@ export function isTaskDeferred(task: { status: string }): boolean {
   return task.status === 'deferred' || task.status === 'hold';
 }
 
+export function isTaskTerminalStatus(status: string): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
 function agentIdFromEntry(entry: unknown): CodingAgentId | null {
   if (typeof entry === 'string') {
     const normalized = entry.trim().toLowerCase();

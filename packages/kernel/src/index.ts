@@ -211,6 +211,7 @@ export {
   isTaskDeferred,
   isTaskOpen,
   isTaskSuitableForNode,
+  isTaskTerminalStatus,
   LAN_NODE_STALE_MS,
   LAN_TASK_STATUSES,
   type LanClaimConflict,
