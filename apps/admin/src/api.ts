@@ -121,13 +121,45 @@ export type ConsoleState = {
   }>;
 };
 
-async function parse(response: Response): Promise<unknown> {
-  const body = await response.json().catch(() => ({}));
+export async function parseApiResponse(response: Response): Promise<unknown> {
+  let text: string | null = null;
+  if (typeof response.text === 'function') {
+    try {
+      const raw: unknown = await response.text();
+      text = typeof raw === 'string' ? raw : '';
+    } catch {
+      text = null;
+    }
+  }
+
+  let body: unknown = {};
+  let parsedJson = false;
+  if (text !== null) {
+    const trimmed = text.trim();
+    if (trimmed) {
+      try {
+        body = JSON.parse(trimmed) as unknown;
+        parsedJson = true;
+      } catch {
+        body = {};
+      }
+    }
+  } else if (typeof response.json === 'function') {
+    try {
+      body = await response.json();
+      parsedJson = true;
+    } catch {
+      body = {};
+    }
+  }
+
   if (!response.ok) {
-    const message =
+    const trimmedText = text?.trim() ?? '';
+    const jsonMessage =
       body && typeof body === 'object' && 'message' in body
-        ? String((body as { message: unknown }).message)
-        : `HTTP ${response.status}`;
+        ? String((body as { message: unknown }).message).trim()
+        : '';
+    const message = jsonMessage || (!parsedJson ? trimmedText : '') || `HTTP ${response.status}`;
     throw new Error(message);
   }
   return body;
@@ -146,7 +178,7 @@ export async function fetchBootstrap(): Promise<Bootstrap | null> {
       if (response.status === 404) {
         return null;
       }
-      return (await parse(response)) as Bootstrap;
+      return (await parseApiResponse(response)) as Bootstrap;
     })().catch((error: unknown) => {
       bootstrapPromise = undefined;
       throw error;
@@ -161,7 +193,7 @@ export async function fetchSession(): Promise<{
   oauth_configured: boolean;
   user?: { login: string; github_user_id: number };
 }> {
-  return (await parse(await fetch('/api/ui/session'))) as {
+  return (await parseApiResponse(await fetch('/api/ui/session'))) as {
     authenticated: boolean;
     dogfood: boolean;
     oauth_configured: boolean;
@@ -170,7 +202,7 @@ export async function fetchSession(): Promise<{
 }
 
 export async function fetchConsole(token: string): Promise<ConsoleState> {
-  return (await parse(
+  return (await parseApiResponse(
     await fetch('/v1/get_console_state', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
@@ -180,7 +212,7 @@ export async function fetchConsole(token: string): Promise<ConsoleState> {
 }
 
 export async function callTool(token: string, name: string, body: unknown): Promise<unknown> {
-  return parse(
+  return parseApiResponse(
     await fetch(`/v1/${name}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
@@ -240,7 +272,7 @@ export type AdminInvite = {
 };
 
 async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  return (await parse(
+  return (await parseApiResponse(
     await fetch(path, {
       credentials: 'same-origin',
       ...init,
@@ -345,5 +377,7 @@ export async function declineAdminInvite(inviteId: string): Promise<unknown> {
 }
 
 export async function signOut(): Promise<void> {
-  await parse(await fetch('/api/ui/session', { method: 'DELETE', credentials: 'same-origin' }));
+  await parseApiResponse(
+    await fetch('/api/ui/session', { method: 'DELETE', credentials: 'same-origin' }),
+  );
 }
