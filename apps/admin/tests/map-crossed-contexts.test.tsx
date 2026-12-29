@@ -1,0 +1,277 @@
+import { screen, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
+
+type CrossedContext = {
+  context_key: string;
+  name: string;
+  matched_paths: string[];
+};
+
+function makePr({
+  prNumber = 13,
+  githubRepoId = 111,
+  headShaShort = 'abc1234',
+  crossed,
+}: {
+  prNumber?: number;
+  githubRepoId?: number;
+  headShaShort?: string;
+  crossed?: CrossedContext[];
+} = {}) {
+  return {
+    pr_number: prNumber,
+    head_sha: `${headShaShort}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`,
+    head_sha_short: headShaShort,
+    head_branch: 'feat/test',
+    github_repo_id: githubRepoId,
+    amber: false,
+    cleared: false,
+    path_group_limit: 2,
+    path_groups: [],
+    triggered_constraints: [],
+    changed_files: [],
+    // Omitting `crossed` leaves blast_radius absent, as the API may do.
+    ...(crossed
+      ? {
+          blast_radius: {
+            crossed_context_count: crossed.length,
+            crossed_bounded_contexts: crossed,
+          },
+        }
+      : {}),
+  };
+}
+
+function makeState(pullRequests: ReturnType<typeof makePr>[]) {
+  return {
+    project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
+    viewer: { principal_id: 'wrk_engineer', role: 'worker' },
+    intent: {
+      purpose: 'OpenClinXR gives medical students repeatable, formative practice.',
+      constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
+    },
+    locked_constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
+    bounded_contexts: [
+      {
+        context_key: 'exam-encounter',
+        name: 'Exam and Encounter Runtime',
+        purpose: 'Turns reviewed cases into exam forms.',
+        watch_paths: ['packages/openclinxr/exam-assembly/**'],
+        owned_concepts: ['Exam Station'],
+        upstream_contexts: [],
+        downstream_contexts: ['learner-xr-runtime'],
+        status: 'active',
+      },
+      {
+        context_key: 'learner-xr-runtime',
+        name: 'Learner XR Runtime',
+        purpose: 'The WebXR page the learner sees.',
+        watch_paths: ['apps/ui-xr/src/**'],
+        owned_concepts: ['Learner Path'],
+        upstream_contexts: ['exam-encounter'],
+        downstream_contexts: [],
+        status: 'active',
+      },
+    ],
+    personas: [],
+    pull_requests: pullRequests,
+    decisions: [],
+    receipts: [],
+  };
+}
+
+function json(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function renderMap(pullRequests: ReturnType<typeof makePr>[]) {
+  const state = makeState(pullRequests);
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/ui/session')) {
+        return json({ authenticated: false, dogfood: true, oauth_configured: false });
+      }
+      if (url.includes('/api/dev/bootstrap')) {
+        return json({
+          enabled: true,
+          project_id: 'prj_openclinxr',
+          personas: {
+            engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng' },
+            closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
+            owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
+          },
+        });
+      }
+      if (url.includes('/v1/get_console_state')) {
+        return json(state);
+      }
+      if (url.includes('/v1/')) {
+        return json({ ok: true });
+      }
+      return json({}, 404);
+    }),
+  );
+  return openAdmin('/map');
+}
+
+describe('state map crossed Bounded Contexts', () => {
+  it('shows one row per crossing PR when two PRs cross contexts', async () => {
+    renderMap([
+      makePr({
+        prNumber: 13,
+        headShaShort: 'abc1234',
+        crossed: [
+          {
+            context_key: 'learner-xr-runtime',
+            name: 'Learner XR Runtime',
+            matched_paths: ['apps/ui-xr/src/main.ts'],
+          },
+        ],
+      }),
+      makePr({
+        prNumber: 42,
+        headShaShort: 'def5678',
+        crossed: [
+          {
+            context_key: 'exam-encounter',
+            name: 'Exam and Encounter Runtime',
+            matched_paths: ['packages/openclinxr/exam-assembly/session.ts'],
+          },
+          {
+            context_key: 'learner-xr-runtime',
+            name: 'Learner XR Runtime',
+            matched_paths: ['apps/ui-xr/src/session.ts'],
+          },
+        ],
+      }),
+    ]);
+
+    const card = await screen.findByTestId('crossed-contexts');
+    const rows = within(card).getAllByTestId('crossed-context-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('PR #13');
+    expect(rows[0]).toHaveTextContent('abc1234');
+    expect(rows[0]).toHaveTextContent('learner-xr-runtime');
+    expect(rows[0]).toHaveTextContent('apps/ui-xr/src/main.ts');
+    expect(rows[0]).not.toHaveTextContent('exam-encounter');
+    expect(rows[1]).toHaveTextContent('PR #42');
+    expect(rows[1]).toHaveTextContent('def5678');
+    expect(rows[1]).toHaveTextContent('exam-encounter');
+    expect(rows[1]).toHaveTextContent('packages/openclinxr/exam-assembly/session.ts');
+    expect(rows[1]).toHaveTextContent('learner-xr-runtime');
+    expect(rows[1]).toHaveTextContent('apps/ui-xr/src/session.ts');
+  });
+
+  it('shows the second PR when only the second PR crosses a context', async () => {
+    renderMap([
+      makePr({ prNumber: 13, headShaShort: 'abc1234', crossed: [] }),
+      makePr({
+        prNumber: 42,
+        headShaShort: 'def5678',
+        crossed: [
+          {
+            context_key: 'exam-encounter',
+            name: 'Exam and Encounter Runtime',
+            matched_paths: ['packages/openclinxr/exam-assembly/session.ts'],
+          },
+        ],
+      }),
+    ]);
+
+    const card = await screen.findByTestId('crossed-contexts');
+    const rows = within(card).getAllByTestId('crossed-context-row');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent('PR #42');
+    expect(rows[0]).toHaveTextContent('def5678');
+    expect(rows[0]).toHaveTextContent('exam-encounter');
+    expect(rows[0]).not.toHaveTextContent('PR #13');
+    expect(rows[0]).not.toHaveTextContent('abc1234');
+  });
+
+  it('shows both PRs when two repos share the same PR number', async () => {
+    renderMap([
+      makePr({
+        prNumber: 7,
+        githubRepoId: 111,
+        headShaShort: 'abc1234',
+        crossed: [
+          {
+            context_key: 'learner-xr-runtime',
+            name: 'Learner XR Runtime',
+            matched_paths: ['apps/ui-xr/src/main.ts'],
+          },
+        ],
+      }),
+      makePr({
+        prNumber: 7,
+        githubRepoId: 222,
+        headShaShort: 'def5678',
+        crossed: [
+          {
+            context_key: 'exam-encounter',
+            name: 'Exam and Encounter Runtime',
+            matched_paths: ['packages/openclinxr/exam-assembly/session.ts'],
+          },
+        ],
+      }),
+    ]);
+
+    const card = await screen.findByTestId('crossed-contexts');
+    const rows = within(card).getAllByTestId('crossed-context-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('PR #7');
+    expect(rows[0]).toHaveTextContent('abc1234');
+    expect(rows[0]).toHaveTextContent('learner-xr-runtime');
+    expect(rows[1]).toHaveTextContent('PR #7');
+    expect(rows[1]).toHaveTextContent('def5678');
+    expect(rows[1]).toHaveTextContent('exam-encounter');
+  });
+
+  it('omits a PR with missing blast_radius and still shows a crossing PR', async () => {
+    renderMap([
+      makePr({ prNumber: 13, headShaShort: 'abc1234' }),
+      makePr({
+        prNumber: 42,
+        headShaShort: 'def5678',
+        crossed: [
+          {
+            context_key: 'exam-encounter',
+            name: 'Exam and Encounter Runtime',
+            matched_paths: ['packages/openclinxr/exam-assembly/session.ts'],
+          },
+        ],
+      }),
+    ]);
+
+    const card = await screen.findByTestId('crossed-contexts');
+    const rows = within(card).getAllByTestId('crossed-context-row');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent('PR #42');
+    expect(rows[0]).not.toHaveTextContent('PR #13');
+    expect(rows[0]).not.toHaveTextContent('abc1234');
+  });
+
+  it('hides the card when no PR crosses a context', async () => {
+    renderMap([
+      makePr({ prNumber: 13, headShaShort: 'abc1234', crossed: [] }),
+      makePr({ prNumber: 42, headShaShort: 'def5678', crossed: [] }),
+    ]);
+
+    // The purpose card only renders once console state has loaded.
+    expect(await screen.findByTestId('state-map-purpose')).toBeInTheDocument();
+    expect(screen.queryByTestId('crossed-contexts')).not.toBeInTheDocument();
+  });
+
+  it('hides the card when the only PR has no blast_radius', async () => {
+    renderMap([makePr({ prNumber: 13, headShaShort: 'abc1234' })]);
+
+    expect(await screen.findByTestId('state-map-purpose')).toBeInTheDocument();
+    expect(screen.queryByTestId('crossed-contexts')).not.toBeInTheDocument();
+  });
+});
