@@ -24,9 +24,9 @@ import {
 } from 'node:os';
 import path from 'node:path';
 
-export const UNREADABLE_GRACE_MS = 10_000;
+const UNREADABLE_GRACE_MS = 10_000;
 
-export const DEFAULT_POOL_SIZES: Record<string, number> = {
+const DEFAULT_POOL_SIZES: Record<string, number> = {
   blender: 2,
   'browser-capture': 1,
   gpu: 1,
@@ -58,7 +58,7 @@ export interface MachineCoordinatorOptions {
   signal?: AbortSignal;
 }
 
-export interface MachineSlotOptions extends MachineCoordinatorOptions {
+interface MachineSlotOptions extends MachineCoordinatorOptions {
   pool?: string;
   label?: string;
   waitTimeoutMs?: number;
@@ -71,9 +71,7 @@ export interface MachineSlotOptions extends MachineCoordinatorOptions {
   expiresAt?: string | number | Date;
 }
 
-export type WithMachineSlotOptions = MachineSlotOptions;
-
-export interface SlotHolder {
+interface SlotHolder {
   pid: number;
   hostname: string;
   startedAt: string;
@@ -83,7 +81,7 @@ export interface SlotHolder {
   expiresAt?: string;
 }
 
-export interface QueueTicket {
+interface QueueTicket {
   pid: number;
   hostname: string;
   createdAt: string;
@@ -91,7 +89,7 @@ export interface QueueTicket {
   cwd: string;
 }
 
-export interface MachineSlotHandle {
+interface MachineSlotHandle {
   pool: string;
   root: string;
   index: number;
@@ -108,7 +106,7 @@ export interface MachineSlotHandle {
   release: (exit?: string | number | { exit?: string | number; reason?: string }) => boolean;
 }
 
-export interface MachineQuiesceOptions extends MachineCoordinatorOptions {
+interface MachineQuiesceOptions extends MachineCoordinatorOptions {
   label?: string;
   pools?: string[];
   waitTimeoutMs?: number;
@@ -122,7 +120,7 @@ export interface MachineQuiesceOptions extends MachineCoordinatorOptions {
   expiresAt?: string | number | Date;
 }
 
-export interface QuiesceHolder {
+interface QuiesceHolder {
   pid: number;
   hostname: string;
   startedAt: string;
@@ -134,7 +132,7 @@ export interface QuiesceHolder {
   pools: string[];
 }
 
-export interface QuiesceHandle {
+interface QuiesceHandle {
   root: string;
   token: string;
   label: string;
@@ -147,7 +145,7 @@ export interface QuiesceHandle {
   release: () => boolean;
 }
 
-export interface MachinePoolStatus {
+interface MachinePoolStatus {
   pool: string;
   size: number;
   active: number;
@@ -155,7 +153,7 @@ export interface MachinePoolStatus {
   holders: Array<Omit<SlotHolder, 'token'> & { token?: undefined }>;
 }
 
-export interface MachineQuiesceStatus {
+interface MachineQuiesceStatus {
   active: boolean;
   state: string;
   pid: number;
@@ -189,13 +187,13 @@ export interface MachineCoordinatorStatus {
   capacity: MachineCapacitySnapshot;
 }
 
-export interface BuildSlotChildEnvOptions {
+interface BuildSlotChildEnvOptions {
   cores?: number;
   jobWidth?: number;
   quiesceToken?: string | null;
 }
 
-export interface RunCommandWithMachineSlotOptions extends MachineSlotOptions {
+interface RunCommandWithMachineSlotOptions extends MachineSlotOptions {
   command?: string | string[];
   cmd?: string | string[];
   argv?: string[];
@@ -208,7 +206,7 @@ export interface RunCommandWithMachineSlotOptions extends MachineSlotOptions {
   runTimeoutMs?: number;
 }
 
-export interface RunCommandWithMachineSlotResult {
+interface RunCommandWithMachineSlotResult {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   waitedMs: number;
@@ -220,7 +218,7 @@ export interface RunCommandWithMachineSlotResult {
   stderr?: string;
 }
 
-export class MachineCoordinatorError extends Error {
+class MachineCoordinatorError extends Error {
   readonly code: string = 'MACHINE_COORDINATOR_ERROR';
 
   constructor(message: string) {
@@ -229,7 +227,7 @@ export class MachineCoordinatorError extends Error {
   }
 }
 
-export class MachineCoordinatorTimeoutError extends MachineCoordinatorError {
+class MachineCoordinatorTimeoutError extends MachineCoordinatorError {
   override readonly code: string = 'MACHINE_COORDINATOR_TIMEOUT';
   readonly pool?: string;
   readonly waitedMs: number;
@@ -244,7 +242,7 @@ export class MachineCoordinatorTimeoutError extends MachineCoordinatorError {
   }
 }
 
-export class MachineSlotTimeoutError extends MachineCoordinatorTimeoutError {
+class MachineSlotTimeoutError extends MachineCoordinatorTimeoutError {
   constructor(message: string, options: { pool?: string; waitedMs: number; timeoutMs: number }) {
     super(message, options);
     this.name = 'MachineSlotTimeoutError';
@@ -340,7 +338,7 @@ function normalizePool(pool: string): string {
   return normalized;
 }
 
-export function slotHeldEnvKey(pool: string): string {
+function slotHeldEnvKey(pool: string): string {
   return `INTENTMEANS_SLOT_HELD_${pool.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
 }
 
@@ -374,7 +372,7 @@ function isAbortRequested(ctx: ResolvedContext): boolean {
   return Boolean(ctx.options.abortSignal?.aborted || ctx.options.signal?.aborted);
 }
 
-export function resolveMachineLockRoot(options: MachineCoordinatorOptions | string = {}): string {
+function resolveMachineLockRoot(options: MachineCoordinatorOptions | string = {}): string {
   const opts: MachineCoordinatorOptions =
     typeof options === 'string' ? { lockRoot: options } : options;
   if (opts.lockRoot) {
@@ -405,51 +403,7 @@ export function resolveMachineLockRoot(options: MachineCoordinatorOptions | stri
   return path.join(homeDir, '.intentmeans', 'locks');
 }
 
-export function resolvePoolSizes(
-  options: MachineCoordinatorOptions | string = {},
-): Record<string, number> {
-  const opts: MachineCoordinatorOptions =
-    typeof options === 'string' ? { lockRoot: options } : options;
-  const env = opts.env ?? process.env;
-  const result: Record<string, number> = { ...DEFAULT_POOL_SIZES };
-  for (const pool of Object.keys(result)) {
-    const fromEnv = parsePoolSizeEnv(env, pool, opts);
-    if (fromEnv !== undefined) {
-      result[pool] = fromEnv;
-    }
-  }
-  if (opts.poolSizes) {
-    for (const [pool, size] of Object.entries(opts.poolSizes)) {
-      const parsed = positiveFinite(size);
-      if (parsed !== undefined) {
-        result[normalizePool(pool)] = Math.floor(parsed);
-      }
-    }
-  }
-  return result;
-}
-
-function parsePoolSizeEnv(
-  env: NodeJS.ProcessEnv,
-  pool: string,
-  opts: MachineCoordinatorOptions,
-): number | undefined {
-  if (opts.poolSizes?.[pool] !== undefined) {
-    return undefined;
-  }
-  const suffix = poolEnvSuffix(pool);
-  const raw = env[`INTENTMEANS_SLOTS_${suffix}`] ?? env[`OPENCLINXR_SLOTS_${suffix}`];
-  if (!raw) {
-    return undefined;
-  }
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-export function resolvePoolSize(
-  pool: string,
-  options: MachineCoordinatorOptions | string = {},
-): number {
+function resolvePoolSize(pool: string, options: MachineCoordinatorOptions | string = {}): number {
   const normalized = normalizePool(pool);
   const opts: MachineCoordinatorOptions =
     typeof options === 'string' ? { lockRoot: options } : options;
@@ -470,7 +424,7 @@ export function resolvePoolSize(
   return DEFAULT_POOL_SIZES[normalized] ?? 1;
 }
 
-export function computeJobWidth(cores: number, poolSize: number): number {
+function computeJobWidth(cores: number, poolSize: number): number {
   const coreCount = Number.isFinite(cores) && cores > 0 ? Math.floor(cores) : 1;
   const slots = Number.isFinite(poolSize) && poolSize > 0 ? Math.floor(poolSize) : 1;
   return Math.max(1, Math.floor(coreCount / slots));
@@ -564,7 +518,7 @@ function uninstallSignalHandlers(): void {
   signalHandler = null;
 }
 
-export function isPidAlive(pid: number): boolean {
+function isPidAlive(pid: number): boolean {
   if (!Number.isFinite(pid) || pid <= 0) {
     return false;
   }
@@ -1240,11 +1194,7 @@ function isQuiesceLive(classification: QuiesceClassification): boolean {
   return classification.state === 'live' || classification.state === 'corrupt-live';
 }
 
-export function isQuiesceActive(rootOrOptions: string | MachineCoordinatorOptions = {}): boolean {
-  return isQuiesceLive(classifyQuiesce(resolveContext(rootOrOptions)));
-}
-
-export function readActiveQuiesce(
+function readActiveQuiesce(
   rootOrOptions: string | MachineCoordinatorOptions = {},
 ): QuiesceHolder | null {
   const classification = classifyQuiesce(resolveContext(rootOrOptions));
@@ -1525,7 +1475,7 @@ async function acquireSlotExecution(
   return { handle, waitedMs, quiesced: false };
 }
 
-export function buildSlotChildEnv(
+function buildSlotChildEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   pool = 'heavy',
   poolSize?: number,
@@ -1649,45 +1599,6 @@ export function withMachineSlot<T>(
 ): Promise<T>;
 export function withMachineSlot<T>(...args: unknown[]): Promise<T> {
   return runWithMachineSlot<T>(parseWithSlotArgs(args));
-}
-
-function parseAcquireSlotArgs(
-  args: unknown[],
-): MachineSlotOptions & { pool: string; label: string } {
-  let pool: string | undefined;
-  let label: string | undefined;
-  let options: MachineSlotOptions = {};
-  for (const arg of args) {
-    if (typeof arg === 'string') {
-      if (pool === undefined) {
-        pool = arg;
-      } else if (label === undefined) {
-        label = arg;
-      }
-    } else if (isRecord(arg)) {
-      options = arg as MachineSlotOptions;
-    }
-  }
-  if (options.pool) {
-    pool = options.pool;
-  }
-  if (options.label) {
-    label = options.label;
-  }
-  return { ...options, pool: pool ?? 'heavy', label: label ?? pool ?? 'heavy' };
-}
-
-export async function acquireMachineSlot(
-  poolOrOptions: string | MachineSlotOptions = 'heavy',
-  labelOrOptions?: string | MachineSlotOptions,
-  maybeOptions?: MachineSlotOptions,
-): Promise<MachineSlotHandle> {
-  const parsed = parseAcquireSlotArgs(
-    [poolOrOptions, labelOrOptions, maybeOptions].filter((arg) => arg !== undefined),
-  );
-  const ctx = resolveContext(parsed);
-  const { handle } = await acquireSlotExecution(ctx, parsed);
-  return handle;
 }
 
 function discoverPools(ctx: ResolvedContext, extraPools: string[] = []): string[] {
@@ -1900,6 +1811,12 @@ async function acquireQuiesceInternal(options: MachineQuiesceOptions): Promise<Q
     const targetPath = quiesceActivePath(ctx.root);
     const current = readJsonFile(targetPath);
     if (!isRecord(current) || current.token !== token) {
+      reportOwnershipLost();
+      return;
+    }
+    // The timer ran late (sleep or stall): an expired lease may already be
+    // reclaimed, and renewal can never succeed again.
+    if (Date.parse(String(current.expiresAt)) <= ctx.now()) {
       reportOwnershipLost();
       return;
     }

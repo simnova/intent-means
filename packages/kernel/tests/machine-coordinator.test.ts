@@ -11,20 +11,13 @@ import {
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  buildSlotChildEnv,
-  computeJobWidth,
-  isQuiesceActive,
-  MachineSlotTimeoutError,
-  readActiveQuiesce,
   readMachineCoordinatorStatus,
-  resolveMachineLockRoot,
-  resolvePoolSize,
   runCommandWithMachineSlot,
   withMachineSlot,
   withQuiesce,
-} from './machine-coordinator.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const tmpRoots: string[] = [];
 
@@ -105,7 +98,7 @@ function runForeignSlotAttempt(
   pool: string,
   waitTimeoutMs: number,
 ): Promise<{ granted: boolean; output: string }> {
-  const moduleUrl = new URL('./machine-coordinator.ts', import.meta.url).href;
+  const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
   const script = `
     const { withMachineSlot } = await import(${JSON.stringify(moduleUrl)});
     try {
@@ -168,7 +161,23 @@ function runNodeScript(script: string, env: NodeJS.ProcessEnv): Promise<string> 
   });
 }
 
-describe('resolveMachineLockRoot and pool sizes', () => {
+type CoordinatorOptions = Exclude<
+  NonNullable<Parameters<typeof readMachineCoordinatorStatus>[0]>,
+  string
+>;
+
+const lockRootFor = (options: CoordinatorOptions) => readMachineCoordinatorStatus(options).root;
+
+/** The size reported for a pool whose directory already exists. */
+function poolSize(pool: string, options: CoordinatorOptions): number | undefined {
+  const lockRoot = makeTmpRoot();
+  mkdirSync(path.join(lockRoot, pool));
+  return readMachineCoordinatorStatus({ ...options, lockRoot }).pools.find(
+    (entry) => entry.pool === pool,
+  )?.size;
+}
+
+describe('lock root and pool sizes', () => {
   it('respects explicit lockRoot, then INTENTMEANS_LOCK_ROOT, then OPENCLINXR_LOCK_ROOT', () => {
     const base = makeTmpRoot();
     const explicit = path.join(base, 'explicit-locks');
@@ -178,13 +187,13 @@ describe('resolveMachineLockRoot and pool sizes', () => {
       INTENTMEANS_LOCK_ROOT: intentMeans,
       OPENCLINXR_LOCK_ROOT: openClinXR,
     };
-    expect(resolveMachineLockRoot({ lockRoot: explicit, env, homedir: base })).toBe(explicit);
-    expect(resolveMachineLockRoot({ env, homedir: base })).toBe(intentMeans);
+    expect(lockRootFor({ lockRoot: explicit, env, homedir: base })).toBe(explicit);
+    expect(lockRootFor({ env, homedir: base })).toBe(intentMeans);
+    expect(lockRootFor({ env: { OPENCLINXR_LOCK_ROOT: openClinXR }, homedir: base })).toBe(
+      openClinXR,
+    );
     expect(
-      resolveMachineLockRoot({ env: { OPENCLINXR_LOCK_ROOT: openClinXR }, homedir: base }),
-    ).toBe(openClinXR);
-    expect(
-      resolveMachineLockRoot({
+      lockRootFor({
         env: { OPENCLINXR_LOCK_ROOT: openClinXR },
         homedir: base,
         interopOpenClinXR: false,
@@ -195,48 +204,60 @@ describe('resolveMachineLockRoot and pool sizes', () => {
   it('uses an existing ~/.openclinxr/locks directory by default', () => {
     const home = makeTmpRoot('machine-coordinator-home-');
     const openClinXR = path.join(home, '.openclinxr', 'locks');
-    expect(resolveMachineLockRoot({ env: {}, homedir: home })).toBe(
-      path.join(home, '.intentmeans', 'locks'),
-    );
+    expect(lockRootFor({ env: {}, homedir: home })).toBe(path.join(home, '.intentmeans', 'locks'));
     mkdirSync(openClinXR, { recursive: true });
-    expect(resolveMachineLockRoot({ env: {}, homedir: home })).toBe(openClinXR);
+    expect(lockRootFor({ env: {}, homedir: home })).toBe(openClinXR);
   });
 
   it('resolves pool sizes from defaults, env overrides, then explicit options', () => {
-    expect(resolvePoolSize('heavy', { env: {} })).toBe(2);
-    expect(resolvePoolSize('blender', { env: {} })).toBe(2);
-    expect(resolvePoolSize('browser-capture', { env: {} })).toBe(1);
-    expect(resolvePoolSize('xr-headset', { env: {} })).toBe(1);
-    expect(resolvePoolSize('custom-pool', { env: {} })).toBe(1);
-    expect(resolvePoolSize('heavy', { env: { INTENTMEANS_SLOTS_HEAVY: '5' } })).toBe(5);
+    expect(poolSize('heavy', { env: {} })).toBe(2);
+    expect(poolSize('blender', { env: {} })).toBe(2);
+    expect(poolSize('browser-capture', { env: {} })).toBe(1);
+    expect(poolSize('xr-headset', { env: {} })).toBe(1);
+    expect(poolSize('custom-pool', { env: {} })).toBe(1);
+    expect(poolSize('heavy', { env: { INTENTMEANS_SLOTS_HEAVY: '5' } })).toBe(5);
     expect(
-      resolvePoolSize('browser-capture', {
+      poolSize('browser-capture', {
         env: { OPENCLINXR_SLOTS_BROWSER_CAPTURE: '3' },
       }),
     ).toBe(3);
     expect(
-      resolvePoolSize('heavy', {
+      poolSize('heavy', {
         env: { INTENTMEANS_SLOTS_HEAVY: '5' },
         poolSizes: { heavy: 7 },
       }),
     ).toBe(7);
   });
 
-  it('caps job width and builds slot child env without clobbering preset values', () => {
-    expect(computeJobWidth(8, 2)).toBe(4);
-    expect(computeJobWidth(3, 2)).toBe(1);
-    expect(computeJobWidth(0, 2)).toBe(1);
-    const env = buildSlotChildEnv({ TURBO_CONCURRENCY: '9' }, 'heavy', 2, {
-      cores: 8,
-      quiesceToken: 'quiesce-token',
+  it('caps job width and builds slot child env without clobbering preset values', async () => {
+    const lockRoot = makeTmpRoot();
+    const childEnv = async (pool: string, cores: number, env: NodeJS.ProcessEnv = {}) => {
+      const result = await runCommandWithMachineSlot({
+        lockRoot,
+        poolSizes: { heavy: 2 },
+        pool,
+        cores,
+        env,
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write(JSON.stringify(process.env))'],
+        stdio: 'pipe',
+      });
+      return JSON.parse(result.stdout ?? '{}') as Record<string, string>;
+    };
+    expect((await childEnv('heavy', 8)).TURBO_CONCURRENCY).toBe('4');
+    expect((await childEnv('heavy', 3)).TURBO_CONCURRENCY).toBe('1');
+    expect((await childEnv('heavy', 0)).TURBO_CONCURRENCY).toBe('1');
+    const env = await withQuiesce('test', () => childEnv('heavy', 8, { TURBO_CONCURRENCY: '9' }), {
+      lockRoot,
+      env: {},
     });
     expect(env.TURBO_CONCURRENCY).toBe('9');
     expect(env.CELLIX_VITEST_MAX_WORKERS).toBe('4');
     expect(env.VITEST_MAX_WORKERS).toBe('4');
     expect(env.INTENTMEANS_SLOT_HELD_HEAVY).toBe('1');
     expect(env.OPENCLINXR_HEAVY_SLOT_HELD).toBe('1');
-    expect(env.INTENTMEANS_QUIESCE_HELD).toBe('quiesce-token');
-    const gpuEnv = buildSlotChildEnv({}, 'gpu', 1, { cores: 8 });
+    expect(env.INTENTMEANS_QUIESCE_HELD).toBeTruthy();
+    const gpuEnv = await childEnv('gpu', 8);
     expect(gpuEnv.TURBO_CONCURRENCY).toBeUndefined();
     expect(gpuEnv.INTENTMEANS_SLOT_HELD_GPU).toBe('1');
   });
@@ -387,7 +408,7 @@ describe('machine slot coordination', () => {
     const old = new Date(Date.now() - 120_000);
     utimesSync(staleLock, old, old);
 
-    const moduleUrl = new URL('./machine-coordinator.ts', import.meta.url).href;
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
     const childCount = 4;
     const perChild = 4;
     const children: Promise<string>[] = [];
@@ -449,7 +470,7 @@ describe('machine slot coordination', () => {
     writeFileSync(path.join(queueDir, '.seq'), '10\n', 'utf8');
     const gateDir = path.join(makeTmpRoot(), 'gate');
     mkdirSync(gateDir, { recursive: true });
-    const moduleUrl = new URL('./machine-coordinator.ts', import.meta.url).href;
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
     const childScript = (label: string, count: number): string => `
       const { withMachineSlot } = await import(${JSON.stringify(moduleUrl)});
       const options = { lockRoot: ${JSON.stringify(root)}, env: {}, poolSizes: { heavy: 1 }, now: () => ${fixedNow}, pollIntervalMs: 5, waitTimeoutMs: 25000 };
@@ -584,7 +605,7 @@ describe('machine slot coordination', () => {
 
     await expect(
       withMachineSlot('heavy', 'blocked', async () => undefined, options),
-    ).rejects.toBeInstanceOf(MachineSlotTimeoutError);
+    ).rejects.toMatchObject({ name: 'MachineSlotTimeoutError' });
 
     // Legacy dead ticket is pruned (proves it was read and classified).
     rmSync(path.join(queueDir, legacyName), { force: true });
@@ -704,7 +725,7 @@ describe('machine slot coordination', () => {
         unreadableGraceMs: 60_000,
         waitTimeoutMs: 90,
       }),
-    ).rejects.toBeInstanceOf(MachineSlotTimeoutError);
+    ).rejects.toMatchObject({ name: 'MachineSlotTimeoutError' });
 
     const old = new Date(Date.now() - 60_000);
     utimesSync(slotPath, old, old);
@@ -736,7 +757,7 @@ describe('machine slot coordination', () => {
         poolSizes: { heavy: 1 },
         waitTimeoutMs: 100,
       }),
-    ).rejects.toBeInstanceOf(MachineSlotTimeoutError);
+    ).rejects.toMatchObject({ name: 'MachineSlotTimeoutError' });
     expect(readFileSync(holderPath, 'utf8')).toBe(before);
     expect(isPidAliveForTest(process.pid)).toBe(true);
   });
@@ -1024,7 +1045,7 @@ describe('quiesce (still-state) coordination', () => {
         { ...options, label: 'blocked-perf', waitTimeoutMs: 2000, drainTimeoutMs: 150 },
         async () => undefined,
       ),
-    ).rejects.toBeInstanceOf(MachineSlotTimeoutError);
+    ).rejects.toMatchObject({ name: 'MachineSlotTimeoutError' });
     expect(readFileSync(foreignHolderPath, 'utf8')).toBe(before);
     expect(existsSync(path.join(root, 'quiesce', 'active.json'))).toBe(false);
     expect(existsSync(path.join(root, 'gpu', 'slot-0.json'))).toBe(false);
@@ -1043,7 +1064,7 @@ describe('quiesce (still-state) coordination', () => {
         env: {},
         poolSizes: { heavy: 1 },
         label: 'long-benchmark',
-        ttlMs: 300,
+        ttlMs: 3000,
         drainTimeoutMs: 3000,
         waitTimeoutMs: 3000,
       },
@@ -1051,11 +1072,11 @@ describe('quiesce (still-state) coordination', () => {
         const initialExpiresAt = String(readActive().expiresAt ?? '');
         expect(initialExpiresAt).not.toBe('');
         // Outlive the original TTL by more than 2x.
-        await delay(750);
+        await delay(7000);
         const renewedExpiresAt = String(readActive().expiresAt ?? '');
         expect(Date.parse(renewedExpiresAt)).toBeGreaterThan(Date.parse(initialExpiresAt));
-        expect(isQuiesceActive({ lockRoot: root, env: {} })).toBe(true);
-        expect(readActiveQuiesce({ lockRoot: root, env: {} })?.expiresAt).toBe(renewedExpiresAt);
+        const status = readMachineCoordinatorStatus({ lockRoot: root, env: {} });
+        expect(status.quiesce?.expiresAt).toBe(renewedExpiresAt);
 
         const heavyAttempt = await runForeignSlotAttempt(root, 'heavy', 400);
         expect(heavyAttempt.granted).toBe(false);
@@ -1070,13 +1091,13 @@ describe('quiesce (still-state) coordination', () => {
 
     // Release stops renewal: active.json is gone and stays gone.
     expect(existsSync(activePath)).toBe(false);
-    await delay(400);
+    await delay(1500);
     expect(existsSync(activePath)).toBe(false);
 
-    const after = await runForeignSlotAttempt(root, 'custompool', 2000);
+    const after = await runForeignSlotAttempt(root, 'custompool', 5000);
     expect(after.granted).toBe(true);
     expect(after.output).toContain('GRANTED');
-  }, 30_000);
+  }, 60_000);
 
   it('stops lease renewal when the callback throws and never recreates active.json', async () => {
     const root = path.join(makeTmpRoot(), 'locks');
@@ -1088,17 +1109,17 @@ describe('quiesce (still-state) coordination', () => {
           env: {},
           poolSizes: { heavy: 1 },
           label: 'throwing-benchmark',
-          ttlMs: 180,
+          ttlMs: 3000,
           drainTimeoutMs: 2000,
         },
         async () => {
-          await delay(260);
+          await delay(1200);
           throw new Error('callback failed');
         },
       ),
     ).rejects.toThrow('callback failed');
     expect(existsSync(activePath)).toBe(false);
-    await delay(400);
+    await delay(1500);
     expect(existsSync(activePath)).toBe(false);
   }, 15_000);
 
@@ -1112,11 +1133,11 @@ describe('quiesce (still-state) coordination', () => {
         env: {},
         poolSizes: { heavy: 1 },
         label: 'mismatch-benchmark',
-        ttlMs: 150,
+        ttlMs: 3000,
         drainTimeoutMs: 2000,
       },
       async () => {
-        await delay(200);
+        await delay(1200);
         const foreignRaw = `${JSON.stringify({
           pid: process.pid,
           hostname: hostname(),
@@ -1136,7 +1157,7 @@ describe('quiesce (still-state) coordination', () => {
           return true;
         }) as never);
         try {
-          await delay(350);
+          await delay(2500);
         } finally {
           writeSpy.mockRestore();
         }
@@ -1152,7 +1173,7 @@ describe('quiesce (still-state) coordination', () => {
   it('does not renew an explicit absolute expiresAt deadline', async () => {
     const root = path.join(makeTmpRoot(), 'locks');
     const activePath = path.join(root, 'quiesce', 'active.json');
-    const deadline = new Date(Date.now() + 600).toISOString();
+    const deadline = new Date(Date.now() + 3000).toISOString();
     await withQuiesce(
       {
         lockRoot: root,
@@ -1165,14 +1186,48 @@ describe('quiesce (still-state) coordination', () => {
       async () => {
         const initial = JSON.parse(readFileSync(activePath, 'utf8')) as Record<string, unknown>;
         expect(initial.expiresAt).toBe(deadline);
-        await delay(800);
+        await delay(3500);
         const later = JSON.parse(readFileSync(activePath, 'utf8')) as Record<string, unknown>;
         expect(later.expiresAt).toBe(deadline);
-        expect(isQuiesceActive({ lockRoot: root, env: {} })).toBe(false);
+        expect(readMachineCoordinatorStatus({ lockRoot: root, env: {} }).quiesce).toBeNull();
       },
     );
     expect(existsSync(activePath)).toBe(false);
   }, 15_000);
+
+  it('reports ownership lost when the lease expired before the renewal timer ran', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const activePath = path.join(root, 'quiesce', 'active.json');
+    const stderrWrites: string[] = [];
+    await withQuiesce(
+      {
+        lockRoot: root,
+        env: {},
+        poolSizes: { heavy: 1 },
+        label: 'stalled-benchmark',
+        ttlMs: 3000,
+        drainTimeoutMs: 3000,
+      },
+      async () => {
+        const writeSpy = vi.spyOn(process.stderr, 'write').mockImplementation(((
+          ...args: unknown[]
+        ) => {
+          stderrWrites.push(String(args[0]));
+          return true;
+        }) as never);
+        try {
+          // Stall the event loop past the TTL so no renewal can run in time.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3500);
+          const expired = readFileSync(activePath, 'utf8');
+          await delay(2500);
+          expect(readFileSync(activePath, 'utf8')).toBe(expired);
+        } finally {
+          writeSpy.mockRestore();
+        }
+        expect(stderrWrites.filter((line) => line.includes('ownership lost'))).toHaveLength(1);
+      },
+    );
+  }, 30_000);
 });
 
 describe('runCommandWithMachineSlot', () => {
@@ -1248,7 +1303,7 @@ describe('runCommandWithMachineSlot', () => {
         args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`],
         stdio: 'pipe',
       }),
-    ).rejects.toBeInstanceOf(MachineSlotTimeoutError);
+    ).rejects.toMatchObject({ name: 'MachineSlotTimeoutError' });
     expect(existsSync(marker)).toBe(false);
   });
 });

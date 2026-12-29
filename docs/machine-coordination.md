@@ -108,8 +108,9 @@ exclusively yours — the state benchmarks and measurements actually need:
    through the queue. Expired or dead-PID holders are reclaimed the same
    way as stale slot holders, and a failed drain releases its barrier
    claims without touching foreign holders. If `active.json` no longer
-   carries the holder's token, renewal stops and the holder reports the
-   loss once on stderr instead of overwriting the successor's file.
+   carries the holder's token, or the lease already expired before the
+   renewal timer ran (sleep or stall), renewal stops and the holder reports
+   the loss once on stderr instead of overwriting the file.
 
 ## CLI
 

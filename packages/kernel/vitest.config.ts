@@ -10,7 +10,7 @@ export default defineConfig({
     // legitimately take longer than Vitest's 5s default test timeout and 10s
     // default hook timeout, which caused flaky timeout failures. Raising the
     // ceilings does not weaken any assertion; a genuinely hung test still fails.
-    testTimeout: 30_000,
-    hookTimeout: 30_000,
+    testTimeout: 90_000,
+    hookTimeout: 90_000,
   },
 });
