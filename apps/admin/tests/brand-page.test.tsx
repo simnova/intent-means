@@ -1,7 +1,6 @@
-import { App } from '@intentmeans/admin';
-import { render, screen } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 const FORBIDDEN_FABRICATION = /MAYA CHEN|2a5c992|BENCH PASS/;
 
@@ -13,11 +12,7 @@ function json(data: unknown, status = 200) {
 }
 
 function renderAt(path: string) {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <App />
-    </MemoryRouter>,
-  );
+  return openAdmin(path);
 }
 
 function expectNoFabricatedSeal() {
