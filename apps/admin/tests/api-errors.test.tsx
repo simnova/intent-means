@@ -74,3 +74,85 @@ describe('what the admin app shows when the API answers with an error', () => {
     expect(await screen.findByText(message)).toBeInTheDocument();
   });
 });
+
+describe('what the admin app shows when the session response is malformed', () => {
+  it.each([
+    ['an empty 200 body', new Response('', { status: 200 })],
+    ['an empty JSON object', new Response('{}', { status: 200 })],
+    [
+      'a 200 HTML page',
+      new Response('<!doctype html><html><body>ok</body></html>', { status: 200, headers: html }),
+    ],
+    ['JSON null', new Response('null', { status: 200 })],
+    ['a JSON array', new Response('[]', { status: 200 })],
+    ['missing flags', new Response('{"authenticated":true}', { status: 200 })],
+    [
+      'string booleans',
+      new Response('{"authenticated":"true","dogfood":false,"oauth_configured":false}', {
+        status: 200,
+      }),
+    ],
+  ])('shows a session error for %s', async (_name, response) => {
+    openWithSessionResponse(response);
+    expect(await screen.findByText('Invalid session response')).toBeInTheDocument();
+  });
+
+  it('never echoes session payload data', async () => {
+    openWithSessionResponse(
+      new Response(
+        '{"authenticated":"yes","dogfood":false,"oauth_configured":false,"secret":"TOPSECRET"}',
+        { status: 200 },
+      ),
+    );
+    expect(await screen.findByText('Invalid session response')).toBeInTheDocument();
+    expect(screen.queryByText(/TOPSECRET/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/yes/)).not.toBeInTheDocument();
+  });
+
+  it('keeps a valid anonymous session response', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return new Response(
+            JSON.stringify({ authenticated: false, dogfood: false, oauth_configured: true }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/dev/bootstrap')) {
+          return new Response('', { status: 404 });
+        }
+        return new Response('', { status: 404 });
+      }),
+    );
+    openAdmin('/');
+    expect(await screen.findByText('GitHub OAuth required')).toBeInTheDocument();
+  });
+
+  it('keeps a valid signed-in session response', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return new Response(
+            JSON.stringify({
+              authenticated: true,
+              dogfood: false,
+              oauth_configured: true,
+              user: { login: 'octo', github_user_id: 1 },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/dev/bootstrap')) {
+          return new Response('', { status: 404 });
+        }
+        return new Response('', { status: 404 });
+      }),
+    );
+    openAdmin('/');
+    expect(await screen.findByText('Signed in as octo')).toBeInTheDocument();
+  });
+});

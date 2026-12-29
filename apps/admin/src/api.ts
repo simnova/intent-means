@@ -214,18 +214,32 @@ export async function fetchBootstrap(): Promise<Bootstrap | null> {
   return bootstrapPromise;
 }
 
+function isSession(value: unknown): value is {
+  authenticated: boolean;
+  dogfood: boolean;
+  oauth_configured: boolean;
+  user?: { login: string; github_user_id: number };
+} {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.authenticated === 'boolean' &&
+    typeof record.dogfood === 'boolean' &&
+    typeof record.oauth_configured === 'boolean'
+  );
+}
+
 export async function fetchSession(): Promise<{
   authenticated: boolean;
   dogfood: boolean;
   oauth_configured: boolean;
   user?: { login: string; github_user_id: number };
 }> {
-  return (await parse(await fetch('/api/ui/session'))) as {
-    authenticated: boolean;
-    dogfood: boolean;
-    oauth_configured: boolean;
-    user?: { login: string; github_user_id: number };
-  };
+  const value = await parse(await fetch('/api/ui/session'));
+  if (!isSession(value)) {
+    throw new Error('Invalid session response');
+  }
+  return value;
 }
 
 export async function fetchConsole(token: string): Promise<ConsoleState> {
