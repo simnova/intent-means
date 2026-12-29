@@ -685,28 +685,40 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         ) : null}
         {isOwner ? (
           <form onSubmit={(e) => void onCreateInvite(e)} style={{ marginBottom: 12 }}>
-            <label className="mono" htmlFor="invite-login">
-              Invite by GitHub username
-            </label>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <input
-                id="invite-login"
-                className="fi-input"
-                value={inviteLogin}
-                onChange={(e) => setInviteLogin(e.target.value)}
-                placeholder="github-username"
-                data-testid="invite-login"
-              />
-              <select
-                className="fi-input"
-                value={inviteRole}
-                onChange={(e) => setInviteRole(e.target.value)}
-                data-testid="invite-role"
-              >
-                <option value="worker">worker</option>
-                <option value="delegated_closer">delegated_closer</option>
-                <option value="owner">owner</option>
-              </select>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+              <div>
+                <label className="mono" htmlFor="invite-login">
+                  Invite by GitHub username
+                </label>
+                <div>
+                  <input
+                    id="invite-login"
+                    className="fi-input"
+                    value={inviteLogin}
+                    onChange={(e) => setInviteLogin(e.target.value)}
+                    placeholder="github-username"
+                    data-testid="invite-login"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mono" htmlFor="invite-role">
+                  Invite role
+                </label>
+                <div>
+                  <select
+                    id="invite-role"
+                    className="fi-input"
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value)}
+                    data-testid="invite-role"
+                  >
+                    <option value="worker">worker</option>
+                    <option value="delegated_closer">delegated_closer</option>
+                    <option value="owner">owner</option>
+                  </select>
+                </div>
+              </div>
               <button
                 className="switch primary"
                 type="submit"
