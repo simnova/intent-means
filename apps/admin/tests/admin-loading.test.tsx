@@ -217,78 +217,17 @@ describe('AdminPage loading states', () => {
     expect(screen.getByTestId('project-switcher')).toBeEnabled();
   });
 
-  it('disables every invite control while a decision is in flight and sends one POST for repeated or opposite clicks, then refreshes the list on success', async () => {
-    const user = userEvent.setup();
-    const sessionOrBootstrap = stubSessionAndBootstrap();
-    let acceptCalls = 0;
-    let declineCalls = 0;
-    let projectsCalls = 0;
-    const acceptResponse = deferred<Response>();
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const sessionResponse = sessionOrBootstrap(url);
-        if (sessionResponse) return sessionResponse;
-        if (url.includes('/api/ui/admin/invites/inv_1/accept') && init?.method === 'POST') {
-          acceptCalls += 1;
-          return acceptResponse.promise;
-        }
-        if (url.includes('/api/ui/admin/invites/inv_1/decline') && init?.method === 'POST') {
-          declineCalls += 1;
-          return json({});
-        }
-        if (url.endsWith('/api/ui/admin/projects')) {
-          projectsCalls += 1;
-          if (projectsCalls === 1) {
-            return json({
-              projects: [demoProject],
-              pending_invites: [pendingInvite, { ...pendingInvite, id: 'inv_2' }],
-            });
-          }
-          return json({ projects: [demoProject], pending_invites: [] });
-        }
-        return json({}, 404);
-      }),
-    );
-
-    renderAdminPage();
-
-    const accept = await screen.findByTestId('accept-invite-inv_1');
-    const decline = screen.getByTestId('decline-invite-inv_1');
-
-    await user.click(accept);
-
-    expect(accept).toBeDisabled();
-    expect(decline).toBeDisabled();
-    // Only one decision runs at a time, so the other invite waits too.
-    expect(screen.getByTestId('accept-invite-inv_2')).toBeDisabled();
-    expect(screen.getByTestId('decline-invite-inv_2')).toBeDisabled();
-
-    fireEvent.click(accept);
-    fireEvent.click(decline);
-
-    expect(acceptCalls).toBe(1);
-    expect(declineCalls).toBe(0);
-
-    acceptResponse.resolve(json({}));
-
-    await waitFor(() => {
-      expect(screen.queryByTestId('pending-invite-inv_1')).not.toBeInTheDocument();
-    });
-    expect(screen.getByText('No pending invites.')).toBeInTheDocument();
-    expect(projectsCalls).toBe(2);
-  });
-
-  it.each(['accept', 'decline'])(
-    'shows the error and allows retry when %s fails',
+  it.each(['accept', 'decline'] as const)(
+    'guards %s by invite id: delayed response blocks repeated/opposite clicks, rejection re-enables retry, success refreshes',
     async (action) => {
       const user = userEvent.setup();
       const sessionOrBootstrap = stubSessionAndBootstrap();
-      let decisionCalls = 0;
+      const opposite = action === 'accept' ? 'decline' : 'accept';
+      let actionCalls = 0;
+      let oppositeCalls = 0;
       let projectsCalls = 0;
       const firstDecision = deferred<Response>();
+      const refresh = deferred<Response>();
 
       vi.stubGlobal(
         'fetch',
@@ -297,16 +236,23 @@ describe('AdminPage loading states', () => {
           const sessionResponse = sessionOrBootstrap(url);
           if (sessionResponse) return sessionResponse;
           if (url.includes(`/api/ui/admin/invites/inv_1/${action}`) && init?.method === 'POST') {
-            decisionCalls += 1;
-            if (decisionCalls === 1) return firstDecision.promise;
+            actionCalls += 1;
+            if (actionCalls === 1) return firstDecision.promise;
+            return json({});
+          }
+          if (url.includes(`/api/ui/admin/invites/inv_1/${opposite}`) && init?.method === 'POST') {
+            oppositeCalls += 1;
             return json({});
           }
           if (url.endsWith('/api/ui/admin/projects')) {
             projectsCalls += 1;
             if (projectsCalls === 1) {
-              return json({ projects: [demoProject], pending_invites: [pendingInvite] });
+              return json({
+                projects: [demoProject],
+                pending_invites: [pendingInvite, { ...pendingInvite, id: 'inv_2' }],
+              });
             }
-            return json({ projects: [demoProject], pending_invites: [] });
+            return refresh.promise;
           }
           return json({}, 404);
         }),
@@ -314,28 +260,43 @@ describe('AdminPage loading states', () => {
 
       renderAdminPage();
 
-      const accept = await screen.findByTestId('accept-invite-inv_1');
-      const decline = screen.getByTestId('decline-invite-inv_1');
-      await user.click(action === 'accept' ? accept : decline);
+      const actionButton = await screen.findByTestId(`${action}-invite-inv_1`);
+      const oppositeButton = screen.getByTestId(`${opposite}-invite-inv_1`);
 
-      expect(accept).toBeDisabled();
-      expect(decline).toBeDisabled();
+      await user.click(actionButton);
 
+      // Only this invite's buttons are disabled while the request is in flight.
+      expect(actionButton).toBeDisabled();
+      expect(oppositeButton).toBeDisabled();
+      expect(screen.getByTestId(`accept-invite-inv_2`)).toBeEnabled();
+      expect(screen.getByTestId(`decline-invite-inv_2`)).toBeEnabled();
+
+      // Repeated or opposite clicks send no second decision.
+      fireEvent.click(actionButton);
+      fireEvent.click(oppositeButton);
+      expect(actionCalls).toBe(1);
+      expect(oppositeCalls).toBe(0);
+
+      // Rejection shows error and re-enables retry for that invite.
       firstDecision.resolve(json({ message: 'nope' }, 500));
-
       expect(await screen.findByTestId('admin-error')).toHaveTextContent('nope');
       await waitFor(() => {
-        expect(screen.getByTestId('accept-invite-inv_1')).toBeEnabled();
-        expect(screen.getByTestId('decline-invite-inv_1')).toBeEnabled();
+        expect(screen.getByTestId(`${action}-invite-inv_1`)).toBeEnabled();
+        expect(screen.getByTestId(`${opposite}-invite-inv_1`)).toBeEnabled();
       });
 
+      // Retry succeeds; buttons stay disabled through the refresh, then list refreshes.
       await user.click(screen.getByTestId(`${action}-invite-inv_1`));
+      expect(screen.getByTestId(`${action}-invite-inv_1`)).toBeDisabled();
+      expect(screen.getByTestId(`${opposite}-invite-inv_1`)).toBeDisabled();
+      expect(actionCalls).toBe(2);
+
+      refresh.resolve(json({ projects: [demoProject], pending_invites: [] }));
 
       await waitFor(() => {
         expect(screen.queryByTestId('pending-invite-inv_1')).not.toBeInTheDocument();
       });
       expect(screen.getByText('No pending invites.')).toBeInTheDocument();
-      expect(decisionCalls).toBe(2);
       expect(projectsCalls).toBe(2);
     },
   );

@@ -134,7 +134,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function decideInvite(inviteId: string, decide: typeof acceptAdminInvite) {
-    if (inviteActionId) return;
+    if (inviteActionId === inviteId) return;
     setInviteActionId(inviteId);
     setError(null);
     try {
@@ -231,7 +231,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                         className="switch"
                         type="button"
                         onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
-                        disabled={inviteActionId !== null}
+                        disabled={inviteActionId === inv.id}
                         data-testid={`accept-invite-${inv.id}`}
                       >
                         ACCEPT
@@ -240,7 +240,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                         className="switch"
                         type="button"
                         onClick={() => void decideInvite(inv.id, declineAdminInvite)}
-                        disabled={inviteActionId !== null}
+                        disabled={inviteActionId === inv.id}
                         data-testid={`decline-invite-${inv.id}`}
                       >
                         DECLINE
