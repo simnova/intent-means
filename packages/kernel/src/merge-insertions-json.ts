@@ -183,7 +183,7 @@ function findDuplicateKeys(text: string): string[] {
       top.add(decoded);
     }
   }
-  return [...duplicates].sort();
+  return [...duplicates].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
 }
 
 interface SectionDecision {
@@ -305,7 +305,7 @@ function decideSection(
     const oursKeys = new Set(oursFragment.keys);
     const conflictingNames = [
       ...new Set(theirsFragment.keys.filter((key) => oursKeys.has(key))),
-    ].sort();
+    ].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
     if (conflictingNames.length > 0) {
       return unresolved('conflicting-names', conflictingNames);
     }

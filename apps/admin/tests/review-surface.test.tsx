@@ -118,6 +118,7 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
     expect(webChoice).toHaveAttribute('aria-pressed', 'false');
     expect(wornChoice).toHaveAttribute('aria-pressed', 'false');
     expect(seal).toBeDisabled();
+    expect(screen.getByTestId('sealed-receipt')).not.toHaveClass('green');
 
     await user.click(webChoice);
     expect(webChoice).toHaveAttribute('aria-pressed', 'true');
@@ -131,6 +132,9 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
     expect(recorded?.body).toMatchObject({
       tier: 'real_surface_verdict',
       review_surface: 'web_reviewed',
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('sealed-receipt')).toHaveClass('green');
     });
   });
 

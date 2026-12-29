@@ -856,7 +856,9 @@ function decideSection(
   } else {
     const oursNames = extractDeclaredNames(section.ours);
     const theirsNames = extractDeclaredNames(section.theirs);
-    const conflictingNames = [...theirsNames].filter((name) => oursNames.has(name)).sort();
+    const conflictingNames = [...theirsNames]
+      .filter((name) => oursNames.has(name))
+      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
     if (conflictingNames.length > 0) {
       return unresolved('duplicate-declaration', conflictingNames);
     }
@@ -870,22 +872,28 @@ function decideSection(
     const theirsExported = extractExportedNames(section.theirs);
     const conflictingExportedNames = [...theirsExported.names]
       .filter((name) => oursExported.names.has(name))
-      .sort();
+      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
     if (conflictingExportedNames.length > 0) {
       return unresolved('conflicting-names', conflictingExportedNames);
     }
     let ambiguousNames: string[] | null = null;
     if (oursExported.ambiguous && theirsExported.ambiguous) {
-      ambiguousNames = [...new Set([...oursExported.names, ...theirsExported.names])].sort();
+      ambiguousNames = [...new Set([...oursExported.names, ...theirsExported.names])].sort(
+        (left, right) => (left < right ? -1 : left > right ? 1 : 0),
+      );
     } else if (oursExported.ambiguous) {
       const otherNames = new Set([...theirsExported.names, ...theirsNames]);
       if (theirsExported.hasExport || otherNames.size > 0) {
-        ambiguousNames = [...otherNames].sort();
+        ambiguousNames = [...otherNames].sort((left, right) =>
+          left < right ? -1 : left > right ? 1 : 0,
+        );
       }
     } else if (theirsExported.ambiguous) {
       const otherNames = new Set([...oursExported.names, ...oursNames]);
       if (oursExported.hasExport || otherNames.size > 0) {
-        ambiguousNames = [...otherNames].sort();
+        ambiguousNames = [...otherNames].sort((left, right) =>
+          left < right ? -1 : left > right ? 1 : 0,
+        );
       }
     }
     if (ambiguousNames !== null) {

@@ -74,6 +74,7 @@
         "$TURBO_ROOT$/scripts/lan-dm.test.mjs",
         "$TURBO_ROOT$/scripts/lan-join.mjs",
         "$TURBO_ROOT$/scripts/lan-mission.mjs",
+        "$TURBO_ROOT$/scripts/lan-shared.mjs",
         "$TURBO_ROOT$/scripts/lan-state.mjs",
         "$TURBO_ROOT$/scripts/lan-team.mjs"
       ],

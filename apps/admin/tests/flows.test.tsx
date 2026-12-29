@@ -332,4 +332,59 @@ describe('IntentMeans admin persona flows', () => {
       expect(drawer).not.toHaveAttribute('open');
     }
   });
+
+  it('keeps the closer receipt card non-green before any receipt exists', async () => {
+    renderAt('/closer/confirm');
+    const card = await screen.findByTestId('sealed-receipt');
+    expect(card).not.toHaveClass('green');
+    expect(card).toHaveTextContent('Receipt issues only after a SHA-pinned human seal.');
+    expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+  });
+
+  it('turns the closer receipt card green only once a receipt exists', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return json({ authenticated: false, dogfood: true, oauth_configured: false });
+        }
+        if (url.includes('/api/dev/bootstrap')) {
+          return json({
+            enabled: true,
+            project_id: 'prj_openclinxr',
+            personas: {
+              engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng' },
+              closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
+              owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
+            },
+          });
+        }
+        if (url.includes('/v1/get_console_state')) {
+          return json({
+            ...consoleState,
+            receipts: [
+              {
+                id: 'EV-2026-1225-041',
+                summary: 'Verdict sealed',
+                review_surface: 'headset_worn',
+                environment_tier: 'real_surface_verdict',
+                head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                actor_id: 'wrk_closer',
+              },
+            ],
+          });
+        }
+        if (url.includes('/v1/')) {
+          return json({ ok: true });
+        }
+        return json({}, 404);
+      }),
+    );
+    renderAt('/closer/confirm');
+    const card = await screen.findByTestId('sealed-receipt');
+    await waitFor(() => expect(card).toHaveClass('green'));
+    expect(screen.getByTestId('struck-verdict-stamp')).toBeInTheDocument();
+    expect(card).not.toHaveTextContent('Receipt issues only after a SHA-pinned human seal.');
+  });
 });

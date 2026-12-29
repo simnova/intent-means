@@ -20,7 +20,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-
+import { sanitizeTerminal } from './lan-shared.mjs';
 import {
   cursorScopeKey,
   cursorStatePath,
@@ -81,9 +81,10 @@ Commands:
       directives (passes ?unacked=true). --no-progress-ms <ms> and
       --unacked-ms <ms> tune the stalled thresholds (pass ?noProgressMs=<ms>
       and ?unackedMs=<ms>).
-  task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d> | --description-file <path>] [--json]
+  task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d> | --description-file <path>] [--deferred] [--hold] [--json]
       Warns on stderr when --intent is omitted. JSON stdout stays machine-readable.
-      Create a ranked shared task tied to an intent.
+      Create a ranked shared task tied to an intent. --deferred/--hold creates the
+      task in deferred or hold status.
   task-claim-next --project <p> [--agent <a>] [--cap <c1,c2>] [--intent <id>] [--lease-ms <ms>] [--json]
       Atomically claim the highest-ranked suitable open task.
   task-claim --project <p> --task <id> [--agent <a>] [--cap <c1,c2>] [--lease-ms <ms>] [--json]
@@ -100,6 +101,13 @@ Commands:
       At least one of --intent or --description/--description-file is required;
       pass only one of --description or --description-file.
       --expected-version is optional; the current task version is read when omitted.
+  task-defer --project <p> --task <id> [--reason <r> | --reason-file <path>] [--expected-version <n>] [--json]
+      Defer a task (status deferred). --reason-file reads a multi-line markdown
+      reason from a file (at most 2000 characters). Pass only one of --reason or
+      --reason-file. --expected-version is optional; the current task version is
+      read when omitted.
+  task-hold --project <p> --task <id> [--reason <r> | --reason-file <path>] [--expected-version <n>] [--json]
+      Hold a task (status hold). Alias of task-defer --hold; same flags as task-defer.
   task-release --project <p> --task <id> [--reason <r> | --reason-file <path>] [--json]
       Release a claimed task back to the open queue. --reason-file reads a
       multi-line markdown release reason from a file (at most 2000 characters).
@@ -1078,68 +1086,6 @@ function parseRenewTasksFlag(raw) {
   });
 }
 
-// Strip ANSI escape sequences and replace terminal control characters
-// (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted server-supplied
-// strings (node/agent names, event kind/summary, ...) cannot forge extra
-// terminal lines or smuggle escape sequences into human-readable output.
-function sanitizeTerminal(value) {
-  if (value === null || value === undefined) {
-    return '';
-  }
-  const text = String(value);
-  let result = '';
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (code === 0x1b) {
-      // Skip an ANSI escape sequence: CSI (ESC [ ... final byte), OSC
-      // (ESC ] ... BEL or ESC \), or a short ESC sequence of intermediate
-      // bytes (0x20-0x2f) followed by one final printable byte.
-      const next = text[index + 1];
-      if (next === '[') {
-        index += 2;
-        while (index < text.length) {
-          const inner = text.charCodeAt(index);
-          index += 1;
-          if (inner >= 0x40 && inner <= 0x7e) {
-            break;
-          }
-        }
-        index -= 1;
-      } else if (next === ']') {
-        index += 2;
-        while (index < text.length) {
-          const inner = text.charCodeAt(index);
-          index += 1;
-          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
-            if (inner === 0x1b) {
-              index += 1;
-            }
-            break;
-          }
-        }
-        index -= 1;
-      } else if (next !== undefined) {
-        let cursor = index + 1;
-        while (cursor < text.length) {
-          const inner = text.charCodeAt(cursor);
-          if (inner >= 0x20 && inner <= 0x2f) {
-            cursor += 1;
-            continue;
-          }
-          if (inner >= 0x30 && inner <= 0x7e) {
-            cursor += 1;
-          }
-          break;
-        }
-        index = cursor - 1;
-      }
-      continue;
-    }
-    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
-  }
-  return result;
-}
-
 const MAX_TASK_DESCRIPTION_LENGTH = 4000;
 const MAX_TEXT_FILE_BYTES = 1024 * 1024;
 
@@ -1396,6 +1342,7 @@ function printOverviewHuman(overview) {
       console.log(
         `  ${sanitizeTerminal(project.projectId ?? project.id)} (${sanitizeTerminal(project.name ?? '')}): ` +
           `open=${sanitizeTerminal(project.open ?? 0)} claimed=${sanitizeTerminal(project.claimed ?? 0)} ` +
+          `deferred=${sanitizeTerminal(project.deferred ?? 0)} ` +
           `expiredLeases=${sanitizeTerminal(project.expiredLeases ?? 0)} completed=${sanitizeTerminal(project.completed ?? 0)} ` +
           `failed=${sanitizeTerminal(project.failed ?? 0)} activeFileClaims=${sanitizeTerminal(project.activeFileClaims ?? 0)} ` +
           `claimedFiles=${sanitizeTerminal(project.claimedFilesCount ?? 0)} openProposals=${sanitizeTerminal(project.openProposals ?? 0)} ` +
@@ -1406,6 +1353,7 @@ function printOverviewHuman(overview) {
   const totals = overview?.totals ?? {};
   console.log(
     `Totals: open=${sanitizeTerminal(totals.open ?? 0)} claimed=${sanitizeTerminal(totals.claimed ?? 0)} ` +
+      `deferred=${sanitizeTerminal(totals.deferred ?? 0)} ` +
       `expiredLeases=${sanitizeTerminal(totals.expiredLeases ?? 0)} completed=${sanitizeTerminal(totals.completed ?? 0)} ` +
       `failed=${sanitizeTerminal(totals.failed ?? 0)} activeFileClaims=${sanitizeTerminal(totals.activeFileClaims ?? 0)}`,
   );
@@ -2292,7 +2240,7 @@ async function main() {
     const params = new URLSearchParams();
     if (options.status !== undefined) params.set('status', String(options.status));
     if (options.intentId !== undefined)
-      params.set('intentId', options.intentId === null ? 'null' : String(options.intentId));
+      params.set('intentId', options.intentId == null ? 'null' : String(options.intentId));
     if (options.minPriority !== undefined) params.set('minPriority', String(options.minPriority));
     if (booleans.has('ranked') || booleans.has('suitable')) params.set('ranked', '1');
     if (booleans.has('suitable')) params.set('suitable', '1');

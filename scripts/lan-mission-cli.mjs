@@ -30,6 +30,25 @@ Options:
 
 class UsageError extends Error {}
 
+// Brief text comes from the server response. Strip ANSI escape sequences
+// and terminal control characters (keeping newlines and tabs, which brief
+// formatting relies on) so a compromised or malformed response cannot
+// inject escape sequences into the operator's terminal.
+function stripTerminalEscapes(text) {
+  let result = '';
+  for (const ch of String(text ?? '')) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code === 0x09 || code === 0x0a) {
+      result += ch;
+    } else if (code >= 0x20 && code !== 0x7f) {
+      result += ch;
+    }
+    // Other C0/DEL control characters (including ESC) are dropped, which
+    // also neutralizes any ANSI escape sequences into inert visible text.
+  }
+  return result;
+}
+
 let kernelPromise;
 function loadKernel() {
   kernelPromise ??= import(new URL('../packages/kernel/dist/index.js', import.meta.url).href).catch(
@@ -303,7 +322,7 @@ async function cmdBrief(values, booleans) {
       const resp = await fetch(url, { headers: { authorization: `Bearer ${config.token}` } });
       const text = await resp.text();
       if (!resp.ok) throw new Error(text || `HTTP ${resp.status}`);
-      console.log(text);
+      console.log(stripTerminalEscapes(text));
       return;
     }
     // For https with pinned cert, fetch via kernel client would parse json; instead get JSON and print briefText.

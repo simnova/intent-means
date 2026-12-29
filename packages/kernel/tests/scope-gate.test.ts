@@ -1,0 +1,580 @@
+import {
+  type ChangedFile,
+  constraintSatisfied,
+  DEFAULT_PROFILE,
+  type DecisionRecord,
+  type DomainProfile,
+  evaluateMergeGroupGate,
+  evaluateScopeGate,
+  filesFingerprintSha256,
+  type HardConstraint,
+  type Outcome,
+  reviewSurfaceSatisfies,
+} from '@intentmeans/kernel';
+import { describe, expect, it } from 'vitest';
+
+type GateInput = Parameters<typeof evaluateScopeGate>[0];
+type GateException = GateInput['exceptions'][number];
+type GateEvidence = GateInput['evidence'][number];
+type MergeInput = Parameters<typeof evaluateMergeGroupGate>[0];
+
+const REPO = 11;
+const OWNER_GH = 1;
+const WORKER_GH = 42;
+const BOT_GH = 77;
+const HEAD = 'a'.repeat(40);
+const NOW = new Date('2026-12-21T00:00:00Z');
+
+const outcome: Outcome = {
+  id: 'O-1',
+  definition_sha256: 'o-sha',
+  observable: 'works',
+  proof: 'seen',
+  watch_paths: [{ github_repo_id: REPO, prefix: 'src/' }],
+  status: 'active',
+};
+const constraint: HardConstraint = {
+  id: 'C-1',
+  definition_sha256: 'c-sha',
+  invariant: 'holds',
+  watch_paths: [{ github_repo_id: REPO, prefix: 'src/' }],
+  surface: 'review',
+  blocks_merge: true,
+  status: 'active',
+};
+const passing: GateEvidence = {
+  target_type: 'constraint',
+  target_id: 'C-1',
+  definition_sha256: 'c-sha',
+  github_repo_id: REPO,
+  head_sha: HEAD,
+  watch_tree_sha: 'tree-1',
+  tier: 'real_surface_verdict',
+  kind: 'owner_review',
+  result: 'pass',
+  seq: 1,
+};
+const profile: DomainProfile = {
+  ...DEFAULT_PROFILE,
+  surfaces: [{ id: 'review', accepted_kinds: ['owner_review'], metrics_schema: [] }],
+  scope_gate: {
+    ...DEFAULT_PROFILE.scope_gate,
+    path_groups: ['src/**', 'docs/**'],
+    amber_max_files: 2,
+    amber_max_path_groups: 1,
+    red_max_files: 4,
+    protected_deletions: ['src/keep.ts'],
+  },
+  provenance_policy: { allowlisted_bots: [{ github_user_id: BOT_GH, outcome_id: 'O-1' }] },
+};
+
+function principal(
+  id: string,
+  role: GateInput['principals'][number]['role'],
+  githubUserId: number,
+  patch: Partial<GateInput['principals'][number]> = {},
+): GateInput['principals'][number] {
+  return {
+    id,
+    role,
+    github_user_id: githubUserId,
+    frozen_at: null,
+    unfrozen_at: null,
+    revoked_at: null,
+    ...patch,
+  };
+}
+
+function modified(...paths: string[]): ChangedFile[] {
+  return paths.map((path) => ({ path, status: 'modified' }));
+}
+
+function gate(patch: Partial<GateInput> = {}): GateInput {
+  return {
+    enforcementStatus: 'enforced',
+    defaultBranch: 'main',
+    baseBranch: 'main',
+    githubRepoId: REPO,
+    headRepoId: REPO,
+    prNumber: 5,
+    headSha: HEAD,
+    headBranch: 'feature',
+    changedFiles: modified('src/a.ts'),
+    profile,
+    scope: {
+      holder_id: 'wrk',
+      holder_github_user_id: WORKER_GH,
+      outcome_id: 'O-1',
+      paths: ['src/'],
+    },
+    principals: [principal('own', 'owner', OWNER_GH), principal('wrk', 'worker', WORKER_GH)],
+    prAuthorGhId: WORKER_GH,
+    lastSenderGhId: WORKER_GH,
+    exceptions: [],
+    outcomes: [outcome],
+    constraints: [constraint],
+    evidence: [passing],
+    watchTreeShaByConstraint: { 'C-1': 'tree-1' },
+    now: NOW,
+    headPushedAt: new Date('2026-12-20T00:00:00Z'),
+    ...patch,
+  };
+}
+
+function exception(patch: Partial<GateException> = {}): GateException {
+  return {
+    id: 'exc',
+    github_repo_id: null,
+    scope_type: 'paths',
+    scope_value: { paths: [''] },
+    allow_protected_deletions: false,
+    waive_proof: false,
+    expires_at: '2027-01-01T00:00:00Z',
+    revoked_at: null,
+    ...patch,
+  };
+}
+
+function override(files: ChangedFile[], patch: Partial<GateException> = {}): GateException {
+  return exception({
+    id: 'ovr',
+    scope_type: 'pr_override',
+    scope_value: {
+      pr_number: 5,
+      files_fingerprint_sha256: filesFingerprintSha256(files),
+      head_sha: HEAD.toUpperCase(),
+    },
+    ...patch,
+  });
+}
+
+function decision(patch: Partial<DecisionRecord> = {}): DecisionRecord {
+  return {
+    id: 'D-1',
+    outcome_id: 'O-1',
+    surface: 'review',
+    constraint_ids: ['C-1'],
+    status: 'certified',
+    question: 'which?',
+    budget: null,
+    contenders: [
+      { id: 'D-1:a', label: 'a', github_repo_id: REPO, ref: 'feature', ref_verified: true },
+      { id: 'D-1:b', label: 'b', github_repo_id: REPO, ref: 'other', ref_verified: true },
+    ],
+    provisional_contender_id: null,
+    verdict: {
+      winner_id: 'D-1:a',
+      certified_tree_sha: 'dtree',
+      result: 'pass',
+      rationale: 'better',
+      assumptions: [],
+      tier: 'real_surface_verdict',
+      actor_id: 'own',
+      at: '2026-12-20T00:00:00Z',
+    },
+    triggers: [],
+    supersedes_id: null,
+    external_ref: null,
+    version: 1,
+    ...patch,
+  };
+}
+
+const manyFiles = modified('src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts');
+
+describe('evaluateScopeGate size limits and exceptions', () => {
+  it('passes an in-scope change with current evidence', () => {
+    expect(evaluateScopeGate(gate())).toMatchObject({
+      scopeStatus: 'ok',
+      proofStatus: 'verified',
+      conclusion: 'success',
+      exceptionId: null,
+      outcomeId: 'O-1',
+      touchedConstraints: ['C-1'],
+      freezePrincipalId: null,
+    });
+  });
+
+  it('faults and freezes the worker above red_max_files', () => {
+    const result = evaluateScopeGate(gate({ changedFiles: manyFiles }));
+    expect(result).toMatchObject({
+      scopeStatus: 'fault',
+      conclusion: 'failure',
+      freezePrincipalId: 'wrk',
+    });
+    expect(result.diagnosis).toContain('FAULT red_max_files exceeded (5 > 4)');
+  });
+
+  it.each<[string, Partial<GateException>, boolean]>([
+    ['a repo-wide paths exception', {}, true],
+    ['a covering prefix', { scope_value: { paths: ['src/', 7] } }, true],
+    ['a non-covering prefix', { scope_value: { paths: ['docs/'] } }, false],
+    ['a malformed paths exception', { scope_value: { paths: 'src/' } }, false],
+    ['the bound outcome', { scope_type: 'outcome', scope_value: { outcome_id: 'O-1' } }, true],
+    ['another outcome', { scope_type: 'outcome', scope_value: { outcome_id: 'O-2' } }, false],
+    ['a non-string outcome', { scope_type: 'outcome', scope_value: {} }, false],
+    ['an exception for this repo', { github_repo_id: REPO }, true],
+    ['an exception for another repo', { github_repo_id: 99 }, false],
+    ['a revoked exception', { revoked_at: '2026-12-01T00:00:00Z' }, false],
+    ['an exception expiring now', { expires_at: NOW.toISOString() }, false],
+  ])('applies %s to an oversized change', (_label, patch, clears) => {
+    const result = evaluateScopeGate(
+      gate({ changedFiles: manyFiles, exceptions: [exception(patch)] }),
+    );
+    expect(result.scopeStatus).toBe(clears ? 'ok' : 'fault');
+    expect(result.exceptionId).toBe(clears ? 'exc' : null);
+  });
+
+  it('treats an outcome exception as repo-wide when the outcome has no paths here', () => {
+    const elsewhere = { ...outcome, watch_paths: [{ github_repo_id: 99, prefix: 'src/' }] };
+    const result = evaluateScopeGate(
+      gate({
+        changedFiles: manyFiles,
+        outcomes: [elsewhere],
+        exceptions: [exception({ scope_type: 'outcome', scope_value: { outcome_id: 'O-1' } })],
+      }),
+    );
+    expect(result.scopeStatus).toBe('ok');
+  });
+
+  it.each<[string, Partial<GateInput>, Record<string, unknown>, boolean]>([
+    ['matches PR, files, and head case-insensitively', {}, {}, true],
+    ['rejects another PR', {}, { pr_number: 6 }, false],
+    ['rejects another fingerprint', {}, { files_fingerprint_sha256: 'x' }, false],
+    ['rejects an override without a head', {}, { head_sha: undefined }, false],
+    ['rejects an abbreviated override head', {}, { head_sha: 'aaaaaaa' }, false],
+    ['rejects a different head', {}, { head_sha: 'b'.repeat(40) }, false],
+    ['rejects an unknown pull head', { headSha: undefined }, {}, false],
+    ['rejects an unknown pull number', { prNumber: undefined }, {}, false],
+  ])('pr_override %s', (_label, patch, scopeValue, clears) => {
+    const base = override(manyFiles);
+    const result = evaluateScopeGate(
+      gate({
+        changedFiles: manyFiles,
+        exceptions: [{ ...base, scope_value: { ...base.scope_value, ...scopeValue } }],
+        ...patch,
+      }),
+    );
+    expect(result.exceptionId).toBe(clears ? 'ovr' : null);
+    expect(result.scopeStatus).toBe(clears ? 'ok' : 'fault');
+  });
+
+  it('only an override that allows it clears a protected deletion', () => {
+    const files: ChangedFile[] = [
+      { path: 'src/new.ts', previous_path: 'src/keep.ts', status: 'renamed' },
+    ];
+    const blocked = evaluateScopeGate(
+      gate({ changedFiles: files, exceptions: [exception(), override(files)] }),
+    );
+    expect(blocked.diagnosis).toContain('FAULT protected_deletions');
+    const cleared = evaluateScopeGate(
+      gate({
+        changedFiles: files,
+        exceptions: [override(files, { allow_protected_deletions: true })],
+      }),
+    );
+    expect(cleared).toMatchObject({ scopeStatus: 'ok', exceptionId: 'ovr' });
+    const removed = evaluateScopeGate(
+      gate({ changedFiles: [{ path: 'src/keep.ts', status: 'removed' }] }),
+    );
+    expect(removed.scopeStatus).toBe('fault');
+  });
+
+  it('records the covering exception even when nothing needed clearing', () => {
+    const files = modified('src/a.ts');
+    expect(evaluateScopeGate(gate({ exceptions: [exception()] })).exceptionId).toBe('exc');
+    expect(evaluateScopeGate(gate({ exceptions: [override(files)] })).exceptionId).toBe('ovr');
+  });
+});
+
+describe('evaluateScopeGate spill', () => {
+  it('reports each spill reason and lets a standing exception clear it', () => {
+    const files = modified('src/a.ts', 'docs/b.md', 'docs/c.md');
+    const spilled = evaluateScopeGate(gate({ changedFiles: files }));
+    expect(spilled).toMatchObject({ scopeStatus: 'spill', conclusion: 'failure' });
+    expect(spilled.freezePrincipalId).toBeNull();
+    expect(spilled.diagnosis).toEqual(
+      expect.arrayContaining([
+        'SPILL outside branch_scopes.paths',
+        'SPILL amber_max_files (3)',
+        'SPILL amber_max_path_groups (2)',
+      ]),
+    );
+    const cleared = evaluateScopeGate(gate({ changedFiles: files, exceptions: [exception()] }));
+    expect(cleared).toMatchObject({ scopeStatus: 'ok', exceptionId: 'exc' });
+    expect(cleared.diagnosis).toContain('spill cleared by exception');
+  });
+
+  it('never lets a standing exception clear a fork, but an exact override does', () => {
+    const files = modified('src/a.ts');
+    const fork = { headRepoId: 99, changedFiles: files };
+    const spilled = evaluateScopeGate(gate({ ...fork, exceptions: [exception()] }));
+    expect(spilled.scopeStatus).toBe('spill');
+    expect(spilled.diagnosis).toContain('SPILL fork PR');
+    expect(evaluateScopeGate(gate({ ...fork, exceptions: [override(files)] }))).toMatchObject({
+      scopeStatus: 'ok',
+      exceptionId: 'ovr',
+    });
+  });
+
+  it('holds an allowlisted bot to its outcome watch paths', () => {
+    const bot = { scope: null, prAuthorGhId: BOT_GH, lastSenderGhId: BOT_GH };
+    expect(evaluateScopeGate(gate(bot))).toMatchObject({ scopeStatus: 'ok', outcomeId: 'O-1' });
+    const spilled = evaluateScopeGate(gate({ ...bot, changedFiles: modified('docs/a.md') }));
+    expect(spilled.diagnosis).toContain('SPILL outside bot outcome watch_paths');
+  });
+});
+
+describe('evaluateScopeGate identity and freezing', () => {
+  it('exempts owners from scope and provenance', () => {
+    const result = evaluateScopeGate(
+      gate({ scope: null, prAuthorGhId: OWNER_GH, lastSenderGhId: OWNER_GH }),
+    );
+    expect(result).toMatchObject({ scopeStatus: 'ok', outcomeId: null });
+  });
+
+  it('ignores a scope whose holder is revoked or unknown', () => {
+    for (const principals of [
+      [principal('wrk', 'worker', WORKER_GH, { revoked_at: '2026-12-01T00:00:00Z' })],
+      [],
+    ]) {
+      const result = evaluateScopeGate(gate({ principals }));
+      expect(result.diagnosis).toEqual(
+        expect.arrayContaining(['FAULT SCOPE_IDENTITY_MISMATCH', 'FAULT missing provenance']),
+      );
+      expect(result).toMatchObject({ freezePrincipalId: null, unattributedFault: true });
+    }
+  });
+
+  it('waits out the provenance grace period', () => {
+    const result = evaluateScopeGate(
+      gate({ scope: null, headPushedAt: new Date(NOW.getTime() - 59_999) }),
+    );
+    expect(result.diagnosis).not.toContain('FAULT missing provenance');
+  });
+
+  it('faults a frozen worker but never a frozen owner', () => {
+    const frozen = { frozen_at: '2026-12-01T00:00:00Z' };
+    const worker = evaluateScopeGate(
+      gate({ principals: [principal('wrk', 'worker', WORKER_GH, frozen)] }),
+    );
+    expect(worker.diagnosis).toContain('FAULT principal frozen (wrk)');
+    const owner = evaluateScopeGate(
+      gate({
+        scope: null,
+        prAuthorGhId: OWNER_GH,
+        lastSenderGhId: OWNER_GH,
+        principals: [principal('own', 'owner', OWNER_GH, frozen)],
+      }),
+    );
+    expect(owner.scopeStatus).toBe('ok');
+  });
+
+  it('attributes a fault to the sender, else the author, else nobody', () => {
+    const files = { changedFiles: manyFiles };
+    const authored = evaluateScopeGate(gate({ ...files, lastSenderGhId: OWNER_GH }));
+    expect(authored.freezePrincipalId).toBe('wrk');
+    const unknownSender = evaluateScopeGate(gate({ ...files, lastSenderGhId: 0 }));
+    expect(unknownSender).toMatchObject({ freezePrincipalId: null, unattributedFault: true });
+    const ownerOnly = evaluateScopeGate(
+      gate({ ...files, scope: null, prAuthorGhId: OWNER_GH, lastSenderGhId: OWNER_GH }),
+    );
+    expect(ownerOnly).toMatchObject({ freezePrincipalId: null, unattributedFault: true });
+  });
+
+  it('does not refreeze for a head pushed before the last unfreeze', () => {
+    const principals = [
+      principal('wrk', 'worker', WORKER_GH, { unfrozen_at: '2026-12-20T12:00:00Z' }),
+    ];
+    const result = evaluateScopeGate(gate({ changedFiles: manyFiles, principals }));
+    expect(result).toMatchObject({ freezePrincipalId: null, unattributedFault: true });
+  });
+
+  it('stays advisory off the default branch and in notify_only', () => {
+    for (const patch of [{ baseBranch: 'dev' }, { enforcementStatus: 'notify_only' as const }]) {
+      expect(evaluateScopeGate(gate({ changedFiles: manyFiles, ...patch }))).toMatchObject({
+        scopeStatus: 'fault',
+        conclusion: 'success',
+        freezePrincipalId: null,
+      });
+    }
+  });
+
+  it('faults a scope bound to an inactive outcome', () => {
+    const result = evaluateScopeGate(gate({ outcomes: [{ ...outcome, status: 'retired' }] }));
+    expect(result.diagnosis).toContain('FAULT bound outcome inactive');
+  });
+});
+
+describe('evaluateScopeGate decisions and proof', () => {
+  it.each<[string, Partial<DecisionRecord>, Partial<GateInput>, string]>([
+    ['retired', { status: 'retired' }, {}, 'FAULT Decision D-1 retired'],
+    ['lost by this branch', {}, { headBranch: 'other' }, 'FAULT Decision D-1 winner is D-1:a'],
+    [
+      'without a resolvable contender',
+      {},
+      { headBranch: 'unknown' },
+      'FAULT Decision D-1 contender unresolved',
+    ],
+    ['certified for another tree', {}, {}, 'PROOF pending CONTENDER_DRIFTED D-1'],
+    ['certified without a tree', { verdict: null }, {}, 'PROOF pending CONTENDER_DRIFTED D-1'],
+    ['still open', { status: 'open' }, {}, 'PROOF pending Decision D-1 is open'],
+  ])('blocks on a decision %s', (_label, patch, input, line) => {
+    const result = evaluateScopeGate(
+      gate({ decisions: [decision(patch)], decisionTreeShaById: { 'D-1': 'moved' }, ...input }),
+    );
+    expect(result.diagnosis).toContain(line);
+    expect(result).toMatchObject({ conclusion: 'failure', matchedDecisionIds: ['D-1'] });
+    expect(result.freezePrincipalId).toBeNull();
+  });
+
+  it('accepts the certified winner at its certified tree', () => {
+    const result = evaluateScopeGate(
+      gate({ decisions: [decision()], decisionTreeShaById: { 'D-1': 'dtree' } }),
+    );
+    expect(result).toMatchObject({ conclusion: 'success', matchedDecisionIds: ['D-1'] });
+  });
+
+  it('waives missing proof only through a waiving override', () => {
+    const files = modified('src/a.ts');
+    const pending = evaluateScopeGate(gate({ evidence: [], exceptions: [override(files)] }));
+    expect(pending.proofStatus).toBe('pending');
+    const waived = evaluateScopeGate(
+      gate({ evidence: [], exceptions: [override(files, { waive_proof: true })] }),
+    );
+    expect(waived).toMatchObject({ proofStatus: 'verified', conclusion: 'success' });
+    expect(waived.diagnosis).toContain('proof waived by pr_override');
+  });
+
+  it('touches only active, surfaced constraints that match paths or block without paths', () => {
+    const constraints: HardConstraint[] = [
+      { ...constraint, id: 'retired', status: 'retired' },
+      { ...constraint, id: 'surfaceless', surface: null },
+      { ...constraint, id: 'elsewhere', watch_paths: [{ github_repo_id: REPO, prefix: 'docs/' }] },
+      { ...constraint, id: 'pathless', watch_paths: [] },
+      { ...constraint, id: 'pathless-advisory', watch_paths: [], blocks_merge: false },
+    ];
+    expect(evaluateScopeGate(gate({ constraints })).touchedConstraints).toEqual(['pathless']);
+  });
+});
+
+describe('constraintSatisfied', () => {
+  const context = {
+    profile,
+    githubRepoId: REPO,
+    watchTreeShaByConstraint: { 'C-1': 'tree-1' },
+  };
+  const satisfied = (target: HardConstraint, evidence: GateEvidence[]) =>
+    constraintSatisfied(target, { ...context, evidence });
+
+  it.each<[string, Partial<GateEvidence>]>([
+    ['another target type', { target_type: 'outcome' }],
+    ['another constraint', { target_id: 'C-2' }],
+    ['a stale definition', { definition_sha256: 'old' }],
+    ['harness evidence', { tier: 'agent_harness' }],
+    ['an info row', { result: 'info' }],
+    ['an unaccepted kind', { kind: 'screenshot' }],
+    ['another repository', { github_repo_id: 99 }],
+    ['a stale tree', { watch_tree_sha: 'tree-0' }],
+  ])('ignores %s', (_label, patch) => {
+    expect(satisfied(constraint, [{ ...passing, ...patch }])).toBe(false);
+  });
+
+  it('uses the latest matching verdict regardless of row order', () => {
+    const failed = { ...passing, result: 'fail', seq: 2 };
+    expect(satisfied(constraint, [passing, failed])).toBe(false);
+    expect(satisfied(constraint, [{ ...passing, seq: 3 }, failed])).toBe(true);
+  });
+
+  it('handles surfaceless, unknown-surface, and pathless constraints', () => {
+    expect(satisfied({ ...constraint, surface: null }, [])).toBe(true);
+    expect(satisfied({ ...constraint, surface: 'gone' }, [passing])).toBe(false);
+    const pathless = { ...constraint, watch_paths: [] };
+    expect(satisfied(pathless, [passing])).toBe(false);
+    expect(satisfied(pathless, [{ ...passing, github_repo_id: null, head_sha: null }])).toBe(true);
+  });
+
+  it('honours a required review surface', () => {
+    const worn = { ...constraint, requires_review_surface: 'headset_worn' as const };
+    expect(satisfied(worn, [{ ...passing, review_surface: 'web_reviewed' }])).toBe(false);
+    expect(satisfied(worn, [{ ...passing, review_surface: 'headset_worn' }])).toBe(true);
+    expect(satisfied(worn, [passing])).toBe(false);
+    expect(satisfied(worn, [{ ...passing, review_surface_legacy: true }])).toBe(true);
+    expect(reviewSurfaceSatisfies(null, 'automated')).toBe(true);
+  });
+});
+
+describe('evaluateMergeGroupGate', () => {
+  function group(patch: Partial<MergeInput> = {}): MergeInput {
+    return {
+      enforcementStatus: 'enforced',
+      githubRepoId: REPO,
+      headSha: HEAD,
+      changedFiles: modified('src/a.ts'),
+      profile,
+      constraints: [constraint],
+      evidence: [passing],
+      watchTreeShaByConstraint: { 'C-1': 'tree-1' },
+      decisions: [decision()],
+      decisionTreeShaById: { 'D-1': 'dtree' },
+      outcomes: [outcome],
+      ...patch,
+    };
+  }
+
+  it('verifies a group whose constraints and decisions are current', () => {
+    expect(evaluateMergeGroupGate(group())).toMatchObject({
+      proofStatus: 'verified',
+      conclusion: 'success',
+      matchedDecisionIds: ['D-1'],
+      diagnosis: ['proof_status=verified'],
+    });
+  });
+
+  it.each<[string, Partial<MergeInput>, string]>([
+    ['missing evidence', { evidence: [] }, 'PROOF pending C-1'],
+    [
+      'an open decision',
+      { decisions: [decision({ status: 'open' })] },
+      'PROOF pending Decision D-1 is open',
+    ],
+    ['a drifted tree', { decisionTreeShaById: {} }, 'PROOF pending CONTENDER_DRIFTED D-1'],
+  ])('is pending on %s, and only advisory in notify_only', (_label, patch, line) => {
+    const enforced = evaluateMergeGroupGate(group(patch));
+    expect(enforced).toMatchObject({ proofStatus: 'pending', conclusion: 'failure' });
+    expect(enforced.diagnosis).toContain(line);
+    expect(
+      evaluateMergeGroupGate(group({ ...patch, enforcementStatus: 'notify_only' })).conclusion,
+    ).toBe('success');
+  });
+
+  it('skips retired, orphaned, and non-overlapping decisions', () => {
+    const docs = {
+      ...constraint,
+      id: 'C-docs',
+      watch_paths: [{ github_repo_id: REPO, prefix: 'docs/' }],
+    };
+    const result = evaluateMergeGroupGate(
+      group({
+        constraints: [constraint, docs],
+        decisions: [
+          decision({ id: 'retired', status: 'retired' }),
+          decision({ id: 'orphan', outcome_id: 'O-9' }),
+          decision({ id: 'elsewhere', constraint_ids: ['C-docs'] }),
+        ],
+      }),
+    );
+    expect(result).toMatchObject({ conclusion: 'success', matchedDecisionIds: [] });
+  });
+});
+
+describe('filesFingerprintSha256', () => {
+  it('ignores file order but not blob, status, or rename source', () => {
+    const [a, b] = modified('src/a.ts', 'src/b.ts') as [ChangedFile, ChangedFile];
+    const base = filesFingerprintSha256([a, b]);
+    expect(filesFingerprintSha256([b, a])).toBe(base);
+    expect(filesFingerprintSha256([{ ...a, sha: 'x' }, b])).not.toBe(base);
+    expect(filesFingerprintSha256([{ ...a, status: 'added' }, b])).not.toBe(base);
+    expect(filesFingerprintSha256([{ ...a, previous_path: 'src/z.ts' }, b])).not.toBe(base);
+  });
+});
