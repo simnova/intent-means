@@ -866,10 +866,15 @@ async function revokeToken(
   requireOwner(principal);
   const body = asObject(bodyUnknown);
   const tokenId = requireString(body, 'token_id');
-  await runtime.db.query(`UPDATE tokens SET revoked_at = now() WHERE project_id = $1 AND id = $2`, [
-    principal.projectId,
-    tokenId,
-  ]);
+  const updated = await runtime.db.query(
+    `UPDATE tokens SET revoked_at = now()
+     WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL
+     RETURNING id`,
+    [principal.projectId, tokenId],
+  );
+  if (!updated[0]) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown token');
+  }
   return { token_id: tokenId, revoked: true };
 }
 
@@ -2228,6 +2233,54 @@ export async function grantException(
   if (githubRepoId !== null) {
     await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);
   }
+  // Validate scope_value before writing anything: an exception the scope
+  // gate can never honour must fail loudly instead of returning an id.
+  const rawScopeValue = body.scope_value;
+  if (!rawScopeValue || typeof rawScopeValue !== 'object' || Array.isArray(rawScopeValue)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'scope_value is required');
+  }
+  const scopeValue = rawScopeValue as Record<string, unknown>;
+  let validatedScopeValue: Record<string, unknown>;
+  if (scopeType === 'paths') {
+    const rawPaths = scopeValue.paths;
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'scope_value.paths must be a non-empty string array',
+      );
+    }
+    // parsePaths validates each entry with normalizePrefix ('' stays valid
+    // and means repo-wide) and enforces the entry length cap.
+    const paths = parsePaths(rawPaths);
+    if (paths.length === 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'scope_value.paths must be a non-empty string array',
+      );
+    }
+    validatedScopeValue = { paths };
+  } else {
+    const outcomeId = scopeValue.outcome_id;
+    if (typeof outcomeId !== 'string' || outcomeId.length === 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'scope_value.outcome_id must be a non-empty string',
+      );
+    }
+    const intent = await loadCurrentIntent(
+      runtime.db,
+      principal.projectId,
+      asNumber(project.intent_version),
+    );
+    const outcome = intent.outcomes.find(
+      (item) => item.id === outcomeId && item.status === 'active',
+    );
+    if (!outcome) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown active outcome');
+    }
+    validatedScopeValue = { outcome_id: outcomeId };
+  }
+  const reason = requireString(body, 'reason');
   const exceptionId = randomId('exc');
   const expiresAt = new Date(Date.now() + ttlHours * 60 * 60 * 1000).toISOString();
   await runtime.db.query(
@@ -2239,8 +2292,8 @@ export async function grantException(
       githubRepoId,
       principal.principalId,
       scopeType,
-      JSON.stringify(body.scope_value ?? {}),
-      requireString(body, 'reason'),
+      JSON.stringify(validatedScopeValue),
+      reason,
       expiresAt,
     ],
   );
@@ -2263,10 +2316,21 @@ async function revokeException(
   const body = asObject(bodyUnknown);
   const exceptionId = requireString(body, 'exception_id');
   await runtime.db.transaction(async (tx) => {
-    await tx.query(
-      `UPDATE exceptions SET revoked_at = now() WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
+    const updated = await tx.query(
+      `UPDATE exceptions SET revoked_at = now()
+       WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL
+       RETURNING id`,
       [principal.projectId, exceptionId],
     );
+    if (!updated[0]) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown exception');
+    }
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'exception_changed',
+      refId: exceptionId,
+      principalId: principal.principalId,
+    });
     await enqueueProjectPrs(tx, principal.projectId);
   });
   return { exception_id: exceptionId, revoked: true };
