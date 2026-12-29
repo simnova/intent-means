@@ -405,7 +405,7 @@ function lanIPv4Addresses() {
   const addresses = [];
   for (const entries of Object.values(networkInterfaces())) {
     for (const entry of entries ?? []) {
-      const isV4 = entry.family === 'IPv4' || entry.family === 4;
+      const isV4 = entry.family === 'IPv4';
       if (isV4 && !entry.internal && entry.address !== '127.0.0.1') {
         addresses.push(entry.address);
       }

@@ -553,7 +553,7 @@ function runResolve(repo, options, kernel) {
       const fullPath = path.join(repo, filePath);
       const workingText = existsSync(fullPath) ? readFileSync(fullPath).toString('utf8') : null;
       let mergedText;
-      if (merged.status === 255 || merged.stdout === undefined || merged.stdout === null) {
+      if (merged.status === 255) {
         mergedText = workingText ?? Buffer.from(oursBuffer).toString('utf8');
       } else {
         mergedText = merged.stdout.toString('utf8');
@@ -567,12 +567,7 @@ function runResolve(repo, options, kernel) {
         const workingViews = conflictViews(workingText);
         if (workingViews?.hasBase) {
           const zdiff3 = runMergeFile(tempDir, '--zdiff3');
-          if (
-            !zdiff3.error &&
-            zdiff3.status !== 255 &&
-            zdiff3.stdout !== undefined &&
-            zdiff3.stdout !== null
-          ) {
+          if (!zdiff3.error && zdiff3.status !== 255) {
             workingMatches = sameConflictViews(workingText, zdiff3.stdout.toString('utf8'));
           }
         }

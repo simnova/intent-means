@@ -1400,6 +1400,59 @@ describe('exported variable declarations', () => {
   it('fails closed when an ambiguous exported name faces a declared name', () => {
     expectExportRefused(['export const \\u0062 = 1;'], ['const b = 2;'], ['b']);
   });
+
+  it('sorts multiple conflicting declared names', () => {
+    for (const theirs of [
+      ['const alpha = 3;', 'const zebra = 4;'],
+      ['const zebra = 4;', 'const alpha = 3;'],
+    ]) {
+      const content = diff3Text({
+        ours: ['const zebra = 1;', 'const alpha = 2;'],
+        theirs,
+      });
+      const result = combineDiff3Insertions(content, { filePath: 'src/a.ts' });
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'duplicate-declaration',
+        conflictingNames: ['alpha', 'zebra'],
+      });
+      expect(result.content).toBe(content);
+    }
+  });
+
+  it('sorts multiple conflicting exported names in either order', () => {
+    expectExportRefused(
+      ['export const zebra = 1;', 'export const alpha = 2;'],
+      ["export { alpha, zebra } from './b.js';"],
+      ['alpha', 'zebra'],
+    );
+    expectExportRefused(
+      ['export const zebra = 1;', 'export const alpha = 2;'],
+      ["export { zebra, alpha } from './b.js';"],
+      ['alpha', 'zebra'],
+    );
+  });
+
+  it('sorts the declared names an ambiguous export collides with', () => {
+    expectExportRefused(
+      ['export const \\u0062 = 1;'],
+      ['const gamma = 1;', 'const beta = 2;'],
+      ['beta', 'gamma'],
+    );
+    expectExportRefused(
+      ['const gamma = 1;', 'const beta = 2;'],
+      ['export const \\u0062 = 1;'],
+      ['beta', 'gamma'],
+    );
+  });
+
+  it('sorts exported names when both sides are ambiguous', () => {
+    expectExportRefused(
+      ['export const \\u0062 = 1;', 'export const mango = 1;'],
+      ['export const \\u0063 = 2;', 'export const berry = 2;'],
+      ['berry', 'mango'],
+    );
+  });
 });
 
 describe('Go supported paths and side analysis', () => {

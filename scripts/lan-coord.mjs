@@ -273,7 +273,14 @@ function resolveClientConfig(opts) {
   return {
     configPath,
     configDir: path.dirname(configPath),
-    nodeId: typeof fileCfg.nodeId === 'string' ? fileCfg.nodeId : null,
+    // The config file also carries the credential token, so values read
+    // from it are treated as untrusted: only a plain identifier-shaped
+    // nodeId is accepted, everything else falls back to no node id.
+    nodeId:
+      typeof fileCfg.nodeId === 'string' &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(fileCfg.nodeId)
+        ? fileCfg.nodeId
+        : null,
     baseUrl,
     token,
     tlsCertPem: opts['tls-cert'] || fileCfg.tlsCertPem || fileCfg.tlsCert,
