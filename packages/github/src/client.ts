@@ -239,15 +239,27 @@ export class LiveGithubClient implements GithubClient {
 
   async installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean> {
     const token = await this.installationToken(installationId);
-    const response = await githubFetch(
-      `https://api.github.com/installation/repositories?per_page=100`,
-      token,
-    );
-    if (!response.ok) {
-      return false;
+    const maxPages = 1000;
+    for (let page = 1; page <= maxPages; page += 1) {
+      const response = await githubFetch(
+        `https://api.github.com/installation/repositories?per_page=100&page=${page}`,
+        token,
+      );
+      if (!response.ok) {
+        return false;
+      }
+      const body = (await response.json()) as { repositories?: Array<{ id: number }> };
+      const repositories = body.repositories ?? [];
+      if (repositories.some((repo) => repo.id === githubRepoId)) {
+        return true;
+      }
+      if (repositories.length < 100) {
+        return false;
+      }
     }
-    const body = (await response.json()) as { repositories: Array<{ id: number }> };
-    return body.repositories.some((repo) => repo.id === githubRepoId);
+    throw new Error(
+      `GitHub installation repositories paging exceeded ${maxPages} pages for installation ${installationId}`,
+    );
   }
 
   async getCommitTreeOid(githubRepoId: number, headSha: string): Promise<string> {
