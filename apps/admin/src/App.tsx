@@ -254,6 +254,18 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           <p>{state.intent.purpose}</p>
         </div>
       ) : null}
+      {(state?.intent.outcomes?.length ?? 0) > 0 ? (
+        <div className="card" data-testid="state-map-outcomes" style={{ marginBottom: 12 }}>
+          <div className="kicker">DURABLE INTENT · OUTCOMES</div>
+          <ul>
+            {(state?.intent.outcomes ?? []).map((outcome) => (
+              <li key={outcome.id} data-testid="state-map-outcome">
+                <strong>{outcome.id}</strong> {outcome.observable}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
       {crossingPrs.length > 0 ? (
         <div className="card" data-testid="crossed-contexts" style={{ marginTop: 12 }}>

@@ -133,26 +133,12 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
     }
   }
 
-  async function onAccept(inviteId: string) {
+  async function decideInvite(inviteId: string, decide: typeof acceptAdminInvite) {
     if (inviteActionId) return;
     setInviteActionId(inviteId);
     setError(null);
     try {
-      await acceptAdminInvite(inviteId);
-      await load();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setInviteActionId(null);
-    }
-  }
-
-  async function onDecline(inviteId: string) {
-    if (inviteActionId) return;
-    setInviteActionId(inviteId);
-    setError(null);
-    try {
-      await declineAdminInvite(inviteId);
+      await decide(inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
@@ -244,7 +230,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                       <button
                         className="switch"
                         type="button"
-                        onClick={() => void onAccept(inv.id)}
+                        onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
                         disabled={inviteActionId !== null}
                         data-testid={`accept-invite-${inv.id}`}
                       >
@@ -253,7 +239,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                       <button
                         className="switch"
                         type="button"
-                        onClick={() => void onDecline(inv.id)}
+                        onClick={() => void decideInvite(inv.id, declineAdminInvite)}
                         disabled={inviteActionId !== null}
                         data-testid={`decline-invite-${inv.id}`}
                       >
@@ -335,7 +321,9 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const [inviteRole, setInviteRole] = useState('worker');
   const [inviteConstraintIds, setInviteConstraintIds] = useState('');
   const [inviteSurfaces, setInviteSurfaces] = useState('');
+  const [inviteSubmitting, setInviteSubmitting] = useState(false);
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
+  const [issuingToken, setIssuingToken] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -416,8 +404,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
 
   async function onIssueToken(e: React.FormEvent) {
     e.preventDefault();
+    if (issuingToken) return;
     setError(null);
     setIssuedToken(null);
+    setIssuingToken(true);
     try {
       const result = await issueProjectToken(projectId, issuePrincipalId);
       setIssuedToken({ token: result.token, warning: result.warning });
@@ -425,6 +415,8 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setIssuingToken(false);
     }
   }
 
@@ -440,8 +432,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
 
   async function onCreateInvite(e: React.FormEvent) {
     e.preventDefault();
+    if (inviteSubmitting) return;
     setError(null);
     if (!closerScopeComplete) return;
+    setInviteSubmitting(true);
     try {
       const body: {
         github_login: string;
@@ -455,12 +449,14 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         };
       }
       await createProjectInvite(projectId, body);
+      await load();
       setInviteLogin('');
       setInviteConstraintIds('');
       setInviteSurfaces('');
-      await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setInviteSubmitting(false);
     }
   }
 
@@ -622,6 +618,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                 className="fi-input"
                 value={issuePrincipalId}
                 onChange={(e) => setIssuePrincipalId(e.target.value)}
+                disabled={issuingToken}
                 data-testid="issue-token-principal"
               >
                 <option value="">Select member…</option>
@@ -636,7 +633,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!issuePrincipalId}
+                disabled={!issuePrincipalId || issuingToken}
                 data-testid="issue-token-submit"
               >
                 ISSUE TOKEN
@@ -717,6 +714,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                     onChange={(e) => setInviteLogin(e.target.value)}
                     placeholder="github-username"
                     data-testid="invite-login"
+                    disabled={inviteSubmitting}
                   />
                 </div>
               </div>
@@ -731,6 +729,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value)}
                     data-testid="invite-role"
+                    disabled={inviteSubmitting}
                   >
                     <option value="worker">worker</option>
                     <option value="delegated_closer">delegated_closer</option>
@@ -741,7 +740,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!inviteLogin.trim() || !closerScopeComplete}
+                disabled={inviteSubmitting || !inviteLogin.trim() || !closerScopeComplete}
                 data-testid="invite-submit"
               >
                 CREATE INVITE
@@ -762,6 +761,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         onChange={(e) => setInviteConstraintIds(e.target.value)}
                         placeholder="C-UX-ANTI-SLOP, C-UX-EVIDENCE-SCARCITY"
                         data-testid="invite-closer-constraint-ids"
+                        disabled={inviteSubmitting}
                       />
                     </div>
                   </div>
@@ -777,6 +777,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         onChange={(e) => setInviteSurfaces(e.target.value)}
                         placeholder="owner_review"
                         data-testid="invite-closer-surfaces"
+                        disabled={inviteSubmitting}
                       />
                     </div>
                   </div>

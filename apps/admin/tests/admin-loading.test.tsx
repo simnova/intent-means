@@ -281,59 +281,62 @@ describe('AdminPage loading states', () => {
     expect(projectsCalls).toBe(2);
   });
 
-  it('shows the error and allows retry when an invite decision fails', async () => {
-    const user = userEvent.setup();
-    const sessionOrBootstrap = stubSessionAndBootstrap();
-    let acceptCalls = 0;
-    let projectsCalls = 0;
-    const firstAccept = deferred<Response>();
+  it.each(['accept', 'decline'])(
+    'shows the error and allows retry when %s fails',
+    async (action) => {
+      const user = userEvent.setup();
+      const sessionOrBootstrap = stubSessionAndBootstrap();
+      let decisionCalls = 0;
+      let projectsCalls = 0;
+      const firstDecision = deferred<Response>();
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const sessionResponse = sessionOrBootstrap(url);
-        if (sessionResponse) return sessionResponse;
-        if (url.includes('/api/ui/admin/invites/inv_1/accept') && init?.method === 'POST') {
-          acceptCalls += 1;
-          if (acceptCalls === 1) return firstAccept.promise;
-          return json({});
-        }
-        if (url.endsWith('/api/ui/admin/projects')) {
-          projectsCalls += 1;
-          if (projectsCalls === 1) {
-            return json({ projects: [demoProject], pending_invites: [pendingInvite] });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const sessionResponse = sessionOrBootstrap(url);
+          if (sessionResponse) return sessionResponse;
+          if (url.includes(`/api/ui/admin/invites/inv_1/${action}`) && init?.method === 'POST') {
+            decisionCalls += 1;
+            if (decisionCalls === 1) return firstDecision.promise;
+            return json({});
           }
-          return json({ projects: [demoProject], pending_invites: [] });
-        }
-        return json({}, 404);
-      }),
-    );
+          if (url.endsWith('/api/ui/admin/projects')) {
+            projectsCalls += 1;
+            if (projectsCalls === 1) {
+              return json({ projects: [demoProject], pending_invites: [pendingInvite] });
+            }
+            return json({ projects: [demoProject], pending_invites: [] });
+          }
+          return json({}, 404);
+        }),
+      );
 
-    renderAdminPage();
+      renderAdminPage();
 
-    const accept = await screen.findByTestId('accept-invite-inv_1');
-    const decline = screen.getByTestId('decline-invite-inv_1');
-    await user.click(accept);
+      const accept = await screen.findByTestId('accept-invite-inv_1');
+      const decline = screen.getByTestId('decline-invite-inv_1');
+      await user.click(action === 'accept' ? accept : decline);
 
-    expect(accept).toBeDisabled();
-    expect(decline).toBeDisabled();
+      expect(accept).toBeDisabled();
+      expect(decline).toBeDisabled();
 
-    firstAccept.resolve(json({ message: 'nope' }, 500));
+      firstDecision.resolve(json({ message: 'nope' }, 500));
 
-    expect(await screen.findByTestId('admin-error')).toHaveTextContent('nope');
-    await waitFor(() => {
-      expect(screen.getByTestId('accept-invite-inv_1')).toBeEnabled();
-      expect(screen.getByTestId('decline-invite-inv_1')).toBeEnabled();
-    });
+      expect(await screen.findByTestId('admin-error')).toHaveTextContent('nope');
+      await waitFor(() => {
+        expect(screen.getByTestId('accept-invite-inv_1')).toBeEnabled();
+        expect(screen.getByTestId('decline-invite-inv_1')).toBeEnabled();
+      });
 
-    await user.click(screen.getByTestId('accept-invite-inv_1'));
+      await user.click(screen.getByTestId(`${action}-invite-inv_1`));
 
-    await waitFor(() => {
-      expect(screen.queryByTestId('pending-invite-inv_1')).not.toBeInTheDocument();
-    });
-    expect(screen.getByText('No pending invites.')).toBeInTheDocument();
-    expect(acceptCalls).toBe(2);
-    expect(projectsCalls).toBe(2);
-  });
+      await waitFor(() => {
+        expect(screen.queryByTestId('pending-invite-inv_1')).not.toBeInTheDocument();
+      });
+      expect(screen.getByText('No pending invites.')).toBeInTheDocument();
+      expect(decisionCalls).toBe(2);
+      expect(projectsCalls).toBe(2);
+    },
+  );
 });
