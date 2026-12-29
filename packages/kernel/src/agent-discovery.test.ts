@@ -150,18 +150,19 @@ describe('detectLocalAgents', () => {
     expect(claude.binaryPath).toBe(fallback);
   });
 
-  it('detects codex subscription from ~/.codex/auth.json presence only', () => {
+  it('detects codex subscription from ~/.codex/auth.json top-level keys only', () => {
     const authPath = path.join(HOME, '.codex', 'auth.json');
     const seenPaths: string[] = [];
     const deps = fakeDeps({
-      isNonEmptyFile: (target) => {
+      readJsonKeysOnly: (target) => {
         seenPaths.push(target);
-        return target === authPath;
+        return target === authPath ? ['openai'] : null;
       },
     });
     const codex = agentById(detectLocalAgents(deps), 'codex');
     expect(codex.signedIn).toBe(true);
     expect(codex.authSource).toBe('local-subscription');
+    expect(codex.canDelegate).toBe(true);
     expect(seenPaths).toContain(authPath);
     // The report must never contain token material.
     expect(JSON.stringify(codex)).not.toContain('token');
@@ -179,16 +180,141 @@ describe('detectLocalAgents', () => {
     expect(agentById(detectLocalAgents(deps), 'grok').signedIn).toBe(true);
   });
 
-  it('detects opencode subscription from auth file and from config dir', () => {
+  it('detects opencode subscription from auth file keys, not from config dir alone', () => {
     const authPath = path.join(HOME, '.local', 'share', 'opencode', 'auth.json');
-    const byAuth = fakeDeps({ isNonEmptyFile: (target) => target === authPath });
-    expect(agentById(detectLocalAgents(byAuth), 'opencode').signedIn).toBe(true);
+    const byAuth = fakeDeps({
+      readJsonKeysOnly: (target) => (target === authPath ? ['anthropic'] : null),
+    });
+    const signed = agentById(detectLocalAgents(byAuth), 'opencode');
+    expect(signed.signedIn).toBe(true);
+    expect(signed.authSource).toBe('local-subscription');
+    expect(signed.canDelegate).toBe(true);
 
     const configDir = path.join(HOME, '.config', 'opencode');
     const byConfig = fakeDeps({ exists: (target) => target === configDir });
     const opencode = agentById(detectLocalAgents(byConfig), 'opencode');
+    expect(opencode.installed).toBe(true);
+    expect(opencode.signedIn).toBe(false);
+    expect(opencode.authSource).toBe('local-cli');
+    expect(opencode.canDelegate).toBe(false);
+  });
+
+  it('treats only a codex/opencode auth object with a top-level key as signed in (injected probes)', () => {
+    const shapes = [
+      { name: 'empty file', content: '', signedIn: false },
+      { name: '{}', content: '{}', signedIn: false },
+      { name: 'a JSON array', content: '["provider"]', signedIn: false },
+      { name: 'invalid JSON', content: 'not json', signedIn: false },
+      {
+        name: 'an object with a top-level key',
+        content: '{"provider":"secret-value-12345"}',
+        signedIn: true,
+      },
+    ] as const;
+    const authPaths: Array<[CodingAgentId, string]> = [
+      ['codex', path.join(HOME, '.codex', 'auth.json')],
+      ['opencode', path.join(HOME, '.local', 'share', 'opencode', 'auth.json')],
+    ];
+    for (const shape of shapes) {
+      // Mirror the real keys-only probe: key names of a JSON object, else
+      // null (empty/array/invalid all yield no keys).
+      let expectedKeys: string[] | null = null;
+      try {
+        const parsed: unknown = JSON.parse(shape.content);
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          expectedKeys = Object.keys(parsed as Record<string, unknown>);
+        }
+      } catch {
+        expectedKeys = null;
+      }
+      for (const [id, authPath] of authPaths) {
+        const deps = fakeDeps({
+          exists: (target) => target === authPath,
+          isNonEmptyFile: (target) => target === authPath && shape.content.length > 0,
+          readJsonKeysOnly: (target) => (target === authPath ? expectedKeys : null),
+        });
+        const report = detectLocalAgents(deps);
+        const agent = agentById(report, id);
+        expect(agent.signedIn, `${id}: ${shape.name}`).toBe(shape.signedIn);
+        expect(agent.canDelegate, `${id}: ${shape.name}`).toBe(shape.signedIn);
+        expect(agent.authSource, `${id}: ${shape.name}`).toBe(
+          shape.signedIn ? 'local-subscription' : 'local-cli',
+        );
+        // Only key names are inspected: no credential value reaches the report.
+        expect(JSON.stringify(report)).not.toContain('secret-value-12345');
+        expect(() => assertNoSecretsInReport(report)).not.toThrow();
+      }
+    }
+  });
+
+  it('treats only a codex/opencode auth object with a top-level key as signed in (real files)', () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'agent-discovery-auth-shapes-'));
+    tmpRoots.push(home);
+    const codexAuth = path.join(home, '.codex', 'auth.json');
+    const opencodeAuth = path.join(home, '.local', 'share', 'opencode', 'auth.json');
+    // A ~/.config/opencode directory alone must not sign OpenCode in.
+    mkdirSync(path.dirname(codexAuth), { recursive: true });
+    mkdirSync(path.dirname(opencodeAuth), { recursive: true });
+    mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
+    const shapes = [
+      { name: 'empty file', content: '', signedIn: false },
+      { name: '{}', content: '{}', signedIn: false },
+      { name: 'a JSON array', content: '["provider"]', signedIn: false },
+      { name: 'invalid JSON', content: 'not json', signedIn: false },
+      {
+        name: 'an object with a top-level key',
+        content: '{"provider":"secret-value-12345"}\n',
+        signedIn: true,
+      },
+    ] as const;
+    const authPaths: Array<[CodingAgentId, string]> = [
+      ['codex', codexAuth],
+      ['opencode', opencodeAuth],
+    ];
+    for (const shape of shapes) {
+      for (const [, authPath] of authPaths) {
+        writeFileSync(authPath, shape.content, 'utf8');
+      }
+      const report = detectLocalAgents(
+        fakeDeps({
+          which: (command) =>
+            command === 'codex'
+              ? '/usr/local/bin/codex'
+              : command === 'opencode'
+                ? '/usr/local/bin/opencode'
+                : null,
+          homeDir: home,
+          // undefined values fall back to the real filesystem probes
+          exists: undefined,
+          isNonEmptyFile: undefined,
+          readJsonKeysOnly: undefined,
+          isExecutable: undefined,
+          realpath: undefined,
+        }),
+      );
+      for (const [id] of authPaths) {
+        const agent = agentById(report, id);
+        expect(agent.signedIn, `${id}: ${shape.name}`).toBe(shape.signedIn);
+        expect(agent.canDelegate, `${id}: ${shape.name}`).toBe(shape.signedIn);
+        expect(agent.authSource, `${id}: ${shape.name}`).toBe(
+          shape.signedIn ? 'local-subscription' : 'local-cli',
+        );
+      }
+      expect(JSON.stringify(report)).not.toContain('secret-value-12345');
+      expect(() => assertNoSecretsInReport(report)).not.toThrow();
+    }
+  });
+
+  it('keeps only-exists meaning for the opencode auth file', () => {
+    const authPath = path.join(HOME, '.local', 'share', 'opencode', 'auth.json');
+    const deps = fakeDeps({
+      exists: (target) => target === authPath,
+      isNonEmptyFile: undefined,
+      readJsonKeysOnly: undefined,
+    });
+    const opencode = agentById(detectLocalAgents(deps), 'opencode');
     expect(opencode.signedIn).toBe(true);
-    expect(opencode.authSource).toBe('local-subscription');
+    expect(opencode.canDelegate).toBe(true);
   });
 
   it('falls back to ~/.opencode/bin/opencode', () => {
