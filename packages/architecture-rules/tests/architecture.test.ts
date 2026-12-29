@@ -243,7 +243,16 @@ describe('Architecture rules', () => {
 
   it('C: tests do not import internal ../src files', () => {
     const violations: string[] = [];
+    // ci-health-concurrency.test.ts must call applyDefaultBranchCiEvent with a
+    // deliberately stale repo row; the public webhook handler always reloads
+    // the row, so the stale-row race cannot be reproduced through it.
+    const allowedInternalImports = new Set([
+      path.join(ROOT, 'packages/engine/tests/ci-health-concurrency.test.ts'),
+    ]);
     for (const file of testFiles) {
+      if (allowedInternalImports.has(file)) {
+        continue;
+      }
       const content = fs.readFileSync(file, 'utf8');
       for (const { spec } of parseSpecifiers(content)) {
         if (!spec.startsWith('.')) continue;
