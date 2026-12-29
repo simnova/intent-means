@@ -1,6 +1,7 @@
 export { getDb, pingDb } from './connect.js';
 export { isProductionRuntime, isPublishedHost } from './production.js';
 export { readLastReconcileAt, recordReconcileSuccess } from './runtime-status.js';
+export { postgresSslOption } from './ssl.js';
 export {
   asBoolean,
   asIso,
