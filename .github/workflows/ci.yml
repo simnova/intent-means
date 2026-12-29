@@ -42,9 +42,11 @@ jobs:
       - name: typecheck (affected)
         if: github.event_name == 'pull_request'
         run: pnpm run typecheck:affected
+      # Two packages at a time: with all of them at once, the database tests
+      # compete for the runner's CPU and pass their time limits.
       - name: test (affected)
         if: github.event_name == 'pull_request'
-        run: pnpm run test:affected
+        run: pnpm run test:affected --concurrency=2
       - name: build (affected)
         if: github.event_name == 'pull_request'
         run: pnpm run build:affected
@@ -73,7 +75,7 @@ jobs:
         run: pnpm lint
       - name: test (full)
         if: github.event_name != 'pull_request'
-        run: pnpm test
+        run: pnpm test --concurrency=2
       - name: build (full)
         if: github.event_name != 'pull_request'
         run: pnpm build
