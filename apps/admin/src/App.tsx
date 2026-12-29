@@ -468,6 +468,9 @@ function ConfirmPage({
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
+  // Signal Green is reserved for a SHA-pinned human verdict: the receipt
+  // card (and its stamp) turn green only once a receipt exists.
+  const hasReceipt = Boolean(receipt || state?.receipts[0]);
 
   async function seal() {
     if (!reviewSurfaceChoice) {
@@ -558,9 +561,9 @@ function ConfirmPage({
             </ThrowSwitch>
           ) : null}
         </div>
-        <div className="card green" data-testid="sealed-receipt">
+        <div className={`card ${hasReceipt ? 'green' : ''}`} data-testid="sealed-receipt">
           <div className="kicker">02 / RECORDED RECEIPT</div>
-          {receipt || state?.receipts[0] ? (
+          {hasReceipt ? (
             <>
               <StruckVerdictStamp
                 title={
