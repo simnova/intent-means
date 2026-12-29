@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  pg-protocol@1.16.1:
+    hash: 17393f7d4d8030d1d7aef191e331771cf45e17034added7196737a72128dde46
+    path: patches/pg-protocol@1.16.1.patch
+
 importers:
 
   .:
@@ -4174,7 +4179,7 @@ snapshots:
   '@types/pg@8.23.1':
     dependencies:
       '@types/node': 26.6.12
-      pg-protocol: 1.16.1
+      pg-protocol: 1.16.1(patch_hash=17393f7d4d8030d1d7aef191e331771cf45e17034added7196737a72128dde46)
       pg-types: 2.2.0
 
   '@types/react-dom@19.3.0(@types/react@19.3.4)':
@@ -4854,7 +4859,7 @@ snapshots:
     dependencies:
       pg: 8.23.1
 
-  pg-protocol@1.16.1: {}
+  pg-protocol@1.16.1(patch_hash=17393f7d4d8030d1d7aef191e331771cf45e17034added7196737a72128dde46): {}
 
   pg-types@2.2.0:
     dependencies:
@@ -4868,7 +4873,7 @@ snapshots:
     dependencies:
       pg-connection-string: 2.14.1
       pg-pool: 3.14.0(pg@8.23.1)
-      pg-protocol: 1.16.1
+      pg-protocol: 1.16.1(patch_hash=17393f7d4d8030d1d7aef191e331771cf45e17034added7196737a72128dde46)
       pg-types: 2.2.0
       pgpass: 1.0.5
     optionalDependencies:
