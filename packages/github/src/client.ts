@@ -114,7 +114,7 @@ function base64url(input: Buffer | string): string {
   return Buffer.from(input).toString('base64url');
 }
 
-export function createGithubAppJwt(
+function createGithubAppJwt(
   appId: string,
   privateKeyPem: string,
   now = Math.floor(Date.now() / 1000),
