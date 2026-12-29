@@ -1035,7 +1035,9 @@ describe('A5 web_reviewed separation in the engine', () => {
         surface: 'quest3-webxr-runtime',
         question: 'Does the approved build play on Quest (F3)?',
         constraint_ids: ['CON-CLIN-03'],
-        contenders: [{ label: 'Approved build', github_repo_id: REPO_ID, ref: 'main' }],
+        contenders: [
+          { label: 'Approved build', github_repo_id: REPO_ID, ref: 'feat/api-friction-fixes-v2' },
+        ],
       },
       auth(ownerToken),
     );
