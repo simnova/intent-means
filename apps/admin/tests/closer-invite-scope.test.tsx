@@ -1,8 +1,7 @@
-import { App } from '@intentmeans/admin';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -118,11 +117,7 @@ function invitePosts(calls: RecordedCall[]) {
 }
 
 async function renderProjectPage() {
-  render(
-    <MemoryRouter initialEntries={['/admin/projects/prj_demo']}>
-      <App />
-    </MemoryRouter>,
-  );
+  openAdmin('/admin/projects/prj_demo');
   return screen.findByTestId('invite-login');
 }
 
