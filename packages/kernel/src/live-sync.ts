@@ -534,13 +534,19 @@ function parseBroadcast(value: unknown): SyncBroadcast | null {
   };
 }
 
-function readEvents(dirs: SyncDirs): SyncBroadcast[] {
-  let content: string;
+function readEventsLedger(dirs: SyncDirs): string {
   try {
-    content = readFileSync(dirs.eventsPath, 'utf8');
-  } catch {
-    return [];
+    return readFileSync(dirs.eventsPath, 'utf8');
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      return '';
+    }
+    throw new Error(`Failed to read events ledger at ${dirs.eventsPath}: ${errorMessage(error)}`);
   }
+}
+
+function readEvents(dirs: SyncDirs): SyncBroadcast[] {
+  const content = readEventsLedger(dirs);
   const events: SyncBroadcast[] = [];
   for (const line of content.split('\n')) {
     const trimmed = line.trim();
@@ -563,12 +569,7 @@ function readEvents(dirs: SyncDirs): SyncBroadcast[] {
 }
 
 function eventsFileNeedsNewlineSeparator(dirs: SyncDirs): boolean {
-  let content: string;
-  try {
-    content = readFileSync(dirs.eventsPath, 'utf8');
-  } catch {
-    return false;
-  }
+  const content = readEventsLedger(dirs);
   return content.length > 0 && !content.endsWith('\n');
 }
 
@@ -889,6 +890,27 @@ export function claimLane(syncDir: string, opts: ClaimLaneOptions): ClaimLaneRes
 
   return withPublishLock(dirs, () => {
     ensureLedgerDirs(dirs);
+    // Reject lanes that differ only by letter case from another stored
+    // claim. Comparing lane ids (not file names) inside the publish lock
+    // makes this behave the same on case-sensitive and case-insensitive
+    // volumes, where the second claim would otherwise overwrite the first
+    // claim's file and leave a file-name/lane mismatch that listClaims drops.
+    const caseConflicts = listClaims(dirs).filter(
+      (other) => other.lane !== lane && other.lane.toLowerCase() === lane.toLowerCase(),
+    );
+    for (const conflict of caseConflicts) {
+      if (!isExpired(conflict, now)) {
+        throw new Error(
+          `Lane "${lane}" conflicts with existing lane "${conflict.lane}": lanes that differ only by letter case are not allowed`,
+        );
+      }
+    }
+    // Expired case variants must not block forever: remove their files so
+    // exactly one valid claim remains. Removing before writing also avoids
+    // a case-insensitive volume keeping the old file name's case.
+    for (const conflict of caseConflicts) {
+      rmSync(claimPathFor(dirs, conflict.lane), { force: true });
+    }
     const existing = readClaimFile(claimPathFor(dirs, lane), lane);
     const claimedAt = existing === null ? now.toISOString() : existing.claimed_at;
     const expiresAt = new Date(now.getTime() + ttlMs).toISOString();

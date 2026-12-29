@@ -7,11 +7,16 @@ export type RepoPath = {
 
 const INVALID_PATH = /(?:^\/|\/\/|\\|\0|\n|\r|:)/;
 
+/** True only when `..` is a whole path segment, not part of a name like `[...slug]` or `v1..v2.md`. */
+export function containsParentSegment(path: string): boolean {
+  return path.split('/').includes('..');
+}
+
 export function normalizePrefix(prefix: string): string {
   if (prefix === '') {
     return '';
   }
-  if (prefix.startsWith('./') || prefix.includes('..') || INVALID_PATH.test(prefix)) {
+  if (prefix.startsWith('./') || containsParentSegment(prefix) || INVALID_PATH.test(prefix)) {
     throw new IntentMeansError('VALIDATION_ERROR', `Invalid path prefix: ${prefix}`);
   }
   if (prefix.includes('*')) {
@@ -82,11 +87,16 @@ function globToRegExp(glob: string): RegExp {
   for (let i = 0; i < glob.length; i += 1) {
     const char = glob[i];
     if (char === '*' && glob[i + 1] === '*') {
+      const atSegmentStart = i === 0 || glob[i - 1] === '/';
+      if (atSegmentStart && glob[i + 2] === '/') {
+        // "**/" is a whole segment: match zero or more whole directory
+        // segments, so what follows must start at a segment boundary.
+        pattern += '(?:[^/]+/)*';
+        i += 2;
+        continue;
+      }
       pattern += '.*';
       i += 1;
-      if (glob[i + 1] === '/') {
-        i += 1;
-      }
       continue;
     }
     if (char === '*') {

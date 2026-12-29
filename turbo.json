@@ -73,6 +73,8 @@
         "$TURBO_ROOT$/scripts/lan-dm.mjs",
         "$TURBO_ROOT$/scripts/lan-dm.test.mjs",
         "$TURBO_ROOT$/scripts/lan-join.mjs",
+        "$TURBO_ROOT$/scripts/lan-mission-cli.mjs",
+        "$TURBO_ROOT$/scripts/lan-join-config.test.mjs",
         "$TURBO_ROOT$/scripts/lan-mission.mjs",
         "$TURBO_ROOT$/scripts/lan-mission.test.mjs",
         "$TURBO_ROOT$/scripts/lan-model.mjs",
@@ -82,7 +84,9 @@
         "$TURBO_ROOT$/scripts/lan-shared.mjs",
         "$TURBO_ROOT$/scripts/lan-state.mjs",
         "$TURBO_ROOT$/scripts/lan-team.mjs",
-        "$TURBO_ROOT$/scripts/lan-test-server.mjs"
+        "$TURBO_ROOT$/scripts/lan-test-server.mjs",
+        "$TURBO_ROOT$/scripts/mcp-stdio.mjs",
+        "$TURBO_ROOT$/scripts/mcp-stdio.test.mjs"
       ],
       "outputs": []
     },

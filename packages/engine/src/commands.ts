@@ -218,10 +218,37 @@ export async function handleIssueComment(
       throw new IntentMeansError('NOT_FOUND', 'unknown constraint or decision');
     }
     const pathless = !constraint.watch_paths || constraint.watch_paths.length === 0;
+    let matchedSha: string | null = null;
     if (!pathless) {
-      if (!command.sha || !currentSha || !shaPrefixMatches(currentSha, command.sha)) {
+      const requestedSha = command.sha;
+      if (!requestedSha) {
         throw new IntentMeansError('SHA_MISMATCH', 'sha must match current pull request head');
       }
+      const candidates = new Map<string, string>();
+      if (pr[0]) {
+        const prHead = asString(pr[0].head_sha);
+        candidates.set(prHead.toLowerCase(), prHead);
+      }
+      const pendingMergeGroups = await runtime.db.query(
+        `SELECT head_sha FROM merge_group_evaluations
+         WHERE project_id = $1 AND github_repo_id = $2
+           AND (proof_status = 'pending' OR proof_status IS NULL)`,
+        [projectId, githubRepoId],
+      );
+      for (const row of pendingMergeGroups) {
+        const headSha = asString(row.head_sha);
+        const key = headSha.toLowerCase();
+        if (!candidates.has(key)) {
+          candidates.set(key, headSha);
+        }
+      }
+      const matches = [...candidates.values()].filter((candidate) =>
+        shaPrefixMatches(candidate, requestedSha),
+      );
+      if (matches.length !== 1) {
+        throw new IntentMeansError('SHA_MISMATCH', 'sha must match current pull request head');
+      }
+      matchedSha = matches[0]!;
     }
     let kind = command.kind;
     if (!kind) {
@@ -236,13 +263,14 @@ export async function handleIssueComment(
       target_type: 'constraint',
       target_id: constraint.id,
       github_repo_id: pathless ? null : githubRepoId,
-      head_sha: pathless ? null : currentSha,
+      head_sha: pathless ? null : matchedSha,
       kind,
       uri: commentUrl,
       result: command.result === 'tweak' ? 'partial' : command.result,
       tier: 'real_surface_verdict',
       review_surface: command.reviewSurface,
       environment_tier: command.environmentTier,
+      summary: command.note,
     });
   } catch (error) {
     const message =

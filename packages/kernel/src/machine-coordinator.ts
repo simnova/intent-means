@@ -1700,12 +1700,28 @@ async function acquireQuiesceInternal(options: MachineQuiesceOptions): Promise<Q
   let envRetained = false;
   let cleanupCallback: (() => void) | null = null;
   let released = false;
+  // A relative TTL (ttlMs/leaseMs/expiresInMs, or the default lease) is a
+  // renewed lease: expiry stays as crash/hang protection, but a live holder
+  // keeps pushing expiresAt forward. An explicit absolute expiresAt is a
+  // hard deadline and is never renewed.
+  const explicitExpiresAt = options.expiresAt !== undefined;
+  const leaseDurationMs = explicitExpiresAt
+    ? undefined
+    : (ttlMsFromOptions(options) ?? DEFAULT_QUIESCE_LEASE_MS);
+  let renewalTimer: NodeJS.Timeout | null = null;
+  let renewalStopped = false;
+  let ownershipLostReported = false;
 
   const releaseInternal = (): boolean => {
     if (released) {
       return false;
     }
     released = true;
+    renewalStopped = true;
+    if (renewalTimer) {
+      clearInterval(renewalTimer);
+      renewalTimer = null;
+    }
     if (cleanupCallback) {
       unregisterProcessCleanup(cleanupCallback);
       cleanupCallback = null;
@@ -1756,6 +1772,86 @@ async function acquireQuiesceInternal(options: MachineQuiesceOptions): Promise<Q
   };
   cleanupCallback = () => {
     handle.release();
+  };
+
+  const stopLeaseRenewal = (): void => {
+    renewalStopped = true;
+    if (renewalTimer) {
+      clearInterval(renewalTimer);
+      renewalTimer = null;
+    }
+  };
+
+  const reportOwnershipLost = (): void => {
+    stopLeaseRenewal();
+    if (ownershipLostReported) {
+      return;
+    }
+    ownershipLostReported = true;
+    try {
+      process.stderr.write(
+        `[machine-coordinator] quiesce ownership lost for ${JSON.stringify(label)}; lease renewal stopped\n`,
+      );
+    } catch {
+      // Reporting ownership loss must never break the holder.
+    }
+  };
+
+  const renewLease = (): void => {
+    if (released || renewalStopped || !holder) {
+      return;
+    }
+    if (
+      leaseDurationMs === undefined ||
+      !Number.isFinite(leaseDurationMs) ||
+      leaseDurationMs <= 0
+    ) {
+      return;
+    }
+    const targetPath = quiesceActivePath(ctx.root);
+    const current = readJsonFile(targetPath);
+    if (!isRecord(current) || current.token !== token) {
+      reportOwnershipLost();
+      return;
+    }
+    // The timer ran late (sleep or stall): an expired lease may already be
+    // reclaimed, and renewal can never succeed again.
+    if (Date.parse(String(current.expiresAt)) <= ctx.now()) {
+      reportOwnershipLost();
+      return;
+    }
+    if (released || renewalStopped) {
+      return;
+    }
+    const renewedHolder: QuiesceHolder = {
+      ...holder,
+      expiresAt: new Date(ctx.now() + leaseDurationMs).toISOString(),
+    };
+    if (!rewriteQuiesceActive(ctx, renewedHolder)) {
+      const after = readJsonFile(targetPath);
+      if (!isRecord(after) || after.token !== token) {
+        reportOwnershipLost();
+      }
+      return;
+    }
+    holder = renewedHolder;
+    handle.holder = renewedHolder;
+  };
+
+  const startLeaseRenewal = (): void => {
+    if (explicitExpiresAt || renewalTimer || renewalStopped || released) {
+      return;
+    }
+    if (
+      leaseDurationMs === undefined ||
+      !Number.isFinite(leaseDurationMs) ||
+      leaseDurationMs <= 0
+    ) {
+      return;
+    }
+    const intervalMs = Math.max(1, Math.floor(leaseDurationMs / 3));
+    renewalTimer = setInterval(renewLease, intervalMs);
+    renewalTimer.unref?.();
   };
 
   try {
@@ -1810,6 +1906,7 @@ async function acquireQuiesceInternal(options: MachineQuiesceOptions): Promise<Q
           retainProcessEnv(QUIESCE_ENV_KEY, token);
           envRetained = true;
           registerProcessCleanup(cleanupCallback);
+          startLeaseRenewal();
           break;
         }
       }

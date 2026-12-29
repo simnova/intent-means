@@ -11,6 +11,13 @@
  * combiner, which is all-or-nothing.
  */
 
+import type {
+  BindingPattern,
+  BindingRestElement,
+  Directive,
+  Statement,
+  VariableDeclaration,
+} from 'oxc-parser';
 import {
   type CombinedSectionResult,
   type CombineInsertionsOptions,
@@ -27,6 +34,7 @@ import {
 import {
   extractExportedVariableNames,
   isRegexStart,
+  skipLiteralAt,
   skipRegex,
 } from './merge-insertions-exports.js';
 import {
@@ -134,22 +142,135 @@ function addImportNames(text: string, names: Set<string>): void {
   }
 }
 
-function addVariableNamesFromLine(rawLine: string, names: Set<string>): void {
-  const line = rawLine.trimStart();
-  const declaration = /^(?:export\s+)?(?:declare\s+)?(?:const|let|var)\s+/.exec(line);
-  if (!declaration) {
+const DECLARATION_WORD = /\b(?:const|let|var|using)\b/;
+
+// An insertion can be a fragment that only parses inside its surroundings.
+const WRAPPERS: ReadonlyArray<readonly [open: string, close: string]> = [
+  ['', ''],
+  ['async function* _() {', '}'],
+  ['switch (_) {', '}'],
+  ['class _ {', '}'],
+  ['({', '})'],
+  ['[', ']'],
+  ['(<>', '</>)'],
+  ['if (_) {}', ''], // an `else` branch
+  ['_', ''], // a continued method chain
+];
+
+// Loaded on first use, and invisible to bundlers: oxc-parser is a native
+// binary that must stay out of applications that only import other parts of
+// the kernel.
+function loadParser(): typeof import('oxc-parser') {
+  const { createRequire } = process.getBuiltinModule('node:module');
+  return createRequire(import.meta.url)('oxc-parser') as typeof import('oxc-parser');
+}
+
+function parserLanguages(filePath: string | undefined): Array<'ts' | 'tsx' | 'jsx'> {
+  if (filePath === undefined) {
+    return ['tsx', 'ts'];
+  }
+  if (/\.[mc]?ts$/i.test(filePath)) {
+    return ['ts'];
+  }
+  return /\.tsx$/i.test(filePath) ? ['tsx'] : ['jsx'];
+}
+
+function addPatternNames(node: unknown, names: Set<string>): void {
+  const pattern = node as BindingPattern | BindingRestElement;
+  if (pattern.type === 'Identifier') {
+    names.add(pattern.name);
+  } else if (pattern.type === 'AssignmentPattern') {
+    addPatternNames(pattern.left, names);
+  } else if (pattern.type === 'RestElement') {
+    addPatternNames(pattern.argument, names);
+  } else if (pattern.type === 'ArrayPattern') {
+    for (const element of pattern.elements) {
+      if (element !== null) {
+        addPatternNames(element, names);
+      }
+    }
+  } else {
+    for (const property of pattern.properties) {
+      addPatternNames(property.type === 'RestElement' ? property : property.value, names);
+    }
+  }
+}
+
+// `var` is hoisted out of blocks, loops and labels, but not out of functions,
+// classes or namespaces.
+function addHoistedVarNames(node: unknown, names: Set<string>): void {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      addHoistedVarNames(child, names);
+    }
     return;
   }
-  const rest = line.slice(declaration[0].length);
-  // Destructured bindings are not declarations for duplicate purposes:
-  // `const { a, b } = ...` must not register a or b.
-  if (rest.startsWith('{') || rest.startsWith('[')) {
+  if (typeof node !== 'object' || node === null) {
     return;
   }
-  const declarator = new RegExp(`(?:^|,)\\s*(${IDENTIFIER})\\s*(?::[^=,;]+)?=(?![=>])`, 'g');
-  for (const match of rest.matchAll(declarator)) {
-    addName(names, match[1]);
+  const { type } = node as { type?: string };
+  if (type !== undefined && /Function|Class|TSModule/.test(type)) {
+    return;
   }
+  const declaration = node as VariableDeclaration;
+  if (declaration.type === 'VariableDeclaration' && declaration.kind === 'var') {
+    for (const declarator of declaration.declarations) {
+      addPatternNames(declarator.id, names);
+    }
+  }
+  for (const child of Object.values(node)) {
+    addHoistedVarNames(child, names);
+  }
+}
+
+function addScopeNames(statements: ReadonlyArray<Statement | Directive>, names: Set<string>): void {
+  for (const statement of statements) {
+    const node = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+    if (node?.type === 'VariableDeclaration') {
+      for (const declarator of node.declarations) {
+        addPatternNames(declarator.id, names);
+      }
+    }
+  }
+  addHoistedVarNames(statements, names);
+}
+
+/**
+ * Variables one side binds in the scope it is inserted into: its top-level
+ * declarations and hoisted `var`s. `null` when the side declares something but
+ * does not parse, so its names are unknown.
+ */
+function variableNames(lines: string[], filePath: string | undefined): Set<string> | null {
+  const text = lines.join('\n');
+  const names = new Set<string>();
+  if (!DECLARATION_WORD.test(stripCommentsPreservingStrings(text))) {
+    return names;
+  }
+  const { parseSync } = loadParser();
+  for (const [open, close] of WRAPPERS) {
+    for (const lang of parserLanguages(filePath)) {
+      const { program, errors } = parseSync(`side.${lang}`, `${open}\n${text}\n${close}`, {
+        lang,
+        sourceType: 'module',
+      });
+      if (errors.length > 0) {
+        continue;
+      }
+      const [first] = program.body;
+      if (open.startsWith('async') && first?.type === 'FunctionDeclaration') {
+        addScopeNames(first.body?.body ?? [], names);
+      } else if (first?.type === 'SwitchStatement') {
+        // Case clauses share one scope.
+        addScopeNames(
+          first.cases.flatMap((clause) => clause.consequent),
+          names,
+        );
+      }
+      addScopeNames(program.body, names);
+      return names;
+    }
+  }
+  return null;
 }
 
 const MEMBER_KEYWORDS = new Set([
@@ -565,10 +686,15 @@ function extractDeclaredNames(lines: string[]): Set<string> {
     }
   }
 
-  for (const line of lines) {
-    addVariableNamesFromLine(line, names);
-    addMemberNameFromLine(line, names);
-  }
+  // Member names only count at the top level of the inserted text: a method
+  // or statement inside each side's own function or class body is scoped to
+  // that body. Destructuring continuation lines are nested too.
+  const lineDepths = braceDepthsAtLineStarts(lines);
+  lines.forEach((line, lineIndex) => {
+    if ((lineDepths?.[lineIndex] ?? 0) === 0) {
+      addMemberNameFromLine(line, names);
+    }
+  });
 
   return names;
 }
@@ -610,6 +736,13 @@ function isBlockingDuplicateLine(trimmed: string): boolean {
     return false;
   }
 
+  // An opening destructuring line is scaffolding too: the names it binds
+  // are checked by the variable scan, and identical `const {` lines with
+  // disjoint bindings combine cleanly.
+  if (/^(?:export\s+)?(?:declare\s+)?(?:const|let|var)\s*[{[]\s*(?:\/\/.*)?$/.test(trimmed)) {
+    return false;
+  }
+
   if (/^import\b/.test(trimmed)) {
     return true;
   }
@@ -632,15 +765,56 @@ function isBlockingDuplicateLine(trimmed: string): boolean {
   return IDENTIFIER_AT_START.test(trimmed) && trimmed.endsWith(';');
 }
 
+function braceDepthsAtLineStarts(lines: string[]): number[] | null {
+  const text = stripCommentsPreservingStrings(lines.join('\n'));
+  const depths: number[] = [];
+  let depth = 0;
+  let index = 0;
+  while (index < text.length) {
+    depths.push(depth);
+    while (index < text.length && text[index] !== '\n') {
+      const literal = skipLiteralAt(text, index);
+      if (literal !== null) {
+        const segment = text.slice(index, literal);
+        const newlineCount = segment.split('\n').length - 1;
+        for (let count = 0; count < newlineCount; count += 1) {
+          depths.push(depth);
+        }
+        index = literal;
+        continue;
+      }
+      const ch = text[index] ?? '';
+      if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth = Math.max(0, depth - 1);
+      }
+      index += 1;
+    }
+    index += 1;
+  }
+  if (text.endsWith('\n') || text.length === 0) {
+    depths.push(depth);
+  }
+  return depths.length === lines.length ? depths : null;
+}
+
 function duplicateLineIntersection(ours: string[], theirs: string[]): boolean {
   const blockingLines = (lines: string[]): Set<string> => {
     const normalized = new Set<string>();
-    for (const line of lines) {
+    // Only lines at the top level of the inserted text can duplicate each
+    // other when both sides are kept; the same line inside each side's own
+    // function body (for example `return x;`) is scoped to that body.
+    const depths = braceDepthsAtLineStarts(lines);
+    lines.forEach((line, lineIndex) => {
+      if (depths !== null && (depths[lineIndex] ?? 0) > 0) {
+        return;
+      }
       const trimmed = line.trim();
       if (trimmed !== '' && isBlockingDuplicateLine(trimmed)) {
         normalized.add(trimmed);
       }
-    }
+    });
     return normalized;
   };
   const oursLines = blockingLines(ours);
@@ -805,6 +979,7 @@ function decideSection(
   unsupported: boolean,
   order: CombineOrder,
   isGo: boolean,
+  filePath: string | undefined,
 ): SectionDecision {
   const unresolved = (reason: CombineReason, conflictingNames: string[] = []): SectionDecision => ({
     resolved: false,
@@ -856,6 +1031,14 @@ function decideSection(
   } else {
     const oursNames = extractDeclaredNames(section.ours);
     const theirsNames = extractDeclaredNames(section.theirs);
+    const oursVariables = variableNames(section.ours, filePath);
+    const theirsVariables = variableNames(section.theirs, filePath);
+    for (const name of oursVariables ?? []) {
+      oursNames.add(name);
+    }
+    for (const name of theirsVariables ?? []) {
+      theirsNames.add(name);
+    }
     const conflictingNames = [...theirsNames]
       .filter((name) => oursNames.has(name))
       .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
@@ -905,6 +1088,13 @@ function decideSection(
     if (!isBalancedSide(section.ours) || !isBalancedSide(section.theirs)) {
       return unresolved('unbalanced');
     }
+    // Unknown names could clash with anything the other side declares.
+    if (
+      (oursVariables === null && (theirsVariables === null || theirsNames.size > 0)) ||
+      (theirsVariables === null && oursNames.size > 0)
+    ) {
+      return unresolved('duplicate-declaration');
+    }
   }
 
   let replacement: string[];
@@ -952,7 +1142,7 @@ export function combineDiff3Insertions(
       }
     }
 
-    const decision = decideSection(section, unsupported, order, isGo);
+    const decision = decideSection(section, unsupported, order, isGo, options.filePath);
     sections.push({
       index: section.index,
       startLine: section.startLine,

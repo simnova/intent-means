@@ -67,8 +67,9 @@ function specificity(entry: ActiveWorkEntry): number {
 /**
  * Open branch scopes overlapping the requested paths (via claimed paths or
  * advisory paths on the scope side). Scopes sharing only a bounded context
- * are counted, not listed. Advisory paths are coordination-only: they are
- * read here and nowhere in any gate.
+ * are counted, not listed; that count covers peers only, never the viewer's
+ * own scopes. Advisory paths are coordination-only: they are read here and
+ * nowhere in any gate.
  */
 export function computeActiveWork(args: {
   scopes: CapsuleScope[];
@@ -92,7 +93,7 @@ export function computeActiveWork(args: {
       const sharesContext = allScopePaths.some((path) =>
         args.matchedContexts.some((context) => contextCoversPath(context, path)),
       );
-      if (sharesContext) {
+      if (sharesContext && scope.holder_id !== args.viewerPrincipalId) {
         contextOnlyCount += 1;
       }
       continue;

@@ -87,7 +87,14 @@ exclusively yours — the state benchmarks and measurements actually need:
 
 1. The requester takes a FIFO ticket in the quiesce queue, then publishes
    `quiesce/active.json` in the `draining` state with a lease TTL
-   (default 10 minutes, overridable with `--ttl-ms`).
+   (default 10 minutes, overridable with `--ttl-ms`). The TTL is a
+   renewed lease, not a maximum run time: while draining and while
+   active, the holder renews `expiresAt` in `active.json` at a fraction
+   of the TTL (only while its token still matches), so a still-running
+   holder stays exclusive past the original TTL. Expiry remains crash
+   and hang protection — if the holder dies or stops renewing, the lease
+   expires and can be reclaimed. An explicit absolute `expiresAt` stays
+   a hard deadline and is not renewed.
 2. New slot admissions block: a pool waiter that sees a live quiesce
    (without the holder's bypass token) does not claim a slot.
 3. The quiescer drains: it waits (bounded by `--drain-timeout-ms`, default
@@ -100,7 +107,10 @@ exclusively yours — the state benchmarks and measurements actually need:
    and queued jobs resume in ticket order. Two quiesce requests serialise
    through the queue. Expired or dead-PID holders are reclaimed the same
    way as stale slot holders, and a failed drain releases its barrier
-   claims without touching foreign holders.
+   claims without touching foreign holders. If `active.json` no longer
+   carries the holder's token, or the lease already expired before the
+   renewal timer ran (sleep or stall), renewal stops and the holder reports
+   the loss once on stderr instead of overwriting the file.
 
 ## CLI
 
@@ -236,9 +246,15 @@ classified before anything happens:
 - `skip-active` — a live slot or quiesce holder's cwd is inside it, or a
   live process was detected in it (below).
 - `skip-recent` — modified within `--min-age-hours` (default 24).
-- `skip-uncertain` — not a linked worktree, unreadable git state, a
-  symlink escaping the managed root, or a failed live-process inspection
-  (below: cleanup fails safe rather than guessing).
+- `skip-locked` — under `git worktree lock`; the lock reason is reported.
+  The lock is checked again before each removal step, and neither
+  `--force` nor the recursive-delete fallback overrides it.
+- `skip-uncertain` — not a linked worktree, any failed git inspection
+  command (the reason names it, e.g. `git-rev-list-failed`), a symlink
+  escaping the managed root, a nested linked worktree or populated
+  submodule (their state cannot be backed up from the outer worktree), or a
+  failed live-process inspection (below: cleanup fails safe rather than
+  guessing).
 
 ### Live-process detection (fail-safe)
 
@@ -298,28 +314,53 @@ classifying or removing anything, so the CLI exits non-zero and deletes
 nothing.
 
 - `removable-clean` — linked worktree, clean, head covered by a
-  remote/main/master ref, no preserved assets.
-- `removable-after-backup` — has unpushed commits, uncommitted/staged
-  changes, or non-regenerable assets (`.glb`, `.gltf`, `.blend`, `.fbx`,
-  `.usd`/`.usdz`, `.onnx`, `.pt`/`.pth`, `.safetensors`, `.ckpt`, `.gguf`,
-  `.mp4`, `.mov`, `.exr`, `.hdr`, `.sqlite`, `.db`; overridable via kernel
-  `preserveExtensions`). Files under regenerable directories
-  (`node_modules`, `.next`, `dist`, `build`, `.turbo`, `coverage`,
-  `target`, `__pycache__`, `.venv`, `.cache`, `.parcel-cache`) are never
-  preserved. Tracked-and-clean assets are not backed up; untracked or
-  modified ones are.
+  remote/main/master ref, and nothing to back up. It is inspected again just
+  before removal and becomes `skip-uncertain` if it has changed.
+- `removable-after-backup` — has any of:
+  - unpushed commits, or uncommitted/staged changes;
+  - untracked files (`untracked-files`), listed individually whatever
+    `status.showUntrackedFiles` says;
+  - ignored files such as `.env.local` (`ignored-files`);
+  - tracked files marked skip-worktree or assume-unchanged, whose edits git
+    does not report (`tracked-files-hidden-from-status`);
+  - untracked or modified non-regenerable assets (`.glb`, `.gltf`,
+    `.blend`, `.fbx`, `.usd`/`.usdz`, `.onnx`, `.pt`/`.pth`,
+    `.safetensors`, `.ckpt`, `.gguf`, `.mp4`, `.mov`, `.exr`, `.hdr`,
+    `.sqlite`, `.db`; extendable via kernel `preserveExtensions`).
+
+Ignored files under regenerable directories (`node_modules`, `.next`,
+`dist`, `build`, `.turbo`, `coverage`, `target`, `__pycache__`, `.venv`,
+`.cache`, `.parcel-cache`) are **never backed up**, and the match is by
+directory name alone. Untracked files that git does not ignore are backed up,
+except under dependency and cache directories (`node_modules`, `.venv`,
+`__pycache__`, `.next`, `.turbo`, `.cache`, `.parcel-cache`); the dry run
+names those in the reasons.
 
 Removal is opt-in: cleanup is a dry run unless `--apply` is passed (kernel
 `dryRun: false`). `removable-after-backup` entries are removed only after
-a backup under `--backup-root` (default `~/.intentmeans/worktree-backups`)
-has been created **and verified**: a git bundle (`repo.bundle`, when there
-are unpushed commits), `uncommitted.patch` / `staged.patch` diffs (when
-dirty), copies of preserved assets under `preserved/`, and a
-`manifest.json` whose SHA-256 and byte counts are re-checked against disk
-(plus `git bundle verify`). If verification fails, the entry becomes
-`skip-backup-failed` and the worktree is left untouched. Clean entries are
-removed with `git worktree remove` (forced only after backup, falling back
-to a plain recursive delete plus `git worktree prune`).
+a backup under `--backup-root` (default `~/.intentmeans/worktree-backups`,
+never inside the worktree itself) has been created **and verified**. It
+contains:
+
+- `repo.bundle`, when there are unpushed commits;
+- `uncommitted.patch` / `staged.patch`, when dirty (tracked changes only);
+- `preserved/`, byte-for-byte copies of the files listed above;
+- `manifest.json`, with the SHA-256, byte count and original mode of each
+  file. Symlinks are listed under `symlinks` with their target and are never
+  followed.
+
+Backups can contain secrets, so directories are `0700` and files `0600`.
+File contents are never printed; reports and the manifest hold paths only.
+Backups are not pruned automatically.
+
+Verification re-checks the manifest against disk, runs `git bundle verify`,
+then inspects the live worktree again: every file that needs backing up must
+be in the manifest with a matching hash. If a file is missing or changed
+during the backup, the entry becomes `skip-backup-failed` and the worktree is
+left untouched. Removal uses `git worktree remove`, then `--force`, then a
+plain recursive delete plus `git worktree prune`. The same live-worktree check
+runs again before each of those steps, so a later write stops the removal and
+the entry becomes `skip-uncertain`.
 
 ## Integration snippets (Claude, Antigravity, Codex, OpenCode)
 

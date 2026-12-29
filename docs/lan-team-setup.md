@@ -37,7 +37,9 @@ insecure fallback only.
   `agent-worker` credential saved to `~/.intentmeans/lan-node.json`
   (directory `0700`, file `0600`), together with the server URL, the pinned
   `tlsCertPem`, and its `tlsFingerprint`. The credential value is never
-  printed.
+  printed. Joining refuses to overwrite an existing config (pass `--force`
+  to replace it) and checks the config directory can be created and
+  written before the code is redeemed.
 - Workers then use `scripts/lan-client.mjs` to heartbeat, claim files,
   publish updates, poll events, and propose intents. Claim conflicts return
   `409`; stale claim/intent versions conflict on optimistic concurrency.
@@ -152,7 +154,14 @@ including `serverUrl`, `tlsCertPem`, and `tlsFingerprint`. The node
 credential is never printed — check the file exists with
 `ls -l ~/.intentmeans/lan-node.json` instead. Use `--config <path>` to
 place/test against a different file, and `--json` for a summary without
-the credential value. `--tls-cert` also accepts a PEM file path, and an
+the credential value. If the config file already exists, `lan-join` exits
+non-zero _before_ redeeming the pairing code and leaves the file
+untouched: pass `--config <other-path>` to save elsewhere, or `--force`
+to replace the existing credential. Join also verifies the config
+directory can be created and written before contacting the server, and
+writes the credential through a `0600` temp file renamed into place, so
+a failed write never spends the code or truncates an old config.
+`--tls-cert` also accepts a PEM file path, and an
 optional `--tls-pin sha256:<fingerprint>` cross-checks the certificate's
 SHA-256 digest before any socket is opened.
 
@@ -243,7 +252,9 @@ This detects local agents, exchanges the code, and writes
 The node credential is never printed — check the file exists with
 `ls -l ~/.intentmeans/lan-node.json` instead. Use `--config <path>` to
 place/test against a different file, and `--json` for a summary without the
-credential value.
+credential value. As in the encrypted setup above, an existing config is
+refused before the pairing code is redeemed unless `--force` is passed,
+and the config directory's writability is checked before any request.
 
 Worker commands (`lan-client.mjs …`) then also target
 `http://127.0.0.1:4310` in the node config and travel through the tunnel,
@@ -327,9 +338,9 @@ refresh that advertisement — nothing is shared between machines:
 | Agent       | Detected on PATH                                                                                                                                                                                                                                             | Signed-in signal (presence/size/keys only)                                                                                                                                                     | Advertised as        |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
 | Claude      | `claude`, or `~/.local/bin/claude`                                                                                                                                                                                                                           | `~/.claude/.credentials.json` or `~/.claude.json` non-empty                                                                                                                                    | `local-subscription` |
-| Codex       | `codex`                                                                                                                                                                                                                                                      | `~/.codex/auth.json` non-empty                                                                                                                                                                 | `local-subscription` |
+| Codex       | `codex`                                                                                                                                                                                                                                                      | `~/.codex/auth.json` is a JSON object with at least one top-level key (key names only)                                                                                                         | `local-subscription` |
 | Grok        | `grok`                                                                                                                                                                                                                                                       | `~/.grok/config.json` or `~/.grok/sessions` present                                                                                                                                            | `local-subscription` |
-| OpenCode    | `opencode`, or `~/.opencode/bin/opencode`                                                                                                                                                                                                                    | `~/.local/share/opencode/auth.json` non-empty or `~/.config/opencode` present                                                                                                                  | `local-subscription` |
+| OpenCode    | `opencode`, or `~/.opencode/bin/opencode`                                                                                                                                                                                                                    | `~/.local/share/opencode/auth.json` is a JSON object with at least one top-level key (key names only); `~/.config/opencode` alone does not count as signed in                                  | `local-subscription` |
 | Cursor      | `cursor-agent` on PATH, or `~/.local/bin/cursor-agent` (executable); an `agent` command (`agent` on PATH or `~/.local/bin/agent`) only when it resolves through symlinks to `cursor-agent` or under a `cursor-agent` directory — a Grok `agent` never counts | `cursor-agent status --format json` reports `isAuthenticated: true` (only that boolean is read)                                                                                                | `local-subscription` |
 | Antigravity | `agy` on PATH, or `~/.local/bin/agy` (executable), or `~/.gemini/bin/agy` (executable)                                                                                                                                                                       | macOS keychain login item exists (service `gemini`, account `antigravity`; existence only, value never read) or `~/.gemini/google_accounts.json` has an `active` top-level key (key name only) | `local-subscription` |
 

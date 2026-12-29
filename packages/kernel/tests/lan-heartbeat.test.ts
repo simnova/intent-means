@@ -653,4 +653,44 @@ describe('createHeartbeatLoop', () => {
     expect(renewTaskLease.mock.calls[0]?.[0]?.taskId).toBe('task-1');
     expect(renewTaskLease.mock.calls[1]?.[0]?.taskId).toBe('task-2');
   });
+
+  it('retains only the most recent 100 summaries while counting every tick', async () => {
+    const heartbeat = vi.fn<(context: HeartbeatTickContext) => Promise<unknown>>(async () => ({
+      ok: true,
+    }));
+    const renewTaskLease = vi.fn(async () => ({}));
+    const seenTicks: number[] = [];
+    let loop!: HeartbeatLoopHandle;
+    loop = createHeartbeatLoop({
+      heartbeat,
+      renewTaskLease,
+      activeTasks: [{ projectId: 'p', taskId: 't' }],
+      now: makeNow(),
+      sleep: vi.fn(async () => undefined),
+      onTick: (summary) => {
+        seenTicks.push(summary.tick);
+        if (summary.tick === 250) {
+          loop.stop();
+        }
+      },
+    });
+    const result = await loop;
+    expect(result.ticks).toBe(250);
+    expect(result.summaries).toHaveLength(100);
+    expect(result.summaries[0]?.tick).toBe(151);
+    expect(result.lastTick?.tick).toBe(250);
+    expect(result).toMatchObject({
+      successfulTicks: 250,
+      failedTicks: 0,
+      attemptedCount: 250,
+      renewedCount: 250,
+      failedCount: 0,
+    });
+    // onTick still fires once per tick, and executeTick sees every tick number.
+    expect(seenTicks).toHaveLength(250);
+    expect(seenTicks[0]).toBe(1);
+    expect(seenTicks[249]).toBe(250);
+    expect(heartbeat.mock.calls[0]?.[0]?.tick).toBe(1);
+    expect(heartbeat.mock.calls[249]?.[0]?.tick).toBe(250);
+  });
 });

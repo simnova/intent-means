@@ -112,6 +112,11 @@ type MergeGroupGateInput = {
   githubRepoId: number;
   headSha: string;
   changedFiles: ChangedFile[];
+  /**
+   * Why `changedFiles` may be missing part of the group, or null when it is complete.
+   * When set, every active merge-blocking constraint watching this repo counts as touched.
+   */
+  rangeGap?: string | null;
   profile: DomainProfile;
   constraints: HardConstraint[];
   evidence: ScopeGateEvidence[];
@@ -722,7 +727,24 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
 export function evaluateMergeGroupGate(input: MergeGroupGateInput): MergeGroupGateResult {
   const diagnosis: string[] = [];
   const changed = changedPaths(input.changedFiles);
-  const touched = touchedConstraintsFor(input.constraints, input.githubRepoId, changed);
+  let touched = touchedConstraintsFor(input.constraints, input.githubRepoId, changed);
+  let decisionPaths = changed;
+  if (input.rangeGap) {
+    diagnosis.push(
+      `RANGE incomplete: ${input.rangeGap}; treating every merge-blocking constraint in this repo as touched`,
+    );
+    const seen = new Set(touched.map((constraint) => constraint.id));
+    const blocking = input.constraints.filter(
+      (constraint) => constraint.status === 'active' && constraint.blocks_merge,
+    );
+    const assumedPaths = blocking.flatMap((constraint) =>
+      filterRepoPrefixes(constraint.watch_paths, input.githubRepoId),
+    );
+    const assumed = touchedConstraintsFor(blocking, input.githubRepoId, assumedPaths);
+    touched = [...touched, ...assumed.filter((constraint) => !seen.has(constraint.id))];
+    // Decisions on those constraints could be hidden by the same gap.
+    decisionPaths = [...changed, ...assumedPaths];
+  }
   let proofStatus: ProofStatus = 'verified';
   for (const constraint of touched) {
     if (
@@ -753,7 +775,7 @@ export function evaluateMergeGroupGate(input: MergeGroupGateInput): MergeGroupGa
       decisions: [decision],
       constraints: input.constraints,
       githubRepoId: input.githubRepoId,
-      changed,
+      changed: decisionPaths,
       outcomeId: outcome.id,
       scope: null,
       headBranch: '',

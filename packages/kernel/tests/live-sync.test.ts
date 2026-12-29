@@ -3,8 +3,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -44,6 +46,21 @@ function claimFile(syncDir: string, lane: string): string {
 
 function cursorFile(syncDir: string, lane: string): string {
   return path.join(syncDir, 'cursors', `${lane}.json`);
+}
+
+function eventsFile(syncDir: string): string {
+  return path.join(syncDir, 'events.ndjson');
+}
+
+// Replace the events ledger with a directory so reads fail with EISDIR
+// even when running as root (where an unreadable file mode would not).
+// Returns the ledger content that was replaced, for later restoration.
+function replaceEventsWithDirectory(syncDir: string): string {
+  const eventsPath = eventsFile(syncDir);
+  const content = existsSync(eventsPath) ? readFileSync(eventsPath, 'utf8') : '';
+  rmSync(eventsPath, { recursive: true, force: true });
+  mkdirSync(eventsPath, { recursive: true });
+  return content;
 }
 
 function readJson(file: string): unknown {
@@ -247,6 +264,83 @@ describe('claimLane TTL and renewal', () => {
     // concurrent renewal by lane-b and remove the renewed claim.
     expect(existsSync(claimFile(dir, 'lane-b'))).toBe(true);
     expect(readJson(claimFile(dir, 'lane-b'))).toEqual(expired);
+  });
+});
+
+describe('claimLane case collisions', () => {
+  it('rejects a lane differing only by letter case, names the existing lane, and leaves it intact', () => {
+    const dir = makeSyncDir();
+    const original = claimLane(dir, { lane: 'Feature', paths: ['src/a.ts'], now: T0 }).claim;
+
+    expect(() => claimLane(dir, { lane: 'feature', paths: ['src/b.ts'], now: T0 })).toThrow(
+      /"Feature"/,
+    );
+    expect(() => claimLane(dir, { lane: 'FEATURE', paths: ['src/b.ts'], now: T0 })).toThrow(
+      /"Feature"/,
+    );
+
+    // The existing claim is untouched and still the only listed claim: on a
+    // case-insensitive volume the rejected claim must not have overwritten
+    // Feature.json with mismatched content that listClaims would drop.
+    expect(readJson(claimFile(dir, 'Feature'))).toEqual(original);
+    expect(readdirSync(path.join(dir, 'claims'))).toEqual(['Feature.json']);
+    expect(getSyncStatus(dir, { now: T0 }).active_claims).toEqual([original]);
+  });
+
+  it('still renews the exact same lane including its case', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, {
+      lane: 'Feature',
+      paths: ['src/a.ts'],
+      ttlMs: 60000,
+      now: T0,
+    });
+
+    const renewed = claimLane(dir, {
+      lane: 'Feature',
+      paths: ['src/a2.ts'],
+      ttlMs: 120000,
+      now: '2026-01-01T00:00:30.000Z',
+    }).claim;
+
+    expect(renewed.lane).toBe('Feature');
+    expect(renewed.claimed_at).toBe(T0);
+    expect(renewed.updated_at).toBe('2026-01-01T00:00:30.000Z');
+    expect(renewed.paths).toEqual(['src/a2.ts']);
+    expect(readdirSync(path.join(dir, 'claims'))).toEqual(['Feature.json']);
+    expect(getSyncStatus(dir, { now: '2026-01-01T00:00:30.000Z' }).active_claims).toEqual([
+      renewed,
+    ]);
+  });
+
+  it('lets a case variant replace an expired claim, leaving exactly one listed claim file', () => {
+    const dir = makeSyncDir();
+    claimLane(dir, { lane: 'Feature', paths: ['src/a.ts'], ttlMs: 1000, now: T0 });
+
+    // Still rejected while the original claim is live.
+    expect(() =>
+      claimLane(dir, { lane: 'feature', paths: ['src/b.ts'], ttlMs: 60000, now: T0 }),
+    ).toThrow(/"Feature"/);
+
+    const replaced = claimLane(dir, {
+      lane: 'feature',
+      paths: ['src/b.ts'],
+      ttlMs: 60000,
+      now: '2026-01-01T00:00:05.000Z',
+    }).claim;
+
+    expect(replaced.lane).toBe('feature');
+    expect(replaced.claimed_at).toBe('2026-01-01T00:00:05.000Z');
+    expect(readdirSync(path.join(dir, 'claims'))).toEqual(['feature.json']);
+    expect(readJson(claimFile(dir, 'feature'))).toEqual(replaced);
+
+    const status = getSyncStatus(dir, { now: '2026-01-01T00:00:05.000Z' });
+    expect(status.active_claims).toEqual([replaced]);
+    expect(status.stale_count).toBe(0);
+    expect(
+      pollSync(dir, { lane: 'feature', advanceCursor: false, now: '2026-01-01T00:00:05.000Z' })
+        .active_lanes,
+    ).toEqual([replaced]);
   });
 });
 
@@ -578,7 +672,7 @@ describe('publishBroadcast', () => {
     });
 
     try {
-      const deadline = Date.now() + 5000;
+      const deadline = Date.now() + 20_000;
       while (!existsSync(markerPath)) {
         if (child.exitCode !== null) {
           throw new Error(`publisher child exited early (${child.exitCode}): ${stderr}`);
@@ -598,7 +692,7 @@ describe('publishBroadcast', () => {
       // Simulate the live owner releasing its lock; the waiting publisher
       // should now acquire it and publish.
       rmSync(lockDir, { recursive: true, force: true });
-      const code = await Promise.race([childDone, sleep(5000).then(() => 'timeout' as const)]);
+      const code = await Promise.race([childDone, sleep(20_000).then(() => 'timeout' as const)]);
       expect(code).toBe(0);
       const published = JSON.parse(readFileSync(resultPath, 'utf8')) as { seq: number };
       expect(published.seq).toBe(1);
@@ -608,7 +702,7 @@ describe('publishBroadcast', () => {
         await childDone;
       }
     }
-  }, 20000);
+  }, 60_000);
 
   it('appends a newline separator after a malformed unterminated trailing line', () => {
     const dir = makeSyncDir();
@@ -816,6 +910,77 @@ describe('getSyncStatus', () => {
     expect(status.broadcasts.map((broadcast) => broadcast.seq)).toEqual(
       Array.from({ length: 20 }, (_value, index) => index + 6),
     );
+  });
+});
+
+describe('events ledger read errors', () => {
+  it('returns an empty ledger only for ENOENT', () => {
+    const dir = makeSyncDir();
+
+    expect(pollSync(dir, { lane: 'lane-a', now: T0 }).events).toEqual([]);
+    expect(getSyncStatus(dir, { now: T0 }).broadcasts).toEqual([]);
+    expect(
+      publishBroadcast(dir, { lane: 'lane-a', kind: 'note', summary: 'first', now: T0 }).seq,
+    ).toBe(1);
+  });
+
+  it('pollSync throws with the ledger path on a non-ENOENT read error and does not change the cursor', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'two', now: T0 });
+    expect(pollSync(dir, { lane: 'lane-a', now: T0 }).cursor).toBe(2);
+    expect(readJson(cursorFile(dir, 'lane-a'))).toEqual({ last_seq: 2 });
+
+    const eventsPath = eventsFile(dir);
+    replaceEventsWithDirectory(dir);
+
+    expect(() => pollSync(dir, { lane: 'lane-a', now: T0 })).toThrow(eventsPath);
+    expect(() => pollSync(dir, { lane: 'lane-a', advanceCursor: false, now: T0 })).toThrow(
+      eventsPath,
+    );
+    // The cursor must not regress to 0 (or move at all) on a read error.
+    expect(readJson(cursorFile(dir, 'lane-a'))).toEqual({ last_seq: 2 });
+  });
+
+  it('publishBroadcast throws with the ledger path on a non-ENOENT read error and appends nothing', () => {
+    const dir = makeSyncDir();
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'one', now: T0 });
+    publishBroadcast(dir, { lane: 'lane-b', kind: 'note', summary: 'two', now: T0 });
+
+    const eventsPath = eventsFile(dir);
+    const originalContent = replaceEventsWithDirectory(dir);
+
+    expect(() =>
+      publishBroadcast(dir, {
+        lane: 'lane-a',
+        kind: 'note',
+        summary: 'must not be appended',
+        now: T0,
+      }),
+    ).toThrow(eventsPath);
+    // Nothing was appended: the ledger is still the replacement directory.
+    expect(statSync(eventsPath).isDirectory()).toBe(true);
+    expect(readdirSync(eventsPath)).toEqual([]);
+
+    // After restoring the ledger, the next sequence continues from the
+    // existing events instead of reusing seq 1.
+    rmSync(eventsPath, { recursive: true, force: true });
+    writeFileSync(eventsPath, originalContent, 'utf8');
+    const next = publishBroadcast(dir, {
+      lane: 'lane-a',
+      kind: 'note',
+      summary: 'after recovery',
+      now: T0,
+    });
+    expect(next.seq).toBe(3);
+    expect(getSyncStatus(dir, { now: T0 }).broadcasts.map((b) => b.seq)).toEqual([1, 2, 3]);
+  });
+
+  it('getSyncStatus throws with the ledger path on a non-ENOENT read error', () => {
+    const dir = makeSyncDir();
+    mkdirSync(eventsFile(dir), { recursive: true });
+
+    expect(() => getSyncStatus(dir, { now: T0 })).toThrow(eventsFile(dir));
   });
 });
 

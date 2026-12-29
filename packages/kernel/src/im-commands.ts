@@ -140,12 +140,33 @@ export function parseImCommand(raw: string, maxExceptionTtlHours = 168): ImComma
         'except requires <duration> <paths:...|outcome:...>',
       );
     }
+    if (tokens.length > 3) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `unexpected token ${tokens[3]} after except scope`,
+      );
+    }
     const ttlHours = parseDurationHours(duration, maxExceptionTtlHours);
     const paths = scope.match(PATHS_TOKEN);
     if (paths) {
-      const rawPaths = (paths[1] ?? '').replace(/^'+|'+$/g, '');
-      const parsed =
-        rawPaths.length === 0 ? [''] : rawPaths.split(',').map((entry) => entry.trim());
+      const rawValue = paths[1] ?? '';
+      if (rawValue === "''") {
+        return { type: 'except', ttlHours, paths: [''], reason: quoted };
+      }
+      if (rawValue.length === 0) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          "except paths: requires at least one path (or paths:'' for repo-wide)",
+        );
+      }
+      const rawPaths = rawValue.replace(/^'+|'+$/g, '');
+      const parsed = rawPaths.split(',').map((entry) => entry.trim().replace(/^'+|'+$/g, ''));
+      if (parsed.some((entry) => entry.length === 0)) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `except paths contains an empty entry: ${scope}`,
+        );
+      }
       return { type: 'except', ttlHours, paths: parsed, reason: quoted };
     }
     const outcome = scope.match(OUTCOME_TOKEN);
@@ -187,6 +208,12 @@ export function parseImCommand(raw: string, maxExceptionTtlHours = 168): ImComma
     const principal = tokens[1]?.match(PRINCIPAL_TOKEN);
     if (!principal?.[1]) {
       throw new IntentMeansError('VALIDATION_ERROR', 'unfreeze requires principal:<id>');
+    }
+    if (tokens.length > 2) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        `unexpected token ${tokens[2]} after unfreeze principal`,
+      );
     }
     return { type: 'unfreeze', principalId: principal[1], reason: quoted };
   }

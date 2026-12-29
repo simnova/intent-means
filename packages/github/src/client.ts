@@ -1,5 +1,5 @@
 import { createPrivateKey, createSign } from 'node:crypto';
-import type { PathTreeLookup } from '@intentmeans/kernel';
+import { IntentMeansError, type PathTreeLookup } from '@intentmeans/kernel';
 import {
   type BranchRule,
   type ClassicBranchProtection,
@@ -88,6 +88,7 @@ export interface GithubClient extends PathTreeLookup {
     repoFullName: string,
     defaultBranch: string,
   ): Promise<DefaultBranchProtection>;
+  /** True only when `sha` itself is a merged PR's `merge_commit_sha`; parents are never consulted. */
   findMergedPullBySha(installationId: number, repoFullName: string, sha: string): Promise<boolean>;
   resolveRef(installationId: number, repoFullName: string, ref: string): Promise<string | null>;
   getPullRequest(
@@ -146,6 +147,28 @@ async function githubFetch(url: string, token: string, init?: RequestInit): Prom
   });
 }
 
+function isGithubOutageResponse(response: Response): boolean {
+  if (response.status === 429 || (response.status >= 500 && response.status <= 599)) {
+    return true;
+  }
+  if (response.status !== 403) {
+    return false;
+  }
+  if (response.headers?.get('retry-after')?.trim()) {
+    return true;
+  }
+  return response.headers?.get('x-ratelimit-remaining')?.trim() === '0';
+}
+
+function githubUnavailable(status?: number): IntentMeansError {
+  return new IntentMeansError(
+    'SERVICE_UNAVAILABLE',
+    status === undefined
+      ? 'GitHub repo lookup failed: network error'
+      : `GitHub repo lookup failed: ${status}`,
+  );
+}
+
 export class LiveGithubClient implements GithubClient {
   constructor(
     private readonly appId: string,
@@ -194,11 +217,19 @@ export class LiveGithubClient implements GithubClient {
   }
 
   async getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo> {
-    const response = await githubFetch(
-      `https://api.github.com/repositories/${githubRepoId}`,
-      oauthToken,
-    );
+    let response: Response;
+    try {
+      response = await githubFetch(
+        `https://api.github.com/repositories/${githubRepoId}`,
+        oauthToken,
+      );
+    } catch {
+      throw githubUnavailable();
+    }
     if (!response.ok) {
+      if (isGithubOutageResponse(response)) {
+        throw githubUnavailable(response.status);
+      }
       throw new Error(`GitHub repo lookup failed: ${response.status}`);
     }
     const body = (await response.json()) as {
@@ -217,11 +248,16 @@ export class LiveGithubClient implements GithubClient {
 
   async userIsAdmin(oauthToken: string, githubRepoId: number): Promise<boolean> {
     const repo = await this.getRepo(oauthToken, githubRepoId);
-    const response = await githubFetch(
-      `https://api.github.com/repos/${repo.full_name}`,
-      oauthToken,
-    );
+    let response: Response;
+    try {
+      response = await githubFetch(`https://api.github.com/repos/${repo.full_name}`, oauthToken);
+    } catch {
+      throw githubUnavailable();
+    }
     if (!response.ok) {
+      if (isGithubOutageResponse(response)) {
+        throw githubUnavailable(response.status);
+      }
       return false;
     }
     const body = (await response.json()) as { permissions?: { admin?: boolean } };
@@ -232,22 +268,37 @@ export class LiveGithubClient implements GithubClient {
     try {
       await this.getRepo(oauthToken, githubRepoId);
       return true;
-    } catch {
+    } catch (error) {
+      if (error instanceof IntentMeansError && error.code === 'SERVICE_UNAVAILABLE') {
+        throw error;
+      }
       return false;
     }
   }
 
   async installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean> {
     const token = await this.installationToken(installationId);
-    const response = await githubFetch(
-      `https://api.github.com/installation/repositories?per_page=100`,
-      token,
-    );
-    if (!response.ok) {
-      return false;
+    const maxPages = 1000;
+    for (let page = 1; page <= maxPages; page += 1) {
+      const response = await githubFetch(
+        `https://api.github.com/installation/repositories?per_page=100&page=${page}`,
+        token,
+      );
+      if (!response.ok) {
+        return false;
+      }
+      const body = (await response.json()) as { repositories?: Array<{ id: number }> };
+      const repositories = body.repositories ?? [];
+      if (repositories.some((repo) => repo.id === githubRepoId)) {
+        return true;
+      }
+      if (repositories.length < 100) {
+        return false;
+      }
     }
-    const body = (await response.json()) as { repositories: Array<{ id: number }> };
-    return body.repositories.some((repo) => repo.id === githubRepoId);
+    throw new Error(
+      `GitHub installation repositories paging exceeded ${maxPages} pages for installation ${installationId}`,
+    );
   }
 
   async getCommitTreeOid(githubRepoId: number, headSha: string): Promise<string> {
@@ -686,33 +737,16 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return false;
+      if (response.status === 404 || response.status === 422) {
+        return false;
+      }
+      throw new Error(`GitHub merged pull lookup failed: ${response.status}`);
     }
     const pulls = (await response.json()) as Array<{
       merged_at: string | null;
       merge_commit_sha: string | null;
     }>;
-    if (pulls.some((pull) => pull.merged_at !== null && pull.merge_commit_sha === sha)) {
-      return true;
-    }
-    const parents = await this.getCommitParents(installationId, repoFullName, sha);
-    for (const parent of parents) {
-      const parentResponse = await githubFetch(
-        `https://api.github.com/repos/${repoFullName}/commits/${parent}/pulls`,
-        token,
-      );
-      if (!parentResponse.ok) {
-        continue;
-      }
-      const parentPulls = (await parentResponse.json()) as Array<{
-        merged_at: string | null;
-        merge_commit_sha: string | null;
-      }>;
-      if (parentPulls.some((pull) => pull.merged_at !== null && pull.merge_commit_sha === parent)) {
-        return true;
-      }
-    }
-    return false;
+    return pulls.some((pull) => pull.merged_at !== null && pull.merge_commit_sha === sha);
   }
 
   async listCommitFiles(
@@ -773,7 +807,13 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return null;
+      if (response.status === 404 || response.status === 422) {
+        return null;
+      }
+      throw new IntentMeansError(
+        'SERVICE_UNAVAILABLE',
+        `GitHub ref resolution failed: ${response.status}`,
+      );
     }
     const body = (await response.json()) as { sha?: string };
     return typeof body.sha === 'string' ? body.sha : null;
@@ -843,7 +883,10 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return [];
+      if (response.status === 404 || response.status === 422) {
+        return [];
+      }
+      throw new Error(`GitHub commit parents lookup failed: ${response.status}`);
     }
     const body = (await response.json()) as { parents?: Array<{ sha: string }> };
     return (body.parents ?? []).map((parent) => parent.sha);

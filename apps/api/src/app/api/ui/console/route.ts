@@ -1,4 +1,5 @@
 import { handleHttpTool, readSessionCookie, readUiSession } from '@intentmeans/engine';
+import { isIntentMeansError } from '@intentmeans/kernel';
 import { getRuntime } from '../../../../lib/runtime';
 
 export const runtime = 'nodejs';
@@ -24,8 +25,9 @@ async function resolveBearer(request: Request): Promise<string | null> {
     [session.githubUserId],
   );
   if (principals[0]) {
-    // Session users with an IntentMeans role still need a bearer; UI dogfood uses /api/dev tokens.
-    // Production OAuth maps visibility separately in GET.
+    // An active project member is signed in even without GitHub repo read access;
+    // GET maps their visible projects and roles.
+    return `session:${session.githubUserId}`;
   }
   const repos = await runtime.db.query(
     `SELECT github_repo_id FROM project_repos WHERE archived_at IS NULL`,
@@ -42,54 +44,75 @@ async function resolveBearer(request: Request): Promise<string | null> {
   return null;
 }
 
-export async function GET(request: Request): Promise<Response> {
-  const runtime = await getRuntime();
-  const authorization = request.headers.get('authorization');
-  if (authorization?.startsWith('Bearer ')) {
-    const result = await handleHttpTool(runtime, 'get_console_state', {}, request.headers);
-    return Response.json(result.body, { status: result.status });
-  }
-  const mapped = await resolveBearer(request);
-  if (!mapped) {
-    return Response.json({ error: 'UNAUTHORIZED', message: 'Sign in required' }, { status: 401 });
-  }
-  if (mapped.startsWith('session:')) {
-    const session = await readUiSession(runtime.db, readSessionCookie(request.headers));
-    const projects = await runtime.db.query(`SELECT id FROM projects ORDER BY name ASC`);
-    const visible = [];
-    for (const project of projects) {
-      const repos = await runtime.db.query(
-        `SELECT github_repo_id FROM project_repos WHERE project_id = $1 AND archived_at IS NULL`,
-        [project.id],
-      );
-      let allowed = false;
-      let admin = false;
-      for (const repo of repos) {
-        if (await runtime.github.userCanReadRepo(session.oauthToken, Number(repo.github_repo_id))) {
-          allowed = true;
-        }
-        if (await runtime.github.userIsAdmin(session.oauthToken, Number(repo.github_repo_id))) {
-          admin = true;
-        }
-      }
-      const principals = await runtime.db.query(
-        `SELECT id, role FROM principals WHERE project_id = $1 AND github_user_id = $2 AND revoked_at IS NULL`,
-        [project.id, session.githubUserId],
-      );
-      if (allowed || principals[0]) {
-        visible.push({
-          project_id: project.id,
-          role: principals[0]?.role ?? (admin ? 'owner' : 'viewer'),
-          can_mutate: Boolean(principals[0] || admin),
-        });
-      }
-    }
-    return Response.json({
-      authenticated: true,
-      user: { login: session.login, github_user_id: session.githubUserId },
-      projects: visible,
-      read_only: visible.every((entry) => !entry.can_mutate),
-    });
-  }
+function unauthorizedResponse(): Response {
   return Response.json({ error: 'UNAUTHORIZED', message: 'Sign in required' }, { status: 401 });
+}
+
+export async function GET(request: Request): Promise<Response> {
+  try {
+    const runtime = await getRuntime();
+    const authorization = request.headers.get('authorization');
+    if (authorization?.startsWith('Bearer ')) {
+      const result = await handleHttpTool(runtime, 'get_console_state', {}, request.headers);
+      return Response.json(result.body, { status: result.status });
+    }
+    const mapped = await resolveBearer(request);
+    if (!mapped) {
+      return unauthorizedResponse();
+    }
+    if (mapped.startsWith('session:')) {
+      const session = await readUiSession(runtime.db, readSessionCookie(request.headers));
+      const projects = await runtime.db.query(`SELECT id FROM projects ORDER BY name ASC`);
+      const visible = [];
+      for (const project of projects) {
+        const repos = await runtime.db.query(
+          `SELECT github_repo_id FROM project_repos WHERE project_id = $1 AND archived_at IS NULL`,
+          [project.id],
+        );
+        let allowed = false;
+        let admin = false;
+        for (const repo of repos) {
+          if (
+            await runtime.github.userCanReadRepo(session.oauthToken, Number(repo.github_repo_id))
+          ) {
+            allowed = true;
+          }
+          if (await runtime.github.userIsAdmin(session.oauthToken, Number(repo.github_repo_id))) {
+            admin = true;
+          }
+        }
+        const principals = await runtime.db.query(
+          `SELECT id, role FROM principals
+           WHERE project_id = $1 AND github_user_id = $2 AND revoked_at IS NULL
+           ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'delegated_closer' THEN 1 ELSE 2 END`,
+          [project.id, session.githubUserId],
+        );
+        if (allowed || principals[0]) {
+          visible.push({
+            project_id: project.id,
+            role: principals[0]?.role ?? (admin ? 'owner' : 'viewer'),
+            can_mutate: Boolean(principals[0] || admin),
+          });
+        }
+      }
+      return Response.json({
+        authenticated: true,
+        user: { login: session.login, github_user_id: session.githubUserId },
+        projects: visible,
+        read_only: visible.every((entry) => !entry.can_mutate),
+      });
+    }
+    return unauthorizedResponse();
+  } catch (error) {
+    // Missing/invalid/expired UI sessions surface as UNAUTHORIZED from readUiSession.
+    // Only those become 401; unexpected failures must not be disguised as auth failures.
+    if (isIntentMeansError(error) && error.code === 'UNAUTHORIZED') {
+      return unauthorizedResponse();
+    }
+    if (isIntentMeansError(error)) {
+      return Response.json({ error: error.code, message: error.message }, { status: error.status });
+    }
+    console.error('ui console failed', error instanceof Error ? error.message : error);
+    return Response.json({ error: 'INTERNAL', message: 'Internal error' }, { status: 500 });
+  }
 }

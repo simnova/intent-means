@@ -411,15 +411,95 @@ describe('safe independent insertions', () => {
     );
   });
 
-  it('does not treat destructured props as declarations', () => {
+  it('keeps destructured bindings with different names together', () => {
     const content = diff3Text({
       ours: ['const { alpha, beta } = alphaSource;'],
-      theirs: ['const { alpha, beta } = betaSource;'],
+      theirs: ['const { gamma, delta } = betaSource;'],
     });
-    const result = combineDiff3Insertions(content, { filePath: 'src/a.ts' });
-    expect(result.sections[0]?.resolved).toBe(true);
+    const result = combineDiff3Insertions(content, {
+      filePath: 'src/a.ts',
+      order: 'ours-first',
+    });
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+      conflictingNames: [],
+    });
     expect(result.content).toContain('alphaSource');
     expect(result.content).toContain('betaSource');
+  });
+
+  it.each([
+    {
+      name: 'object pattern against object pattern',
+      ours: ['const { a } = x;'],
+      theirs: ['const { b } = y;'],
+    },
+    {
+      name: 'rename binding different targets from the same source key',
+      ours: ['const { a: b } = x;'],
+      theirs: ['const { a: c } = y;'],
+    },
+    {
+      name: 'rename source key against a plain declaration of that key',
+      ours: ['const { a: b } = x;'],
+      theirs: ['const a = y;'],
+    },
+    {
+      name: 'nested pattern source key against a plain declaration',
+      ours: ['const { a: { b } } = x;'],
+      theirs: ['const a = y;'],
+    },
+    {
+      name: 'identifier read in a default value',
+      ours: ['const { a = b } = x;'],
+      theirs: ['const b = y;'],
+    },
+    {
+      name: 'uninitialized declarations with different names',
+      ours: ['let a: number;'],
+      theirs: ['let b: string;'],
+    },
+    {
+      name: 'object pattern spanning several lines with different names',
+      ours: ['const {', '  a,', '} = x;'],
+      theirs: ['const {', '  b,', '} = y;'],
+    },
+    {
+      name: 'multiline rename binding different targets from the same key',
+      ours: ['const {', '  a: b,', '} = x;'],
+      theirs: ['const {', '  a: c,', '} = y;'],
+    },
+    {
+      name: 'array pattern spanning several lines with different names',
+      ours: ['const [', '  a,', '] = x;'],
+      theirs: ['const [', '  b,', '] = y;'],
+    },
+  ])('keeps $name together', ({ ours, theirs }) => {
+    const content = diff3Text({ ours, theirs });
+    const result = combineDiff3Insertions(content, { filePath: 'x.ts', order: 'ours-first' });
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+      conflictingNames: [],
+    });
+    expect(result.hasConflicts).toBe(false);
+  });
+
+  it('keeps differently named functions each destructuring in their own body', () => {
+    const content = diff3Text({
+      ours: ['function alpha() {', '  const { x } = getAlpha();', '  return x;', '}'],
+      theirs: ['function beta() {', '  const { x } = getBeta();', '  return x;', '}'],
+    });
+    const result = combineDiff3Insertions(content, { filePath: 'x.ts', order: 'ours-first' });
+    expect(result.sections[0]).toMatchObject({
+      resolved: true,
+      reason: 'independent-insertions',
+      conflictingNames: [],
+    });
+    expect(result.content).toContain('function alpha()');
+    expect(result.content).toContain('function beta()');
+    expect(result.hasConflicts).toBe(false);
   });
 
   it('ignores brackets inside strings, templates and comments', () => {
@@ -470,6 +550,137 @@ describe('unsafe sections stay unresolved', () => {
       conflictingNames: ['pageSize'],
     });
     expect(result.content).toBe(content);
+  });
+
+  // This pair previously resolved as an independent insertion; keeping both
+  // lines redeclared alpha and beta, which is invalid TypeScript.
+  it('both sides destructure the same names', () => {
+    const content = diff3Text({
+      ours: ['const { alpha, beta } = alphaSource;'],
+      theirs: ['const { alpha, beta } = betaSource;'],
+    });
+    const result = combineDiff3Insertions(content, { filePath: 'src/a.ts' });
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['alpha', 'beta'],
+    });
+    expect(result.content).toBe(content);
+  });
+
+  it.each([
+    {
+      name: 'identical object destructuring',
+      ours: ['const { a } = foo();'],
+      theirs: ['const { a } = bar();'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'object destructuring against a plain declaration',
+      ours: ['const { a } = foo();'],
+      theirs: ['const a = bar();'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'identical array destructuring',
+      ours: ['const [a, setA] = useState(0);'],
+      theirs: ['const [a, setA] = useState(1);'],
+      conflictingNames: ['a', 'setA'],
+    },
+    {
+      name: 'uninitialized declarations with different types',
+      ours: ['let a: number;'],
+      theirs: ['let a: string;'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'uninitialized declaration in a later declarator',
+      ours: ['let a, b;'],
+      theirs: ['let b: string;'],
+      conflictingNames: ['b'],
+    },
+    {
+      name: 'renamed binding against a plain declaration of the target',
+      ours: ['const { a: b } = foo();'],
+      theirs: ['const b = bar();'],
+      conflictingNames: ['b'],
+    },
+    {
+      name: 'renamed bindings colliding on the target name',
+      ours: ['const { a: b } = foo();'],
+      theirs: ['const { x: b } = bar();'],
+      conflictingNames: ['b'],
+    },
+    {
+      name: 'destructured bindings with defaults',
+      ours: ['const { a = 1 } = foo();'],
+      theirs: ['const { a = 2 } = bar();'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'object rest bindings',
+      ours: ['const { a, ...rest } = foo();'],
+      theirs: ['const { ...rest } = bar();'],
+      conflictingNames: ['rest'],
+    },
+    {
+      name: 'array rest bindings',
+      ours: ['const [a, ...rest] = foo();'],
+      theirs: ['const [...rest] = bar();'],
+      conflictingNames: ['rest'],
+    },
+    {
+      name: 'nested object pattern bindings',
+      ours: ['const { a: { b } } = foo();'],
+      theirs: ['const { b } = bar();'],
+      conflictingNames: ['b'],
+    },
+    {
+      name: 'nested array pattern bindings',
+      ours: ['const [{ a }, [b]] = foo();'],
+      theirs: ['const { b } = bar();'],
+      conflictingNames: ['b'],
+    },
+    {
+      name: 'array pattern bindings with defaults and holes',
+      ours: ['const [x, , y = 2, ...rest] = foo();'],
+      theirs: ['const rest = bar();'],
+      conflictingNames: ['rest'],
+    },
+    {
+      name: 'object pattern spanning several lines',
+      ours: ['const {', '  alpha,', '  beta: gamma,', '} = foo();'],
+      theirs: ['const gamma = bar();'],
+      conflictingNames: ['gamma'],
+    },
+    {
+      name: 'array pattern spanning several lines',
+      ours: ['const [', '  a,', '  setA,', '] = useState(0);'],
+      theirs: ['const [a] = useState(1);'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'later declarator destructuring',
+      ours: ['const a = 1, { b } = foo();'],
+      theirs: ['const { b } = bar();'],
+      conflictingNames: ['b'],
+    },
+    {
+      name: 'exported destructured bindings',
+      ours: ['export const { a } = foo();'],
+      theirs: ['const a = bar();'],
+      conflictingNames: ['a'],
+    },
+  ])('clashes on $name', ({ ours, theirs, conflictingNames }) => {
+    const content = diff3Text({ ours, theirs });
+    const result = combineDiff3Insertions(content, { filePath: 'x.ts' });
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames,
+    });
+    expect(result.content).toBe(content);
+    expect(result.hasConflicts).toBe(true);
   });
 
   it('both sides insert the same complete statement', () => {
@@ -1399,7 +1610,15 @@ describe('exported variable declarations', () => {
   });
 
   it('fails closed when an ambiguous exported name faces a declared name', () => {
-    expectExportRefused(['export const \\u0062 = 1;'], ['const b = 2;'], ['b']);
+    // The escape spells `b`, so this pair is a real redeclaration.
+    const content = diff3Text({ ours: ['export const \\u0062 = 1;'], theirs: ['const b = 2;'] });
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['b'],
+    });
+    expectExportRefused(['export const \\u0062 = 1;'], ['const c = 2;'], ['c']);
   });
 
   it('sorts multiple conflicting declared names', () => {
@@ -2488,4 +2707,98 @@ describe('Go independent insertions that must still resolve', () => {
       expect(result.hasConflicts).toBe(false);
     });
   }
+});
+
+describe('declarations read by the parser', () => {
+  const combine = (ours: string[], theirs: string[], filePath = 'x.ts') =>
+    combineDiff3Insertions(diff3Text({ ours, theirs }), { filePath, order: 'ours-first' })
+      .sections[0];
+
+  it.each([
+    {
+      name: 'a generic call in a default value',
+      ours: ['const { a, b = new Map<string, number>() } = x;'],
+      theirs: ['const a = 1;'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'a var hoisted out of a block',
+      ours: ['if (z) { var a = 1 }'],
+      theirs: ['const a = 2;'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'non-ASCII binding names',
+      ours: ['const { é } = x;'],
+      theirs: ['const é = 1;'],
+      conflictingNames: ['é'],
+    },
+    {
+      name: 'using declarations',
+      ours: ['using a = open();'],
+      theirs: ['using a = openOther();'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'case clauses sharing the switch scope',
+      ours: ['case 1:', '  const { a } = x;', '  break;'],
+      theirs: ['case 2:', '  const a = 1;', '  break;'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'a fragment with a return',
+      ours: ['const { a } = x;', 'return a;'],
+      theirs: ['const a = 1;'],
+      conflictingNames: ['a'],
+    },
+  ])('clashes on $name', ({ ours, theirs, conflictingNames }) => {
+    expect(combine(ours, theirs)).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames,
+    });
+  });
+
+  it('leaves declarations that do not parse conflicted', () => {
+    expect(combine(['else const = 1;'], ['const a = 2;'])).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+    });
+  });
+
+  it.each([
+    {
+      name: 'functions destructuring the same prop',
+      ours: ['function alpha(props) {', '  const { x } = props;', '}'],
+      theirs: ['function beta(props) {', '  const { x } = props;', '}'],
+    },
+    {
+      name: 'object methods declaring the same local',
+      ours: ['alpha() {', '  const x = 1;', '},'],
+      theirs: ['beta() {', '  const x = 2;', '},'],
+    },
+    {
+      name: 'a fragment without declarations that does not parse',
+      ours: ['case 1:', '  alpha();'],
+      theirs: ['case 2:', '  beta();'],
+    },
+    {
+      name: 'else branches with their own locals',
+      ours: ['else if (a) { const x = 1; }'],
+      theirs: ['else if (b) { const x = 2; }'],
+    },
+    {
+      name: 'chained calls with their own locals',
+      ours: ['.then(() => { const x = 1; })'],
+      theirs: ['.catch(() => { const x = 2; })'],
+    },
+  ])('combines $name', ({ ours, theirs }) => {
+    expect(combine(ours, theirs)).toMatchObject({ resolved: true });
+  });
+
+  it('combines large insertions', () => {
+    const side = (prefix: string) =>
+      Array.from({ length: 8000 }, (_, index) => `const ${prefix}${index} = ${index};`);
+    expect(combine(side('alpha'), side('beta'))).toMatchObject({ resolved: true });
+  });
 });
