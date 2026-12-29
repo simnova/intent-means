@@ -81,7 +81,7 @@ function makeFixture(): Fixture {
   writeFileSync(path.join(main, 'b.txt'), 'b-one\n', 'utf8');
   git(main, ['add', '.']);
   git(main, ['commit', '-m', 'initial']);
-  git(base, ['init', '--bare', remote]);
+  git(base, ['init', '--bare', '--initial-branch=main', remote]);
   git(main, ['remote', 'add', 'origin', remote]);
   git(main, ['push', '-u', 'origin', 'main']);
   return {
