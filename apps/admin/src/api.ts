@@ -121,48 +121,35 @@ export type ConsoleState = {
   }>;
 };
 
-export async function parseApiResponse(response: Response): Promise<unknown> {
-  let text: string | null = null;
-  if (typeof response.text === 'function') {
-    try {
-      const raw: unknown = await response.text();
-      text = typeof raw === 'string' ? raw : '';
-    } catch {
-      text = null;
-    }
-  }
+const MAX_ERROR_TEXT = 200;
 
-  let body: unknown = {};
-  let parsedJson = false;
-  if (text !== null) {
-    const trimmed = text.trim();
-    if (trimmed) {
-      try {
-        body = JSON.parse(trimmed) as unknown;
-        parsedJson = true;
-      } catch {
-        body = {};
-      }
-    }
-  } else if (typeof response.json === 'function') {
-    try {
-      body = await response.json();
-      parsedJson = true;
-    } catch {
-      body = {};
-    }
+/** The body as JSON, or undefined when it is empty or not JSON. */
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
   }
+}
 
+/** A short plain-text error is worth showing; an HTML error page is not. */
+function plainErrorText(response: Response, text: string): string {
+  const isHtml = /html/i.test(response.headers.get('content-type') ?? '') || text.startsWith('<');
+  return isHtml || text.length > MAX_ERROR_TEXT ? '' : text;
+}
+
+async function parse(response: Response): Promise<unknown> {
+  const text = (await response.text().catch(() => '')).trim();
+  const body = parseJson(text);
   if (!response.ok) {
-    const trimmedText = text?.trim() ?? '';
-    const jsonMessage =
+    const message =
       body && typeof body === 'object' && 'message' in body
         ? String((body as { message: unknown }).message).trim()
         : '';
-    const message = jsonMessage || (!parsedJson ? trimmedText : '') || `HTTP ${response.status}`;
-    throw new Error(message);
+    const plain = body === undefined ? plainErrorText(response, text) : '';
+    throw new Error(message || plain || `HTTP ${response.status}`);
   }
-  return body;
+  return body === undefined ? {} : body;
 }
 
 let bootstrapPromise: Promise<Bootstrap | null> | undefined;
@@ -178,7 +165,7 @@ export async function fetchBootstrap(): Promise<Bootstrap | null> {
       if (response.status === 404) {
         return null;
       }
-      return (await parseApiResponse(response)) as Bootstrap;
+      return (await parse(response)) as Bootstrap;
     })().catch((error: unknown) => {
       bootstrapPromise = undefined;
       throw error;
@@ -193,7 +180,7 @@ export async function fetchSession(): Promise<{
   oauth_configured: boolean;
   user?: { login: string; github_user_id: number };
 }> {
-  return (await parseApiResponse(await fetch('/api/ui/session'))) as {
+  return (await parse(await fetch('/api/ui/session'))) as {
     authenticated: boolean;
     dogfood: boolean;
     oauth_configured: boolean;
@@ -202,7 +189,7 @@ export async function fetchSession(): Promise<{
 }
 
 export async function fetchConsole(token: string): Promise<ConsoleState> {
-  return (await parseApiResponse(
+  return (await parse(
     await fetch('/v1/get_console_state', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
@@ -212,7 +199,7 @@ export async function fetchConsole(token: string): Promise<ConsoleState> {
 }
 
 export async function callTool(token: string, name: string, body: unknown): Promise<unknown> {
-  return parseApiResponse(
+  return parse(
     await fetch(`/v1/${name}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
@@ -272,7 +259,7 @@ export type AdminInvite = {
 };
 
 async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  return (await parseApiResponse(
+  return (await parse(
     await fetch(path, {
       credentials: 'same-origin',
       ...init,
@@ -377,7 +364,5 @@ export async function declineAdminInvite(inviteId: string): Promise<unknown> {
 }
 
 export async function signOut(): Promise<void> {
-  await parseApiResponse(
-    await fetch('/api/ui/session', { method: 'DELETE', credentials: 'same-origin' }),
-  );
+  await parse(await fetch('/api/ui/session', { method: 'DELETE', credentials: 'same-origin' }));
 }

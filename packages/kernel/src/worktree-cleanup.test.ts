@@ -36,8 +36,13 @@ function makeTmpRoot(prefix = 'worktree-cleanup-test-'): string {
   return dir;
 }
 
+const GIT_BIN =
+  ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git', '/bin/git'].find((candidate) =>
+    existsSync(candidate),
+  ) ?? '/usr/bin/git';
+
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, {
+  return execFileSync(GIT_BIN, args, {
     cwd,
     encoding: 'utf8',
     env: {
@@ -667,7 +672,7 @@ describe('verified backup before removal', () => {
     const backupDir = entry.backupPath ?? '';
     expect(existsSync(path.join(backupDir, 'repo.bundle'))).toBe(true);
     const bundleVerify = execFileSync(
-      'git',
+      GIT_BIN,
       ['-C', fixture.main, 'bundle', 'verify', path.join(backupDir, 'repo.bundle')],
       { encoding: 'utf8' },
     );

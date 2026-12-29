@@ -713,6 +713,12 @@ function createClient(kernel, configPath) {
   return { client, configPath: resolved, nodeConfig: raw };
 }
 
+// Resolve git by absolute path so a caller-supplied PATH cannot shadow it.
+const GIT_BIN =
+  ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git', '/bin/git'].find((candidate) =>
+    existsSync(candidate),
+  ) ?? '/usr/bin/git';
+
 function safeExec(cmd, args, cwd) {
   try {
     return execFileSync(cmd, args, {
@@ -1098,7 +1104,7 @@ async function runSupervisor(parsed) {
     safeExec('git', ['-C', repoRoot, 'fetch', '-q', 'origin', 'main'], repoRoot);
     try {
       execFileSync(
-        'git',
+        GIT_BIN,
         ['-C', repoRoot, 'worktree', 'add', '-q', '-b', branchName, worktreePath, 'origin/main'],
         {
           stdio: ['ignore', 'pipe', 'pipe'],

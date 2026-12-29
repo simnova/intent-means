@@ -18,9 +18,17 @@ if (url === '') {
   console.log('migrate: DATABASE_URL unset — skipping');
   process.exit(0);
 }
+// Reject NUL bytes before pg-protocol serializes startup parameters
+// (CVE-2026-142201); `%00` is decoded to a NUL byte by pg-connection-string.
+if (url.includes('\0') || /%00/i.test(url)) {
+  console.error('migrate: DATABASE_URL must not contain NUL bytes (CVE-2026-142201)');
+  process.exit(1);
+}
 
 const migrationsDir = join(root, 'packages/db/migrations');
-const files = (await readdir(migrationsDir)).filter((file) => file.endsWith('.sql')).sort();
+const files = (await readdir(migrationsDir))
+  .filter((file) => file.endsWith('.sql'))
+  .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
 const local = /localhost|127\.0\.0\.1/.test(url);
 const client = new pg.Client({
   connectionString: url,

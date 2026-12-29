@@ -558,6 +558,26 @@ describe('analyzeReachability: Go', () => {
     expect(result.ignored_files).toEqual(['feature/feature_test.go']);
   });
 
+  it('resolves imports from a module nested in a subdirectory', () => {
+    const root = makeRepo({
+      'svc/go.mod': 'module ex.test/svc\n\ngo 1.22\n',
+      'svc/main.go': ['package main', '', 'import "ex.test/svc/util"', '', 'func main() {}'].join(
+        '\n',
+      ),
+      'svc/util/util.go': 'package util\n\nconst U = 1\n',
+      'svc/unused/unused.go': 'package unused\n\nconst U = 2\n',
+    });
+    const result = analyzeReachability({
+      repoRoot: root,
+      entrypoints: ['svc/main.go'],
+      changedFiles: ['svc/util/util.go', 'svc/unused/unused.go'],
+    });
+    expect(result.reachable_files).toEqual(['svc/main.go', 'svc/util/util.go']);
+    expect(result.unreachable_files.map((finding) => finding.file)).toEqual([
+      'svc/unused/unused.go',
+    ]);
+  });
+
   it('makes same-directory siblings of a reachable Go file reachable', () => {
     const root = makeRepo({
       'go.mod': 'module example.com/repo\n',

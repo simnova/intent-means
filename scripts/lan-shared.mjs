@@ -1,0 +1,103 @@
+/**
+ * Shared helpers for the standalone LAN CLI scripts in this directory.
+ *
+ * Several scripts need identical terminal-sanitization and TLS certificate
+ * helpers. They live here once instead of being copy-pasted into every
+ * script, which keeps the copies from drifting apart.
+ */
+
+import { createHash } from 'node:crypto';
+
+// ---------------------------------------------------------------------------
+// TLS certificate helpers (pure; exported for tests)
+// ---------------------------------------------------------------------------
+
+/** Decode compact base64url (no padding) into a Buffer. */
+export function base64UrlToBuffer(input) {
+  let normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  while (normalized.length % 4 !== 0) {
+    normalized += '=';
+  }
+  return Buffer.from(normalized, 'base64');
+}
+
+/** Extract the DER bytes from a PEM certificate (whitespace tolerant). */
+export function certPemToDer(pem) {
+  const match = pem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
+  const body = match !== null ? match[1] : pem.replace(/-----[^-]*-----/g, '');
+  return Buffer.from(body.replace(/\s+/g, ''), 'base64');
+}
+
+/** Wrap DER bytes as a canonical PEM certificate. */
+export function derToCertPem(der) {
+  const base64 = der.toString('base64');
+  const lines = base64.match(/.{1,64}/g) ?? [];
+  return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
+}
+
+/** SHA-256 fingerprint of a PEM certificate, as `sha256:<64 hex>`. */
+export function computeCertFingerprintSha256(pem) {
+  return `sha256:${createHash('sha256').update(certPemToDer(pem)).digest('hex')}`;
+}
+
+// Strip ANSI escape sequences and replace terminal control characters
+// (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted server-supplied
+// strings (node/agent names, event kind/summary, ...) cannot forge extra
+// terminal lines or smuggle escape sequences into human-readable output.
+export function sanitizeTerminal(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  const text = String(value);
+  let result = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x1b) {
+      // Skip an ANSI escape sequence: CSI (ESC [ ... final byte), OSC
+      // (ESC ] ... BEL or ESC \), or a short ESC sequence of intermediate
+      // bytes (0x20-0x2f) followed by one final printable byte.
+      const next = text[index + 1];
+      if (next === '[') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner >= 0x40 && inner <= 0x7e) {
+            break;
+          }
+        }
+        index -= 1;
+      } else if (next === ']') {
+        index += 2;
+        while (index < text.length) {
+          const inner = text.charCodeAt(index);
+          index += 1;
+          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
+            if (inner === 0x1b) {
+              index += 1;
+            }
+            break;
+          }
+        }
+        index -= 1;
+      } else if (index + 1 < text.length) {
+        let cursor = index + 1;
+        while (cursor < text.length) {
+          const inner = text.charCodeAt(cursor);
+          if (inner >= 0x20 && inner <= 0x2f) {
+            cursor += 1;
+            continue;
+          }
+          if (inner >= 0x30 && inner <= 0x7e) {
+            cursor += 1;
+          }
+          break;
+        }
+        index = cursor - 1;
+      }
+      continue;
+    }
+    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
+  }
+  return result;
+}

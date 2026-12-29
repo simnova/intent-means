@@ -1,0 +1,86 @@
+diff --git a/dist/buffer-writer.js b/dist/buffer-writer.js
+index 9495b29a1598a9f49a47b73413900a4dd7c8c1c8..99fe5b7cc06deed633ab42c73ab0a698dd3f4398 100644
+--- a/dist/buffer-writer.js
++++ b/dist/buffer-writer.js
+@@ -35,6 +35,9 @@ class Writer {
+         return this;
+     }
+     addCString(string) {
++        if (string && string.includes('\0')) {
++            throw new Error('Postgres protocol strings must not contain NUL bytes');
++        }
+         if (!string) {
+             this.ensure(1);
+         }
+diff --git a/dist/serializer.js b/dist/serializer.js
+index e857d7ac778920e209c77982aa7317dff1e88a84..bb067ed2a693998d824d5590884e2221e9cb1327 100644
+--- a/dist/serializer.js
++++ b/dist/serializer.js
+@@ -4,6 +4,14 @@ exports.serialize = void 0;
+ const buffer_writer_1 = require("./buffer-writer");
+ const writer = new buffer_writer_1.Writer();
+ const startup = (opts) => {
++    // Reject NUL bytes before writing anything: an embedded NUL would
++    // terminate the value early and let subsequent key/value pairs be
++    // reinterpreted as attacker-chosen startup parameters (CVE-2026-142201).
++    for (const key of Object.keys(opts)) {
++        if (key.includes('\0') || opts[key].includes('\0')) {
++            throw new Error('Postgres startup parameters must not contain NUL bytes');
++        }
++    }
+     // protocol version
+     writer.addInt16(3).addInt16(0);
+     for (const key of Object.keys(opts)) {
+@@ -140,6 +148,9 @@ const cancel = (processID, secretKey) => {
+     return buffer;
+ };
+ const cstringMessage = (code, string) => {
++    if (string.includes('\0')) {
++        throw new Error('Postgres protocol strings must not contain NUL bytes');
++    }
+     const stringLen = Buffer.byteLength(string);
+     const len = 4 + stringLen + 1;
+     // one extra bit for code
+diff --git a/src/buffer-writer.ts b/src/buffer-writer.ts
+index eb69cc8ce613e7ec7983a3e0f15fd652c90cc76f..165d7f67998b9c00c79c61d4aa7a83186bc2b581 100644
+--- a/src/buffer-writer.ts
++++ b/src/buffer-writer.ts
+@@ -37,6 +37,9 @@ export class Writer {
+   }
+ 
+   public addCString(string: string): Writer {
++    if (string && string.includes('\0')) {
++      throw new Error('Postgres protocol strings must not contain NUL bytes')
++    }
+     if (!string) {
+       this.ensure(1)
+     } else {
+diff --git a/src/serializer.ts b/src/serializer.ts
+index bbd59623e24f76bc794a224792a280f94d999aed..55a81a252cc10415e5763ea1d076ae7ebc82ffbb 100644
+--- a/src/serializer.ts
++++ b/src/serializer.ts
+@@ -19,6 +19,14 @@ const enum code {
+ const writer = new Writer()
+ 
+ const startup = (opts: Record<string, string>): Buffer => {
++  // Reject NUL bytes before writing anything: an embedded NUL would
++  // terminate the value early and let subsequent key/value pairs be
++  // reinterpreted as attacker-chosen startup parameters (CVE-2026-142201).
++  for (const key of Object.keys(opts)) {
++    if (key.includes('\0') || opts[key].includes('\0')) {
++      throw new Error('Postgres startup parameters must not contain NUL bytes')
++    }
++  }
+   // protocol version
+   writer.addInt16(3).addInt16(0)
+   for (const key of Object.keys(opts)) {
+@@ -220,6 +228,9 @@ type PortalOpts = {
+ }
+ 
+ const cstringMessage = (code: code, string: string): Buffer => {
++  if (string.includes('\0')) {
++    throw new Error('Postgres protocol strings must not contain NUL bytes')
++  }
+   const stringLen = Buffer.byteLength(string)
+   const len = 4 + stringLen + 1
+   // one extra bit for code

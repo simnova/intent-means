@@ -178,7 +178,7 @@ function parseArgs(rawArgv) {
   if (options.out !== null && options.replay === null) {
     throw new UsageError('--out is only valid with --replay');
   }
-  if (options.out === '') {
+  if (options.out !== null && options.out.length === 0) {
     throw new UsageError('Missing value for --out');
   }
 
@@ -207,6 +207,14 @@ const STRIPPED_ENV_KEYS = new Set([
   'GIT_SEQUENCE_EDITOR',
 ]);
 
+// Resolve git by absolute path so a caller-supplied PATH cannot shadow it.
+// The child environment deliberately keeps the caller's PATH for git's own
+// subprocesses (hooks may legitimately invoke node/pnpm through it).
+const GIT_BIN =
+  ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git', '/bin/git'].find((candidate) =>
+    existsSync(candidate),
+  ) ?? '/usr/bin/git';
+
 function buildStrippedEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -220,11 +228,11 @@ function buildStrippedEnv() {
 const childEnv = buildStrippedEnv();
 
 function gitBuffer(repo, args) {
-  return spawnSync('git', ['-C', repo, ...args], { maxBuffer: MAX_BUFFER, env: childEnv });
+  return spawnSync(GIT_BIN, ['-C', repo, ...args], { maxBuffer: MAX_BUFFER, env: childEnv });
 }
 
 function gitText(repo, args) {
-  const result = spawnSync('git', ['-C', repo, ...args], {
+  const result = spawnSync(GIT_BIN, ['-C', repo, ...args], {
     encoding: 'utf8',
     maxBuffer: MAX_BUFFER,
     env: childEnv,
@@ -346,7 +354,7 @@ function sameConflictViews(left, right) {
 }
 
 function runMergeFile(tempDir, styleFlag) {
-  return spawnSync('git', ['merge-file', '-p', styleFlag, 'ours', 'base', 'theirs'], {
+  return spawnSync(GIT_BIN, ['merge-file', '-p', styleFlag, 'ours', 'base', 'theirs'], {
     cwd: tempDir,
     maxBuffer: MAX_BUFFER,
     env: childEnv,
@@ -545,7 +553,7 @@ function runResolve(repo, options, kernel) {
       const fullPath = path.join(repo, filePath);
       const workingText = existsSync(fullPath) ? readFileSync(fullPath).toString('utf8') : null;
       let mergedText;
-      if (merged.status === 255 || merged.stdout === undefined || merged.stdout === null) {
+      if (merged.status === 255) {
         mergedText = workingText ?? Buffer.from(oursBuffer).toString('utf8');
       } else {
         mergedText = merged.stdout.toString('utf8');
@@ -559,12 +567,7 @@ function runResolve(repo, options, kernel) {
         const workingViews = conflictViews(workingText);
         if (workingViews?.hasBase) {
           const zdiff3 = runMergeFile(tempDir, '--zdiff3');
-          if (
-            !zdiff3.error &&
-            zdiff3.status !== 255 &&
-            zdiff3.stdout !== undefined &&
-            zdiff3.stdout !== null
-          ) {
+          if (!zdiff3.error && zdiff3.status !== 255) {
             workingMatches = sameConflictViews(workingText, zdiff3.stdout.toString('utf8'));
           }
         }

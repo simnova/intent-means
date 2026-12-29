@@ -28,13 +28,12 @@ function fakeDeps(overrides: Partial<AgentProbeDeps> = {}): AgentProbeDeps {
     ['cursor-agent', '/usr/local/bin/cursor-agent'],
     ['agy', '/usr/local/bin/agy'],
   ]);
-  const existing = new Set<string>();
-  const nonEmpty = new Set<string>();
-  const executables = new Set<string>();
   return {
     which: (command) => binaries.get(command) ?? null,
-    exists: (target) => existing.has(target) || nonEmpty.has(target) || executables.has(target),
-    isNonEmptyFile: (target) => nonEmpty.has(target),
+    // Nothing exists by default; tests override these probes to model the
+    // filenames they care about.
+    exists: () => false,
+    isNonEmptyFile: () => false,
     readJsonKeysOnly: () => null,
     runVersion: (binaryPath) => `tool 1.2.3 (${binaryPath})`,
     // Hermetic Cursor probes: no real binary is executed unless a test
@@ -43,7 +42,7 @@ function fakeDeps(overrides: Partial<AgentProbeDeps> = {}): AgentProbeDeps {
     // Hermetic Antigravity probe: the real `security` command never runs
     // unless a test explicitly overrides keychainItemExists with a fixture.
     keychainItemExists: () => false,
-    isExecutable: (target) => executables.has(target),
+    isExecutable: () => false,
     realpath: (target) => target,
     homeDir: HOME,
     hostname: 'dev-mac',

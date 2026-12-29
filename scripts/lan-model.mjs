@@ -26,7 +26,7 @@
  * through the live authenticated HTTPS API instead, and never opens PGLite.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -260,7 +260,7 @@ function isInside(child, parent) {
 
 function atomicWriteJson(target, payload) {
   mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-  const tmp = `${target}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+  const tmp = `${target}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
   writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   renameSync(tmp, target);
 }
@@ -491,7 +491,7 @@ async function runLink(values, booleans) {
     }
     existingFile = parsed;
     if (
-      existingFile.links === null ||
+      existingFile.links == null ||
       typeof existingFile.links !== 'object' ||
       Array.isArray(existingFile.links)
     ) {

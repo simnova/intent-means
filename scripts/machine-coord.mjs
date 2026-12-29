@@ -17,6 +17,7 @@
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { sanitizeTerminal } from './lan-shared.mjs';
 
 const USAGE = `Usage:
   node scripts/machine-coord.mjs run [--pool <pool>] [--label <label>]
@@ -328,64 +329,6 @@ function parseArgs(argv) {
     protectAction,
     protectPaths,
   };
-}
-
-// Strip ANSI escape sequences and replace terminal control characters so
-// holder labels, paths, and other untrusted strings cannot forge extra
-// terminal lines in human-readable output.
-function sanitizeTerminal(value) {
-  if (value === null || value === undefined) {
-    return '';
-  }
-  const text = String(value);
-  let result = '';
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (code === 0x1b) {
-      const next = text[index + 1];
-      if (next === '[') {
-        index += 2;
-        while (index < text.length) {
-          const inner = text.charCodeAt(index);
-          index += 1;
-          if (inner >= 0x40 && inner <= 0x7e) {
-            break;
-          }
-        }
-        index -= 1;
-      } else if (next === ']') {
-        index += 2;
-        while (index < text.length) {
-          const inner = text.charCodeAt(index);
-          index += 1;
-          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
-            if (inner === 0x1b) {
-              index += 1;
-            }
-            break;
-          }
-        }
-        index -= 1;
-      } else if (next !== undefined) {
-        let cursor = index + 1;
-        while (cursor < text.length) {
-          const inner = text.charCodeAt(cursor);
-          if (inner >= 0x20 && inner <= 0x2f) {
-            cursor += 1;
-            continue;
-          }
-          if (inner >= 0x30 && inner <= 0x7e) {
-            cursor += 1;
-          }
-          break;
-        }
-        index = cursor - 1;
-      }
-      continue;
-    }
-    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
-  }
-  return result;
 }
 
 function formatError(error) {
