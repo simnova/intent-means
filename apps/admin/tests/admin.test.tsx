@@ -409,6 +409,190 @@ describe('admin pages', () => {
     }
   });
 
+  it('names each destructive REVOKE action by target and revokes the selected row', async () => {
+    const user = userEvent.setup();
+    const calls: Array<{ url: string; method: string }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        calls.push({ url, method });
+
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'owner', github_user_id: 1 },
+          });
+        }
+        if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+        if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+          return json({
+            projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
+            pending_invites: [],
+          });
+        }
+        if (url.endsWith('/members') && method === 'GET') {
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            members: [
+              {
+                principal_id: 'own_1',
+                project_id: 'prj_demo',
+                role: 'owner',
+                github_user_id: 1,
+                github_login: 'owner',
+                frozen_at: null,
+                revoked_at: null,
+                status: 'active',
+              },
+              {
+                principal_id: 'mem_2',
+                project_id: 'prj_demo',
+                role: 'member',
+                github_user_id: 2,
+                github_login: 'alice',
+                frozen_at: null,
+                revoked_at: null,
+                status: 'active',
+              },
+            ],
+          });
+        }
+        if (url.endsWith('/members/mem_2') && method === 'DELETE') {
+          return json({ ok: true });
+        }
+        if (url.endsWith('/tokens') && method === 'GET') {
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            tokens: [
+              {
+                id: 'tok_aaa',
+                project_id: 'prj_demo',
+                principal_id: 'own_1',
+                principal_role: 'owner',
+                github_login: 'owner',
+                github_user_id: 1,
+                issued_by: 'own_1',
+                expires_at: '2027-01-01T00:00:00Z',
+                revoked_at: null,
+                status: 'active',
+              },
+              {
+                id: 'tok_bbb',
+                project_id: 'prj_demo',
+                principal_id: 'mem_2',
+                principal_role: 'member',
+                github_login: 'alice',
+                github_user_id: 2,
+                issued_by: 'own_1',
+                expires_at: '2027-02-01T00:00:00Z',
+                revoked_at: null,
+                status: 'active',
+              },
+            ],
+          });
+        }
+        if (url.endsWith('/tokens/tok_bbb') && method === 'DELETE') {
+          return json({ ok: true });
+        }
+        if (url.endsWith('/invites') && method === 'GET') {
+          return json({
+            project_id: 'prj_demo',
+            invites: [
+              {
+                id: 'inv_1',
+                project_id: 'prj_demo',
+                github_login: 'alice',
+                github_user_id: 2,
+                role: 'member',
+                invited_by: 'owner',
+                created_at: '2026-01-01T00:00:00Z',
+                expires_at: '2026-02-01T00:00:00Z',
+                accepted_at: null,
+                declined_at: null,
+                revoked_at: null,
+                status: 'pending',
+              },
+              {
+                id: 'inv_2',
+                project_id: 'prj_demo',
+                github_login: 'bob',
+                github_user_id: 3,
+                role: 'member',
+                invited_by: 'owner',
+                created_at: '2026-01-01T00:00:00Z',
+                expires_at: '2026-02-01T00:00:00Z',
+                accepted_at: null,
+                declined_at: null,
+                revoked_at: null,
+                status: 'pending',
+              },
+            ],
+          });
+        }
+        if (url.endsWith('/invites/inv_2') && method === 'DELETE') {
+          return json({ ok: true });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    openAdmin('/admin/projects/prj_demo');
+
+    // Multi-row role/name assertions: each destructive action names its target.
+    const revokeMemberOwn1 = await screen.findByRole('button', { name: 'REVOKE member own_1' });
+    const revokeMemberMem2 = screen.getByRole('button', { name: 'REVOKE member mem_2' });
+    expect(revokeMemberOwn1).toBeInTheDocument();
+    expect(revokeMemberMem2).toBeInTheDocument();
+
+    const revokeTokenA = screen.getByRole('button', { name: 'REVOKE token tok_aaa' });
+    const revokeTokenB = screen.getByRole('button', { name: 'REVOKE token tok_bbb' });
+    expect(revokeTokenA).toBeInTheDocument();
+    expect(revokeTokenB).toBeInTheDocument();
+
+    const revokeInvite1 = screen.getByRole('button', { name: 'REVOKE invite inv_1 (alice)' });
+    const revokeInvite2 = screen.getByRole('button', { name: 'REVOKE invite inv_2 (bob)' });
+    expect(revokeInvite1).toBeInTheDocument();
+    expect(revokeInvite2).toBeInTheDocument();
+
+    // Selected action targets the correct ID (not another row).
+    await user.click(revokeMemberMem2);
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/members/mem_2'))).toBe(
+        true,
+      );
+    });
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/members/own_1'))).toBe(
+      false,
+    );
+
+    await user.click(revokeTokenB);
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/tokens/tok_bbb'))).toBe(
+        true,
+      );
+    });
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/tokens/tok_aaa'))).toBe(
+      false,
+    );
+
+    await user.click(revokeInvite2);
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/invites/inv_2'))).toBe(
+        true,
+      );
+    });
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/invites/inv_1'))).toBe(
+      false,
+    );
+  });
+
   it.each([
     ['an empty body', '', 200],
     ['an HTML page', '<!doctype html><html><body>SECRET</body></html>', 200],

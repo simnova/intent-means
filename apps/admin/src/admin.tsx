@@ -558,6 +558,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                       <button
                         className="switch"
                         type="button"
+                        aria-label={`REVOKE member ${m.principal_id}`}
                         onClick={() => void onRevokeMember(m.principal_id)}
                         data-testid={`revoke-member-${m.principal_id}`}
                       >
@@ -676,6 +677,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         <button
                           className="switch"
                           type="button"
+                          aria-label={`REVOKE token ${t.id}`}
                           onClick={() => void onRevokeToken(t.id)}
                           data-testid={`revoke-token-${t.id}`}
                         >
@@ -826,6 +828,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         <button
                           className="switch"
                           type="button"
+                          aria-label={`REVOKE invite ${inv.id} (${inv.github_login})`}
                           onClick={() => void onRevokeInvite(inv.id)}
                           data-testid={`revoke-invite-${inv.id}`}
                         >
