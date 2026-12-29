@@ -51,8 +51,7 @@ jobs:
           pnpm --filter @intentmeans/admin build
 
       # Generate Vitest lcov so SonarQube Cloud can report coverage on
-      # pull requests and main. Enforcing the Quality Gate (wait=true)
-      # is intentionally left to PR #73, after main remediation lands.
+      # pull requests and main.
       - name: Generate Vitest lcov coverage
         run: |
           set -euo pipefail
@@ -78,8 +77,13 @@ jobs:
           echo "Generated lcov reports:"
           find . -name lcov.info -not -path '*/node_modules/*' -print
 
+      # On a pull request, wait for the Quality Gate and fail when its new code
+      # does not pass. Main only reports: its gate still counts four findings in
+      # scripts/lan-coord.mjs that need marking as false positives in SonarQube.
       - name: SonarQube Cloud Scan
         uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6
+        with:
+          args: ${{ github.event_name == 'pull_request' && '-Dsonar.qualitygate.wait=true' || '' }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

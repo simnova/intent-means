@@ -212,7 +212,8 @@ describe('IntentMeans admin persona flows', () => {
   it('keeps owner settlement locked until human proof is attached', async () => {
     openAdmin('/owner');
     expect(await screen.findByTestId('settle-decision-locked')).toBeDisabled();
-    expect(screen.getByTestId('request-human-proof')).toBeEnabled();
+    // The button stays disabled until the session token loads.
+    await waitFor(() => expect(screen.getByTestId('request-human-proof')).toBeEnabled());
     expect(screen.getAllByTestId('unsealed-socket').length).toBeGreaterThan(0);
   });
 
