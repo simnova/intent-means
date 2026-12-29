@@ -48,6 +48,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   const [invites, setInvites] = useState<PendingInvite[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
   const load = useCallback(async () => {
     if (!session?.authenticated) return;
@@ -57,6 +58,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
       const data = await fetchAdminProjects();
       setProjects(data.projects);
       setInvites(data.pending_invites);
+      setLoaded(true);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -141,14 +143,26 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
 
       {error ? (
         <div className="card amber" data-testid="admin-error">
-          {error}
+          {error}{' '}
+          <button
+            className="switch"
+            type="button"
+            onClick={() => void load()}
+            data-testid="admin-retry"
+          >
+            RETRY
+          </button>
         </div>
       ) : null}
-      {loading ? <p className="mono">Loading…</p> : null}
+      {loading || (!loaded && !error) ? (
+        <p className="mono" data-testid="admin-loading">
+          Loading…
+        </p>
+      ) : null}
 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="kicker">PENDING INVITES FOR ME</div>
-        {invites.length === 0 ? (
+        {!loaded ? null : invites.length === 0 ? (
           <p className="mono">No pending invites.</p>
         ) : (
           <table className="fi-table">
@@ -197,7 +211,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
 
       <div className="card">
         <div className="kicker">MY PROJECTS</div>
-        {projects.length === 0 ? (
+        {!loaded ? null : projects.length === 0 ? (
           <p className="mono">No active project memberships.</p>
         ) : (
           <ul className="project-list" data-testid="admin-project-list">
@@ -225,6 +239,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
               id="project-switcher"
               data-testid="project-switcher"
               className="fi-input"
+              disabled={!loaded}
               defaultValue=""
               onChange={(e) => {
                 const value = e.target.value;
