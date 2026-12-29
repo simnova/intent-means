@@ -295,6 +295,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const [inviteConstraintIds, setInviteConstraintIds] = useState('');
   const [inviteSurfaces, setInviteSurfaces] = useState('');
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
+  const [issuingToken, setIssuingToken] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -375,8 +376,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
 
   async function onIssueToken(e: React.FormEvent) {
     e.preventDefault();
+    if (issuingToken) return;
     setError(null);
     setIssuedToken(null);
+    setIssuingToken(true);
     try {
       const result = await issueProjectToken(projectId, issuePrincipalId);
       setIssuedToken({ token: result.token, warning: result.warning });
@@ -384,6 +387,8 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setIssuingToken(false);
     }
   }
 
@@ -579,6 +584,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                 className="fi-input"
                 value={issuePrincipalId}
                 onChange={(e) => setIssuePrincipalId(e.target.value)}
+                disabled={issuingToken}
                 data-testid="issue-token-principal"
               >
                 <option value="">Select member…</option>
@@ -593,7 +599,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!issuePrincipalId}
+                disabled={!issuePrincipalId || issuingToken}
                 data-testid="issue-token-submit"
               >
                 ISSUE TOKEN
