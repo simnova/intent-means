@@ -113,6 +113,7 @@ export type ConsoleState = {
   }>;
   receipts: Array<{
     id: string;
+    result?: string | null;
     summary: string | null;
     review_surface?: string | null;
     environment_tier?: string | null;
