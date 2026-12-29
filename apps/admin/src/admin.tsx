@@ -325,6 +325,11 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
   const [issuingToken, setIssuingToken] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pendingRevokes, setPendingRevokes] = useState<Partial<Record<string, true>>>({});
+
+  function isRevokePending(kind: 'member' | 'token' | 'invite', id: string): boolean {
+    return pendingRevokes[`${kind}:${id}`] === true;
+  }
 
   const load = useCallback(async () => {
     if (!session?.authenticated || !projectId) return;
@@ -393,12 +398,22 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     (inviteConstraintIdList.length > 0 && inviteSurfaceList.length > 0);
 
   async function onRevokeMember(principalId: string) {
+    const key = `member:${principalId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectMember(projectId, principalId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
@@ -421,12 +436,22 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function onRevokeToken(tokenId: string) {
+    const key = `token:${tokenId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectToken(projectId, tokenId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
@@ -461,12 +486,22 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function onRevokeInvite(inviteId: string) {
+    const key = `invite:${inviteId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectInvite(projectId, inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
@@ -559,6 +594,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         type="button"
                         aria-label={`REVOKE member ${m.principal_id}`}
                         onClick={() => void onRevokeMember(m.principal_id)}
+                        disabled={isRevokePending('member', m.principal_id)}
                         data-testid={`revoke-member-${m.principal_id}`}
                       >
                         REVOKE
@@ -678,6 +714,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                           type="button"
                           aria-label={`REVOKE token ${t.id}`}
                           onClick={() => void onRevokeToken(t.id)}
+                          disabled={isRevokePending('token', t.id)}
                           data-testid={`revoke-token-${t.id}`}
                         >
                           REVOKE
@@ -829,6 +866,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                           type="button"
                           aria-label={`REVOKE invite ${inv.id} (${inv.github_login})`}
                           onClick={() => void onRevokeInvite(inv.id)}
+                          disabled={isRevokePending('invite', inv.id)}
                           data-testid={`revoke-invite-${inv.id}`}
                         >
                           REVOKE
