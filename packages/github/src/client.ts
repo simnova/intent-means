@@ -146,6 +146,28 @@ async function githubFetch(url: string, token: string, init?: RequestInit): Prom
   });
 }
 
+function isGithubOutageResponse(response: Response): boolean {
+  if (response.status === 429 || (response.status >= 500 && response.status <= 599)) {
+    return true;
+  }
+  if (response.status !== 403) {
+    return false;
+  }
+  if (response.headers?.get('retry-after')?.trim()) {
+    return true;
+  }
+  return response.headers?.get('x-ratelimit-remaining')?.trim() === '0';
+}
+
+function githubUnavailable(status?: number): IntentMeansError {
+  return new IntentMeansError(
+    'SERVICE_UNAVAILABLE',
+    status === undefined
+      ? 'GitHub repo lookup failed: network error'
+      : `GitHub repo lookup failed: ${status}`,
+  );
+}
+
 export class LiveGithubClient implements GithubClient {
   constructor(
     private readonly appId: string,
@@ -194,11 +216,19 @@ export class LiveGithubClient implements GithubClient {
   }
 
   async getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo> {
-    const response = await githubFetch(
-      `https://api.github.com/repositories/${githubRepoId}`,
-      oauthToken,
-    );
+    let response: Response;
+    try {
+      response = await githubFetch(
+        `https://api.github.com/repositories/${githubRepoId}`,
+        oauthToken,
+      );
+    } catch {
+      throw githubUnavailable();
+    }
     if (!response.ok) {
+      if (isGithubOutageResponse(response)) {
+        throw githubUnavailable(response.status);
+      }
       throw new Error(`GitHub repo lookup failed: ${response.status}`);
     }
     const body = (await response.json()) as {
@@ -217,11 +247,16 @@ export class LiveGithubClient implements GithubClient {
 
   async userIsAdmin(oauthToken: string, githubRepoId: number): Promise<boolean> {
     const repo = await this.getRepo(oauthToken, githubRepoId);
-    const response = await githubFetch(
-      `https://api.github.com/repos/${repo.full_name}`,
-      oauthToken,
-    );
+    let response: Response;
+    try {
+      response = await githubFetch(`https://api.github.com/repos/${repo.full_name}`, oauthToken);
+    } catch {
+      throw githubUnavailable();
+    }
     if (!response.ok) {
+      if (isGithubOutageResponse(response)) {
+        throw githubUnavailable(response.status);
+      }
       return false;
     }
     const body = (await response.json()) as { permissions?: { admin?: boolean } };
@@ -232,7 +267,10 @@ export class LiveGithubClient implements GithubClient {
     try {
       await this.getRepo(oauthToken, githubRepoId);
       return true;
-    } catch {
+    } catch (error) {
+      if (error instanceof IntentMeansError && error.code === 'SERVICE_UNAVAILABLE') {
+        throw error;
+      }
       return false;
     }
   }
