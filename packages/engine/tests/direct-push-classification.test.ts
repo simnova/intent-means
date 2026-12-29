@@ -105,7 +105,27 @@ describe('direct push classification', () => {
     setParents(TIP, [PARENT, SECOND_PARENT]);
     github.mergedShas.add(SECOND_PARENT);
 
-    await push();
+    await push(GRANDPARENT);
+
+    await expectFaults([]);
+  });
+
+  it('logs one fault for a two-parent commit whose second parent is payload.before', async () => {
+    await registerRepo();
+    setParents(TIP, [PARENT, SECOND_PARENT]);
+    github.mergedShas.add(SECOND_PARENT);
+
+    await push(SECOND_PARENT);
+
+    await expectFaults([TIP]);
+  });
+
+  it('logs no fault for a merged second parent when payload.before is missing', async () => {
+    await registerRepo();
+    setParents(TIP, [PARENT, SECOND_PARENT]);
+    github.mergedShas.add(SECOND_PARENT);
+
+    await push(null);
 
     await expectFaults([]);
   });
@@ -181,10 +201,10 @@ describe('direct push classification', () => {
     expect(registered.status).toBe(200);
   }
 
-  async function push(): Promise<void> {
+  async function push(before: string | null = PARENT): Promise<void> {
     const body = JSON.stringify({
       ref: 'refs/heads/main',
-      before: PARENT,
+      ...(before === null ? {} : { before }),
       after: TIP,
       commits: [{ added: [], modified: ['src/a.ts'], removed: [] }],
       repository: { id: 11, default_branch: 'main' },
