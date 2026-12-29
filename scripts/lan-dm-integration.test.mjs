@@ -12,11 +12,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
-import { LanTeamClient, startLanTeamServer } from '../packages/kernel/dist/index.js';
+import { LanTeamClient } from '../packages/kernel/dist/index.js';
 import { attachAgentDm } from './lan-agent-dm.mjs';
 import { runCoordCli } from './lan-coord.mjs';
 import { main as runDmCli } from './lan-dm.mjs';
 import { cursorScopeKey, cursorStatePath, getSavedCursor, readCursorState } from './lan-state.mjs';
+import { startLanTeamServer } from './lan-test-server.mjs';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

@@ -1,9 +1,9 @@
 import { createHmac } from 'node:crypto';
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, handleWebhook, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 function signGithubPayload(secret: string, payload: string): string {
   return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
@@ -44,7 +44,7 @@ describe('default-branch change resets CI and protection health', () => {
   let ownerToken: string;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({

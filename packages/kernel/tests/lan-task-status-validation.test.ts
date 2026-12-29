@@ -1,8 +1,9 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { LanTeamClient, type LanTeamServer, startLanTeamServer } from '@intentmeans/kernel';
+import { LanTeamClient } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
+import { type LanTeamServer, startLanTeamServer } from './helpers/lan-server.js';
 
 const tempDirs: string[] = [];
 const servers: LanTeamServer[] = [];
