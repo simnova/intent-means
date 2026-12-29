@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { AdminPage, AdminProjectPage } from './admin';
 import {
@@ -894,8 +894,12 @@ export function App() {
     return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
   });
 
+  const consoleRequestRef = useRef(0);
+
   const reload = useCallback(
     async (nextPersona = persona, boot = bootstrap, nextProject = dogfoodProject) => {
+      consoleRequestRef.current += 1;
+      const requestId = consoleRequestRef.current;
       const nextToken =
         nextProject === 'intentmeans' && boot?.self_model
           ? nextPersona === 'engineer'
@@ -903,9 +907,31 @@ export function App() {
             : boot.self_model.owner.token
           : boot?.personas[nextPersona]?.token;
       if (!nextToken) return;
-      setConsoleState(await fetchConsole(nextToken));
+      let state: ConsoleState;
+      try {
+        state = await fetchConsole(nextToken);
+      } catch (error) {
+        if (requestId !== consoleRequestRef.current) return;
+        throw error;
+      }
+      if (requestId !== consoleRequestRef.current) return;
+      setConsoleState(state);
+      setSessionNote('Local dogfood mode');
     },
     [bootstrap, dogfoodProject, persona],
+  );
+
+  const reloadForSwitch = useCallback(
+    async (nextPersona = persona, boot = bootstrap, nextProject = dogfoodProject) => {
+      setConsoleState(null);
+      try {
+        await reload(nextPersona, boot, nextProject);
+      } catch (error) {
+        setConsoleState(null);
+        setSessionNote(error instanceof Error ? error.message : 'Failed to load console state');
+      }
+    },
+    [bootstrap, dogfoodProject, persona, reload],
   );
 
   useEffect(() => {
@@ -933,7 +959,18 @@ export function App() {
                 : boot.self_model.owner.token
               : boot.personas[initial]?.token;
           if (initialToken) {
-            setConsoleState(await fetchConsole(initialToken));
+            consoleRequestRef.current += 1;
+            const requestId = consoleRequestRef.current;
+            try {
+              const initialState = await fetchConsole(initialToken);
+              if (requestId === consoleRequestRef.current) {
+                setConsoleState(initialState);
+              }
+            } catch (error) {
+              if (requestId === consoleRequestRef.current) {
+                setSessionNote(error instanceof Error ? error.message : 'Failed to load');
+              }
+            }
           }
         } else if (session.authenticated) {
           setSessionNote(`Signed in as ${session.user?.login ?? 'GitHub user'}`);
@@ -1043,14 +1080,14 @@ export function App() {
       setPersona={(next) => {
         sessionStorage.setItem('im-persona', next);
         setPersona(next);
-        void reload(next);
+        void reloadForSwitch(next);
       }}
       dogfood={dogfood}
       dogfoodProject={dogfoodProject}
       setDogfoodProject={(next) => {
         sessionStorage.setItem('im-project', next);
         setDogfoodProject(next);
-        void reload(persona, bootstrap, next);
+        void reloadForSwitch(persona, bootstrap, next);
       }}
     >
       {body}
