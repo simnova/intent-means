@@ -1080,11 +1080,13 @@ function DecisionPicker({
   value,
   onChange,
   testId,
+  disabled = false,
 }: {
   decisions: ConsoleDecision[];
   value: string;
   onChange: (decisionId: string) => void;
   testId: string;
+  disabled?: boolean;
 }) {
   if (decisions.length <= 1) {
     return null;
@@ -1095,6 +1097,7 @@ function DecisionPicker({
       <select
         data-testid={testId}
         value={value}
+        disabled={disabled}
         onChange={(event) => onChange(event.target.value)}
         style={{ display: 'block', marginTop: 8 }}
       >
@@ -1288,8 +1291,14 @@ function SettlePage({
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const submittedDecisionRef = useRef<string | null>(null);
 
   function pickDecision(decisionId: string) {
+    if (submittingRef.current) {
+      return;
+    }
     setSelectedId(decisionId);
     setError(null);
     setReviewSurfaceChoice(null);
@@ -1297,7 +1306,13 @@ function SettlePage({
   const selfModel = state?.project.id === 'prj_intentmeans';
 
   async function recordCharter() {
+    if (submittingRef.current || submittedDecisionRef.current === decision?.id) {
+      return;
+    }
+    submittingRef.current = true;
+    setSubmitting(true);
     setError(null);
+    let submitted = false;
     try {
       if (!token) {
         throw new Error('Owner session token missing');
@@ -1328,13 +1343,19 @@ function SettlePage({
         ],
         review_surface: reviewSurfaceChoice,
       });
+      submitted = true;
+      submittedDecisionRef.current = decision.id;
       setRecordedId(decision.id);
       // Without ?decision= the reload would otherwise move to another Decision.
       setSelectedId(decision.id);
       setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Charter record failed');
+      const message = err instanceof Error ? err.message : 'Charter record failed';
+      setError(submitted ? `Charter recorded, but refresh failed: ${message}` : message);
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   }
   if (selfModel) {
@@ -1401,6 +1422,7 @@ function SettlePage({
         value={decision?.id ?? ''}
         onChange={pickDecision}
         testId="settle-decision-picker"
+        disabled={submitting}
       />
       {decision ? (
         <div className="grid-2" style={{ marginTop: 12 }}>
@@ -1413,11 +1435,14 @@ function SettlePage({
               value={reviewSurfaceChoice}
               onChange={setReviewSurfaceChoice}
               testIdPrefix="settle-review-surface-choice"
+              disabled={submitting}
             />
             <ThrowSwitch
               testId="confirm-record-charter"
               tone="go"
-              disabled={!target || !kind || !reviewSurfaceChoice}
+              disabled={
+                submitting || recordedId === decision.id || !target || !kind || !reviewSurfaceChoice
+              }
               onClick={() => void recordCharter()}
             >
               CONFIRM & RECORD IN CHARTER
