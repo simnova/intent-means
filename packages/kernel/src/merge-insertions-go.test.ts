@@ -8,7 +8,7 @@ import {
 } from './merge-insertions-go.js';
 
 function keys(...lines: string[]): string[] {
-  return [...analyzeGoSide(lines).collisions.keys()].sort();
+  return [...analyzeGoSide(lines).collisions.keys()].sort((a, b) => a.localeCompare(b));
 }
 
 function conflicts(ours: string[], theirs: string[]): string[] {

@@ -228,7 +228,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
               defaultValue=""
               onChange={(e) => {
                 const value = e.target.value;
-                if (value) navigate(`/admin/projects/${encodeURIComponent(value)}`);
+                if (value) void navigate(`/admin/projects/${encodeURIComponent(value)}`);
               }}
             >
               <option value="">Select a project…</option>
@@ -427,7 +427,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
             value={projectId}
             onChange={(e) => {
               const value = e.target.value;
-              if (value) navigate(`/admin/projects/${encodeURIComponent(value)}`);
+              if (value) void navigate(`/admin/projects/${encodeURIComponent(value)}`);
             }}
           >
             <option value="">Select a project…</option>
