@@ -1,4 +1,4 @@
-import { createDb, type QueryResultRow, type SqlClient } from '@intentmeans/db';
+import type { QueryResultRow, SqlClient } from '@intentmeans/db';
 import {
   acceptInvite,
   createInvite,
@@ -13,7 +13,8 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 /**
  * Wrap a client so INSERTs into `events` for `kind` fail, including the
@@ -48,7 +49,7 @@ describe('admin token issue/revoke atomicity', () => {
   let workerSession: { githubUserId: number; login: string; oauthToken: string };
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedUser('oauth-worker', { id: 2, login: 'worker' });
@@ -77,6 +78,10 @@ describe('admin token issue/revoke atomicity', () => {
 
     ownerSession = { githubUserId: 1, login: 'owner', oauthToken: 'oauth-owner' };
     workerSession = { githubUserId: 2, login: 'worker', oauthToken: 'oauth-worker' };
+  });
+
+  afterEach(async () => {
+    await runtime.db.close();
   });
 
   async function tokenCount(): Promise<number> {
