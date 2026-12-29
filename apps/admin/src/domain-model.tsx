@@ -19,6 +19,7 @@ export function BoundedContextMap({ contexts }: { contexts: BoundedContextView[]
               <h2>{context.name}</h2>
               <p>{context.purpose}</p>
               <p className="mono">{context.watch_paths.join(' · ') || 'no watch paths'}</p>
+              <p className="mono">Status: {context.status}</p>
               <p>
                 Owns {context.owned_concepts.join(', ') || 'no named concepts'}. Upstream{' '}
                 {context.upstream_contexts.join(', ') || 'none'}. Downstream{' '}
