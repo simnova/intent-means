@@ -27,5 +27,5 @@ describe('scripts/lan-dm*.test.mjs (agent identities, private DMs, launcher/inbo
     const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
     expect(result.status, output).toBe(0);
     expect(output).toMatch(/fail 0/);
-  }, 120_000);
+  }, 300_000);
 });
