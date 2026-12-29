@@ -1,18 +1,13 @@
-import { App } from '@intentmeans/admin';
-import { render, screen } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 function openWithSessionResponse(response: Response): void {
   vi.stubGlobal(
     'fetch',
     vi.fn(async () => response),
   );
-  render(
-    <MemoryRouter initialEntries={['/']}>
-      <App />
-    </MemoryRouter>,
-  );
+  openAdmin('/');
 }
 
 const html = { 'content-type': 'text/html; charset=utf-8' };
