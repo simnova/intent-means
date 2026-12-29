@@ -141,9 +141,10 @@ export function startIntegrate(
     env: cleanEnv(extraEnv),
   });
   activeIntegrateHandles.add(handle);
-  handle.done.then(() => {
+  const cleanup = (): void => {
     activeIntegrateHandles.delete(handle);
-  });
+  };
+  void handle.done.then(cleanup, cleanup);
   return handle;
 }
 
@@ -666,8 +667,13 @@ export function trailersIn(message: string): string[] {
     .filter((line) => line.startsWith('Integrated-Ref:'));
 }
 
+const GIT_BIN =
+  ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git', '/bin/git'].find((candidate) =>
+    existsSync(candidate),
+  ) ?? '/usr/bin/git';
+
 export function parseTrailersWithGit(message: string): string[] {
-  const result = spawnSync('git', ['interpret-trailers', '--parse'], {
+  const result = spawnSync(GIT_BIN, ['interpret-trailers', '--parse'], {
     input: message,
     encoding: 'utf8',
     env: cleanEnv(),

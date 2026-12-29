@@ -109,6 +109,27 @@ describe('lan-mission mission briefs', () => {
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // A legacy-label task predates the seeded hierarchy: it was created while
+  // the project had no intent graph, so its intentId is a free-form label the
+  // seeded graph does not know. Simulate that history by creating the task
+  // with the hierarchy file temporarily removed, letting the post-create
+  // default-link hook settle against the absent graph, then restoring it.
+  async function createLegacyLabelTask(title) {
+    const hierarchyPath = path.join(tmpDir, 'server', 'intent-hierarchy.json');
+    const saved = readFileSync(hierarchyPath, 'utf8');
+    rmSync(hierarchyPath, { force: true });
+    try {
+      const task = await owner.createTask('intent-means', {
+        title,
+        intentId: 'INT-OCL-PROGRESSIVE-LOD',
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      return task;
+    } finally {
+      writeFileSync(hierarchyPath, saved);
+    }
+  }
+
   it('brief resolves to project intent by default', async () => {
     const task = await owner.createTask('intent-means', { title: 'Default task' });
     const brief = await owner.request(
@@ -160,10 +181,7 @@ describe('lan-mission mission briefs', () => {
   });
 
   it('legacy label reported unresolved but falls back', async () => {
-    const task = await owner.createTask('intent-means', {
-      title: 'Legacy task',
-      intentId: 'INT-OCL-PROGRESSIVE-LOD',
-    });
+    const task = await createLegacyLabelTask('Legacy task');
     const brief = await owner.request(
       `/api/lan/projects/intent-means/tasks/${encodeURIComponent(task.id)}/brief`,
     );
@@ -174,10 +192,7 @@ describe('lan-mission mission briefs', () => {
   });
 
   it('explicit link overrides and resolves', async () => {
-    const task = await owner.createTask('intent-means', {
-      title: 'Explicit link task',
-      intentId: 'INT-OCL-PROGRESSIVE-LOD',
-    });
+    const task = await createLegacyLabelTask('Explicit link task');
     const linked = await owner.request(
       `/api/lan/projects/intent-means/tasks/${encodeURIComponent(task.id)}/intent`,
       {
@@ -333,6 +348,44 @@ describe('lan-mission mission briefs', () => {
     );
     const items = directives.directives ?? directives.items ?? [];
     assert.ok(items.some((d) => String(d.summary ?? '').includes('Mission brief update')));
+  });
+
+  it('audit marks deferred/hold status as deferred even without defer text', async () => {
+    const deferredTask = await owner.createTask('intent-means', {
+      title: 'Paused work item',
+      description: 'No keyword here.',
+    });
+    const holdTask = await owner.createTask('intent-means', {
+      title: 'On hold work item',
+      description: 'Also no keyword here.',
+    });
+    const textTask = await owner.createTask('intent-means', {
+      title: 'Text mention task',
+      description: 'This should be deferred until later.',
+    });
+
+    // Give async default-linker a moment so state writes settle.
+    await new Promise((r) => setTimeout(r, 150));
+
+    const dataDir = path.join(tmpDir, 'server');
+    const state = JSON.parse(readFileSync(path.join(dataDir, 'lan-state.json'), 'utf8'));
+    const project = state.projects.find((p) => p.id === 'intent-means');
+    for (const t of project.tasks) {
+      if (t.id === deferredTask.id) t.status = 'deferred';
+      if (t.id === holdTask.id) t.status = 'hold';
+    }
+    writeFileSync(path.join(dataDir, 'lan-state.json'), JSON.stringify(state, null, 2));
+
+    const audit = await owner.request('/api/lan/projects/intent-means/intents/audit');
+    assert.equal(audit.projectId, 'intent-means');
+    assert.ok(Array.isArray(audit.tasks));
+
+    const byId = new Map(audit.tasks.map((item) => [item.taskId, item]));
+    assert.equal(byId.get(deferredTask.id)?.deferred, true, 'deferred status should flag deferred');
+    assert.equal(byId.get(deferredTask.id)?.status, 'deferred');
+    assert.equal(byId.get(holdTask.id)?.deferred, true, 'hold status should flag deferred');
+    assert.equal(byId.get(holdTask.id)?.status, 'hold');
+    assert.equal(byId.get(textTask.id)?.deferred, true, 'text mention should still flag deferred');
   });
 
   it('auth required', async () => {

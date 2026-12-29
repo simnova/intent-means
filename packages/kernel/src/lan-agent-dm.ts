@@ -997,7 +997,9 @@ export function linkedAgentsForTask(
   for (const [agentId, meta] of info.entries()) {
     const agent = byId.get(agentId);
     if (!agent) continue;
-    const reasons = [...meta.reasons].sort();
+    const reasons = [...meta.reasons].sort((left, right) =>
+      left < right ? -1 : left > right ? 1 : 0,
+    );
     const sessionId =
       meta.sessionId ??
       (typeof agent.sessionId === 'string' && agent.sessionId.trim() !== ''

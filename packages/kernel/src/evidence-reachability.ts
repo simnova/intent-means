@@ -1740,7 +1740,7 @@ export function analyzeReachability(options: {
     try {
       names = readdirSync(path.join(repoRootAbs, key))
         .filter((name) => typeof name === 'string')
-        .sort();
+        .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
     } catch {
       names = [];
     }
@@ -2026,7 +2026,7 @@ export function analyzeReachability(options: {
         out.push(rel);
       }
     }
-    return out.sort();
+    return out.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   };
 
   const resolveGo = (importerRel: string, spec: string): string[] => {
@@ -2062,7 +2062,7 @@ export function analyzeReachability(options: {
     if (spec === modulePath) {
       suffix = '';
     } else if (spec.startsWith(`${modulePath}/`)) {
-      suffix = spec.slice(modulePath.length);
+      suffix = spec.slice(modulePath.length + 1);
     } else {
       return [];
     }
@@ -2330,13 +2330,13 @@ export function analyzeReachability(options: {
     });
   }
 
-  ignoredFiles.sort();
+  ignoredFiles.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   unreachableFiles.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
 
   return {
     checked,
     entrypoints_checked: entrypointsChecked,
-    reachable_files: [...visited].sort(),
+    reachable_files: [...visited].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
     unreachable_files: unreachableFiles,
     ignored_files: ignoredFiles,
   };

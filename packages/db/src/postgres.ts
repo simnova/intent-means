@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { assertNoNulBytesInPostgresConnectionString } from './connection-string.js';
 import { isPublishedHost } from './production.js';
 import { postgresSslOption } from './ssl.js';
 import type { QueryResultRow, SqlClient } from './types.js';
@@ -52,6 +53,7 @@ class PgClient implements SqlClient {
 }
 
 export function createPostgresClient(connectionString: string): SqlClient {
+  assertNoNulBytesInPostgresConnectionString(connectionString);
   const pool = new pg.Pool({
     connectionString,
     max: 5,

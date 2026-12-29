@@ -779,6 +779,10 @@ function parseDeclarationList(
       i = skipWhitespaceAndComments(text, i);
       if (text[i] === ':') {
         i = skipTypeAnnotation(text, i);
+        i = skipWhitespaceAndComments(text, i);
+      }
+      if (text[i] === '=' && text[i + 1] !== '>' && text[i + 1] !== '=') {
+        i = skipInitializer(text, i + 1);
       }
     } else {
       const id = readIdentifier(text, i);

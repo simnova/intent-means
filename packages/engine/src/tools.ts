@@ -2502,7 +2502,9 @@ function summariseTelemetryBlock(rows: TelemetryRow[]) {
     }
   }
   const errors_by_code: Record<string, number> = {};
-  for (const code of [...errorsByCode.keys()].sort()) {
+  for (const code of [...errorsByCode.keys()].sort((left, right) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  )) {
     errors_by_code[code] = errorsByCode.get(code) ?? 0;
   }
   return {

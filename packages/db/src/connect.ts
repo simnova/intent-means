@@ -91,7 +91,7 @@ export async function createDb(options?: {
 function wrapSharedClient(
   raw: SqlClient,
   key: string,
-  promiseRef: () => Promise<SqlClient>,
+  promiseRef: () => Promise<SqlClient> | undefined,
 ): SqlClient {
   let closePromise: Promise<void> | undefined;
   const wrapped: SqlClient = {
@@ -105,12 +105,7 @@ function wrapSharedClient(
         // promiseRef() is this client's own shared promise once assigned;
         // the entry is removed first so a later getDb() reopens instead of
         // handing out the closing client.
-        let currentPromise: Promise<SqlClient> | undefined;
-        try {
-          currentPromise = promiseRef();
-        } catch {
-          currentPromise = undefined;
-        }
+        const currentPromise = promiseRef();
         if (current !== undefined && (currentPromise === undefined || current === currentPromise)) {
           clients.delete(key);
         }
@@ -153,12 +148,7 @@ export async function getDb(): Promise<SqlClient> {
     if (onDiskPglite) {
       installShutdownHandlers();
     }
-    return wrapSharedClient(raw, key, () => {
-      if (!promise) {
-        throw new Error('shared client promise is not assigned yet');
-      }
-      return promise;
-    });
+    return wrapSharedClient(raw, key, () => promise);
   })();
   promise = created;
   clients.set(key, created);

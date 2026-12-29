@@ -93,12 +93,12 @@ describe('lan-coordination HTTP & LanTeamClient integration', () => {
       summary: 'Created initial scaffold',
       percent: 25,
       branch: 'feat/coord-demo',
-      worktree: '/tmp/wt-a',
+      worktree: 'worktrees/wt-a',
       machine: 'm1-macbook-pro',
       hostname: 'm1-mac',
     });
     expect(prog1.execution?.branch).toBe('feat/coord-demo');
-    expect(prog1.execution?.worktree).toBe('/tmp/wt-a');
+    expect(prog1.execution?.worktree).toBe('worktrees/wt-a');
     expect(prog1.execution?.machine).toBe('m1-macbook-pro');
     expect(prog1.unackedDirectives).toHaveLength(0);
     expect(prog1.stall.stalled).toBe(false);

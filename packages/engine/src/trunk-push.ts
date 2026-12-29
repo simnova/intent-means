@@ -180,7 +180,7 @@ export async function evaluateTrunkPush(
     }
   }
 
-  const changedPaths = [...known].sort();
+  const changedPaths = [...known].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   const constraints = await loadCurrentConstraints(runtime, projectId);
   const matched: HardConstraint[] = [];
   let watchesTrunkRepoBlocksMerge = false;
@@ -202,7 +202,9 @@ export async function evaluateTrunkPush(
       matched.push(constraint);
     }
   }
-  const matchedConstraintIds = matched.map((c) => c.id).sort();
+  const matchedConstraintIds = matched
+    .map((c) => c.id)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   // Fail closed: incomplete evaluation is treated as touching a blocking
   // constraint whenever one watches this repo, even if no match is proven.
   const hardConstraintTouched =

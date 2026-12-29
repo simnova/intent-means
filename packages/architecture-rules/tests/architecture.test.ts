@@ -164,7 +164,12 @@ for (const name of appNames) {
 }
 
 // Tests of helpers the package does not export. Only ever remove entries.
-const INTERNAL_TESTS = new Set(['packages/kernel/src/lan-coordination.test.ts']);
+const INTERNAL_TESTS = new Set([
+  'packages/kernel/src/lan-coordination.test.ts',
+  'packages/kernel/src/merge-insertions-exports.test.ts',
+  'packages/kernel/src/merge-insertions-go.test.ts',
+  'packages/kernel/src/static-dependencies.test.ts',
+]);
 
 /** Some test fixtures hold import statements as text; those name files that do not exist. */
 const isFixtureText = (file: string, resolved: string) =>

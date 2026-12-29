@@ -476,7 +476,11 @@ function skipGroupedEntry(tokens: GoToken[], start: number, closeIndex: number):
     if (!token) {
       break;
     }
-    if (depth === 0 && cursor > start && (isPunct(token, ';') || token.newlineBefore)) {
+    // A semicolon or newline terminates the spec even at the start
+    // position: a bare spec (`Beta` in `const ( Alpha; Beta )`, or a bare
+    // spec on its own line) has no remainder token to skip first, and a
+    // newline after the spec name inserts a semicolon in Go.
+    if (depth === 0 && (isPunct(token, ';') || token.newlineBefore)) {
       break;
     }
     if (isOpeningPunct(token)) {
@@ -1362,5 +1366,5 @@ export function goConflictingNames(ours: GoSideAnalysis, theirs: GoSideAnalysis)
       names.add(display);
     }
   }
-  return [...names].sort();
+  return [...names].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
 }
