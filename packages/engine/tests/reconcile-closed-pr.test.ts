@@ -1,8 +1,8 @@
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, type Runtime, reconcileOnce } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const PROFILE = {
   ...DEFAULT_PROFILE,
@@ -50,7 +50,7 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
   let projectId: string;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
@@ -312,6 +312,23 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
     const scope = await loadScope('feat-fork');
     expect(scope.closed_at).toBeNull();
     expect(scope.closed_by_pr).toBeNull();
+  });
+
+  it('re-queues an open sibling on the same head SHA when a PR is found closed', async () => {
+    await insertPr({ prNumber: 10, headRepoId: 999, headBranch: 'feat-closed-twin' });
+    await insertPr({ prNumber: 11, headBranch: 'feat-open-twin', needsEval: false });
+    github.seedPr('simnova/demo', 10, {
+      head_sha: HEAD_SHA,
+      head_branch: 'feat-closed-twin',
+      base_branch: 'main',
+      state: 'closed',
+    });
+
+    await reconcileOnce(runtime, 'lease-sibling');
+
+    const sibling = await loadPr(11);
+    expect(sibling.needs_eval).toBe(true);
+    expect(sibling.eval_generation).toBe(2);
   });
 
   it('leaves row and scope unchanged when generation or lease changed meanwhile', async () => {

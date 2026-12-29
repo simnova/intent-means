@@ -10,7 +10,7 @@ import {
   pathTreeSha,
 } from '@intentmeans/kernel';
 import { blastRadiusForPaths } from './domain-model.js';
-import { enqueuePrincipalPrs } from './events.js';
+import { enqueuePrincipalPrs, enqueueSiblingPrs } from './events.js';
 import {
   asBoolean,
   asIso,
@@ -230,6 +230,13 @@ async function evaluateLeasedPr(
     if (updated.length === 0 || liveState === 'open') {
       return;
     }
+    await enqueueSiblingPrs(
+      runtime.db,
+      githubRepoId,
+      live.head_sha,
+      prNumber,
+      asString(repo.default_branch),
+    );
     if (asNumberOrNull(row.head_repo_id) !== githubRepoId) {
       return;
     }

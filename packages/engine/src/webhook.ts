@@ -1,6 +1,7 @@
 import { verifyGithubSignature } from '@intentmeans/github';
 import { IntentMeansError } from '@intentmeans/kernel';
 import { handleIssueComment } from './commands.js';
+import { enqueueSiblingPrs } from './events.js';
 import { asNumber, asString } from './json.js';
 
 import { applyDefaultBranchCiEvent } from './repo-health.js';
@@ -158,13 +159,12 @@ async function enqueuePullRequest(
     return;
   }
 
-  // Re-queue siblings on the same SHA (default base) so they re-evaluate.
-  await runtime.db.query(
-    `UPDATE pr_evaluations
-     SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
-     WHERE github_repo_id = $1 AND head_sha = $2 AND pr_number <> $3
-       AND pr_state = 'open' AND base_branch = $4`,
-    [githubRepoId, headSha, prNumber, asString(repo.default_branch)],
+  await enqueueSiblingPrs(
+    runtime.db,
+    githubRepoId,
+    headSha,
+    prNumber,
+    asString(repo.default_branch),
   );
 
   if ((action === 'closed' || state !== 'open') && headRepoId === githubRepoId) {
