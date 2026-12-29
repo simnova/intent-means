@@ -11,11 +11,13 @@ import {
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildSlotChildEnv,
   computeJobWidth,
+  isQuiesceActive,
   MachineSlotTimeoutError,
+  readActiveQuiesce,
   readMachineCoordinatorStatus,
   resolveMachineLockRoot,
   resolvePoolSize,
@@ -89,6 +91,63 @@ function runNodeScriptAsync(script: string): Promise<string> {
       } else {
         reject(new Error(`child exited with ${code}: ${Buffer.concat(errors).toString('utf8')}`));
       }
+    });
+  });
+}
+
+/**
+ * Runs a real foreign child process asking for a slot. The child strips the
+ * quiesce bypass (empty env option, plus removed inherited markers) and
+ * reports GRANTED or BLOCKED on stdout; it always exits 0.
+ */
+function runForeignSlotAttempt(
+  root: string,
+  pool: string,
+  waitTimeoutMs: number,
+): Promise<{ granted: boolean; output: string }> {
+  const moduleUrl = new URL('./machine-coordinator.ts', import.meta.url).href;
+  const script = `
+    const { withMachineSlot } = await import(${JSON.stringify(moduleUrl)});
+    try {
+      await withMachineSlot(${JSON.stringify(pool)}, ${JSON.stringify(`foreign-${pool}`)}, async () => undefined, {
+        lockRoot: ${JSON.stringify(root)},
+        env: {},
+        poolSizes: { heavy: 1 },
+        pollIntervalMs: 10,
+        waitTimeoutMs: ${waitTimeoutMs},
+      });
+      process.stdout.write('GRANTED');
+    } catch (error) {
+      process.stdout.write('BLOCKED:' + (error?.name ?? 'Error') + ':' + (error?.code ?? ''));
+    }
+  `;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.INTENTMEANS_QUIESCE_HELD;
+  delete env.OPENCLINXR_HEAVY_SLOT_HELD;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('INTENTMEANS_SLOT_HELD_')) {
+      delete env[key];
+    }
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      env,
+      stdio: 'pipe',
+    });
+    const chunks: Buffer[] = [];
+    const errors: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => errors.push(chunk));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) {
+        reject(
+          new Error(`foreign child exited with ${code}: ${Buffer.concat(errors).toString('utf8')}`),
+        );
+        return;
+      }
+      const output = Buffer.concat(chunks).toString('utf8');
+      resolve({ granted: output.includes('GRANTED'), output });
     });
   });
 }
@@ -971,6 +1030,149 @@ describe('quiesce (still-state) coordination', () => {
     expect(existsSync(path.join(root, 'gpu', 'slot-0.json'))).toBe(false);
     expect(readMachineCoordinatorStatus(options).quiesce).toBeNull();
   });
+
+  it('keeps exclusivity past the original TTL in known and new pools (foreign child processes)', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const activePath = path.join(root, 'quiesce', 'active.json');
+    const readActive = (): Record<string, unknown> =>
+      JSON.parse(readFileSync(activePath, 'utf8')) as Record<string, unknown>;
+
+    await withQuiesce(
+      {
+        lockRoot: root,
+        env: {},
+        poolSizes: { heavy: 1 },
+        label: 'long-benchmark',
+        ttlMs: 300,
+        drainTimeoutMs: 3000,
+        waitTimeoutMs: 3000,
+      },
+      async () => {
+        const initialExpiresAt = String(readActive().expiresAt ?? '');
+        expect(initialExpiresAt).not.toBe('');
+        // Outlive the original TTL by more than 2x.
+        await delay(750);
+        const renewedExpiresAt = String(readActive().expiresAt ?? '');
+        expect(Date.parse(renewedExpiresAt)).toBeGreaterThan(Date.parse(initialExpiresAt));
+        expect(isQuiesceActive({ lockRoot: root, env: {} })).toBe(true);
+        expect(readActiveQuiesce({ lockRoot: root, env: {} })?.expiresAt).toBe(renewedExpiresAt);
+
+        const heavyAttempt = await runForeignSlotAttempt(root, 'heavy', 400);
+        expect(heavyAttempt.granted).toBe(false);
+        expect(heavyAttempt.output).toContain('BLOCKED');
+
+        // custompool was not part of the drain; it must still be blocked.
+        const customAttempt = await runForeignSlotAttempt(root, 'custompool', 400);
+        expect(customAttempt.granted).toBe(false);
+        expect(customAttempt.output).toContain('BLOCKED');
+      },
+    );
+
+    // Release stops renewal: active.json is gone and stays gone.
+    expect(existsSync(activePath)).toBe(false);
+    await delay(400);
+    expect(existsSync(activePath)).toBe(false);
+
+    const after = await runForeignSlotAttempt(root, 'custompool', 2000);
+    expect(after.granted).toBe(true);
+    expect(after.output).toContain('GRANTED');
+  }, 30_000);
+
+  it('stops lease renewal when the callback throws and never recreates active.json', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const activePath = path.join(root, 'quiesce', 'active.json');
+    await expect(
+      withQuiesce(
+        {
+          lockRoot: root,
+          env: {},
+          poolSizes: { heavy: 1 },
+          label: 'throwing-benchmark',
+          ttlMs: 180,
+          drainTimeoutMs: 2000,
+        },
+        async () => {
+          await delay(260);
+          throw new Error('callback failed');
+        },
+      ),
+    ).rejects.toThrow('callback failed');
+    expect(existsSync(activePath)).toBe(false);
+    await delay(400);
+    expect(existsSync(activePath)).toBe(false);
+  }, 15_000);
+
+  it('stops renewal without overwriting a foreign holder when the token no longer matches', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const activePath = path.join(root, 'quiesce', 'active.json');
+    const stderrWrites: string[] = [];
+    await withQuiesce(
+      {
+        lockRoot: root,
+        env: {},
+        poolSizes: { heavy: 1 },
+        label: 'mismatch-benchmark',
+        ttlMs: 150,
+        drainTimeoutMs: 2000,
+      },
+      async () => {
+        await delay(200);
+        const foreignRaw = `${JSON.stringify({
+          pid: process.pid,
+          hostname: hostname(),
+          startedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          label: 'foreign-holder',
+          cwd: '/foreign',
+          token: 'foreign-token',
+          state: 'active',
+          pools: ['heavy'],
+        })}\n`;
+        writeFileSync(activePath, foreignRaw, 'utf8');
+        const writeSpy = vi.spyOn(process.stderr, 'write').mockImplementation(((
+          ...args: unknown[]
+        ) => {
+          stderrWrites.push(String(args[0]));
+          return true;
+        }) as never);
+        try {
+          await delay(350);
+        } finally {
+          writeSpy.mockRestore();
+        }
+        // Renewal must not overwrite the foreign holder's file.
+        expect(readFileSync(activePath, 'utf8')).toBe(foreignRaw);
+        expect(stderrWrites.filter((line) => line.includes('ownership lost'))).toHaveLength(1);
+      },
+    );
+    // Token-verified release must not delete the foreign file either.
+    expect(readFileSync(activePath, 'utf8')).toContain('foreign-token');
+  }, 15_000);
+
+  it('does not renew an explicit absolute expiresAt deadline', async () => {
+    const root = path.join(makeTmpRoot(), 'locks');
+    const activePath = path.join(root, 'quiesce', 'active.json');
+    const deadline = new Date(Date.now() + 600).toISOString();
+    await withQuiesce(
+      {
+        lockRoot: root,
+        env: {},
+        poolSizes: { heavy: 1 },
+        label: 'hard-deadline',
+        expiresAt: deadline,
+        drainTimeoutMs: 3000,
+      },
+      async () => {
+        const initial = JSON.parse(readFileSync(activePath, 'utf8')) as Record<string, unknown>;
+        expect(initial.expiresAt).toBe(deadline);
+        await delay(800);
+        const later = JSON.parse(readFileSync(activePath, 'utf8')) as Record<string, unknown>;
+        expect(later.expiresAt).toBe(deadline);
+        expect(isQuiesceActive({ lockRoot: root, env: {} })).toBe(false);
+      },
+    );
+    expect(existsSync(activePath)).toBe(false);
+  }, 15_000);
 });
 
 describe('runCommandWithMachineSlot', () => {

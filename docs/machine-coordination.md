@@ -87,7 +87,14 @@ exclusively yours — the state benchmarks and measurements actually need:
 
 1. The requester takes a FIFO ticket in the quiesce queue, then publishes
    `quiesce/active.json` in the `draining` state with a lease TTL
-   (default 10 minutes, overridable with `--ttl-ms`).
+   (default 10 minutes, overridable with `--ttl-ms`). The TTL is a
+   renewed lease, not a maximum run time: while draining and while
+   active, the holder renews `expiresAt` in `active.json` at a fraction
+   of the TTL (only while its token still matches), so a still-running
+   holder stays exclusive past the original TTL. Expiry remains crash
+   and hang protection — if the holder dies or stops renewing, the lease
+   expires and can be reclaimed. An explicit absolute `expiresAt` stays
+   a hard deadline and is not renewed.
 2. New slot admissions block: a pool waiter that sees a live quiesce
    (without the holder's bypass token) does not claim a slot.
 3. The quiescer drains: it waits (bounded by `--drain-timeout-ms`, default
@@ -100,7 +107,9 @@ exclusively yours — the state benchmarks and measurements actually need:
    and queued jobs resume in ticket order. Two quiesce requests serialise
    through the queue. Expired or dead-PID holders are reclaimed the same
    way as stale slot holders, and a failed drain releases its barrier
-   claims without touching foreign holders.
+   claims without touching foreign holders. If `active.json` no longer
+   carries the holder's token, renewal stops and the holder reports the
+   loss once on stderr instead of overwriting the successor's file.
 
 ## CLI
 
