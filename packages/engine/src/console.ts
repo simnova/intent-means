@@ -138,6 +138,10 @@ export async function getConsoleState(
         id: constraint.id,
         invariant: constraint.invariant,
         surface: constraint.surface,
+        requires_review_surface: constraint.requires_review_surface ?? null,
+        accepted_kinds:
+          profile.surfaces.find((surface) => surface.id === constraint.surface)?.accepted_kinds ??
+          [],
         blocks_merge: constraint.blocks_merge,
         watch_paths: constraint.watch_paths,
         definition_sha256: constraint.definition_sha256,
@@ -208,6 +212,7 @@ export async function getConsoleState(
       path_groups: pathGroups,
       path_group_limit: profile.scope_gate.amber_max_path_groups,
       triggered_constraints: triggered,
+      evaluation_pending: pr.needs_eval === true,
       amber,
       cleared: scopeStatus === 'ok' && proofStatus === 'verified',
       human_verdict_attached: humanVerdictAttached,
@@ -316,6 +321,8 @@ export async function getConsoleState(
       id: asString(row.id),
       target_type: asString(row.target_type),
       target_id: asString(row.target_id),
+      definition_sha256: asStringOrNull(row.definition_sha256),
+      github_repo_id: row.github_repo_id === null ? null : asNumber(row.github_repo_id),
       result: asString(row.result),
       summary: asStringOrNull(row.summary),
       review_surface: asStringOrNull(row.review_surface),
