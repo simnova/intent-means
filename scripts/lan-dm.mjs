@@ -333,12 +333,9 @@ async function main(argv, io = { out: console.log, err: console.error }) {
   }
 
   const safe = redact(result);
-  if (opts.json) {
-    io.out(JSON.stringify(safe, null, 2));
-  } else {
-    // Human-readable but never leak secrets.
-    io.out(JSON.stringify(safe, null, 2));
-  }
+  // Human-readable output must never leak secrets, so both modes print the
+  // same redacted JSON.
+  io.out(JSON.stringify(safe, null, 2));
   return 0;
 }
 

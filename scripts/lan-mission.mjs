@@ -82,7 +82,7 @@ function readJsonFile(filePath, fallback) {
 
 function writeJsonAtomic(filePath, value) {
   mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+  const tmp = `${filePath}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
   const serialized = `${JSON.stringify(value, null, 2)}\n`;
   try {
     writeFileSync(tmp, serialized, { encoding: 'utf8', mode: 0o600 });
@@ -1551,6 +1551,11 @@ function taskMentionsDeferred(task) {
   return /\bdefer(?:red|ral)?\b/.test(hay);
 }
 
+function taskIsDeferredStatus(task) {
+  const status = asString(task?.status)?.toLowerCase();
+  return status === 'deferred' || status === 'hold';
+}
+
 async function handleAudit(server, req, res, dataDir, projectId) {
   const tasks = listTasksFromState(dataDir, projectId);
   if (!getProjectFromState(dataDir, projectId)) {
@@ -1583,7 +1588,7 @@ async function handleAudit(server, req, res, dataDir, projectId) {
       resolved: resolution.resolved === true,
       via: resolution.via ?? null,
       legacyLabel: resolution.legacyLabel ?? null,
-      deferred: taskMentionsDeferred(task),
+      deferred: taskIsDeferredStatus(task) || taskMentionsDeferred(task),
     });
   }
   sendJson(res, 200, { projectId, tasks: items, count: items.length });

@@ -97,6 +97,7 @@ import {
   isTaskDeferred,
   isTaskOpen,
   isTaskSuitableForNode,
+  LAN_TASK_STATUSES,
   normalizeCapabilities,
   rankTasks,
   type TaskMatchContext,
@@ -165,6 +166,13 @@ export {
   normalizeCapabilities,
   rankTasks,
 } from './lan-task-queue.js';
+
+// Resolve openssl by absolute path so a caller-supplied PATH cannot
+// shadow it when generating the LAN TLS certificate.
+const OPENSSL_BIN =
+  ['/opt/homebrew/bin/openssl', '/usr/local/bin/openssl', '/usr/bin/openssl'].find((candidate) =>
+    existsSync(candidate),
+  ) ?? '/usr/bin/openssl';
 
 export type LanRole = 'owner' | 'agent-worker';
 
@@ -647,6 +655,7 @@ const MAX_TASK_INTENT_ID_LENGTH = 128;
 const MAX_TASK_SUMMARY_LENGTH = 2000;
 const MAX_TASK_AGENT_LENGTH = 64;
 const MAX_TASK_STATUS_LENGTH = 128;
+const VALID_LAN_TASK_STATUS_SET = new Set<string>(LAN_TASK_STATUSES);
 const MAX_FILES_HINT_ENTRIES = 64;
 const MAX_FILES_HINT_ENTRY_LENGTH = 512;
 const MAX_PRIORITY = 1000;
@@ -917,7 +926,7 @@ export function ensureLanTlsCertificate(
     const san = sanitizeSanHosts(sanHosts).join(',');
     try {
       execFileSync(
-        'openssl',
+        OPENSSL_BIN,
         [
           'req',
           '-x509',
@@ -6362,6 +6371,12 @@ export class LanTeamServer {
       const requiredCapabilities = this.parseTaskRequiredCapabilities(body);
       const filesHint = this.parseTaskFilesHint(body);
       const status = this.boundedStringField(body, ['status'], 'status', MAX_TASK_STATUS_LENGTH);
+      if (status !== undefined && !VALID_LAN_TASK_STATUS_SET.has(status)) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `status must be one of: ${LAN_TASK_STATUSES.join(', ')}`,
+        });
+      }
       const assignedAgent = this.boundedStringField(
         body,
         ['assignedAgent', 'agentId', 'agent'],
@@ -6544,6 +6559,12 @@ export class LanTeamServer {
       }
       this.expectVersion(ctx, body, task.version, task);
       const status = this.boundedStringField(body, ['status'], 'status', MAX_TASK_STATUS_LENGTH);
+      if (status !== undefined && !VALID_LAN_TASK_STATUS_SET.has(status)) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `status must be one of: ${LAN_TASK_STATUSES.join(', ')}`,
+        });
+      }
       if (status !== undefined) {
         // Synchronize lifecycle timestamps server-side from the new
         // status; client-supplied claimedAt/completedAt are ignored.

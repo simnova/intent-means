@@ -432,6 +432,8 @@ function CloserPage({
   );
 }
 
+const REVIEWED_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
+
 function ConfirmPage({
   state,
   notes,
@@ -447,10 +449,14 @@ function ConfirmPage({
   dogfood: boolean;
   onDone: () => Promise<void>;
 }) {
-  const current = state?.pull_requests[0]?.head_sha ?? '';
+  const rawCurrent = state?.pull_requests[0]?.head_sha ?? '';
+  // Only a well-formed commit SHA may be pinned in browser storage: the
+  // value arrives from the server response, so an unexpected shape is
+  // treated as absent rather than stored and trusted later.
+  const current = REVIEWED_SHA_PATTERN.test(rawCurrent) ? rawCurrent : '';
   const [pinned] = useState(() => {
     const stored = sessionStorage.getItem('im-reviewed-sha');
-    if (stored) return stored;
+    if (stored && REVIEWED_SHA_PATTERN.test(stored)) return stored;
     if (current) sessionStorage.setItem('im-reviewed-sha', current);
     return current;
   });
@@ -462,6 +468,9 @@ function ConfirmPage({
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
+  // Signal Green is reserved for a SHA-pinned human verdict: the receipt
+  // card (and its stamp) turn green only once a receipt exists.
+  const hasReceipt = Boolean(receipt || state?.receipts[0]);
 
   async function seal() {
     if (!reviewSurfaceChoice) {
@@ -552,9 +561,9 @@ function ConfirmPage({
             </ThrowSwitch>
           ) : null}
         </div>
-        <div className="card green" data-testid="sealed-receipt">
+        <div className={`card ${hasReceipt ? 'green' : ''}`} data-testid="sealed-receipt">
           <div className="kicker">02 / RECORDED RECEIPT</div>
-          {receipt || state?.receipts[0] ? (
+          {hasReceipt ? (
             <>
               <StruckVerdictStamp
                 title={

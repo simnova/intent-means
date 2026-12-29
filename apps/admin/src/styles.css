@@ -253,9 +253,9 @@ p {
   border-color: var(--fi-orange);
 }
 .switch.go {
-  background: var(--fi-green);
-  color: white;
-  border-color: var(--fi-green);
+  background: var(--fi-orange);
+  color: var(--fi-carbon);
+  border-color: var(--fi-orange);
 }
 .switch.dark {
   background: var(--fi-carbon);
@@ -313,8 +313,8 @@ summary:focus-visible {
   cursor: pointer;
 }
 .choice[aria-pressed="true"] {
-  border-color: var(--fi-green);
-  background: var(--fi-green-wash);
+  border-color: var(--fi-orange-ink);
+  background: var(--fi-orange-wash);
 }
 .stale {
   border: 1px solid var(--fi-vermilion);

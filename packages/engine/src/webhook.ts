@@ -107,7 +107,7 @@ async function enqueuePullRequest(
     }
   }
   const updateSender = isPush || headChanged;
-  const senderToStore = isPush ? senderId : headChanged ? 0 : senderId;
+  const senderToStore = !isPush && headChanged ? 0 : senderId;
 
   const upserted = await runtime.db.query(
     `INSERT INTO pr_evaluations (

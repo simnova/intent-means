@@ -4,3 +4,5 @@ packages:
 onlyBuiltDependencies:
   - esbuild
   - sharp
+patchedDependencies:
+  pg-protocol@1.16.1: patches/pg-protocol@1.16.1.patch

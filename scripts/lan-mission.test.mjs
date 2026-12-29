@@ -349,6 +349,44 @@ describe('lan-mission mission briefs', () => {
     assert.ok(items.some((d) => String(d.summary ?? '').includes('Mission brief update')));
   });
 
+  it('audit marks deferred/hold status as deferred even without defer text', async () => {
+    const deferredTask = await owner.createTask('intent-means', {
+      title: 'Paused work item',
+      description: 'No keyword here.',
+    });
+    const holdTask = await owner.createTask('intent-means', {
+      title: 'On hold work item',
+      description: 'Also no keyword here.',
+    });
+    const textTask = await owner.createTask('intent-means', {
+      title: 'Text mention task',
+      description: 'This should be deferred until later.',
+    });
+
+    // Give async default-linker a moment so state writes settle.
+    await new Promise((r) => setTimeout(r, 150));
+
+    const dataDir = path.join(tmpDir, 'server');
+    const state = JSON.parse(readFileSync(path.join(dataDir, 'lan-state.json'), 'utf8'));
+    const project = state.projects.find((p) => p.id === 'intent-means');
+    for (const t of project.tasks) {
+      if (t.id === deferredTask.id) t.status = 'deferred';
+      if (t.id === holdTask.id) t.status = 'hold';
+    }
+    writeFileSync(path.join(dataDir, 'lan-state.json'), JSON.stringify(state, null, 2));
+
+    const audit = await owner.request('/api/lan/projects/intent-means/intents/audit');
+    assert.equal(audit.projectId, 'intent-means');
+    assert.ok(Array.isArray(audit.tasks));
+
+    const byId = new Map(audit.tasks.map((item) => [item.taskId, item]));
+    assert.equal(byId.get(deferredTask.id)?.deferred, true, 'deferred status should flag deferred');
+    assert.equal(byId.get(deferredTask.id)?.status, 'deferred');
+    assert.equal(byId.get(holdTask.id)?.deferred, true, 'hold status should flag deferred');
+    assert.equal(byId.get(holdTask.id)?.status, 'hold');
+    assert.equal(byId.get(textTask.id)?.deferred, true, 'text mention should still flag deferred');
+  });
+
   it('auth required', async () => {
     const res = await fetch(`${server.url}/api/lan/projects/intent-means/intents/hierarchy`);
     const body = await res.json();

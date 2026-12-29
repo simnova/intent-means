@@ -16,12 +16,12 @@ describe('lan-coordination pure helpers', () => {
     const t2 = '2026-12-28T06:05:00.000Z';
     const first = mergeExecutionContext(
       null,
-      { branch: 'feat/demo', worktree: '/tmp/wt', machine: 'm1-macbook-pro' },
+      { branch: 'feat/demo', worktree: 'worktrees/wt', machine: 'm1-macbook-pro' },
       t1,
     );
     expect(first).toEqual({
       branch: 'feat/demo',
-      worktree: '/tmp/wt',
+      worktree: 'worktrees/wt',
       machine: 'm1-macbook-pro',
       hostname: null,
       commitSha: null,
@@ -36,7 +36,7 @@ describe('lan-coordination pure helpers', () => {
     );
     expect(second).toEqual({
       branch: 'feat/demo',
-      worktree: '/tmp/wt',
+      worktree: 'worktrees/wt',
       machine: 'm1-macbook-pro',
       hostname: null,
       commitSha: 'abc1234',
@@ -294,12 +294,12 @@ describe('lan-coordination HTTP & LanTeamClient integration', () => {
       summary: 'Created initial scaffold',
       percent: 25,
       branch: 'feat/coord-demo',
-      worktree: '/tmp/wt-a',
+      worktree: 'worktrees/wt-a',
       machine: 'm1-macbook-pro',
       hostname: 'm1-mac',
     });
     expect(prog1.execution?.branch).toBe('feat/coord-demo');
-    expect(prog1.execution?.worktree).toBe('/tmp/wt-a');
+    expect(prog1.execution?.worktree).toBe('worktrees/wt-a');
     expect(prog1.execution?.machine).toBe('m1-macbook-pro');
     expect(prog1.unackedDirectives).toHaveLength(0);
     expect(prog1.stall.stalled).toBe(false);
