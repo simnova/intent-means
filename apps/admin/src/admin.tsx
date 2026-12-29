@@ -67,6 +67,8 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
 
   const load = useCallback(async () => {
     if (!session?.authenticated) return;
@@ -118,8 +120,16 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function onSignOut() {
-    await signOut();
-    window.location.assign('/admin');
+    if (signingOut) return;
+    setSigningOut(true);
+    setSignOutError(null);
+    try {
+      await signOut();
+      window.location.assign('/admin');
+    } catch (e) {
+      setSignOutError(errorMessage(e));
+      setSigningOut(false);
+    }
   }
 
   async function onAccept(inviteId: string) {
@@ -154,9 +164,25 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
             (github_user_id {session.user?.github_user_id})
           </span>
         </p>
-        <button className="switch" type="button" onClick={onSignOut} data-testid="admin-sign-out">
+        <button
+          className="switch"
+          type="button"
+          onClick={() => void onSignOut()}
+          disabled={signingOut}
+          data-testid="admin-sign-out"
+        >
           SIGN OUT
         </button>
+        {signOutError ? (
+          <p
+            className="mono"
+            role="alert"
+            data-testid="admin-sign-out-error"
+            style={{ marginTop: 8 }}
+          >
+            {signOutError}
+          </p>
+        ) : null}
       </div>
 
       {error ? (
@@ -659,28 +685,40 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         ) : null}
         {isOwner ? (
           <form onSubmit={(e) => void onCreateInvite(e)} style={{ marginBottom: 12 }}>
-            <label className="mono" htmlFor="invite-login">
-              Invite by GitHub username
-            </label>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <input
-                id="invite-login"
-                className="fi-input"
-                value={inviteLogin}
-                onChange={(e) => setInviteLogin(e.target.value)}
-                placeholder="github-username"
-                data-testid="invite-login"
-              />
-              <select
-                className="fi-input"
-                value={inviteRole}
-                onChange={(e) => setInviteRole(e.target.value)}
-                data-testid="invite-role"
-              >
-                <option value="worker">worker</option>
-                <option value="delegated_closer">delegated_closer</option>
-                <option value="owner">owner</option>
-              </select>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+              <div>
+                <label className="mono" htmlFor="invite-login">
+                  Invite by GitHub username
+                </label>
+                <div>
+                  <input
+                    id="invite-login"
+                    className="fi-input"
+                    value={inviteLogin}
+                    onChange={(e) => setInviteLogin(e.target.value)}
+                    placeholder="github-username"
+                    data-testid="invite-login"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mono" htmlFor="invite-role">
+                  Invite role
+                </label>
+                <div>
+                  <select
+                    id="invite-role"
+                    className="fi-input"
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value)}
+                    data-testid="invite-role"
+                  >
+                    <option value="worker">worker</option>
+                    <option value="delegated_closer">delegated_closer</option>
+                    <option value="owner">owner</option>
+                  </select>
+                </div>
+              </div>
               <button
                 className="switch primary"
                 type="submit"

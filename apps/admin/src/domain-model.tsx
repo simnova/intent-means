@@ -47,6 +47,16 @@ export function UbiquitousLanguageList({ terms }: { terms: GlossaryTermView[] })
               {term.bounded_context_key ? ` · ${term.bounded_context_key}` : ' · SHARED KERNEL'}
             </div>
             <p>{term.definition}</p>
+            {term.examples.length > 0 ? (
+              <div>
+                <p>Examples</p>
+                <ul>
+                  {term.examples.map((example) => (
+                    <li key={example}>{example}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
             {term.forbidden_aliases.length > 0 ? (
               <p className="mono">Do not conflate with: {term.forbidden_aliases.join(', ')}</p>
             ) : null}
