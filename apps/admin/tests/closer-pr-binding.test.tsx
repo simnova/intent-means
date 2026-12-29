@@ -356,6 +356,20 @@ describe('nothing to seal', () => {
     await expectBlocked('/closer/confirm?repo=1&pr=99', 'not open in this project');
     expect(screen.queryByTestId('selected-pr')).toBeNull();
   });
+
+  it.each([
+    '/closer?repo=1&repo=2&pr=7',
+    '/closer?repo=2&repo=1&pr=7',
+    '/closer?repo=1&pr=7&pr=8',
+    '/closer?repo=1&pr=8&pr=7',
+    '/closer/confirm?repo=1&repo=2&pr=7',
+    '/closer?repo=1',
+    '/closer?pr=7',
+  ])('selects nothing for the ambiguous link %s, even with one open PR', async (path) => {
+    pullRequests = [pullRequest(1, 7, SHA_A, [constraint('C-ONE')])];
+    await expectBlocked(path, 'not open in this project');
+    expect(screen.queryByTestId('selected-pr')).toBeNull();
+  });
 });
 
 describe('stored receipts', () => {
