@@ -679,6 +679,23 @@ function ConfirmPage({
   );
 }
 
+type ConsoleDecision = ConsoleState['decisions'][number];
+
+// The contender and SHA settlement may submit. Null keeps settlement locked.
+function settlementTarget(decision: ConsoleDecision | undefined) {
+  if (decision?.status !== 'awaiting_real_surface' || !decision.settle_unlocked) {
+    return null;
+  }
+  const index = decision.contenders.findIndex(
+    (item) => item.id === decision.settleable_contender_id,
+  );
+  const contender = decision.contenders[index];
+  if (!contender?.proof_attached || !decision.verified_head_sha) {
+    return null;
+  }
+  return { contender, number: index + 1, headSha: decision.verified_head_sha };
+}
+
 function OwnerPage({
   state,
   token,
@@ -692,7 +709,7 @@ function OwnerPage({
   const decisions = state?.decisions ?? [];
   const decision =
     decisions.find((item) => item.status === 'awaiting_real_surface') ?? decisions[0];
-  const unlocked = Boolean(decision?.settle_unlocked);
+  const target = settlementTarget(decision);
   return (
     <section>
       <div className="kicker">PROJECT OWNER CONSOLE · CAGE MATCH</div>
@@ -742,6 +759,21 @@ function OwnerPage({
                       environmentTier={contender.human_verdict?.environment_tier}
                     />
                   </>
+                ) : contender.human_verdict ? (
+                  <div data-testid="unproven-human-verdict">
+                    <p>
+                      <strong>
+                        HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
+                        {contender.human_verdict.result === 'pass'
+                          ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
+                          : ''}
+                      </strong>
+                    </p>
+                    <p className="serif">{contender.human_verdict.summary}</p>
+                    <p className="mono">
+                      SHA {contender.human_verdict.head_sha?.slice(0, 7) ?? 'not recorded'}
+                    </p>
+                  </div>
                 ) : (
                   <UnsealedSocket>
                     AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
@@ -772,9 +804,9 @@ function OwnerPage({
         >
           REQUEST HUMAN PROOF
         </ThrowSwitch>
-        {unlocked ? (
+        {target ? (
           <ThrowSwitch testId="settle-decision" tone="go" onClick={() => navigate('/owner/settle')}>
-            SETTLE {decision?.id} ON CONTENDER 1
+            SETTLE {decision?.id} ON CONTENDER {target.number}
           </ThrowSwitch>
         ) : (
           <ThrowSwitch testId="settle-decision-locked" disabled>
@@ -805,9 +837,13 @@ function SettlePage({
 }) {
   const decision =
     state?.decisions.find((item) => item.status === 'awaiting_real_surface') ?? state?.decisions[0];
-  const certified = decision?.status === 'certified' || Boolean(decision?.proof_attached);
+  const target = settlementTarget(decision);
+  const sealed = decision?.status === 'certified' || target !== null;
+  const rationale = target
+    ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
+    : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
   const [error, setError] = useState<string | null>(null);
-  const [recorded, setRecorded] = useState(decision?.status === 'certified');
+  const [recordedId, setRecordedId] = useState<string | null>(null);
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
@@ -819,27 +855,29 @@ function SettlePage({
       if (!token) {
         throw new Error('Owner session token missing');
       }
-      if (decision && decision.status === 'awaiting_real_surface') {
-        if (!reviewSurfaceChoice) {
-          throw new Error(
-            'Choose the review surface (web-reviewed or headset-worn) before settling.',
-          );
-        }
-        await callTool(token, 'select_winner', {
-          decision_id: decision.id,
-          expected_version: decision.version,
-          result: 'pass',
-          winner_id: `${decision.id}:opt-1`,
-          head_sha: state?.pull_requests[0]?.head_sha,
-          kind: 'trace',
-          rationale: 'Selected Contender 1 after a SHA-pinned human verdict.',
-          assumptions: [
-            reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
-          ],
-          review_surface: reviewSurfaceChoice,
-        });
+      if (!decision || !target) {
+        throw new Error('No contender holds a passing human verdict for its current head.');
       }
-      setRecorded(true);
+      if (!reviewSurfaceChoice) {
+        throw new Error(
+          'Choose the review surface (web-reviewed or headset-worn) before settling.',
+        );
+      }
+      await callTool(token, 'select_winner', {
+        decision_id: decision.id,
+        expected_version: decision.version,
+        result: 'pass',
+        winner_id: target.contender.id,
+        head_sha: target.headSha,
+        kind: 'trace',
+        rationale,
+        assumptions: [
+          reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
+        ],
+        review_surface: reviewSurfaceChoice,
+      });
+      setRecordedId(decision.id);
+      setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Charter record failed');
@@ -902,8 +940,8 @@ function SettlePage({
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
             <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
-            <p>Decision status: Active Cage Match → {certified ? 'Certified Means' : 'Pending'}</p>
-            <p>Human proof seal: {certified ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
+            <p>Decision status: Active Cage Match → {sealed ? 'Certified Means' : 'Pending'}</p>
+            <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
             <p>Durable Intent: Unchanged · Locked in Carbon</p>
             <ReviewSurfaceChoice
               value={reviewSurfaceChoice}
@@ -913,27 +951,25 @@ function SettlePage({
             <ThrowSwitch
               testId="confirm-record-charter"
               tone="go"
-              disabled={
-                !certified || (decision.status === 'awaiting_real_surface' && !reviewSurfaceChoice)
-              }
+              disabled={!target || !reviewSurfaceChoice}
               onClick={() => void recordCharter()}
             >
               CONFIRM & RECORD IN CHARTER
             </ThrowSwitch>
-            {recorded ? (
+            {recordedId || decision.status === 'certified' ? (
               <p data-testid="charter-recorded" role="status">
-                {decision.id} recorded in the Living Charter.
+                {recordedId ?? decision.id} recorded in the Living Charter.
               </p>
             ) : null}
             {error ? <p role="alert">{error}</p> : null}
           </div>
           <div className="card">
             <div className="kicker">CHARTER ENTRY · {decision.id}</div>
-            {certified ? (
+            {sealed ? (
               <StruckVerdictStamp
                 title="SEALED · HUMAN VERDICT"
-                quote="Selected Contender 1 after a SHA-pinned human verdict."
-                meta={decision.id}
+                quote={rationale}
+                meta={target?.contender.id ?? decision.verdict?.winner_id ?? decision.id}
               />
             ) : (
               <UnsealedSocket>

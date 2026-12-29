@@ -86,6 +86,10 @@ export type ConsoleState = {
     question: string;
     proof_attached: boolean;
     settle_unlocked: boolean;
+    // The one contender settlement may name, and the SHA its human proof covers.
+    settleable_contender_id: string | null;
+    verified_head_sha: string | null;
+    verdict?: { winner_id?: string; rationale?: string } | null;
     current_head_sha: string | null;
     constraint_ids: string[];
     contenders: Array<{
@@ -99,6 +103,8 @@ export type ConsoleState = {
         persona: { display_name: string } | null;
       }>;
       human_verdict: {
+        result: string;
+        head_sha: string | null;
         summary: string | null;
         review_surface?: string | null;
         environment_tier?: string | null;

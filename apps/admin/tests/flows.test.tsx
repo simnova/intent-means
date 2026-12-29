@@ -114,6 +114,8 @@ const consoleState = {
       question: 'Which live lip-sync tier?',
       proof_attached: false,
       settle_unlocked: false,
+      settleable_contender_id: null,
+      verified_head_sha: null,
       current_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       constraint_ids: ['CON-CLIN-03'],
       contenders: [
