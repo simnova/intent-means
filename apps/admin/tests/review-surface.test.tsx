@@ -178,7 +178,7 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
 
   it.each([
     ['web_reviewed', 'WEB-REVIEWED VERDICT · BROWSER ONLY — NOT HEADSET-WORN'],
-    ['headset_worn', 'HEADSET-WORN VERDICT · QUEST 3'],
+    ['headset_worn', 'HEADSET-WORN VERDICT'],
     ['automated', 'AUTOMATED'],
     [null, 'SURFACE UNSPECIFIED'],
   ])('badges a recorded %s verdict distinctly', async (reviewSurface, text) => {

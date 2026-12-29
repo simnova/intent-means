@@ -53,7 +53,7 @@ export function ReviewSurfaceBadge({
   } else if (reviewSurface === 'headset_worn') {
     badge = (
       <span className="review-surface-badge headset-worn" data-testid="review-surface-headset-worn">
-        HEADSET-WORN VERDICT · QUEST 3
+        HEADSET-WORN VERDICT
       </span>
     );
   } else if (reviewSurface === 'automated') {
@@ -119,7 +119,7 @@ export function ReviewSurfaceChoice({
           aria-pressed={value === 'headset_worn'}
           onClick={() => onChange('headset_worn')}
         >
-          Headset-worn (Quest 3)
+          Headset-worn
         </button>
       </div>
       {value === 'web_reviewed' ? (
