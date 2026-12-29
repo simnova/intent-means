@@ -1005,7 +1005,12 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const nextState = nextToken ? withSavedCacheToken(state, cacheKey, nextToken) : state;
     result = {
       ...result,
-      cursorState: { path: statePath, cacheKey, usedCache: !full && savedToken !== null, full },
+      cursorState: {
+        path: oneLineText(statePath),
+        cacheKey,
+        usedCache: !full && savedToken !== null,
+        full,
+      },
     };
     await deliverAndSaveState({
       statePath,
@@ -1207,7 +1212,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
         dmResult = {
           ...dmResult,
           cursorState: {
-            path: dmCursor.statePath,
+            path: oneLineText(dmCursor.statePath),
             savedSinceSeq: safeSeqNumber(dmCursor.savedSince),
             usedSinceSeq: safeSeqNumber(dmSince),
             full,
@@ -1227,7 +1232,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     result = {
       ...result,
       cursorState: {
-        path: statePath,
+        path: oneLineText(statePath),
         savedSinceSeq: safeSeqNumber(savedSince),
         usedSinceSeq: safeSeqNumber(since),
         full,
@@ -1503,7 +1508,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
                 events: relevant,
               },
               cursorState: {
-                path: statePath,
+                path: oneLineText(statePath),
                 savedSinceSeq: safeSeqNumber(savedSince),
                 usedSinceSeq: safeSeqNumber(since),
               },
@@ -1513,7 +1518,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
                 ...dmResult,
                 cursorState: dmCursor
                   ? {
-                      path: dmCursor.statePath,
+                      path: oneLineText(dmCursor.statePath),
                       savedSinceSeq: safeSeqNumber(dmCursor.savedSince),
                       usedSinceSeq: safeSeqNumber(dmSince),
                       full,
