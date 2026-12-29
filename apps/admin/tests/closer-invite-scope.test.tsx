@@ -1,0 +1,277 @@
+import { App } from '@intentmeans/admin';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+function json(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+type InviteFixture = {
+  id: string;
+  github_login: string;
+  role: string;
+  closer_scope: { constraint_ids: string[]; surfaces: string[] } | null;
+};
+
+type RecordedCall = { url: string; method: string; body?: unknown };
+
+function inviteResponse(fixture: InviteFixture) {
+  return {
+    id: fixture.id,
+    project_id: 'prj_demo',
+    github_login: fixture.github_login,
+    github_user_id: 2,
+    role: fixture.role,
+    closer_scope: fixture.closer_scope,
+    invited_by: 'own_1',
+    created_at: '2026-01-01T00:00:00Z',
+    expires_at: '2026-01-15T00:00:00Z',
+    accepted_at: null,
+    accepted_principal_id: null,
+    revoked_at: null,
+    status: 'pending',
+  };
+}
+
+function installFetch(invites: InviteFixture[] = []) {
+  const calls: RecordedCall[] = [];
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, method, body });
+
+      if (url.includes('/api/ui/session')) {
+        return json({
+          authenticated: true,
+          dogfood: false,
+          oauth_configured: true,
+          user: { login: 'owner', github_user_id: 1 },
+        });
+      }
+      if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+      if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+        return json({
+          projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
+          pending_invites: [],
+        });
+      }
+      if (url.endsWith('/members') && method === 'GET') {
+        return json({
+          project_id: 'prj_demo',
+          viewer_role: 'owner',
+          members: [
+            {
+              principal_id: 'own_1',
+              project_id: 'prj_demo',
+              role: 'owner',
+              github_user_id: 1,
+              github_login: 'owner',
+              frozen_at: null,
+              revoked_at: null,
+              status: 'active',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/tokens') && method === 'GET') {
+        return json({ project_id: 'prj_demo', viewer_role: 'owner', tokens: [] });
+      }
+      if (url.endsWith('/invites') && method === 'GET') {
+        return json({ project_id: 'prj_demo', invites: invites.map(inviteResponse) });
+      }
+      if (url.endsWith('/invites') && method === 'POST') {
+        const posted = body as {
+          github_login: string;
+          role: string;
+          closer_scope?: { constraint_ids: string[]; surfaces: string[] };
+        };
+        return json(
+          {
+            invite: inviteResponse({
+              id: 'inv_new',
+              github_login: posted.github_login,
+              role: posted.role,
+              closer_scope: posted.closer_scope ?? null,
+            }),
+          },
+          201,
+        );
+      }
+      return json({}, 404);
+    }),
+  );
+
+  return calls;
+}
+
+function invitePosts(calls: RecordedCall[]) {
+  return calls.filter((c) => c.url.endsWith('/invites') && c.method === 'POST');
+}
+
+async function renderProjectPage() {
+  render(
+    <MemoryRouter initialEntries={['/admin/projects/prj_demo']}>
+      <App />
+    </MemoryRouter>,
+  );
+  return screen.findByTestId('invite-login');
+}
+
+describe('delegated closer invite scope', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function expectScopeBlocked(constraintIds: string, surfaces: string) {
+    const calls = installFetch();
+    const user = userEvent.setup();
+    await renderProjectPage();
+
+    await user.type(screen.getByTestId('invite-login'), 'closer1');
+    await user.selectOptions(screen.getByTestId('invite-role'), 'delegated_closer');
+
+    fireEvent.change(screen.getByLabelText(/Closer constraint IDs/), {
+      target: { value: constraintIds },
+    });
+    fireEvent.change(screen.getByLabelText(/Closer surfaces/), {
+      target: { value: surfaces },
+    });
+
+    const submit = screen.getByTestId('invite-submit');
+    expect(submit).toBeDisabled();
+    expect(screen.getByTestId('invite-closer-scope-hint')).toHaveTextContent(
+      'Both constraint IDs and surfaces are required',
+    );
+
+    // Even a form submit that bypasses the disabled button must not POST.
+    const form = submit.closest('form');
+    expect(form).not.toBeNull();
+    fireEvent.submit(form as HTMLFormElement);
+    expect(invitePosts(calls)).toHaveLength(0);
+  }
+
+  it('sends no POST when both scope inputs are blank', async () => {
+    await expectScopeBlocked('', '');
+  });
+
+  it('sends no POST when scope inputs are comma-only', async () => {
+    await expectScopeBlocked(' , ,', ',');
+  });
+
+  it('sends no POST when only constraint IDs are given', async () => {
+    await expectScopeBlocked('C-1', '');
+  });
+
+  it('sends no POST when only surfaces are given', async () => {
+    await expectScopeBlocked('', 'owner_review');
+  });
+
+  it('posts trimmed constraint_ids and surfaces for a valid scope', async () => {
+    const calls = installFetch();
+    const user = userEvent.setup();
+    await renderProjectPage();
+
+    await user.type(screen.getByTestId('invite-login'), 'closer1');
+    await user.selectOptions(screen.getByTestId('invite-role'), 'delegated_closer');
+
+    fireEvent.change(screen.getByLabelText(/Closer constraint IDs/), {
+      target: { value: ' C-1 , , C-2 ' },
+    });
+    fireEvent.change(screen.getByLabelText(/Closer surfaces/), {
+      target: { value: ' owner_review , admin , ' },
+    });
+
+    expect(screen.getByTestId('invite-submit')).toBeEnabled();
+    expect(screen.queryByTestId('invite-closer-scope-hint')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId('invite-submit'));
+
+    await waitFor(() => {
+      expect(invitePosts(calls)).toHaveLength(1);
+    });
+    expect(invitePosts(calls)[0]?.body).toEqual({
+      github_login: 'closer1',
+      role: 'delegated_closer',
+      closer_scope: {
+        constraint_ids: ['C-1', 'C-2'],
+        surfaces: ['owner_review', 'admin'],
+      },
+    });
+  });
+
+  it.each(['worker', 'owner'] as const)('still sends a %s invite without scope', async (role) => {
+    const calls = installFetch();
+    const user = userEvent.setup();
+    await renderProjectPage();
+
+    await user.type(screen.getByTestId('invite-login'), 'alice');
+    await user.selectOptions(screen.getByTestId('invite-role'), role);
+
+    expect(screen.getByTestId('invite-submit')).toBeEnabled();
+    await user.click(screen.getByTestId('invite-submit'));
+
+    await waitFor(() => {
+      expect(invitePosts(calls)).toHaveLength(1);
+    });
+    expect(invitePosts(calls)[0]?.body).toEqual({ github_login: 'alice', role });
+  });
+
+  it('renders scoped, unscoped and non-closer invites in the table', async () => {
+    installFetch([
+      {
+        id: 'inv_scoped',
+        github_login: 'scoped-closer',
+        role: 'delegated_closer',
+        closer_scope: {
+          constraint_ids: ['C-1', 'C-2'],
+          surfaces: ['owner_review'],
+        },
+      },
+      {
+        id: 'inv_unscoped',
+        github_login: 'unscoped-closer',
+        role: 'delegated_closer',
+        closer_scope: null,
+      },
+      {
+        id: 'inv_empty',
+        github_login: 'empty-closer',
+        role: 'delegated_closer',
+        closer_scope: { constraint_ids: [], surfaces: [] },
+      },
+      {
+        id: 'inv_worker',
+        github_login: 'worker1',
+        role: 'worker',
+        closer_scope: null,
+      },
+    ]);
+    await renderProjectPage();
+
+    expect(screen.getByRole('columnheader', { name: 'Closer scope' })).toBeInTheDocument();
+
+    const scopedRow = screen.getByText('scoped-closer').closest('tr');
+    expect(scopedRow).not.toBeNull();
+    expect(within(scopedRow as HTMLTableRowElement).getByText(/C-1, C-2/)).toBeInTheDocument();
+    expect(within(scopedRow as HTMLTableRowElement).getByText(/owner_review/)).toBeInTheDocument();
+
+    for (const login of ['unscoped-closer', 'empty-closer']) {
+      const row = screen.getByText(login).closest('tr');
+      expect(row).not.toBeNull();
+      expect(within(row as HTMLTableRowElement).getByText('No scope')).toBeInTheDocument();
+    }
+
+    const workerRow = screen.getByText('worker1').closest('tr');
+    expect(workerRow).not.toBeNull();
+    expect(within(workerRow as HTMLTableRowElement).getByText('—')).toBeInTheDocument();
+  });
+});
