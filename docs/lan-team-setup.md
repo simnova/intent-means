@@ -422,6 +422,30 @@ release a task. Add `--json` to any command for machine-readable output;
 `task-claim-next` prints `{ claimed: false, task: null }` when nothing suitable
 is open.
 
+### Deferred / hold tasks
+
+Use `deferred` or `hold` status for work that should stay out of the claim queue
+(for example, waiting on hardware or an external blocker). `hold` is the alias
+for hardware/external blockers.
+
+```bash
+# Defer or hold a task (reason is optional; --reason-file also supported).
+node scripts/lan-client.mjs task-defer --project openclinxr --task <task-id> --reason 'Waiting on GPU host'
+node scripts/lan-client.mjs task-hold --project openclinxr --task <task-id> --reason 'Needs external hardware'
+
+# Create or update a task directly as deferred/hold.
+node scripts/lan-client.mjs task-create --project openclinxr --title 'GPU pass' --deferred
+node scripts/lan-client.mjs task-create --project openclinxr --title 'Lab rig test' --hold
+node scripts/lan-client.mjs task-create --project openclinxr --title 'GPU pass' --status deferred
+node scripts/lan-client.mjs task-update --project openclinxr --task <task-id> --status hold
+
+# Inspect deferred/hold tasks.
+node scripts/lan-client.mjs tasks --project openclinxr --status deferred
+```
+
+Deferred/hold tasks are excluded from `task-claim-next` and normal claim ranking
+until moved back to `open` (for example, `task-update --project <p> --task <id> --status open`).
+
 ## Security posture
 
 - **Encrypted direct LAN by default.** `serve --lan` enables auto-generated
