@@ -68,12 +68,14 @@ export function selectPullRequest(
   const params = new URLSearchParams(search);
   const open = state?.pull_requests ?? [];
   if (params.has('repo') || params.has('pr')) {
+    const repos = params.getAll('repo');
+    const prs = params.getAll('pr');
+    if (repos.length !== 1 || prs.length !== 1) return null;
+    const repo = repos[0];
+    const prNumber = prs[0];
     return (
-      open.find(
-        (pr) =>
-          String(pr.github_repo_id) === params.get('repo') &&
-          String(pr.pr_number) === params.get('pr'),
-      ) ?? null
+      open.find((pr) => String(pr.github_repo_id) === repo && String(pr.pr_number) === prNumber) ??
+      null
     );
   }
   return open.length === 1 ? (open[0] ?? null) : null;
