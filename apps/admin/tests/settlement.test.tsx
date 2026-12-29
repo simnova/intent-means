@@ -1,7 +1,17 @@
-import { screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 const PR_SHA = '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const PROVEN_SHA = '6ffe6eeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -110,10 +120,14 @@ describe('Cage Match settlement binding', () => {
   let consoleState: unknown;
   const toolCalls: Array<{ name: string; body: Record<string, unknown> }> = [];
   let stateAfterSettle: unknown;
+  let selectWinnerImpl: ((body: Record<string, unknown>) => Promise<Response>) | null;
+  let consoleStateImpl: (() => Promise<Response>) | null;
 
   beforeEach(() => {
     toolCalls.length = 0;
     stateAfterSettle = undefined;
+    selectWinnerImpl = null;
+    consoleStateImpl = null;
     sessionStorage.clear();
     vi.stubGlobal(
       'fetch',
@@ -134,13 +148,18 @@ describe('Cage Match settlement binding', () => {
           });
         }
         if (url.includes('/v1/get_console_state')) {
+          if (consoleStateImpl) return consoleStateImpl();
           return json(consoleState);
         }
         if (url.includes('/v1/')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
           toolCalls.push({
             name: url.split('/v1/')[1] ?? '',
-            body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+            body,
           });
+          if (url.includes('/v1/select_winner') && selectWinnerImpl) {
+            return selectWinnerImpl(body);
+          }
           if (stateAfterSettle) consoleState = stateAfterSettle;
           return json({ ok: true });
         }
@@ -441,5 +460,135 @@ describe('Cage Match settlement binding', () => {
     expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
     expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
     expect(toolCalls).toHaveLength(0);
+  });
+
+  it('ignores rapid repeat confirm clicks while settlement is pending', async () => {
+    const base = stateWith({});
+    consoleState = {
+      ...base,
+      decisions: [
+        decisionWith('D-1', {
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-1:opt-2',
+          verified_head_sha: PROVEN_SHA,
+          contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
+        }),
+        decisionWith('D-2', {
+          version: 5,
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-2:opt-2',
+          verified_head_sha: SECOND_PROVEN_SHA,
+          contenders: [contender(1, 'fail', false, 'D-2'), contender(2, 'pass', true, 'D-2')],
+        }),
+      ],
+    };
+    const gate = deferred<Response>();
+    selectWinnerImpl = async () => {
+      if (stateAfterSettle) consoleState = stateAfterSettle;
+      return gate.promise;
+    };
+    renderAt('/owner/settle');
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    const confirm = screen.getByTestId('confirm-record-charter');
+    // Two rapid activations before the deferred select_winner settles.
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+
+    await waitFor(() =>
+      expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1),
+    );
+    await waitFor(() => expect(confirm).toBeDisabled());
+    expect(screen.getByTestId('settle-decision-picker')).toBeDisabled();
+
+    gate.resolve(json({ ok: true }));
+    await waitFor(() =>
+      expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-1 recorded'),
+    );
+    expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1);
+    expect(toolCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: {
+        decision_id: 'D-1',
+        expected_version: 4,
+        winner_id: 'D-1:opt-2',
+        head_sha: PROVEN_SHA,
+        kind: 'trace',
+      },
+    });
+  });
+
+  it('allows retry after a rejected select_winner call', async () => {
+    consoleState = provenSecond;
+    let attempt = 0;
+    selectWinnerImpl = async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return json({ message: 'conflict' }, 409);
+      }
+      if (stateAfterSettle) consoleState = stateAfterSettle;
+      return json({ ok: true });
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+
+    await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    const confirm = screen.getByTestId('confirm-record-charter');
+    await user.click(confirm);
+
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('conflict'));
+    expect(screen.queryByTestId('charter-recorded')).toBeNull();
+    expect(confirm).toBeEnabled();
+    expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1);
+
+    // Rejection releases the guard so the same decision can be retried.
+    await user.click(confirm);
+    await waitFor(() =>
+      expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-1 recorded'),
+    );
+    expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(2);
+    expect(toolCalls[1]).toMatchObject({
+      name: 'select_winner',
+      body: {
+        decision_id: 'D-1',
+        expected_version: 4,
+        winner_id: 'D-1:opt-2',
+        head_sha: PROVEN_SHA,
+        kind: 'trace',
+        review_surface: 'headset_worn',
+      },
+    });
+  });
+
+  it('keeps a successful decision from being resubmitted when reload fails', async () => {
+    consoleState = provenSecond;
+    const settleGate = deferred<Response>();
+    selectWinnerImpl = async () => settleGate.promise;
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+
+    await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    const confirm = screen.getByTestId('confirm-record-charter');
+    await user.click(confirm);
+    await waitFor(() =>
+      expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1),
+    );
+
+    // select_winner succeeds, but the follow-up console-state reload fails.
+    consoleStateImpl = async () => {
+      throw new Error('reload exploded');
+    };
+    settleGate.resolve(json({ ok: true }));
+
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('reload exploded'));
+    expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-1 recorded');
+    expect(confirm).toBeDisabled();
+
+    // The successful decision must not be sent again.
+    fireEvent.click(confirm);
+    expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1);
   });
 });

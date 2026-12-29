@@ -94,13 +94,15 @@ export function ReviewSurfaceChoice({
   value,
   onChange,
   testIdPrefix,
+  disabled = false,
 }: {
   value: ReviewSurfaceChoiceValue | null;
   onChange: (value: ReviewSurfaceChoiceValue) => void;
   testIdPrefix: string;
+  disabled?: boolean;
 }) {
   return (
-    <fieldset data-testid={`${testIdPrefix}-group`}>
+    <fieldset data-testid={`${testIdPrefix}-group`} disabled={disabled}>
       <legend className="kicker">REVIEW SURFACE · WHERE DID THIS VERDICT HAPPEN?</legend>
       <div className="grid-2">
         <button
@@ -108,6 +110,7 @@ export function ReviewSurfaceChoice({
           className="choice"
           data-testid={`${testIdPrefix}-web-reviewed`}
           aria-pressed={value === 'web_reviewed'}
+          disabled={disabled}
           onClick={() => onChange('web_reviewed')}
         >
           Web-reviewed (browser only)
@@ -117,6 +120,7 @@ export function ReviewSurfaceChoice({
           className="choice"
           data-testid={`${testIdPrefix}-headset-worn`}
           aria-pressed={value === 'headset_worn'}
+          disabled={disabled}
           onClick={() => onChange('headset_worn')}
         >
           Headset-worn (Quest 3)
