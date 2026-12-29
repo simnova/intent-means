@@ -71,12 +71,16 @@ Commands:
       [--proposal-kind <intent|high_risk_means>] [--target-decision <id>] [--json]
       Propose an intent change (or a high-risk means change against
       --target-decision) for human owner approval.
-  tasks --project <p> [--status <s>] [--ranked] [--suitable] [--stale] [--unlinked] [--intent <id>] [--cap <c1,c2>] [--json]
+  tasks --project <p> [--status <s>] [--ranked] [--suitable] [--stale] [--unlinked] [--stalled] [--unacked] [--no-progress-ms <ms>] [--unacked-ms <ms>] [--intent <id>] [--cap <c1,c2>] [--json]
       List shared queue tasks for a project. --stale lists only claimed
       tasks whose lease has expired. --unlinked lists only tasks with no
       linked intent (intentId null or empty). --intent <id> lists only tasks
       whose intentId equals <id> (passes ?intentId=<id>). --intent and
-      --unlinked cannot be combined.
+      --unlinked cannot be combined. --stalled lists only stalled tasks
+      (passes ?stalled=true); --unacked lists only tasks with unacked
+      directives (passes ?unacked=true). --no-progress-ms <ms> and
+      --unacked-ms <ms> tune the stalled thresholds (pass ?noProgressMs=<ms>
+      and ?unackedMs=<ms>).
   task-create --project <p> --title <t> [--intent <id>] [--priority <n>] [--require-cap <c1,c2>] [--require-agent <a>] [--prefer-agent <a>] [--files <f1,f2>] [--description <d> | --description-file <path>] [--json]
       Warns on stderr when --intent is omitted. JSON stdout stays machine-readable.
       Create a ranked shared task tied to an intent.
@@ -268,6 +272,10 @@ const VALUE_ALIASES = new Map([
   ['target-id', 'target-id'],
   ['min-priority', 'minPriority'],
   ['minPriority', 'minPriority'],
+  ['no-progress-ms', 'no-progress-ms'],
+  ['noProgressMs', 'no-progress-ms'],
+  ['unacked-ms', 'unacked-ms'],
+  ['unackedMs', 'unacked-ms'],
   ['question', 'question'],
   ['id', 'decision-id'],
   ['decision-id', 'decision-id'],
@@ -330,6 +338,8 @@ const BOOLEAN_FLAGS = new Set([
   'suitable',
   'stale',
   'unlinked',
+  'stalled',
+  'unacked',
   'release',
   'failed',
   'merge',
@@ -349,7 +359,16 @@ const COMMAND_BOOLEAN_VALUES = {
   inbox: new Set(['full', 'exclude-self', 'quiet']),
   watch: new Set(['full', 'exclude-self', 'quiet']),
   'task-context': new Set(['full']),
-  tasks: new Set(['ranked', 'suitable', 'stale', 'unlinked', 'full', 'cached']),
+  tasks: new Set([
+    'ranked',
+    'suitable',
+    'stale',
+    'unlinked',
+    'stalled',
+    'unacked',
+    'full',
+    'cached',
+  ]),
 };
 const COMMAND_VALUES = {
   agents: new Set(['config', 'server', 'tls-pin', 'tls-cert']),
@@ -465,6 +484,8 @@ const COMMAND_VALUES = {
     'cap',
     'agent',
     'minPriority',
+    'no-progress-ms',
+    'unacked-ms',
   ]),
   'task-create': new Set([
     'config',
@@ -2236,6 +2257,14 @@ async function main() {
       ...(values.agent !== undefined ? { agentId: values.agent } : {}),
       ...(booleans.has('stale') ? { stale: true } : {}),
       ...(booleans.has('unlinked') ? { unlinked: true } : {}),
+      ...(booleans.has('stalled') ? { stalled: true } : {}),
+      ...(booleans.has('unacked') ? { unacked: true } : {}),
+      ...(values['no-progress-ms'] !== undefined
+        ? { noProgressMs: parsePositiveInteger('no-progress-ms', values['no-progress-ms']) }
+        : {}),
+      ...(values['unacked-ms'] !== undefined
+        ? { unackedMs: parsePositiveInteger('unacked-ms', values['unacked-ms']) }
+        : {}),
     };
     const scope = cursorScopeKey(project, {
       command: 'tasks',
@@ -2269,6 +2298,11 @@ async function main() {
     if (booleans.has('suitable')) params.set('suitable', '1');
     if (options.stale === true) params.set('stale', 'true');
     if (options.unlinked === true) params.set('unlinked', 'true');
+    if (options.stalled === true) params.set('stalled', 'true');
+    if (options.unacked === true) params.set('unacked', 'true');
+    if (options.noProgressMs !== undefined)
+      params.set('noProgressMs', String(options.noProgressMs));
+    if (options.unackedMs !== undefined) params.set('unackedMs', String(options.unackedMs));
     if (options.capabilities)
       params.set('capabilities', parseCommaList('cap', values.cap).join(','));
     if (options.agentId) params.set('agents', String(options.agentId));
