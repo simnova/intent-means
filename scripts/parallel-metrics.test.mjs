@@ -183,6 +183,8 @@ describe('computeParallelMetrics: throughput', () => {
       expiredLeases: 2,
       completed: 1,
       failed: 1,
+      deferred: 0,
+      hold: 0,
       completionRatePct: 12.5,
     });
     assert.deepEqual(result.overall.throughput, project.throughput);
@@ -198,6 +200,8 @@ describe('computeParallelMetrics: throughput', () => {
       expiredLeases: 0,
       completed: 0,
       failed: 0,
+      deferred: 0,
+      hold: 0,
       completionRatePct: 0,
     });
     assert.deepEqual(result.projects[0].durations, {
@@ -244,8 +248,69 @@ describe('computeParallelMetrics: throughput', () => {
       expiredLeases: 0,
       completed: 2,
       failed: 1,
+      deferred: 0,
+      hold: 0,
       completionRatePct: 50,
     });
+  });
+
+  test('counts deferred and hold separately and excludes parked tasks from completion rate', () => {
+    const result = metrics([
+      {
+        projectId: 'p1',
+        tasks: [
+          makeTask({ id: 't-open', status: 'open', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-completed', status: 'completed', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-deferred', status: 'deferred', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-hold-1', status: 'hold', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-hold-2', status: 'hold', claimedByAgent: 'claude' }),
+        ],
+        claims: [],
+      },
+    ]);
+    const expected = {
+      total: 5,
+      open: 1,
+      claimed: 0,
+      expiredLeases: 0,
+      completed: 1,
+      failed: 0,
+      deferred: 1,
+      hold: 2,
+      completionRatePct: 50,
+    };
+    assert.deepEqual(result.projects[0].throughput, expected);
+    assert.deepEqual(result.overall.throughput, expected);
+    assert.deepEqual(result.projects[0].agentModels, [{ agent: 'claude', ...expected }]);
+    assert.deepEqual(result.overall.agentModels, [{ agent: 'claude', ...expected }]);
+  });
+
+  test('all-parked project reports zero completion when the active denominator is zero', () => {
+    const result = metrics([
+      {
+        projectId: 'parked',
+        tasks: [
+          makeTask({ id: 't-deferred', status: 'deferred' }),
+          makeTask({ id: 't-hold-1', status: 'hold' }),
+          makeTask({ id: 't-hold-2', status: 'hold' }),
+        ],
+        claims: [],
+      },
+    ]);
+    const expected = {
+      total: 3,
+      open: 0,
+      claimed: 0,
+      expiredLeases: 0,
+      completed: 0,
+      failed: 0,
+      deferred: 1,
+      hold: 2,
+      completionRatePct: 0,
+    };
+    assert.deepEqual(result.projects[0].throughput, expected);
+    assert.deepEqual(result.overall.throughput, expected);
+    assert.equal(Number.isNaN(result.projects[0].throughput.completionRatePct), false);
   });
 
   test('accepts { projects, nodes } input and tolerates malformed entries', () => {
@@ -469,6 +534,8 @@ describe('computeParallelMetrics: agent/model breakdown', () => {
       expiredLeases: 0,
       completed: 1,
       failed: 1,
+      deferred: 0,
+      hold: 0,
       completionRatePct: 50,
     });
     assert.deepEqual(groups[1], {
@@ -479,6 +546,8 @@ describe('computeParallelMetrics: agent/model breakdown', () => {
       expiredLeases: 1,
       completed: 0,
       failed: 0,
+      deferred: 0,
+      hold: 0,
       completionRatePct: 0,
     });
     assert.deepEqual(groups[2], {
@@ -489,6 +558,8 @@ describe('computeParallelMetrics: agent/model breakdown', () => {
       expiredLeases: 0,
       completed: 0,
       failed: 0,
+      deferred: 0,
+      hold: 0,
       completionRatePct: 0,
     });
   });
@@ -523,6 +594,8 @@ describe('computeParallelMetrics: agent/model breakdown', () => {
         expiredLeases: 0,
         completed: 2,
         failed: 0,
+        deferred: 0,
+        hold: 0,
         completionRatePct: 66.67,
       },
       {
@@ -533,7 +606,98 @@ describe('computeParallelMetrics: agent/model breakdown', () => {
         expiredLeases: 0,
         completed: 1,
         failed: 1,
+        deferred: 0,
+        hold: 0,
         completionRatePct: 33.33,
+      },
+    ]);
+  });
+
+  test('merges deferred and hold counts across projects for the same agent', () => {
+    const result = metrics([
+      {
+        projectId: 'p1',
+        tasks: [
+          makeTask({ id: 'a', status: 'completed', claimedByAgent: 'claude' }),
+          makeTask({ id: 'b', status: 'deferred', claimedByAgent: 'claude' }),
+          makeTask({ id: 'c', status: 'hold', claimedByAgent: 'claude' }),
+        ],
+        claims: [],
+      },
+      {
+        projectId: 'p2',
+        tasks: [
+          makeTask({ id: 'd', status: 'open', claimedByAgent: 'claude' }),
+          makeTask({ id: 'e', status: 'completed', claimedByAgent: 'claude' }),
+          makeTask({ id: 'f', status: 'deferred', claimedByAgent: 'codex' }),
+        ],
+        claims: [],
+      },
+    ]);
+    assert.deepEqual(result.projects[0].agentModels, [
+      {
+        agent: 'claude',
+        total: 3,
+        open: 0,
+        claimed: 0,
+        expiredLeases: 0,
+        completed: 1,
+        failed: 0,
+        deferred: 1,
+        hold: 1,
+        completionRatePct: 100,
+      },
+    ]);
+    assert.deepEqual(result.projects[1].agentModels, [
+      {
+        agent: 'claude',
+        total: 2,
+        open: 1,
+        claimed: 0,
+        expiredLeases: 0,
+        completed: 1,
+        failed: 0,
+        deferred: 0,
+        hold: 0,
+        completionRatePct: 50,
+      },
+      {
+        agent: 'codex',
+        total: 1,
+        open: 0,
+        claimed: 0,
+        expiredLeases: 0,
+        completed: 0,
+        failed: 0,
+        deferred: 1,
+        hold: 0,
+        completionRatePct: 0,
+      },
+    ]);
+    assert.deepEqual(result.overall.agentModels, [
+      {
+        agent: 'claude',
+        total: 5,
+        open: 1,
+        claimed: 0,
+        expiredLeases: 0,
+        completed: 2,
+        failed: 0,
+        deferred: 1,
+        hold: 1,
+        completionRatePct: 66.67,
+      },
+      {
+        agent: 'codex',
+        total: 1,
+        open: 0,
+        claimed: 0,
+        expiredLeases: 0,
+        completed: 0,
+        failed: 0,
+        deferred: 1,
+        hold: 0,
+        completionRatePct: 0,
       },
     ]);
   });
@@ -894,7 +1058,7 @@ describe('formatTextReport', () => {
     assert.match(text, /Project p1 \(Alpha\)/);
     assert.match(
       text,
-      /throughput: 4 task\(s\): open 0, claimed 2 \(expired leases 1\), completed 1, failed 1; completion 25%/,
+      /throughput: 4 task\(s\): open 0, claimed 2 \(expired leases 1\), completed 1, failed 1, deferred 0, hold 0; completion 25%/,
     );
     assert.match(text, /task durations: 1 sample\(s\): min 1s, median 1s, p95 1s, max 1s/);
     assert.match(
@@ -911,9 +1075,34 @@ describe('formatTextReport', () => {
     assert.match(text, /Overall:/);
     assert.match(
       text,
-      /throughput: 6 task\(s\): open 1, claimed 2 \(expired leases 1\), completed 2, failed 1; completion 33\.33%/,
+      /throughput: 6 task\(s\): open 1, claimed 2 \(expired leases 1\), completed 2, failed 1, deferred 0, hold 0; completion 33\.33%/,
     );
     assert.match(text, /codex: 2 task\(s\): open 1, claimed 1/);
+  });
+
+  test('shows deferred and hold counts in text throughput and agent lines', () => {
+    const report = metrics([
+      {
+        projectId: 'p1',
+        tasks: [
+          makeTask({ id: 't-open', status: 'open', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-completed', status: 'completed', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-deferred', status: 'deferred', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-hold-1', status: 'hold', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-hold-2', status: 'hold', claimedByAgent: 'claude' }),
+        ],
+        claims: [],
+      },
+    ]);
+    const text = formatTextReport(report);
+    assert.match(
+      text,
+      /throughput: 5 task\(s\): open 1, claimed 0 \(expired leases 0\), completed 1, failed 0, deferred 1, hold 2; completion 50%/,
+    );
+    assert.match(
+      text,
+      /claude: 5 task\(s\): open 1, claimed 0 \(expired leases 0\), completed 1, failed 0, deferred 1, hold 2; completion 50%/,
+    );
   });
 
   test('reports unavailable nodes and empty projects', () => {
@@ -956,16 +1145,19 @@ describe('formatMarkdownReport', () => {
     assert.match(markdown, /\| 3 \| 1 \| 1 \| 1 \|/);
     assert.match(
       markdown,
-      /\| Scope \| Total \| Open \| Claimed \| Expired leases \| Completed \| Failed \| Completion rate \|/,
+      /\| Scope \| Total \| Open \| Claimed \| Expired leases \| Completed \| Failed \| Deferred \| Hold \| Completion rate \|/,
     );
-    assert.match(markdown, /\| `p1` \(Alpha\) \| 4 \| 0 \| 2 \| 1 \| 1 \| 1 \| 25% \|/);
-    assert.match(markdown, /\| \*\*Overall\*\* \| 6 \| 1 \| 2 \| 1 \| 2 \| 1 \| 33\.33% \|/);
+    assert.match(markdown, /\| `p1` \(Alpha\) \| 4 \| 0 \| 2 \| 1 \| 1 \| 1 \| 0 \| 0 \| 25% \|/);
+    assert.match(
+      markdown,
+      /\| \*\*Overall\*\* \| 6 \| 1 \| 2 \| 1 \| 2 \| 1 \| 0 \| 0 \| 33\.33% \|/,
+    );
     assert.match(
       markdown,
       /\| Scope \| Samples \| Min \(s\) \| Median \(s\) \| P95 \(s\) \| Max \(s\) \|/,
     );
     assert.match(markdown, /\| `p1` \(Alpha\) \| 1 \| 1 \| 1 \| 1 \| 1 \|/);
-    assert.match(markdown, /\| `p2` \(Beta\) \| 2 \| 1 \| 0 \| 0 \| 1 \| 0 \| 50% \|/);
+    assert.match(markdown, /\| `p2` \(Beta\) \| 2 \| 1 \| 0 \| 0 \| 1 \| 0 \| 0 \| 0 \| 50% \|/);
     assert.match(
       markdown,
       /\| Scope \| Claims API \| Active claims \| Expired claims \| Conflict files \| Conflict pairs \| Conflicting claims \|/,
@@ -976,22 +1168,81 @@ describe('formatMarkdownReport', () => {
     assert.match(markdown, /- `p1` \(Alpha\): `src\/shared\.ts` \(2 claims: `c1`, `c2`\)/);
     assert.match(
       markdown,
-      /\| Scope \| Agent\/model \| Total \| Open \| Claimed \| Expired leases \| Completed \| Failed \| Completion rate \|/,
+      /\| Scope \| Agent\/model \| Total \| Open \| Claimed \| Expired leases \| Completed \| Failed \| Deferred \| Hold \| Completion rate \|/,
     );
     assert.match(
       markdown,
-      /\| `p1` \(Alpha\) \| `claude` \| 3 \| 0 \| 1 \| 1 \| 1 \| 1 \| 33\.33% \|/,
+      /\| `p1` \(Alpha\) \| `claude` \| 3 \| 0 \| 1 \| 1 \| 1 \| 1 \| 0 \| 0 \| 33\.33% \|/,
     );
-    assert.match(markdown, /\| \*\*Overall\*\* \| `codex` \| 2 \| 1 \| 1 \| 0 \| 0 \| 0 \| 0% \|/);
+    assert.match(
+      markdown,
+      /\| \*\*Overall\*\* \| `codex` \| 2 \| 1 \| 1 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0% \|/,
+    );
+  });
+
+  test('shows deferred and hold counts with matching markdown column counts', () => {
+    const report = metrics([
+      {
+        projectId: 'p1',
+        tasks: [
+          makeTask({ id: 't-open', status: 'open', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-completed', status: 'completed', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-deferred', status: 'deferred', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-hold-1', status: 'hold', claimedByAgent: 'claude' }),
+          makeTask({ id: 't-hold-2', status: 'hold', claimedByAgent: 'claude' }),
+        ],
+        claims: [],
+      },
+    ]);
+    const markdown = formatMarkdownReport(report);
+    assert.match(
+      markdown,
+      /\| Scope \| Total \| Open \| Claimed \| Expired leases \| Completed \| Failed \| Deferred \| Hold \| Completion rate \|/,
+    );
+    assert.match(markdown, /\| `p1` \| 5 \| 1 \| 0 \| 0 \| 1 \| 0 \| 1 \| 2 \| 50% \|/);
+    assert.match(markdown, /\| \*\*Overall\*\* \| 5 \| 1 \| 0 \| 0 \| 1 \| 0 \| 1 \| 2 \| 50% \|/);
+    assert.match(
+      markdown,
+      /\| Scope \| Agent\/model \| Total \| Open \| Claimed \| Expired leases \| Completed \| Failed \| Deferred \| Hold \| Completion rate \|/,
+    );
+    assert.match(markdown, /\| `p1` \| `claude` \| 5 \| 1 \| 0 \| 0 \| 1 \| 0 \| 1 \| 2 \| 50% \|/);
+    assert.match(
+      markdown,
+      /\| \*\*Overall\*\* \| `claude` \| 5 \| 1 \| 0 \| 0 \| 1 \| 0 \| 1 \| 2 \| 50% \|/,
+    );
+    const lines = markdown.split('\n');
+    const assertTableColumnCountsMatch = (headerMarker) => {
+      const headerIndex = lines.findIndex((line) => line.includes(headerMarker));
+      assert.notEqual(headerIndex, -1, headerMarker);
+      const tableLines = [];
+      for (let index = headerIndex; index < lines.length; index += 1) {
+        const line = lines[index];
+        if (line === undefined || !line.startsWith('|')) {
+          break;
+        }
+        tableLines.push(line);
+      }
+      assert.ok(tableLines.length >= 3);
+      const counts = tableLines.map((line) => line.split('|').length);
+      assert.ok(
+        counts.every((count) => count === counts[0]),
+        `${headerMarker}: ${counts.join(',')}`,
+      );
+    };
+    assertTableColumnCountsMatch('| Scope | Total | Open |');
+    assertTableColumnCountsMatch('| Scope | Agent/model |');
   });
 
   test('renders unavailable nodes, missing durations, escaping, and empty breakdowns', () => {
     const empty = computeParallelMetrics([], NOW_MS);
     const emptyMarkdown = formatMarkdownReport(empty);
     assert.match(emptyMarkdown, /_Node list unavailable on this coordinator\._/);
-    assert.match(emptyMarkdown, /\| \*\*Overall\*\* \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0% \|/);
+    assert.match(
+      emptyMarkdown,
+      /\| \*\*Overall\*\* \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0% \|/,
+    );
     assert.match(emptyMarkdown, /\| \*\*Overall\*\* \| 0 \| — \| — \| — \| — \|/);
-    assert.match(emptyMarkdown, /\| — \| — \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0% \|/);
+    assert.match(emptyMarkdown, /\| — \| — \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 0% \|/);
 
     const escaping = metrics([
       {
@@ -1447,9 +1698,18 @@ describe('CLI metrics against a fake coordinator', () => {
       assert.match(run.stdout, /^# LAN parallelism metrics\n/);
       assert.match(run.stdout, /\| Total \| Active \| Stale \| Revoked \|/);
       assert.match(run.stdout, /\| 3 \| 1 \| 1 \| 1 \|/);
-      assert.match(run.stdout, /\| `p1` \(Alpha\) \| 6 \| 1 \| 2 \| 1 \| 2 \| 1 \| 33\.33% \|/);
-      assert.match(run.stdout, /\| `p2` \(Beta\) \| 2 \| 1 \| 0 \| 0 \| 1 \| 0 \| 50% \|/);
-      assert.match(run.stdout, /\| \*\*Overall\*\* \| 8 \| 2 \| 2 \| 1 \| 3 \| 1 \| 37\.5% \|/);
+      assert.match(
+        run.stdout,
+        /\| `p1` \(Alpha\) \| 6 \| 1 \| 2 \| 1 \| 2 \| 1 \| 0 \| 0 \| 33\.33% \|/,
+      );
+      assert.match(
+        run.stdout,
+        /\| `p2` \(Beta\) \| 2 \| 1 \| 0 \| 0 \| 1 \| 0 \| 0 \| 0 \| 50% \|/,
+      );
+      assert.match(
+        run.stdout,
+        /\| \*\*Overall\*\* \| 8 \| 2 \| 2 \| 1 \| 3 \| 1 \| 0 \| 0 \| 37\.5% \|/,
+      );
       assert.match(run.stdout, /\| `p1` \(Alpha\) \| 2 \| 1800 \| 2700 \| 3600 \| 3600 \|/);
       assert.match(run.stdout, /\| `p2` \(Beta\) \| 1 \| 360 \| 360 \| 360 \| 360 \|/);
       assert.match(run.stdout, /\| \*\*Overall\*\* \| 3 \| 360 \| 1800 \| 3600 \| 3600 \|/);
@@ -1458,11 +1718,11 @@ describe('CLI metrics against a fake coordinator', () => {
       assert.match(run.stdout, /- `p1` \(Alpha\): `src\/shared\.ts` \(2 claims: `c1`, `c2`\)/);
       assert.match(
         run.stdout,
-        /\| \*\*Overall\*\* \| `claude` \| 5 \| 2 \| 1 \| 0 \| 2 \| 0 \| 40% \|/,
+        /\| \*\*Overall\*\* \| `claude` \| 5 \| 2 \| 1 \| 0 \| 2 \| 0 \| 0 \| 0 \| 40% \|/,
       );
       assert.match(
         run.stdout,
-        /\| \*\*Overall\*\* \| `codex` \| 3 \| 0 \| 1 \| 1 \| 1 \| 1 \| 33\.33% \|/,
+        /\| \*\*Overall\*\* \| `codex` \| 3 \| 0 \| 1 \| 1 \| 1 \| 1 \| 0 \| 0 \| 33\.33% \|/,
       );
       assert.ok(requests.length > 0);
       assert.ok(requests.every((request) => request.method === 'GET'));
@@ -1503,6 +1763,8 @@ describe('CLI metrics against a fake coordinator', () => {
         expiredLeases: 1,
         completed: 2,
         failed: 1,
+        deferred: 0,
+        hold: 0,
         completionRatePct: 33.33,
       });
       assert.deepEqual(p1.durations, {
@@ -1534,6 +1796,8 @@ describe('CLI metrics against a fake coordinator', () => {
         expiredLeases: 1,
         completed: 3,
         failed: 1,
+        deferred: 0,
+        hold: 0,
         completionRatePct: 37.5,
       });
       assert.deepEqual(report.overall.durations, {
@@ -1565,7 +1829,7 @@ describe('CLI metrics against a fake coordinator', () => {
       assert.match(run.stdout, /Project p1 \(Alpha\)/);
       assert.match(
         run.stdout,
-        /throughput: 6 task\(s\): open 1, claimed 2 \(expired leases 1\), completed 2, failed 1; completion 33\.33%/,
+        /throughput: 6 task\(s\): open 1, claimed 2 \(expired leases 1\), completed 2, failed 1, deferred 0, hold 0; completion 33\.33%/,
       );
       assert.match(
         run.stdout,
@@ -1576,7 +1840,7 @@ describe('CLI metrics against a fake coordinator', () => {
       assert.match(run.stdout, /Overall:/);
       assert.match(
         run.stdout,
-        /throughput: 8 task\(s\): open 2, claimed 2 \(expired leases 1\), completed 3, failed 1; completion 37\.5%/,
+        /throughput: 8 task\(s\): open 2, claimed 2 \(expired leases 1\), completed 3, failed 1, deferred 0, hold 0; completion 37\.5%/,
       );
     });
   });

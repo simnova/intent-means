@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { LanTeamClient, startLanTeamServer } from '@intentmeans/kernel';
+import { LanTeamClient } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
+import { startLanTeamServer } from './helpers/lan-server.js';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

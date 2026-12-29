@@ -37,8 +37,12 @@ export type GlossaryTermView = {
 };
 
 export type ConsoleState = {
-  project: { id: string; name: string };
-  viewer: { principal_id: string; role: string };
+  project: { id: string; name: string; intent_version?: number };
+  viewer: {
+    principal_id: string;
+    role: string;
+    closer_scope: { constraint_ids: string[]; surfaces: string[] } | null;
+  };
   intent: {
     purpose: string;
     end_state?: string;
@@ -48,6 +52,10 @@ export type ConsoleState = {
     unlocked?: string[];
   };
   locked_constraints: Array<{ id: string; invariant: string }>;
+  // Console profile: each surface names the evidence kinds select_winner accepts.
+  profile?: {
+    surfaces?: Array<{ id: string; accepted_kinds?: string[]; metrics_schema?: string[] }>;
+  };
   bounded_contexts?: BoundedContextView[];
   ubiquitous_language?: GlossaryTermView[];
   personas: Array<{
@@ -64,11 +72,24 @@ export type ConsoleState = {
     head_sha_short: string | null;
     head_branch: string;
     github_repo_id: number;
+    repo_full_name: string;
+    // True while the touched list may still change.
+    evaluation_pending: boolean;
     amber: boolean;
     cleared: boolean;
+    human_verdict_attached: boolean;
     path_group_limit: number;
     path_groups: Array<{ group: string; paths: string[]; over_limit: boolean }>;
-    triggered_constraints: Array<{ id: string; invariant: string; touched: boolean }>;
+    triggered_constraints: Array<{
+      id: string;
+      invariant: string;
+      touched: boolean;
+      surface: string | null;
+      requires_review_surface: string | null;
+      accepted_kinds: string[];
+      watch_paths: unknown[];
+      definition_sha256: string;
+    }>;
     changed_files: string[];
     blast_radius?: {
       crossed_context_count: number;
@@ -83,9 +104,14 @@ export type ConsoleState = {
     id: string;
     version: number;
     status: string;
+    surface?: string;
     question: string;
     proof_attached: boolean;
     settle_unlocked: boolean;
+    // The one contender settlement may name, and the SHA its human proof covers.
+    settleable_contender_id: string | null;
+    verified_head_sha: string | null;
+    verdict?: { winner_id?: string; rationale?: string } | null;
     current_head_sha: string | null;
     constraint_ids: string[];
     contenders: Array<{
@@ -99,6 +125,8 @@ export type ConsoleState = {
         persona: { display_name: string } | null;
       }>;
       human_verdict: {
+        result: string;
+        head_sha: string | null;
         summary: string | null;
         review_surface?: string | null;
         environment_tier?: string | null;
@@ -113,6 +141,11 @@ export type ConsoleState = {
   }>;
   receipts: Array<{
     id: string;
+    target_type: string;
+    target_id: string;
+    definition_sha256: string | null;
+    github_repo_id: number | null;
+    result: string;
     summary: string | null;
     review_surface?: string | null;
     environment_tier?: string | null;
