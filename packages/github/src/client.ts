@@ -1,5 +1,5 @@
 import { createPrivateKey, createSign } from 'node:crypto';
-import type { PathTreeLookup } from '@intentmeans/kernel';
+import { IntentMeansError, type PathTreeLookup } from '@intentmeans/kernel';
 import {
   type BranchRule,
   type ClassicBranchProtection,
@@ -773,7 +773,13 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return null;
+      if (response.status === 404 || response.status === 422) {
+        return null;
+      }
+      throw new IntentMeansError(
+        'SERVICE_UNAVAILABLE',
+        `GitHub ref resolution failed: ${response.status}`,
+      );
     }
     const body = (await response.json()) as { sha?: string };
     return typeof body.sha === 'string' ? body.sha : null;
