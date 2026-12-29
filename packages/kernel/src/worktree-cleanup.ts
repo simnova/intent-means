@@ -30,7 +30,7 @@ const DU_BIN =
     existsSync(candidate),
   ) ?? '/usr/bin/du';
 
-export const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
+const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
   'node_modules',
   '.next',
   'dist',
@@ -44,9 +44,7 @@ export const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
   '.parcel-cache',
 ];
 
-export const REGENERABLE_DIR_NAMES: readonly string[] = [...REGENERABLE_DIRECTORY_NAMES];
-
-export const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
+const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
   '.glb',
   '.gltf',
   '.blend',
@@ -67,9 +65,7 @@ export const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
   '.db',
 ];
 
-export const DEFAULT_PRESERVE_EXTENSIONS: readonly string[] = [...NON_REGENERABLE_EXTENSIONS];
-
-export type WorktreeCleanupClassification =
+type WorktreeCleanupClassification =
   | 'removable-clean'
   | 'removable-after-backup'
   | 'skip-active'
@@ -80,7 +76,7 @@ export type WorktreeCleanupClassification =
   | 'skip-outside'
   | 'skip-backup-failed';
 
-export interface WorktreeCleanupEntry {
+interface WorktreeCleanupEntry {
   path: string;
   worktreePath: string;
   managedRoot: string;
@@ -118,11 +114,7 @@ export interface WorktreeCleanupEntry {
   error?: string;
 }
 
-export type ManagedWorktreeEntry = WorktreeCleanupEntry;
-export type WorktreeScanEntry = WorktreeCleanupEntry;
-export type WorktreeCleanupCandidate = WorktreeCleanupEntry;
-
-export interface WorktreeBackupManifestFile {
+interface WorktreeBackupManifestFile {
   path: string;
   sha256: string;
   bytes: number;
@@ -130,7 +122,7 @@ export interface WorktreeBackupManifestFile {
   source?: string;
 }
 
-export interface WorktreeBackupManifest {
+interface WorktreeBackupManifest {
   version: 1;
   worktree: string;
   createdAt: string;
@@ -140,7 +132,7 @@ export interface WorktreeBackupManifest {
   entries: WorktreeBackupManifestFile[];
 }
 
-export interface WorktreeBackupInfo {
+interface WorktreeBackupInfo {
   backupPath: string;
   backupDir: string;
   manifestPath: string;
@@ -149,7 +141,7 @@ export interface WorktreeBackupInfo {
   worktreePath: string;
 }
 
-export interface LiveProcessInfo {
+interface LiveProcessInfo {
   pid: number;
   cwd?: string;
   exe?: string;
@@ -158,16 +150,16 @@ export interface LiveProcessInfo {
   command?: string;
 }
 
-export interface LiveProcessProbeResultObject {
+interface LiveProcessProbeResultObject {
   ok: boolean;
   error?: string;
   processes?: LiveProcessInfo[];
   excludePids?: number[];
 }
 
-export type LiveProcessProbeResult = LiveProcessProbeResultObject | LiveProcessInfo[];
+type LiveProcessProbeResult = LiveProcessProbeResultObject | LiveProcessInfo[];
 
-export interface LiveProcessMatch {
+interface LiveProcessMatch {
   pid: number;
   candidate: string;
   candidatePath?: string;
@@ -178,7 +170,7 @@ export interface LiveProcessMatch {
   reason: string;
 }
 
-export interface DetectLiveProcessWorktreeUsageOptions {
+interface DetectLiveProcessWorktreeUsageOptions {
   candidatePath?: string;
   candidatePaths?: string[];
   candidate?: string;
@@ -194,11 +186,9 @@ export interface DetectLiveProcessWorktreeUsageOptions {
   psPath?: string;
 }
 
-export type LiveProcessProbe = (
-  options?: DetectLiveProcessWorktreeUsageOptions,
-) => LiveProcessProbeResult;
+type LiveProcessProbe = (options?: DetectLiveProcessWorktreeUsageOptions) => LiveProcessProbeResult;
 
-export interface LiveProcessUsageResult {
+interface LiveProcessUsageResult {
   ok: boolean;
   error?: string;
   processes: LiveProcessInfo[];
@@ -206,7 +196,7 @@ export interface LiveProcessUsageResult {
   excludePids: number[];
 }
 
-export interface PersistentProtectedPathsOptions {
+interface PersistentProtectedPathsOptions {
   protectedPathsFile?: string;
   protectedFile?: string;
   protectedWorktreesFile?: string;
@@ -216,13 +206,13 @@ export interface PersistentProtectedPathsOptions {
   homeDir?: string;
 }
 
-export interface PersistentProtectedPathsResult {
+interface PersistentProtectedPathsResult {
   file: string;
   exists: boolean;
   paths: string[];
 }
 
-export interface ScanManagedWorktreesOptions {
+interface ScanManagedWorktreesOptions {
   managedRoots: string[];
   protectedPaths?: string[];
   protectedPathsFile?: string;
@@ -258,13 +248,13 @@ export interface ScanManagedWorktreesOptions {
   gitPath?: string;
 }
 
-export interface CleanupManagedWorktreesOptions extends ScanManagedWorktreesOptions {
+interface CleanupManagedWorktreesOptions extends ScanManagedWorktreesOptions {
   dryRun?: boolean;
   onBackupCreated?: (info: WorktreeBackupInfo) => void | Promise<void>;
   verifyBackup?: (info: WorktreeBackupInfo) => boolean | Promise<boolean>;
 }
 
-export interface WorktreeCleanupReport {
+interface WorktreeCleanupReport {
   dryRun: boolean;
   scannedAt: string;
   managedRoots: string[];
@@ -359,16 +349,12 @@ function canonicalPath(input: string): string {
   }
 }
 
-export function isPathInsideDirectory(child: string, parent: string): boolean {
+function isPathInsideDirectory(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
   return (
     relative === '' ||
     (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
   );
-}
-
-export function isPathWithinDirectory(child: string, parent: string): boolean {
-  return isPathInsideDirectory(child, parent);
 }
 
 function pathsOverlap(a: string, b: string): boolean {
@@ -403,9 +389,7 @@ function expandHomePath(input: string, home: string): string {
   return input;
 }
 
-export function resolveProtectedWorktreesFile(
-  options?: PersistentProtectedPathsOptions | string,
-): string {
+function resolveProtectedWorktreesFile(options?: PersistentProtectedPathsOptions | string): string {
   const home = homeDirForOptions(options);
   if (typeof options === 'string') {
     const trimmed = options.trim();
@@ -911,7 +895,7 @@ function findLiveMatchesForCandidate(
   return matches;
 }
 
-export function detectLiveProcessWorktreeUsage(
+function detectLiveProcessWorktreeUsage(
   options: DetectLiveProcessWorktreeUsageOptions = {},
 ): LiveProcessUsageResult {
   const exclude = new Set<number>([process.pid, ...(options.excludePids ?? [])]);
@@ -1887,11 +1871,6 @@ function buildReport(
     removedCount,
     backupCount,
   };
-}
-
-export function scanManagedWorktrees(options: ScanManagedWorktreesOptions): WorktreeCleanupReport {
-  const { ctx, entries } = inspectAllCandidates(options);
-  return buildReport(true, ctx, entries);
 }
 
 function sha256File(filePath: string): string {

@@ -3,8 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { LanTeamClient, startLanTeamServer } from '../packages/kernel/dist/index.js';
+import { LanTeamClient } from '../packages/kernel/dist/index.js';
 import { runCoordCli } from './lan-coord.mjs';
+import { startLanTeamServer } from './lan-test-server.mjs';
 
 describe('scripts/lan-coord.mjs CLI', () => {
   let tmpDir;

@@ -1,7 +1,6 @@
-import { App } from '@intentmeans/admin';
-import { render, screen, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 type CrossedContext = {
   context_key: string;
@@ -118,11 +117,7 @@ function renderMap(pullRequests: ReturnType<typeof makePr>[]) {
       return json({}, 404);
     }),
   );
-  return render(
-    <MemoryRouter initialEntries={['/map']}>
-      <App />
-    </MemoryRouter>,
-  );
+  return openAdmin('/map');
 }
 
 describe('state map crossed Bounded Contexts', () => {

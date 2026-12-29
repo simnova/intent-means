@@ -15,7 +15,7 @@ export const ENVIRONMENT_TIERS = [
   'local_gpu',
   'headset_live',
 ] as const satisfies readonly EnvironmentTier[];
-export type EvidenceEnvironmentCounts = {
+type EvidenceEnvironmentCounts = {
   pass: number;
   fail: number;
   partial: number;
