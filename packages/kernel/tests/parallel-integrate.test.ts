@@ -1,14 +1,15 @@
 import {
   buildBatchCommitMessage,
   buildPerBranchCommitMessage,
-  type CustomPatternMatcher,
-  type IntegrationReport,
   parseExecutedTestCount as parseExecutedTestCountActual,
   summarizeIntegrationReport,
   validateIntegrationConfig,
 } from '@intentmeans/kernel';
 import { describe, expect, it } from 'vitest';
 import { parseTrailersWithGit, trailersIn } from './helpers/parallel-integrate-fixture.js';
+
+type IntegrationReport = Parameters<typeof summarizeIntegrationReport>[0];
+type CustomPatternMatcher = NonNullable<Parameters<typeof parseExecutedTestCountActual>[2]>;
 
 // Legacy expectations below assert every pre-`runners` field exactly; the
 // polyglot suite asserts the additive `runners` breakdown.

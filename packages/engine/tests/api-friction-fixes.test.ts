@@ -1,8 +1,8 @@
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, handleMcp, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const MISSING_SHA = 'cccccccccccccccccccccccccccccccccccccccc';
@@ -74,7 +74,7 @@ describe('API friction fixes (PR #13)', () => {
 
   beforeEach(async () => {
     delete process.env.INTENTMEANS_LOCAL_GITHUB_FAKE;
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
