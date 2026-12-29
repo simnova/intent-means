@@ -1,0 +1,15 @@
+# Snyk (http://snyk.io) policy file, patches or ignores known vulnerabilities.
+version: v1.25.0
+ignore:
+  SNYK-JS-PGPROTOCOL-23400642:
+    - '*':
+        reason: >-
+          No fixed pg-protocol release exists for CVE-2026-142201 (pg-protocol
+          1.16.1 via pg 8.23.1). Mitigated by the pnpm patch in
+          patches/pg-protocol@1.16.1.patch, which rejects NUL bytes in
+          pg-protocol startup/connection strings, plus NUL rejection of
+          Postgres connection strings in @intentmeans/db
+          (assertNoNulBytesInPostgresConnectionString). Remove this ignore
+          when a fixed pg-protocol release is available and adopted.
+        expires: '2027-06-30T00:00:00.000Z'
+patch: {}
