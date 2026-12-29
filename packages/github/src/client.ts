@@ -88,6 +88,7 @@ export interface GithubClient extends PathTreeLookup {
     repoFullName: string,
     defaultBranch: string,
   ): Promise<DefaultBranchProtection>;
+  /** True only when `sha` itself is a merged PR's `merge_commit_sha`; parents are never consulted. */
   findMergedPullBySha(installationId: number, repoFullName: string, sha: string): Promise<boolean>;
   resolveRef(installationId: number, repoFullName: string, ref: string): Promise<string | null>;
   getPullRequest(
@@ -745,30 +746,7 @@ export class LiveGithubClient implements GithubClient {
       merged_at: string | null;
       merge_commit_sha: string | null;
     }>;
-    if (pulls.some((pull) => pull.merged_at !== null && pull.merge_commit_sha === sha)) {
-      return true;
-    }
-    const parents = await this.getCommitParents(installationId, repoFullName, sha);
-    for (const parent of parents) {
-      const parentResponse = await githubFetch(
-        `https://api.github.com/repos/${repoFullName}/commits/${parent}/pulls`,
-        token,
-      );
-      if (!parentResponse.ok) {
-        if (parentResponse.status === 404 || parentResponse.status === 422) {
-          continue;
-        }
-        throw new Error(`GitHub merged pull lookup failed: ${parentResponse.status}`);
-      }
-      const parentPulls = (await parentResponse.json()) as Array<{
-        merged_at: string | null;
-        merge_commit_sha: string | null;
-      }>;
-      if (parentPulls.some((pull) => pull.merged_at !== null && pull.merge_commit_sha === parent)) {
-        return true;
-      }
-    }
-    return false;
+    return pulls.some((pull) => pull.merged_at !== null && pull.merge_commit_sha === sha);
   }
 
   async listCommitFiles(

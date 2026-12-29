@@ -77,42 +77,6 @@ describe('LiveGithubClient merged-pull lookup during a GitHub outage', () => {
     },
   );
 
-  it('throws when the parent merged-pull lookup is unanswered', async () => {
-    const client = makeClient();
-    stubFetch((url) => {
-      if (url.endsWith('/commits/abc1234/pulls')) return jsonResponse([]);
-      if (url.endsWith('/commits/abc1234')) return jsonResponse({ parents: [{ sha: 'parent1' }] });
-      if (url.includes('/commits/parent1/pulls')) return jsonResponse({}, 503);
-      return jsonResponse({}, 404);
-    });
-    await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).rejects.toThrow('503');
-  });
-
-  it.each(UNKNOWN_COMMIT_STATUSES)(
-    'treats a %i parent merged-pull lookup as no merged PR',
-    async (status) => {
-      const client = makeClient();
-      stubFetch((url) => {
-        if (url.endsWith('/commits/abc1234/pulls')) return jsonResponse([]);
-        if (url.endsWith('/commits/abc1234'))
-          return jsonResponse({ parents: [{ sha: 'parent1' }] });
-        if (url.includes('/commits/parent1/pulls')) return jsonResponse({}, status);
-        return jsonResponse({}, 404);
-      });
-      await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(false);
-    },
-  );
-
-  it('throws when looking up the parents of an unassociated commit fails', async () => {
-    const client = makeClient();
-    stubFetch((url) => {
-      if (url.endsWith('/commits/abc1234/pulls')) return jsonResponse([]);
-      if (url.endsWith('/commits/abc1234')) return jsonResponse({}, 429);
-      return jsonResponse({}, 404);
-    });
-    await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).rejects.toThrow('429');
-  });
-
   it('keeps successful responses behaving as before', async () => {
     const client = makeClient();
 
@@ -133,9 +97,9 @@ describe('LiveGithubClient merged-pull lookup during a GitHub outage', () => {
       'parent1',
       'p2',
     ]);
-    // Parent pulls 404 -> no merged PR for any parent.
     await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(false);
 
+    // A parent's merged PR says nothing about this commit.
     stubFetch((url) => {
       if (url.endsWith('/commits/abc1234/pulls')) return jsonResponse([]);
       if (url.endsWith('/commits/abc1234')) return jsonResponse({ parents: [{ sha: 'parent1' }] });
@@ -144,6 +108,6 @@ describe('LiveGithubClient merged-pull lookup during a GitHub outage', () => {
       }
       return jsonResponse({}, 404);
     });
-    await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(true);
+    await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(false);
   });
 });

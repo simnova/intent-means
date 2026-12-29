@@ -258,7 +258,15 @@ async function handlePush(
       asString(repo.repo_full_name),
       after,
     );
-    for (const parent of parents) {
+    // The first parent is the previous branch tip, so its PR says nothing about this commit.
+    // Likewise, a parent equal to `payload.before` (the previous branch tip) says nothing:
+    // a local `git pull` merge puts the unreviewed local commit first and that tip second.
+    // Only the other merged-in parents of a merge commit can associate it with a PR.
+    const before = typeof payload.before === 'string' ? payload.before : '';
+    for (const parent of parents.slice(1)) {
+      if (before && parent === before) {
+        continue;
+      }
       if (
         await runtime.github.findMergedPullBySha(
           asNumber(repo.installation_id),

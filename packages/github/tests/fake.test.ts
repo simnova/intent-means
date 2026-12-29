@@ -120,12 +120,12 @@ describe('FakeGithubClient files, pulls, refs, and comments', () => {
     expect(client.comments).toEqual([{ repo: 'acme/widgets', issue: 12, body: 'looks good' }]);
   });
 
-  it('tracks merged SHAs through parents and returns commit parents', async () => {
+  it('matches merged SHAs exactly and returns commit parents', async () => {
     const client = seededClient();
     client.mergedShas.add('parent1');
     client.parents.set('acme/widgets:abc1234', ['parent1', 'other']);
     await expect(client.findMergedPullBySha(5, 'acme/widgets', 'parent1')).resolves.toBe(true);
-    await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(true);
+    await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(false);
     await expect(client.findMergedPullBySha(5, 'acme/widgets', 'unrelated')).resolves.toBe(false);
     await expect(client.getCommitParents(5, 'acme/widgets', 'abc1234')).resolves.toEqual([
       'parent1',
