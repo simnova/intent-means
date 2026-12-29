@@ -1,14 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { analyzeReachability, summarizeEvidenceTiers } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  analyzeReachability,
-  EVIDENCE_TIER_RANK,
-  extractStaticDependencies,
-  isTestOrNonRuntimePath,
-  summarizeEvidenceTiers,
-} from './evidence-reachability.js';
 
 const tempRoots: string[] = [];
 
@@ -25,6 +19,19 @@ function makeRepo(files: Record<string, string>): string {
     writeRepoFile(root, rel, content);
   }
   return root;
+}
+
+/** Which of `candidates` a file with this content makes reachable. */
+function reached(file: string, content: string, candidates: string[], goModule?: string): string[] {
+  const repoRoot = makeRepo({
+    ...Object.fromEntries(
+      candidates.map((candidate) => [candidate, candidate.endsWith('.go') ? 'package x\n' : '']),
+    ),
+    ...(goModule === undefined ? {} : { 'go.mod': `module ${goModule}\n` }),
+    [file]: content,
+  });
+  const result = analyzeReachability({ repoRoot, entrypoints: [file], changedFiles: [] });
+  return result.reachable_files.filter((entry) => entry !== file);
 }
 
 afterEach(() => {
@@ -61,7 +68,6 @@ describe('summarizeEvidenceTiers', () => {
   });
 
   it('counts an undefined test_count and picks the highest rank', () => {
-    expect(EVIDENCE_TIER_RANK).toEqual({ unit: 1, integration: 2, e2e: 3 });
     const runs = [
       { id: 'u', tier: 'unit', passed: true, test_count: 1 },
       { id: 'i', tier: 'integration', passed: true },
@@ -72,10 +78,26 @@ describe('summarizeEvidenceTiers', () => {
     expect(summary.unit_only_warning).toBe(false);
     expect(summary.tiers_run).toEqual([...runs]);
     expect(summary.tiers_run).not.toBe(runs);
+    expect(summarizeEvidenceTiers(runs.slice(0, 2)).highest_tier).toBe('integration');
   });
 });
 
-describe('isTestOrNonRuntimePath', () => {
+describe('files that never count as product code', () => {
+  /** Whether a changed file nothing uses is left out of the report. */
+  function isIgnored(rel: string): boolean {
+    const file = rel.replaceAll('\\', '/').replace(/^\.\//, '');
+    const result = analyzeReachability({
+      repoRoot: makeRepo({ 'entry.ts': 'export {};\n', [file]: '' }),
+      entrypoints: ['entry.ts'],
+      changedFiles: [rel],
+    });
+    expect([
+      ...result.ignored_files,
+      ...result.unreachable_files.map((entry) => entry.file),
+    ]).toEqual([file]);
+    return result.ignored_files.length === 1;
+  }
+
   it('matches test files and non-runtime segments by segment, not substring', () => {
     const truthy = [
       'src/foo.test.ts',
@@ -101,7 +123,7 @@ describe('isTestOrNonRuntimePath', () => {
       'src\\foo.test.ts',
     ];
     for (const rel of truthy) {
-      expect(isTestOrNonRuntimePath(rel), rel).toBe(true);
+      expect(isIgnored(rel), rel).toBe(true);
     }
     const falsy = [
       'src/contest/x.ts',
@@ -114,12 +136,12 @@ describe('isTestOrNonRuntimePath', () => {
       'pkg/feature.py',
     ];
     for (const rel of falsy) {
-      expect(isTestOrNonRuntimePath(rel), rel).toBe(false);
+      expect(isIgnored(rel), rel).toBe(false);
     }
   });
 });
 
-describe('extractStaticDependencies: JavaScript', () => {
+describe('JavaScript imports', () => {
   it('extracts every static form in source order, de-duplicated', () => {
     const content = [
       "import def from './a.js';",
@@ -131,22 +153,23 @@ describe('extractStaticDependencies: JavaScript', () => {
       "const dyn = import('./dyn.js');",
       'const dyn2 = import(`./dyn2.js`);',
       "const req = require('./req.js');",
-      "const url = new URL('./asset.txt', import.meta.url);",
+      "const url = new URL('./asset.js', import.meta.url);",
       'export const local = 1;',
       "import def2 from './a.js';",
     ].join('\n');
-    expect(extractStaticDependencies('src/main.ts', content)).toEqual([
-      './a.js',
-      './b',
-      './c.ts',
-      './side.js',
-      './re.js',
-      './named.js',
-      './dyn.js',
-      './dyn2.js',
-      './req.js',
-      './asset.txt',
-    ]);
+    const wanted = [
+      'src/a.js',
+      'src/asset.js',
+      'src/b.js',
+      'src/c.ts',
+      'src/dyn.js',
+      'src/dyn2.js',
+      'src/named.js',
+      'src/re.js',
+      'src/req.js',
+      'src/side.js',
+    ];
+    expect(reached('src/main.ts', content, [...wanted, 'src/unused.js'])).toEqual(wanted);
   });
 
   it('handles multi-line imports and export-star-as', () => {
@@ -158,11 +181,8 @@ describe('extractStaticDependencies: JavaScript', () => {
       "export * as ns from './ns.js';",
       "import type Foo from './foo.js';",
     ].join('\n');
-    expect(extractStaticDependencies('src/main.tsx', content)).toEqual([
-      './multi.js',
-      './ns.js',
-      './foo.js',
-    ]);
+    const wanted = ['src/foo.js', 'src/multi.js', 'src/ns.js'];
+    expect(reached('src/main.tsx', content, wanted)).toEqual(wanted);
   });
 
   it('ignores comments, strings, templates and regex contents, but not substitution code', () => {
@@ -178,11 +198,17 @@ describe('extractStaticDependencies: JavaScript', () => {
       'const division = alpha / beta / gamma;',
       "import './after-division.js';",
     ].join('\n');
-    expect(extractStaticDependencies('src/main.ts', content)).toEqual([
-      './inside-subst.js',
-      './after-regex.js',
-      './after-division.js',
-    ]);
+    const wanted = ['src/after-division.js', 'src/after-regex.js', 'src/inside-subst.js'];
+    expect(
+      reached('src/main.ts', content, [
+        ...wanted,
+        'src/commented.js',
+        'src/blocked.js',
+        'src/instring.js',
+        'src/instring2.js',
+        'src/intemplate.js',
+      ]),
+    ).toEqual(wanted);
   });
 
   it('does not let a JSX apostrophe swallow later lines', () => {
@@ -192,19 +218,17 @@ describe('extractStaticDependencies: JavaScript', () => {
       "export const other = <span>It's fine</span>;",
       "import './later.js';",
     ].join('\n');
-    expect(extractStaticDependencies('src/view.tsx', content)).toEqual([
-      './after-jsx.js',
-      './later.js',
-    ]);
+    const wanted = ['src/after-jsx.js', 'src/later.js'];
+    expect(reached('src/view.tsx', content, wanted)).toEqual(wanted);
   });
 
   it('returns nothing for unsupported extensions', () => {
-    expect(extractStaticDependencies('data.json', '{"import":"./x.js"}')).toEqual([]);
-    expect(extractStaticDependencies('notes.md', "import './x.js'")).toEqual([]);
+    expect(reached('data.json', '{"import":"./x.js"}', ['x.js'])).toEqual([]);
+    expect(reached('notes.md', "import './x.js'", ['x.js'])).toEqual([]);
   });
 });
 
-describe('extractStaticDependencies: Go', () => {
+describe('Go imports', () => {
   it('extracts single, aliased and grouped imports, ignoring literals and comments', () => {
     const content = [
       'package main',
@@ -222,17 +246,19 @@ describe('extractStaticDependencies: Go', () => {
       'const raw = `import "example.com/inraw"`',
       "const r = '\"'",
     ].join('\n');
-    expect(extractStaticDependencies('main.go', content)).toEqual([
-      'example.com/foo',
-      'example.com/bar',
-      'example.com/blank',
-      'example.com/dot',
-      'example.com/grouped',
-    ]);
+    const wanted = ['bar/x.go', 'blank/x.go', 'dot/x.go', 'foo/x.go', 'grouped/x.go'];
+    expect(
+      reached(
+        'main.go',
+        content,
+        [...wanted, 'commented/x.go', 'blocked/x.go', 'instring/x.go', 'inraw/x.go'],
+        'example.com',
+      ),
+    ).toEqual(wanted);
   });
 });
 
-describe('extractStaticDependencies: Python', () => {
+describe('Python imports', () => {
   it('extracts plain and from imports with the documented shapes', () => {
     const content = [
       'import a.b as c, d',
@@ -240,21 +266,19 @@ describe('extractStaticDependencies: Python', () => {
       'from . import foo',
       'from ..a import b',
       'from x import *',
-      'import os; import sys',
+      'import osx; import sysx',
     ].join('\n');
-    expect(extractStaticDependencies('mod.py', content)).toEqual([
-      'a.b',
-      'd',
-      'pkg.mod',
-      'pkg.mod.name',
-      '.',
-      '.foo',
-      '..a',
-      '..a.b',
-      'x',
-      'os',
-      'sys',
-    ]);
+    const wanted = [
+      'a/b.py',
+      'd.py',
+      'osx.py',
+      'pkg/a/b.py',
+      'pkg/mod.py',
+      'pkg/sub/foo.py',
+      'sysx.py',
+      'x.py',
+    ];
+    expect(reached('pkg/sub/main.py', content, [...wanted, 'c.py'])).toEqual(wanted);
   });
 
   it('allows indentation, semicolons, backslash continuation and parenthesised lists', () => {
@@ -270,16 +294,15 @@ describe('extractStaticDependencies: Python', () => {
       'from z import \\',
       '    thing',
     ].join('\n');
-    expect(extractStaticDependencies('pkg/mod.py', content)).toEqual([
-      'indented.mod',
-      'y',
-      'y.one',
-      'y.two',
-      'first',
-      'second',
-      'z',
-      'z.thing',
-    ]);
+    const wanted = [
+      'first.py',
+      'indented/mod.py',
+      'second.py',
+      'y/one.py',
+      'y/two.py',
+      'z/thing.py',
+    ];
+    expect(reached('pkg/mod.py', content, [...wanted, 'alias.py'])).toEqual(wanted);
   });
 
   it('ignores comments and string or docstring contents', () => {
@@ -292,7 +315,17 @@ describe('extractStaticDependencies: Python', () => {
       "other = 'import singlequoted'",
       'import real',
     ].join('\n');
-    expect(extractStaticDependencies('mod.py', content)).toEqual(['real']);
+    const wanted = ['real.py'];
+    expect(
+      reached('mod.py', content, [
+        ...wanted,
+        'fakecomment.py',
+        'fakemod.py',
+        'alsobad.py',
+        'fakestring.py',
+        'singlequoted.py',
+      ]),
+    ).toEqual(wanted);
   });
 });
 
@@ -745,12 +778,13 @@ describe('analyzeReachability precision', () => {
       "loader.require('./member');",
       "new Worker(new URL('worker.ts', import.meta.url));",
     ].join('\n');
-    expect(extractStaticDependencies('src/a.ts', source)).toEqual(['./plugins', './worker.ts']);
+    const wanted = ['src/plugins.ts', 'src/worker.ts'];
+    expect(reached('src/a.ts', source, [...wanted, 'src/member.ts'])).toEqual(wanted);
   });
 
   it('does not treat yield from / raise from as Python imports', () => {
     const source = 'def f():\n    yield from feature\n    raise E from other\n';
-    expect(extractStaticDependencies('a.py', source)).toEqual([]);
+    expect(reached('a.py', source, ['feature.py', 'other.py'])).toEqual([]);
   });
 });
 
