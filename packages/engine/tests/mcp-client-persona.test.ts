@@ -1,4 +1,3 @@
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -8,6 +7,7 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 type PrincipalRow = {
   agent_id: string | null;
@@ -27,7 +27,7 @@ describe('MCP clientInfo persona handling', () => {
   let tokens: Awaited<ReturnType<typeof seedDevConsole>>;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
