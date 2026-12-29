@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
+import {
+  Link,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from 'react-router-dom';
 import { AdminPage, AdminProjectPage } from './admin';
 import {
   type Bootstrap,
@@ -667,6 +675,82 @@ function ConfirmPage({
   );
 }
 
+type ConsoleDecision = ConsoleState['decisions'][number];
+
+// The contender and SHA settlement may submit. Null keeps settlement locked.
+function settlementTarget(decision: ConsoleDecision | undefined) {
+  if (decision?.status !== 'awaiting_real_surface' || !decision.settle_unlocked) {
+    return null;
+  }
+  const index = decision.contenders.findIndex(
+    (item) => item.id === decision.settleable_contender_id,
+  );
+  const contender = decision.contenders[index];
+  if (!contender?.proof_attached || !decision.verified_head_sha) {
+    return null;
+  }
+  return { contender, number: index + 1, headSha: decision.verified_head_sha };
+}
+
+// Default to the first decision settlement may actually submit, then the
+// first awaiting one. The picker can override either.
+function defaultDecision(decisions: ConsoleDecision[]) {
+  return (
+    decisions.find((item) => settlementTarget(item)) ??
+    decisions.find((item) => item.status === 'awaiting_real_surface') ??
+    decisions[0]
+  );
+}
+
+function selectedDecision(decisions: ConsoleDecision[], selectedId: string | null) {
+  return decisions.find((item) => item.id === selectedId) ?? defaultDecision(decisions);
+}
+
+// select_winner rejects any kind outside the decision surface's
+// accepted_kinds, so never fall back to a hard-coded kind: prefer 'trace'
+// only when the surface accepts it, otherwise its first accepted kind.
+function settlementKind(state: ConsoleState | null, decision: ConsoleDecision | undefined) {
+  const accepted =
+    state?.profile?.surfaces?.find((surface) => surface.id === decision?.surface)?.accepted_kinds ??
+    [];
+  const kinds = accepted.filter((kind) => typeof kind === 'string' && kind.length > 0);
+  return kinds.includes('trace') ? 'trace' : kinds[0];
+}
+
+function DecisionPicker({
+  decisions,
+  value,
+  onChange,
+  testId,
+}: {
+  decisions: ConsoleDecision[];
+  value: string;
+  onChange: (decisionId: string) => void;
+  testId: string;
+}) {
+  if (decisions.length <= 1) {
+    return null;
+  }
+  return (
+    <label style={{ display: 'block', marginTop: 12 }}>
+      Decision to settle
+      <select
+        data-testid={testId}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        style={{ display: 'block', marginTop: 8 }}
+      >
+        {decisions.map((item) => (
+          <option key={item.id} value={item.id}>
+            {item.id} · {item.status}
+            {settlementTarget(item) ? ' · settle unlocked' : ''} — {item.question}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 function OwnerPage({
   state,
   token,
@@ -678,9 +762,9 @@ function OwnerPage({
 }) {
   const navigate = useNavigate();
   const decisions = state?.decisions ?? [];
-  const decision =
-    decisions.find((item) => item.status === 'awaiting_real_surface') ?? decisions[0];
-  const unlocked = Boolean(decision?.settle_unlocked);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const decision = selectedDecision(decisions, selectedId);
+  const target = settlementTarget(decision);
   return (
     <section>
       <div className="kicker">PROJECT OWNER CONSOLE · CAGE MATCH</div>
@@ -689,11 +773,18 @@ function OwnerPage({
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
       </p>
+      <DecisionPicker
+        decisions={decisions}
+        value={decision?.id ?? ''}
+        onChange={setSelectedId}
+        testId="owner-decision-picker"
+      />
       {decisions.map((item) => (
         <div
           key={item.id}
           className="card"
           data-testid="cage-match-decision"
+          data-selected={item.id === decision?.id ? 'true' : undefined}
           style={{ marginTop: 12 }}
         >
           <div className="kicker">
@@ -730,6 +821,21 @@ function OwnerPage({
                       environmentTier={contender.human_verdict?.environment_tier}
                     />
                   </>
+                ) : contender.human_verdict ? (
+                  <div data-testid="unproven-human-verdict">
+                    <p>
+                      <strong>
+                        HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
+                        {contender.human_verdict.result === 'pass'
+                          ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
+                          : ''}
+                      </strong>
+                    </p>
+                    <p className="serif">{contender.human_verdict.summary}</p>
+                    <p className="mono">
+                      SHA {contender.human_verdict.head_sha?.slice(0, 7) ?? 'not recorded'}
+                    </p>
+                  </div>
                 ) : (
                   <UnsealedSocket>
                     AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
@@ -760,9 +866,15 @@ function OwnerPage({
         >
           REQUEST HUMAN PROOF
         </ThrowSwitch>
-        {unlocked ? (
-          <ThrowSwitch testId="settle-decision" tone="go" onClick={() => navigate('/owner/settle')}>
-            SETTLE {decision?.id} ON CONTENDER 1
+        {target ? (
+          <ThrowSwitch
+            testId="settle-decision"
+            tone="go"
+            onClick={() =>
+              navigate(`/owner/settle?decision=${encodeURIComponent(decision?.id ?? '')}`)
+            }
+          >
+            SETTLE {decision?.id} ON CONTENDER {target.number}
           </ThrowSwitch>
         ) : (
           <ThrowSwitch testId="settle-decision-locked" disabled>
@@ -792,14 +904,28 @@ function SettlePage({
   token: string;
   onDone: () => Promise<void>;
 }) {
-  const decision =
-    state?.decisions.find((item) => item.status === 'awaiting_real_surface') ?? state?.decisions[0];
-  const certified = decision?.status === 'certified' || Boolean(decision?.proof_attached);
+  const [searchParams] = useSearchParams();
+  // OwnerPage names the decision it was settling; the picker can change it.
+  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get('decision'));
+  const decisions = state?.decisions ?? [];
+  const decision = selectedDecision(decisions, selectedId);
+  const target = settlementTarget(decision);
+  const kind = settlementKind(state, decision);
+  const sealed = decision?.status === 'certified' || target !== null;
+  const rationale = target
+    ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
+    : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
   const [error, setError] = useState<string | null>(null);
-  const [recorded, setRecorded] = useState(decision?.status === 'certified');
+  const [recordedId, setRecordedId] = useState<string | null>(null);
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
+
+  function pickDecision(decisionId: string) {
+    setSelectedId(decisionId);
+    setError(null);
+    setReviewSurfaceChoice(null);
+  }
   const selfModel = state?.project.id === 'prj_intentmeans';
 
   async function recordCharter() {
@@ -808,27 +934,36 @@ function SettlePage({
       if (!token) {
         throw new Error('Owner session token missing');
       }
-      if (decision && decision.status === 'awaiting_real_surface') {
-        if (!reviewSurfaceChoice) {
-          throw new Error(
-            'Choose the review surface (web-reviewed or headset-worn) before settling.',
-          );
-        }
-        await callTool(token, 'select_winner', {
-          decision_id: decision.id,
-          expected_version: decision.version,
-          result: 'pass',
-          winner_id: `${decision.id}:opt-1`,
-          head_sha: state?.pull_requests[0]?.head_sha,
-          kind: 'trace',
-          rationale: 'Selected Contender 1 after a SHA-pinned human verdict.',
-          assumptions: [
-            reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
-          ],
-          review_surface: reviewSurfaceChoice,
-        });
+      if (!decision || !target) {
+        throw new Error('No contender holds a passing human verdict for its current head.');
       }
-      setRecorded(true);
+      if (!reviewSurfaceChoice) {
+        throw new Error(
+          'Choose the review surface (web-reviewed or headset-worn) before settling.',
+        );
+      }
+      if (!kind) {
+        throw new Error(
+          `No accepted evidence kind for surface ${decision.surface ?? 'unknown'} in the console profile.`,
+        );
+      }
+      await callTool(token, 'select_winner', {
+        decision_id: decision.id,
+        expected_version: decision.version,
+        result: 'pass',
+        winner_id: target.contender.id,
+        head_sha: target.headSha,
+        kind,
+        rationale,
+        assumptions: [
+          reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
+        ],
+        review_surface: reviewSurfaceChoice,
+      });
+      setRecordedId(decision.id);
+      // Without ?decision= the reload would otherwise move to another Decision.
+      setSelectedId(decision.id);
+      setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Charter record failed');
@@ -893,12 +1028,18 @@ function SettlePage({
           ))}
         </div>
       ) : null}
+      <DecisionPicker
+        decisions={decisions}
+        value={decision?.id ?? ''}
+        onChange={pickDecision}
+        testId="settle-decision-picker"
+      />
       {decision ? (
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
             <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
-            <p>Decision status: Active Cage Match → {certified ? 'Certified Means' : 'Pending'}</p>
-            <p>Human proof seal: {certified ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
+            <p>Decision status: Active Cage Match → {sealed ? 'Certified Means' : 'Pending'}</p>
+            <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
             <p>Durable Intent: Unchanged · Locked in Carbon</p>
             <ReviewSurfaceChoice
               value={reviewSurfaceChoice}
@@ -908,14 +1049,12 @@ function SettlePage({
             <ThrowSwitch
               testId="confirm-record-charter"
               tone="go"
-              disabled={
-                !certified || (decision.status === 'awaiting_real_surface' && !reviewSurfaceChoice)
-              }
+              disabled={!target || !kind || !reviewSurfaceChoice}
               onClick={() => void recordCharter()}
             >
               CONFIRM & RECORD IN CHARTER
             </ThrowSwitch>
-            {recorded ? (
+            {recordedId === decision.id || decision.status === 'certified' ? (
               <p data-testid="charter-recorded" role="status">
                 {decision.id} recorded in the Living Charter.
               </p>
@@ -924,11 +1063,11 @@ function SettlePage({
           </div>
           <div className="card">
             <div className="kicker">CHARTER ENTRY · {decision.id}</div>
-            {certified ? (
+            {sealed ? (
               <StruckVerdictStamp
                 title="SEALED · HUMAN VERDICT"
-                quote="Selected Contender 1 after a SHA-pinned human verdict."
-                meta={decision.id}
+                quote={rationale}
+                meta={target?.contender.id ?? decision.verdict?.winner_id ?? decision.id}
               />
             ) : (
               <UnsealedSocket>

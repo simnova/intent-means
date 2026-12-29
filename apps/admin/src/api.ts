@@ -48,6 +48,10 @@ export type ConsoleState = {
     unlocked?: string[];
   };
   locked_constraints: Array<{ id: string; invariant: string }>;
+  // Console profile: each surface names the evidence kinds select_winner accepts.
+  profile?: {
+    surfaces?: Array<{ id: string; accepted_kinds?: string[]; metrics_schema?: string[] }>;
+  };
   bounded_contexts?: BoundedContextView[];
   ubiquitous_language?: GlossaryTermView[];
   personas: Array<{
@@ -84,9 +88,14 @@ export type ConsoleState = {
     id: string;
     version: number;
     status: string;
+    surface?: string;
     question: string;
     proof_attached: boolean;
     settle_unlocked: boolean;
+    // The one contender settlement may name, and the SHA its human proof covers.
+    settleable_contender_id: string | null;
+    verified_head_sha: string | null;
+    verdict?: { winner_id?: string; rationale?: string } | null;
     current_head_sha: string | null;
     constraint_ids: string[];
     contenders: Array<{
@@ -100,6 +109,8 @@ export type ConsoleState = {
         persona: { display_name: string } | null;
       }>;
       human_verdict: {
+        result: string;
+        head_sha: string | null;
         summary: string | null;
         review_surface?: string | null;
         environment_tier?: string | null;
