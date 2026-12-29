@@ -1074,10 +1074,11 @@ function settlementTarget(decision: ConsoleDecision | undefined) {
     (item) => item.id === decision.settleable_contender_id,
   );
   const contender = decision.contenders[index];
-  if (!contender?.proof_attached || !decision.verified_head_sha) {
+  const headSha = decision.verified_head_sha;
+  if (!contender?.proof_attached || typeof headSha !== 'string' || headSha.trim().length === 0) {
     return null;
   }
-  return { contender, number: index + 1, headSha: decision.verified_head_sha };
+  return { contender, number: index + 1, headSha };
 }
 
 // Default to the first decision settlement may actually submit, then the

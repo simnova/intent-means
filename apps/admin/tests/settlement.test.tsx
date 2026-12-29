@@ -462,6 +462,59 @@ describe('Cage Match settlement binding', () => {
     expect(toolCalls).toHaveLength(0);
   });
 
+  it.each([
+    ['missing', undefined],
+    ['empty', ''],
+    ['whitespace-only', '   '],
+  ])(
+    'keeps owner settlement locked for a %s verified head SHA',
+    async (_label, verifiedHeadSha) => {
+      consoleState = stateWith({
+        proof_attached: true,
+        settle_unlocked: true,
+        settleable_contender_id: 'D-1:opt-2',
+        verified_head_sha: verifiedHeadSha,
+        contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
+      });
+      const user = userEvent.setup();
+      renderAt('/owner');
+      expect(await screen.findByTestId('settle-decision-locked')).toBeDisabled();
+      expect(screen.queryByTestId('settle-decision')).toBeNull();
+
+      renderAt('/owner/settle');
+      await user.click(await screen.findByTestId('settle-review-surface-choice-web-reviewed'));
+      expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+      expect(toolCalls).toHaveLength(0);
+    },
+  );
+
+  it('preserves a full valid verified head SHA for owner settlement', async () => {
+    consoleState = stateWith({
+      proof_attached: true,
+      settle_unlocked: true,
+      settleable_contender_id: 'D-1:opt-2',
+      verified_head_sha: PROVEN_SHA,
+      contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
+    });
+    const user = userEvent.setup();
+    renderAt('/owner');
+    expect(await screen.findByTestId('settle-decision')).toHaveTextContent(
+      'SETTLE D-1 ON CONTENDER 2',
+    );
+
+    renderAt('/owner/settle');
+    await user.click(await screen.findByTestId('settle-review-surface-choice-web-reviewed'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() => expect(toolCalls).toHaveLength(1));
+    expect(toolCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: {
+        head_sha: PROVEN_SHA,
+        winner_id: 'D-1:opt-2',
+      },
+    });
+  });
+
   it('ignores rapid repeat confirm clicks while settlement is pending', async () => {
     const base = stateWith({});
     consoleState = {
