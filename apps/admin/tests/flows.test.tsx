@@ -41,7 +41,7 @@ const consoleState = {
       definition: 'SHA-pinned real-surface verdict.',
       bounded_context_key: null,
       forbidden_aliases: ['agent pass'],
-      examples: ['Worn Quest 3 seal'],
+      examples: ['Headset-worn seal'],
       status: 'active',
     },
     {

@@ -119,7 +119,7 @@ export function ReviewSurfaceChoice({
           aria-pressed={value === 'headset_worn'}
           onClick={() => onChange('headset_worn')}
         >
-          Headset-worn (Quest 3)
+          Headset-worn
         </button>
       </div>
       {value === 'web_reviewed' ? (

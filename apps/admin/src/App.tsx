@@ -1312,7 +1312,7 @@ function SettlePage({
         kind,
         rationale,
         assumptions: [
-          reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
+          reviewSurfaceChoice === 'headset_worn' ? 'headset-worn' : 'web-reviewed in browser',
         ],
         review_surface: reviewSurfaceChoice,
       });
