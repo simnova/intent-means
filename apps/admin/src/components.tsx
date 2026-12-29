@@ -129,17 +129,40 @@ export function ReviewSurfaceChoice({
   );
 }
 
-export function LockedIntentBar({ constraints }: { constraints: string[] }) {
+export function LockedIntentBar({
+  constraints,
+  intentVersion,
+}: {
+  constraints: string[];
+  intentVersion?: number | null;
+}) {
+  // State only what the loaded project proves: no version or locked badge
+  // before console state arrives, no charter at version 0, and no
+  // immutability claim for a charter with no locked constraints.
+  let heading: string;
+  let detail: string;
+  let showBadge = false;
+  if (typeof intentVersion !== 'number' || !Number.isFinite(intentVersion)) {
+    heading = 'DURABLE INTENT';
+    detail = constraints.length > 0 ? constraints.join(' · ') : 'Console state has not loaded yet.';
+  } else if (intentVersion <= 0) {
+    heading = 'DURABLE INTENT';
+    detail = 'No charter is recorded for this project.';
+  } else if (constraints.length === 0) {
+    heading = `DURABLE INTENT · CHARTER V${intentVersion}`;
+    detail = 'No locked constraints are recorded for this charter.';
+  } else {
+    heading = `LOCKED DURABLE INTENT · CHARTER V${intentVersion} · IMMUTABLE WITHOUT FORMAL AMENDMENT`;
+    detail = constraints.join(' · ');
+    showBadge = true;
+  }
   return (
-    <section className="locked" data-testid="locked-intent-bar" aria-label="Locked durable intent">
+    <section className="locked" data-testid="locked-intent-bar" aria-label={heading}>
       <div>
-        <strong>LOCKED DURABLE INTENT · CHARTER V4 · IMMUTABLE WITHOUT FORMAL AMENDMENT</strong>
-        <div>
-          {constraints.join(' · ') ||
-            'Purpose, Hard Constraints, and Watched Paths remain immutable.'}
-        </div>
+        <strong>{heading}</strong>
+        <div>{detail}</div>
       </div>
-      <span className="badge">CHARTER LOCKED</span>
+      {showBadge ? <span className="badge">CHARTER LOCKED</span> : null}
     </section>
   );
 }
@@ -179,6 +202,7 @@ export function ThrowSwitch({
   tone = 'default',
   testId,
   disabled,
+  pressed,
   onClick,
   type = 'button',
 }: {
@@ -186,6 +210,7 @@ export function ThrowSwitch({
   tone?: 'default' | 'primary' | 'go' | 'dark';
   testId: string;
   disabled?: boolean;
+  pressed?: boolean;
   onClick?: () => void;
   type?: 'button' | 'submit';
 }) {
@@ -196,6 +221,7 @@ export function ThrowSwitch({
       className={`switch${toneClass}`}
       data-testid={testId}
       disabled={disabled}
+      aria-pressed={pressed}
       onClick={onClick}
     >
       {children}
