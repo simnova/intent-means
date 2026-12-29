@@ -328,13 +328,15 @@ nothing.
     `.safetensors`, `.ckpt`, `.gguf`, `.mp4`, `.mov`, `.exr`, `.hdr`,
     `.sqlite`, `.db`; extendable via kernel `preserveExtensions`).
 
-Ignored files under regenerable directories (`node_modules`, `.next`,
+Ignored files under regenerable output directories (`node_modules`, `.next`,
 `dist`, `build`, `.turbo`, `coverage`, `target`, `__pycache__`, `.venv`,
-`.cache`, `.parcel-cache`) are **never backed up**, and the match is by
-directory name alone. Untracked files that git does not ignore are backed up,
-except under dependency and cache directories (`node_modules`, `.venv`,
-`__pycache__`, `.next`, `.turbo`, `.cache`, `.parcel-cache`); the dry run
-names those in the reasons.
+`.cache`, `.parcel-cache`) are **never backed up**. Untracked files that git
+does not ignore are backed up, except under dependency and cache directories
+(`node_modules`, `.venv`, `__pycache__`, `.next`, `.turbo`, `.cache`,
+`.parcel-cache`); the dry run names those in the reasons. A directory name such
+as `build` or `target` is not treated as regenerable when git tracks files
+inside it, so new source files beside tracked ones are backed up; dependency
+and cache directory names stay regenerable even in that case.
 
 Removal is opt-in: cleanup is a dry run unless `--apply` is passed (kernel
 `dryRun: false`). `removable-after-backup` entries are removed only after
