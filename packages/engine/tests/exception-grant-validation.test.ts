@@ -1,9 +1,10 @@
 import { createHmac } from 'node:crypto';
-import { asIsoOrNull, asJson, asString, createDb } from '@intentmeans/db';
+import { asIsoOrNull, asJson, asString } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, handleWebhook, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -57,7 +58,7 @@ describe('exception grant validation and honest revokes', () => {
   let deliverySeq = 0;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
