@@ -316,32 +316,60 @@ function EngineerPage({ state }: { state: ConsoleState | null }) {
 function HandoffPage({ state }: { state: ConsoleState | null }) {
   const pr = state?.pull_requests[0];
   const cleared = Boolean(pr?.cleared);
+  const humanVerdictAttached = Boolean(pr?.human_verdict_attached);
+  // Gate cleared is not a sealed verdict: green and the struck stamp require
+  // a human verdict attached to this SHA as well as a cleared gate.
+  const sealed = cleared && humanVerdictAttached;
+  if (!pr) {
+    return (
+      <section>
+        <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
+        <h1>From pinned handoff through the gate</h1>
+        <div className="card" data-testid="handoff-no-pr">
+          <div className="kicker">NO OPEN PR</div>
+          <p>No open pull request.</p>
+        </div>
+      </section>
+    );
+  }
   return (
     <section>
       <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
-      <h1>From pinned handoff to a cleared Green gate</h1>
+      <h1>
+        {sealed
+          ? 'From pinned handoff to a cleared Green gate'
+          : 'From pinned handoff through the gate'}
+      </h1>
       <div className="grid-2">
         <div className="card amber" data-testid="handoff-before">
           <div className="kicker">BEFORE · HANDOFF PINNED</div>
-          <p className="mono">SHA {pr?.head_sha_short}</p>
+          <p className="mono">SHA {pr.head_sha_short}</p>
           <UnsealedSocket>
             Waiting on commit split or Owner attestation. New push auto-refreshes SHA.
           </UnsealedSocket>
         </div>
-        <div className={`card ${cleared ? 'green' : ''}`} data-testid="handoff-after">
-          <div className="kicker">AFTER · GREEN CLEARED</div>
-          {cleared ? (
+        <div className={`card ${sealed ? 'green' : ''}`} data-testid="handoff-after">
+          <div className="kicker">
+            {sealed
+              ? 'AFTER · GREEN CLEARED'
+              : cleared
+                ? 'AFTER · GATE CLEARED · NO HUMAN VERDICT ATTACHED'
+                : 'AFTER · PENDING'}
+          </div>
+          {sealed ? (
             <StruckVerdictStamp
               title="SEALED · GATE CLEARED"
-              quote="Scope budget satisfied and linked clinical verdict verified."
-              meta={`SHA ${pr?.head_sha_short}`}
+              quote="Scope budget satisfied and a human verdict is attached to this SHA."
+              meta={`SHA ${pr.head_sha_short}`}
             />
+          ) : cleared ? (
+            <p>The gate is cleared with no human verdict attached.</p>
           ) : (
             <p>Gate stays Amber until the watched path-group budget is restored.</p>
           )}
         </div>
       </div>
-      <ProvenanceDrawer>Pinned SHA {pr?.head_sha}</ProvenanceDrawer>
+      <ProvenanceDrawer>Pinned SHA {pr.head_sha}</ProvenanceDrawer>
     </section>
   );
 }

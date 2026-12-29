@@ -66,6 +66,7 @@ export type ConsoleState = {
     github_repo_id: number;
     amber: boolean;
     cleared: boolean;
+    human_verdict_attached: boolean;
     path_group_limit: number;
     path_groups: Array<{ group: string; paths: string[]; over_limit: boolean }>;
     triggered_constraints: Array<{ id: string; invariant: string; touched: boolean }>;
