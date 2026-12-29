@@ -761,25 +761,30 @@ async function createPrincipal(
   const principalId = randomId(
     role === 'owner' ? 'own' : role === 'delegated_closer' ? 'cls' : 'wrk',
   );
-  await runtime.db.query(
-    `INSERT INTO principals (project_id, id, role, github_user_id, closer_scope) VALUES ($1, $2, $3, $4, $5::jsonb)`,
-    [
-      principal.projectId,
-      principalId,
-      role,
-      githubUserId,
-      closerScope ? JSON.stringify(closerScope) : null,
-    ],
-  );
-  const issued =
-    body.issue_token === false
-      ? null
-      : await issueToken(runtime.db, principal.projectId, principalId, principal.principalId);
-  return {
-    principal_id: principalId,
-    token: issued?.token,
-    expires_at: issued?.expiresAt,
-  };
+  return runtime.db.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO principals (project_id, id, role, github_user_id, closer_scope) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+      [
+        principal.projectId,
+        principalId,
+        role,
+        githubUserId,
+        closerScope ? JSON.stringify(closerScope) : null,
+      ],
+    );
+    const issued =
+      body.issue_token === false
+        ? null
+        : await issueToken(tx, principal.projectId, principalId, principal.principalId);
+    if (role === 'owner' && githubUserId !== null) {
+      await enqueuePrincipalPrs(tx, principal.projectId, githubUserId);
+    }
+    return {
+      principal_id: principalId,
+      token: issued?.token,
+      expires_at: issued?.expiresAt,
+    };
+  });
 }
 
 async function revokePrincipal(
