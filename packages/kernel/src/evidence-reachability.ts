@@ -2062,7 +2062,7 @@ export function analyzeReachability(options: {
     if (spec === modulePath) {
       suffix = '';
     } else if (spec.startsWith(`${modulePath}/`)) {
-      suffix = spec.slice(modulePath.length);
+      suffix = spec.slice(modulePath.length + 1);
     } else {
       return [];
     }
