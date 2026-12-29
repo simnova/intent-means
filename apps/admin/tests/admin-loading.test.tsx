@@ -1,8 +1,7 @@
-import { App } from '@intentmeans/admin';
-import { render, screen } from '@testing-library/react';
+import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -12,11 +11,7 @@ function json(data: unknown, status = 200) {
 }
 
 function renderAdminPage() {
-  return render(
-    <MemoryRouter initialEntries={['/admin']}>
-      <App />
-    </MemoryRouter>,
-  );
+  return openAdmin('/admin');
 }
 
 const demoProject = { project_id: 'prj_demo', name: 'Demo', role: 'owner' };
