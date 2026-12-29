@@ -1,10 +1,8 @@
-import { resetBootstrapCache } from '@intentmeans/admin';
 import '@testing-library/jest-dom/vitest';
-import { cleanup } from '@testing-library/react';
 import { afterEach } from 'vitest';
+import { closeAdmin } from './helpers/open-admin.js';
 
 afterEach(() => {
-  cleanup();
+  closeAdmin();
   sessionStorage.clear();
-  resetBootstrapCache();
 });

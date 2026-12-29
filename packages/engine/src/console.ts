@@ -10,6 +10,7 @@ import {
   asIso,
   asJson,
   asNumber,
+  asNumberOrNull,
   asString,
   asStringOrNull,
   rowDecision,
@@ -19,6 +20,7 @@ import {
 import { loadProjectPersonas, publicPersonaFromRow } from './personas.js';
 import { isLegacyNullReviewSurface, reviewSurfaceLegacyCutoffMs } from './review-surface.js';
 import type { Runtime } from './runtime.js';
+import { createSettlementProver } from './settlement-proof.js';
 
 type Json = Record<string, unknown>;
 
@@ -152,20 +154,46 @@ export async function getConsoleState(
       scopeStatus === 'spill' ||
       pathGroups.length > profile.scope_gate.amber_max_path_groups ||
       proofStatus === 'pending';
-    const humanVerdict = evidence.find(
-      (row) =>
-        asString(row.tier) === 'real_surface_verdict' &&
-        asStringOrNull(row.head_sha) === asString(pr.head_sha) &&
-        asString(row.result) === 'pass' &&
-        touched.every((constraintId) => {
-          const constraint = intent.constraints.find((item) => item.id === constraintId);
-          return reviewSurfaceSatisfies(
-            constraint?.requires_review_surface,
+    const prHeadSha = asString(pr.head_sha);
+    let hasShaPinnedPass = false;
+    let allTouchedPass = touched.length > 0;
+    for (const constraintId of touched) {
+      const constraint = intent.constraints.find((item) => item.id === constraintId);
+      if (!constraint) {
+        allTouchedPass = false;
+        break;
+      }
+      const pathless = !constraint.watch_paths || constraint.watch_paths.length === 0;
+      const candidates = evidence.filter(
+        (row) =>
+          asString(row.target_type) === 'constraint' &&
+          asString(row.target_id) === constraintId &&
+          asString(row.tier) === 'real_surface_verdict' &&
+          asString(row.result) !== 'info' &&
+          asStringOrNull(row.definition_sha256) === constraint.definition_sha256 &&
+          reviewSurfaceSatisfies(
+            constraint.requires_review_surface,
             asStringOrNull(row.review_surface),
             { legacyNull: rowLegacyNull(row) },
-          );
-        }),
-    );
+          ) &&
+          (pathless
+            ? asNumberOrNull(row.github_repo_id) === null && asStringOrNull(row.head_sha) === null
+            : asNumberOrNull(row.github_repo_id) === githubRepoId &&
+              asStringOrNull(row.head_sha) === prHeadSha),
+      );
+      candidates.sort(
+        (left, right) => (asNumberOrNull(right.seq) ?? 0) - (asNumberOrNull(left.seq) ?? 0),
+      );
+      const latest = candidates[0];
+      if (!latest || asString(latest.result) !== 'pass') {
+        allTouchedPass = false;
+        break;
+      }
+      if (!pathless) {
+        hasShaPinnedPass = true;
+      }
+    }
+    const humanVerdictAttached = allTouchedPass && hasShaPinnedPass;
     pullRequests.push({
       github_repo_id: githubRepoId,
       repo_full_name: repo ? asString(repo.repo_full_name) : String(githubRepoId),
@@ -182,74 +210,46 @@ export async function getConsoleState(
       triggered_constraints: triggered,
       amber,
       cleared: scopeStatus === 'ok' && proofStatus === 'verified',
-      human_verdict_attached: Boolean(humanVerdict),
+      human_verdict_attached: humanVerdictAttached,
       blast_radius: blastRadius,
       details,
     });
   }
 
-  const decisionViews = decisions.map((decision) => {
-    const decisionOutcome = intent.outcomes.find((item) => item.id === decision.outcome_id);
-    const rowSatisfiesDecision = (row: Record<string, unknown>): boolean => {
-      const rowSurface = asStringOrNull(row.review_surface);
-      const legacyNull = rowLegacyNull(row);
-      if (
-        !reviewSurfaceSatisfies(decisionOutcome?.requires_review_surface, rowSurface, {
-          legacyNull,
-        })
-      ) {
-        return false;
-      }
-      return decision.constraint_ids.every((constraintId) => {
-        if (asString(row.target_id) !== constraintId) {
-          return true;
-        }
-        const constraint = intent.constraints.find((item) => item.id === constraintId);
-        return reviewSurfaceSatisfies(constraint?.requires_review_surface, rowSurface, {
-          legacyNull,
-        });
-      });
-    };
-    const constraintProof = decision.constraint_ids.every((constraintId) =>
-      evidence.some(
-        (row) =>
-          asString(row.target_type) === 'constraint' &&
-          asString(row.target_id) === constraintId &&
-          asString(row.tier) === 'real_surface_verdict' &&
-          asString(row.result) === 'pass' &&
-          rowSatisfiesDecision(row),
-      ),
-    );
-    const constraintHuman = evidence.find(
-      (row) =>
-        asString(row.target_type) === 'constraint' &&
-        decision.constraint_ids.includes(asString(row.target_id)) &&
-        asString(row.tier) === 'real_surface_verdict' &&
-        asString(row.result) === 'pass' &&
-        rowSatisfiesDecision(row),
-    );
+  const proveContenders = createSettlementProver({
+    runtime,
+    profile,
+    intent,
+    repos,
+    openPrs: prs,
+    evidence,
+    legacyCutoff,
+  });
+  const decisionViews: Array<Record<string, unknown>> = [];
+  for (const decision of decisions) {
+    const proofs = await proveContenders(decision);
     const contenders = decision.contenders.map((contender, index) => {
-      const rows = evidence.filter(
+      const proof = proofs[index];
+      const human = proof?.humanVerdict;
+      const automated = evidence.filter(
         (row) =>
-          asString(row.target_type) === 'contender' && asString(row.target_id) === contender.id,
+          asString(row.target_type) === 'contender' &&
+          asString(row.target_id) === contender.id &&
+          asString(row.tier) === 'agent_harness',
       );
-      const human = rows.find(
-        (row) => asString(row.tier) === 'real_surface_verdict' && rowSatisfiesDecision(row),
-      );
-      const automated = rows.filter((row) => asString(row.tier) === 'agent_harness');
-      const linkedHuman = human ?? (index === 0 && constraintProof ? constraintHuman : undefined);
       return {
         ...contender,
-        proof_attached: Boolean(linkedHuman),
-        human_verdict: linkedHuman
+        current_head_sha: proof?.currentHeadSha ?? null,
+        proof_attached: Boolean(proof?.proof),
+        human_verdict: human
           ? {
-              result: asString(linkedHuman.result),
-              summary: asStringOrNull(linkedHuman.summary),
-              review_surface: asStringOrNull(linkedHuman.review_surface),
-              environment_tier: asStringOrNull(linkedHuman.environment_tier),
-              actor_id: asString(linkedHuman.actor_id),
-              head_sha: asStringOrNull(linkedHuman.head_sha),
-              persona: personaByPrincipal.get(asString(linkedHuman.actor_id)) ?? null,
+              result: asString(human.result),
+              summary: asStringOrNull(human.summary),
+              review_surface: asStringOrNull(human.review_surface),
+              environment_tier: asStringOrNull(human.environment_tier),
+              actor_id: asString(human.actor_id),
+              head_sha: asStringOrNull(human.head_sha),
+              persona: personaByPrincipal.get(asString(human.actor_id)) ?? null,
             }
           : null,
         automated_runs: automated.map((row) => ({
@@ -265,27 +265,29 @@ export async function getConsoleState(
         })),
       };
     });
-    const winnerHuman = evidence.find(
-      (row) =>
-        asString(row.tier) === 'real_surface_verdict' &&
-        rowSatisfiesDecision(row) &&
-        ((asString(row.target_type) === 'decision' && asString(row.target_id) === decision.id) ||
-          (asString(row.target_type) === 'contender' &&
-            decision.contenders.some((contender) => contender.id === asString(row.target_id)))),
-    );
-    const proofAttached = Boolean(winnerHuman) || constraintProof;
-    return {
+    // Two proven contenders need a human choice, so neither is offered.
+    const provenIndexes =
+      decision.status === 'awaiting_real_surface'
+        ? proofs.flatMap((proof, index) => (proof.verifiedHeadSha ? [index] : []))
+        : [];
+    const settleIndex = provenIndexes.length === 1 ? provenIndexes[0] : undefined;
+    decisionViews.push({
       ...publicDecision(decision),
       contenders,
-      proof_attached: proofAttached,
-      settle_unlocked:
-        decision.status === 'awaiting_real_surface' && proofAttached && constraintProof,
+      proof_attached:
+        contenders.some((contender) => contender.proof_attached) ||
+        (decision.status === 'certified' && decision.verdict?.result === 'pass'),
+      settle_unlocked: settleIndex !== undefined,
+      settleable_contender_id:
+        settleIndex === undefined ? null : (decision.contenders[settleIndex]?.id ?? null),
+      verified_head_sha:
+        settleIndex === undefined ? null : (proofs[settleIndex]?.verifiedHeadSha ?? null),
       current_head_sha:
         pullRequests.find((pr) => pr.head_branch === decision.contenders[0]?.ref)?.head_sha ??
         decision.contenders[0]?.ref ??
         null,
-    };
-  });
+    });
+  }
 
   const boundedContexts = await loadBoundedContexts(runtime.db, principal.projectId);
   const glossaryTerms = await loadGlossaryTerms(runtime.db, principal.projectId);
@@ -367,20 +369,31 @@ export async function confirmHumanVerdict(
   const body = asObject(bodyUnknown);
   const expectedHead =
     typeof body.expected_head_sha === 'string' ? body.expected_head_sha.trim() : '';
-  const githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : null;
-  const prNumber = typeof body.pr_number === 'number' ? body.pr_number : null;
-  if (expectedHead && githubRepoId && prNumber) {
-    const rows = await runtime.db.query(
-      `SELECT head_sha FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND pr_number = $3`,
-      [principal.projectId, githubRepoId, prNumber],
+  const githubRepoId = body.github_repo_id;
+  const prNumber = body.pr_number;
+  if (!expectedHead) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'expected_head_sha is required');
+  }
+  if (typeof githubRepoId !== 'number' || !Number.isInteger(githubRepoId) || githubRepoId <= 0) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'github_repo_id must be a positive integer');
+  }
+  if (typeof prNumber !== 'number' || !Number.isInteger(prNumber) || prNumber <= 0) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'pr_number must be a positive integer');
+  }
+  const rows = await runtime.db.query(
+    `SELECT head_sha FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND pr_number = $3`,
+    [principal.projectId, githubRepoId, prNumber],
+  );
+  const row = rows[0];
+  if (!row) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown PR in project');
+  }
+  const current = asString(row.head_sha);
+  if (current !== expectedHead) {
+    throw new IntentMeansError(
+      'SHA_MISMATCH',
+      'STALE_HEAD: a newer commit landed mid-review; verdict blocked',
     );
-    const current = rows[0] ? asString(rows[0].head_sha) : null;
-    if (current && current !== expectedHead && !current.startsWith(expectedHead)) {
-      throw new IntentMeansError(
-        'SHA_MISMATCH',
-        'STALE_HEAD: a newer commit landed mid-review; verdict blocked',
-      );
-    }
   }
   return { ok: true, stale: false };
 }
