@@ -11,7 +11,7 @@ import {
   pathTreeSha,
 } from '@intentmeans/kernel';
 import { blastRadiusForPaths } from './domain-model.js';
-import { enqueuePrincipalPrs } from './events.js';
+import { enqueuePrincipalPrs, enqueueSiblingPrs } from './events.js';
 import {
   asBoolean,
   asIso,
@@ -196,7 +196,7 @@ async function evaluateLeasedPr(
   }) => {
     const liveState = live.state === 'closed' || live.state === 'merged' ? live.state : 'open';
     const headChanged = live.head_sha !== asString(row.head_sha);
-    await runtime.db.query(
+    const updated = await runtime.db.query(
       `UPDATE pr_evaluations
        SET head_sha = $3,
            base_branch = COALESCE($4, base_branch),
@@ -208,12 +208,14 @@ async function evaluateLeasedPr(
            check_run_head_sha = CASE WHEN $7 THEN NULL ELSE check_run_head_sha END,
            exception_id = CASE WHEN $7 THEN NULL ELSE exception_id END,
            needs_eval = CASE WHEN $5 = 'open' THEN true ELSE false END,
+           publish_pending = CASE WHEN $5 = 'open' THEN publish_pending ELSE false END,
            eval_generation = eval_generation + 1,
            next_run_at = now(),
            lease_owner = NULL,
            leased_until = NULL
        WHERE github_repo_id = $1 AND pr_number = $2
-         AND eval_generation = $8 AND lease_owner = $9`,
+         AND eval_generation = $8 AND lease_owner = $9
+       RETURNING pr_number`,
       [
         githubRepoId,
         prNumber,
@@ -226,6 +228,32 @@ async function evaluateLeasedPr(
         leaseOwner,
       ],
     );
+    if (updated.length === 0 || liveState === 'open') {
+      return;
+    }
+    await enqueueSiblingPrs(
+      runtime.db,
+      githubRepoId,
+      live.head_sha,
+      prNumber,
+      asString(repo.default_branch),
+    );
+    if (asNumberOrNull(row.head_repo_id) !== githubRepoId) {
+      return;
+    }
+    const headBranch = asString(row.head_branch);
+    const others = await runtime.db.query(
+      `SELECT pr_number FROM pr_evaluations
+       WHERE github_repo_id = $1 AND head_branch = $2 AND pr_state = 'open' AND head_repo_id = github_repo_id AND pr_number <> $3`,
+      [githubRepoId, headBranch, prNumber],
+    );
+    if (others.length === 0) {
+      await runtime.db.query(
+        `UPDATE branch_scopes SET closed_at = now(), closed_by_pr = $4
+         WHERE project_id = $1 AND github_repo_id = $2 AND branch = $3 AND closed_at IS NULL`,
+        [projectId, githubRepoId, headBranch, prNumber],
+      );
+    }
   };
   let files: ChangedFile[] = [];
   // biome-ignore lint/suspicious/noExplicitAny: eval state
@@ -266,7 +294,9 @@ async function evaluateLeasedPr(
     }
     if (
       liveBefore.head_sha !== asString(row.head_sha) ||
-      (liveBefore.base_branch && liveBefore.base_branch !== asString(row.base_branch))
+      (liveBefore.base_branch && liveBefore.base_branch !== asString(row.base_branch)) ||
+      liveBefore.state === 'closed' ||
+      liveBefore.state === 'merged'
     ) {
       await syncLivePr(liveBefore);
       await runtime.db.query(
@@ -294,7 +324,9 @@ async function evaluateLeasedPr(
     }
     if (
       liveAfter.head_sha !== asString(row.head_sha) ||
-      (liveAfter.base_branch && liveAfter.base_branch !== asString(row.base_branch))
+      (liveAfter.base_branch && liveAfter.base_branch !== asString(row.base_branch)) ||
+      liveAfter.state === 'closed' ||
+      liveAfter.state === 'merged'
     ) {
       await syncLivePr(liveAfter);
       await runtime.db.query(

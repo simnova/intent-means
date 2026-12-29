@@ -181,6 +181,12 @@ p {
   background: var(--fi-carbon);
   color: var(--fi-cartridge);
 }
+.card.carbon p {
+  color: var(--fi-channel);
+}
+.card.carbon .kicker {
+  color: var(--fi-orange);
+}
 .card.green {
   border-color: var(--fi-green);
 }
@@ -233,6 +239,15 @@ p {
 }
 .review-surface-badge.unspecified {
   color: var(--fi-carbon);
+}
+.environment-tier-label {
+  display: inline-block;
+  margin-top: 6px;
+  margin-left: 8px;
+  font-family: "PT Mono", monospace;
+  font-size: 11px;
+  color: var(--fi-graphite);
+  overflow-wrap: anywhere;
 }
 
 .switch {

@@ -2,8 +2,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
-import { createDb } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const ID = '017_merge_group_base_sha.sql';
 const PACKAGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -16,7 +16,7 @@ describe('migration 017 merge group base_sha', () => {
   });
 
   it('adds a nullable base_sha on a fresh database', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const applied = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
     expect(applied.map((row) => row.id)).toContain(ID);
     const columns = await db.query(

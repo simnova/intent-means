@@ -1,5 +1,4 @@
 import { createHmac } from 'node:crypto';
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -10,6 +9,7 @@ import {
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const BASE = 'cccccccccccccccccccccccccccccccccccccccc';
 const HEAD = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -55,7 +55,7 @@ describe('merge group base..head range', () => {
       { filename: 'packages/auth/login.ts', status: 'modified' },
       { filename: 'docs/readme.md', status: 'modified' },
     ]);
-    runtime = createRuntime(await createDb({ usePglite: true }), github, {
+    runtime = createRuntime(await openTestDb(), github, {
       webhookSecret: 'webhook-secret',
       githubAppId: '99',
       autoReconcile: false,

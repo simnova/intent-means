@@ -1,8 +1,7 @@
-import { App } from '@intentmeans/admin';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -29,11 +28,7 @@ describe('admin pages', () => {
       }),
     );
 
-    render(
-      <MemoryRouter initialEntries={['/admin']}>
-        <App />
-      </MemoryRouter>,
-    );
+    openAdmin('/admin');
 
     expect(await screen.findByTestId('admin-sign-in')).toHaveAttribute(
       'href',
@@ -154,11 +149,7 @@ describe('admin pages', () => {
       }),
     );
 
-    render(
-      <MemoryRouter initialEntries={['/admin']}>
-        <App />
-      </MemoryRouter>,
-    );
+    openAdmin('/admin');
 
     expect(await screen.findByTestId('project-switcher')).toBeInTheDocument();
     await screen.findByRole('option', { name: /Demo \(owner\)/ });
