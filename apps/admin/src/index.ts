@@ -4,6 +4,6 @@ export {
   type GlossaryTermView,
   resetBootstrapCache,
 } from './api';
-export { ReviewSurfaceBadge, ReviewSurfaceChoice } from './components';
+export { LockedIntentBar, ReviewSurfaceBadge, ReviewSurfaceChoice } from './components';
 export { BoundedContextMap, UbiquitousLanguageList } from './domain-model';
 export { mountAdmin } from './main';
