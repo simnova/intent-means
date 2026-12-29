@@ -369,34 +369,32 @@ describe('LiveGithubClient installation-scoped lookups', () => {
     await expect(client.getCommitParents(5, 'acme/widgets', 'abc1234')).resolves.toEqual([]);
   });
 
-  it('finds merged pulls by sha directly or through a parent commit', async () => {
+  it('finds merged pulls only by exact merge_commit_sha', async () => {
     const client = makeClient();
-    stubFetch((url) => {
-      if (url.includes('/commits/abc1234/pulls')) {
-        return jsonResponse([{ merged_at: '2026-01-01T00:00:00Z', merge_commit_sha: 'abc1234' }]);
-      }
-      return jsonResponse({}, 404);
-    });
+    const merged = (sha: string) => [{ merged_at: '2026-01-01T00:00:00Z', merge_commit_sha: sha }];
+    stubFetch((url) =>
+      url.endsWith('/commits/abc1234/pulls')
+        ? jsonResponse(merged('abc1234'))
+        : jsonResponse({}, 404),
+    );
     await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(true);
 
-    stubFetch((url) => {
-      if (url.includes('/commits/abc1234/pulls')) return jsonResponse([]);
+    const requests = stubFetch((url) => {
+      if (url.endsWith('/commits/abc1234/pulls')) return jsonResponse([]);
       if (url.endsWith('/commits/abc1234')) return jsonResponse({ parents: [{ sha: 'parent1' }] });
-      if (url.includes('/commits/parent1/pulls')) {
-        return jsonResponse([{ merged_at: '2026-01-01T00:00:00Z', merge_commit_sha: 'parent1' }]);
-      }
-      return jsonResponse({}, 404);
-    });
-    await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(true);
-
-    stubFetch((url) => {
-      if (url.includes('/pulls')) return jsonResponse([]);
-      if (url.endsWith('/commits/abc1234')) return jsonResponse({ parents: [{ sha: 'parent1' }] });
+      if (url.endsWith('/commits/parent1/pulls')) return jsonResponse(merged('parent1'));
       return jsonResponse({}, 404);
     });
     await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(false);
+    expect(requests.some((r) => r.url.includes('parent1'))).toBe(false);
 
-    stubFetch(() => jsonResponse({}, 404));
+    // A PR that contains the commit but merged as another SHA, or is not merged, is no match.
+    stubFetch(() =>
+      jsonResponse([...merged('other'), { merged_at: null, merge_commit_sha: 'abc1234' }]),
+    );
+    await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(false);
+
+    stubFetch(() => jsonResponse({}, 500));
     await expect(client.findMergedPullBySha(5, 'acme/widgets', 'abc1234')).resolves.toBe(false);
   });
 });

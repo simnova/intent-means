@@ -246,7 +246,9 @@ async function handlePush(
       asString(repo.repo_full_name),
       after,
     );
-    for (const parent of parents) {
+    // The first parent is the previous branch tip, so its PR says nothing about this commit.
+    // Only the merged-in parents of a merge commit can associate it with a PR.
+    for (const parent of parents.slice(1)) {
       if (
         await runtime.github.findMergedPullBySha(
           asNumber(repo.installation_id),
