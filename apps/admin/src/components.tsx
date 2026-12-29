@@ -179,6 +179,7 @@ export function ThrowSwitch({
   tone = 'default',
   testId,
   disabled,
+  pressed,
   onClick,
   type = 'button',
 }: {
@@ -186,6 +187,7 @@ export function ThrowSwitch({
   tone?: 'default' | 'primary' | 'go' | 'dark';
   testId: string;
   disabled?: boolean;
+  pressed?: boolean;
   onClick?: () => void;
   type?: 'button' | 'submit';
 }) {
@@ -196,6 +198,7 @@ export function ThrowSwitch({
       className={`switch${toneClass}`}
       data-testid={testId}
       disabled={disabled}
+      aria-pressed={pressed}
       onClick={onClick}
     >
       {children}

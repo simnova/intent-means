@@ -72,10 +72,12 @@ function Shell({
       <div className="main">
         {dogfood ? (
           <>
-            <div className="persona-bar" role="tablist" aria-label="Dogfood project">
+            {/* biome-ignore lint/a11y/useSemanticElements: keep the existing div layout; role="group" with aria-label exposes this switcher to assistive tech */}
+            <div className="persona-bar" role="group" aria-label="Dogfood project">
               <ThrowSwitch
                 testId="project-openclinxr"
                 tone={dogfoodProject === 'openclinxr' ? 'dark' : 'default'}
+                pressed={dogfoodProject === 'openclinxr'}
                 onClick={() => setDogfoodProject('openclinxr')}
               >
                 OpenClinXR
@@ -83,17 +85,20 @@ function Shell({
               <ThrowSwitch
                 testId="project-intentmeans"
                 tone={dogfoodProject === 'intentmeans' ? 'dark' : 'default'}
+                pressed={dogfoodProject === 'intentmeans'}
                 onClick={() => setDogfoodProject('intentmeans')}
               >
                 IntentMeans self-model
               </ThrowSwitch>
             </div>
-            <div className="persona-bar" role="tablist" aria-label="Dogfood persona">
+            {/* biome-ignore lint/a11y/useSemanticElements: keep the existing div layout; role="group" with aria-label exposes this switcher to assistive tech */}
+            <div className="persona-bar" role="group" aria-label="Dogfood persona">
               {(['engineer', 'closer', 'owner'] as const).map((key) => (
                 <ThrowSwitch
                   key={key}
                   testId={`persona-${key}`}
                   tone={persona === key ? 'dark' : 'default'}
+                  pressed={persona === key}
                   onClick={() => setPersona(key)}
                 >
                   {key}
