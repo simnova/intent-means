@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { LanTeamClient, startLanTeamServer } from '../packages/kernel/dist/index.js';
+import { LanTeamClient } from '../packages/kernel/dist/index.js';
 import { buildBootstrapPrompt, buildLaunchSpec } from './lan-coord.mjs';
 import {
   cursorScopeKey,
@@ -12,6 +12,7 @@ import {
   getSavedCursor,
   readCursorState,
 } from './lan-state.mjs';
+import { startLanTeamServer } from './lan-test-server.mjs';
 
 describe('bothy followups', () => {
   let tmpDir;
@@ -438,6 +439,35 @@ describe('bothy followups', () => {
       deliver: async () => {},
     });
     assert.equal(getSavedCursor(readCursorState(longPath)), 3);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('seeds a new cursor file from the old name only when the old name is unambiguous', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'im-legacy-cursor-'));
+    const cursors = path.join(dir, 'state', 'cursors');
+    mkdirSync(cursors, { recursive: true });
+    const scope = cursorScopeKey('intent-means', { command: 'dm-inbox' });
+    const oldScope = scope.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const seed = (agent, sinceSeq) =>
+      writeFileSync(
+        path.join(cursors, `node1__${agent}__${oldScope}.json`),
+        JSON.stringify({ sinceSeq }),
+      );
+
+    seed('agent1', 41);
+    const seeded = cursorStatePath(dir, 'node1', 'agent1', scope);
+    assert.equal(getSavedCursor(readCursorState(seeded)), 41);
+    // Only seeds a missing file: a later change to the old one is ignored.
+    seed('agent1', 2);
+    cursorStatePath(dir, 'node1', 'agent1', scope);
+    assert.equal(getSavedCursor(readCursorState(seeded)), 41);
+
+    // 'bot:a' and 'bot@a' both wrote bot_a under the old naming.
+    seed('bot_a', 9);
+    for (const agent of ['bot:a', 'bot@a']) {
+      const ambiguous = cursorStatePath(dir, 'node1', agent, scope);
+      assert.equal(readCursorState(ambiguous), null);
+    }
     rmSync(dir, { recursive: true, force: true });
   });
 

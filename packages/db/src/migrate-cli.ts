@@ -1,5 +1,4 @@
-// Self-import keeps createDb a non-test consumer for architecture rule A.
-import { createDb } from '@intentmeans/db';
+import { createDb } from './connect.js';
 
 const db = await createDb();
 await db.close();

@@ -85,6 +85,9 @@ export function matchDecisionsForPull(args: {
   return matched;
 }
 
+const HEX_REF = /^[0-9a-f]+$/i;
+const ABBREVIATED_SHA_REF = /^[0-9a-f]{7,40}$/i;
+
 export function resolveContenderId(args: {
   decision: DecisionRecord;
   githubRepoId: number;
@@ -98,14 +101,30 @@ export function resolveContenderId(args: {
   const repoContenders = args.decision.contenders.filter(
     (contender) => contender.github_repo_id === args.githubRepoId,
   );
-  const byRef = repoContenders.find(
+  // Exact matches (branch, or full SHA compared case-insensitively) win
+  // across every contender before any abbreviated-SHA prefix is considered.
+  // An empty ref never matches.
+  const exact = repoContenders.find(
     (contender) =>
-      contender.ref === args.headBranch ||
-      contender.ref === args.headSha ||
-      args.headSha.startsWith(contender.ref),
+      contender.ref !== '' &&
+      (contender.ref === args.headBranch ||
+        contender.ref === args.headSha ||
+        (HEX_REF.test(contender.ref) &&
+          contender.ref.toLowerCase() === args.headSha.toLowerCase())),
   );
-  if (byRef) {
-    return byRef.id;
+  if (exact) {
+    return exact.id;
+  }
+  const headSha = args.headSha.toLowerCase();
+  const abbreviated = repoContenders.filter(
+    (contender) =>
+      ABBREVIATED_SHA_REF.test(contender.ref) && headSha.startsWith(contender.ref.toLowerCase()),
+  );
+  if (abbreviated.length === 1) {
+    return abbreviated[0]?.id ?? null;
+  }
+  if (abbreviated.length > 1) {
+    return null;
   }
   if (isRuling(args.decision)) {
     return defaultWinnerId(args.decision);

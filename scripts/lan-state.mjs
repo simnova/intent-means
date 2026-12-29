@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 
 const MAX_NAME_PART_LEN = 120;
@@ -21,6 +29,29 @@ function safeName(value, maxLength = MAX_NAME_PART_LEN) {
   // original value, so distinct identities never share one cursor file.
   const suffix = `-${createHash('sha256').update(original).digest('hex').slice(0, HASH_HEX_LEN)}`;
   return `${sanitized.slice(0, maxLength - suffix.length)}${suffix}`;
+}
+
+/**
+ * Copies a cursor saved under the pre-hash file name to its new name, so an
+ * upgrade does not replay old messages. Skipped when the old name could belong
+ * to more than one identity: node or agent was sanitized, or a part was cut.
+ */
+function seedFromLegacyCursor(filePath, nodePart, agentPart, scope) {
+  if (existsSync(filePath)) return;
+  const sanitize = (value) =>
+    String(value ?? '')
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]+/g, '_') || 'default';
+  const parts = [nodePart, agentPart, scope].map(sanitize);
+  if (parts[0] !== String(nodePart) || parts[1] !== String(agentPart)) return;
+  if (parts.some((part) => part.length > MAX_NAME_PART_LEN)) return;
+  const legacyPath = path.join(path.dirname(filePath), `${parts.join('__')}.json`);
+  if (legacyPath === filePath || !existsSync(legacyPath)) return;
+  try {
+    copyFileSync(legacyPath, filePath, constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
 }
 
 export function resolveConfigDir(configPath) {
@@ -56,6 +87,7 @@ export function cursorStatePath(configDir, nodeId, agent, projectId) {
   if (!resolved.startsWith(cursorsDir + path.sep)) {
     throw new Error('Invalid cursor state path');
   }
+  seedFromLegacyCursor(resolved, nodePart, agentPart, projectId);
   return resolved;
 }
 
