@@ -1111,19 +1111,31 @@ function OwnerPage({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const decision = selectedDecision(decisions, selectedId);
   const target = settlementTarget(decision);
-  const [error, setError] = useState<string | null>(null);
+  const [pendingDecisionId, setPendingDecisionId] = useState<string | null>(null);
+  const [error, setError] = useState<{ decisionId: string; message: string } | null>(null);
+  const activeError = error && error.decisionId === decision?.id ? error.message : null;
 
   async function requestHumanProof() {
-    setError(null);
+    const decisionId = decision?.id;
+    if (!decisionId || pendingDecisionId) {
+      return;
+    }
+    setError((current) => (current?.decisionId === decisionId ? null : current));
+    setPendingDecisionId(decisionId);
     try {
       await callTool(token, 'record_note', {
         kind: 'blocker',
-        ref_id: decision?.id ?? 'decision',
-        message: `Request human proof for ${decision?.id ?? 'decision'}`,
+        ref_id: decisionId,
+        message: `Request human proof for ${decisionId}`,
       });
       await onDone();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Request human proof failed');
+      setError({
+        decisionId,
+        message: err instanceof Error ? err.message : 'Request human proof failed',
+      });
+    } finally {
+      setPendingDecisionId((current) => (current === decisionId ? null : current));
     }
   }
   return (
@@ -1216,7 +1228,7 @@ function OwnerPage({
         <ThrowSwitch
           testId="request-human-proof"
           tone="primary"
-          disabled={!decision}
+          disabled={!decision || pendingDecisionId !== null}
           onClick={() => void requestHumanProof()}
         >
           REQUEST HUMAN PROOF
@@ -1237,7 +1249,7 @@ function OwnerPage({
           </ThrowSwitch>
         )}
       </div>
-      {error ? <p role="alert">{error}</p> : null}
+      {activeError ? <p role="alert">{activeError}</p> : null}
       <LockedIntentBar
         intentVersion={state?.project.intent_version}
         constraints={(decision?.constraint_ids ?? state?.locked_constraints ?? []).map((item) =>
