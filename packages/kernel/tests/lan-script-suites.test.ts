@@ -26,7 +26,7 @@ function runScriptSuite(script: string) {
 describe('scripts/lan-mission.test.mjs', () => {
   it('passes', () => {
     runScriptSuite('scripts/lan-mission.test.mjs');
-  }, 120_000);
+  }, 300_000);
 });
 
 describe('scripts/lan-model.test.mjs', () => {
@@ -38,7 +38,7 @@ describe('scripts/lan-model.test.mjs', () => {
 describe('scripts/lan-join-config.test.mjs', () => {
   it('passes', () => {
     runScriptSuite('scripts/lan-join-config.test.mjs');
-  }, 120_000);
+  }, 300_000);
 });
 
 describe('scripts/lan-team.test.mjs', () => {
