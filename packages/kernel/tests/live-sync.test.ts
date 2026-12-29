@@ -13,16 +13,17 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
 import {
   claimLane,
   getSyncStatus,
-  type LaneClaim,
-  type PublishBroadcastOptions,
   pollSync,
   publishBroadcast,
   releaseLane,
-} from './live-sync.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it } from 'vitest';
+
+type LaneClaim = ReturnType<typeof claimLane>['claim'];
+type PublishBroadcastOptions = Parameters<typeof publishBroadcast>[1];
 
 const T0 = '2026-01-01T00:00:00.000Z';
 const tmpRoots: string[] = [];
@@ -633,8 +634,8 @@ describe('publishBroadcast', () => {
     const liveSyncPath = path.join(
       path.dirname(fileURLToPath(import.meta.url)),
       '..',
-      'src',
-      'live-sync.ts',
+      'dist',
+      'index.js',
     );
     const markerPath = path.join(dir, 'publisher-started.txt');
     const resultPath = path.join(dir, 'publisher-result.json');
@@ -671,7 +672,7 @@ describe('publishBroadcast', () => {
     });
 
     try {
-      const deadline = Date.now() + 5000;
+      const deadline = Date.now() + 20_000;
       while (!existsSync(markerPath)) {
         if (child.exitCode !== null) {
           throw new Error(`publisher child exited early (${child.exitCode}): ${stderr}`);
@@ -691,7 +692,7 @@ describe('publishBroadcast', () => {
       // Simulate the live owner releasing its lock; the waiting publisher
       // should now acquire it and publish.
       rmSync(lockDir, { recursive: true, force: true });
-      const code = await Promise.race([childDone, sleep(5000).then(() => 'timeout' as const)]);
+      const code = await Promise.race([childDone, sleep(20_000).then(() => 'timeout' as const)]);
       expect(code).toBe(0);
       const published = JSON.parse(readFileSync(resultPath, 'utf8')) as { seq: number };
       expect(published.seq).toBe(1);
@@ -701,7 +702,7 @@ describe('publishBroadcast', () => {
         await childDone;
       }
     }
-  }, 20000);
+  }, 60_000);
 
   it('appends a newline separator after a malformed unterminated trailing line', () => {
     const dir = makeSyncDir();

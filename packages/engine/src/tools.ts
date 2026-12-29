@@ -29,6 +29,7 @@ import {
   type AuthPrincipal,
   authenticateBearer,
   closerAllowsConstraint,
+  closerAllowsSurface,
   requireOwner,
   requireRole,
 } from './auth.js';
@@ -865,10 +866,15 @@ async function revokeToken(
   requireOwner(principal);
   const body = asObject(bodyUnknown);
   const tokenId = requireString(body, 'token_id');
-  await runtime.db.query(`UPDATE tokens SET revoked_at = now() WHERE project_id = $1 AND id = $2`, [
-    principal.projectId,
-    tokenId,
-  ]);
+  const updated = await runtime.db.query(
+    `UPDATE tokens SET revoked_at = now()
+     WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL
+     RETURNING id`,
+    [principal.projectId, tokenId],
+  );
+  if (!updated[0]) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown token');
+  }
   return { token_id: tokenId, revoked: true };
 }
 
@@ -1421,6 +1427,26 @@ async function claimBranchScope(
       } else if (holderFrozen && asString(existing[0].holder_id) === principal.principalId) {
         throw new IntentMeansError('FROZEN', 'Principal is frozen');
       } else {
+        let immutableField: string | null = null;
+        if (outcomeId !== asStringOrNull(existing[0].outcome_id)) {
+          immutableField = 'outcome_id';
+        } else if (
+          decisionId !== undefined &&
+          decisionId !== asStringOrNull(existing[0].decision_id)
+        ) {
+          immutableField = 'decision_id';
+        } else if (
+          contenderId !== undefined &&
+          contenderId !== asStringOrNull(existing[0].contender_id)
+        ) {
+          immutableField = 'contender_id';
+        }
+        if (immutableField) {
+          throw new IntentMeansError(
+            'VALIDATION_ERROR',
+            `${immutableField} is immutable on an open branch scope; release the scope first and re-claim it to change ${immutableField}`,
+          );
+        }
         const oldPaths = asJson<string[]>(existing[0].paths);
         const pathsChanged = JSON.stringify(oldPaths) !== JSON.stringify(paths);
         const oldAdvisory = asJson<string[]>(existing[0].advisory_paths ?? []);
@@ -1721,6 +1747,15 @@ export async function recordEvidence(
       throw new IntentMeansError('NOT_FOUND', 'Unknown outcome');
     }
     definitionSha = outcome.definition_sha256;
+    // closer_scope carries surfaces and constraint ids only, never outcome
+    // ids, so a delegated_closer can never stamp a human verdict on an
+    // outcome. agent_harness evidence is unaffected.
+    if (principal.role === 'delegated_closer' && tier === 'real_surface_verdict') {
+      throw new IntentMeansError(
+        'FORBIDDEN_SCOPE',
+        'delegated_closer cannot stamp real_surface_verdict on an outcome',
+      );
+    }
   } else if (targetType === 'decision' || targetType === 'contender') {
     if (principal.role === 'delegated_closer' && targetType === 'contender') {
       throw new IntentMeansError('FORBIDDEN_ROLE', 'delegated_closer cannot grade contenders');
@@ -1734,6 +1769,31 @@ export async function recordEvidence(
       throw new IntentMeansError('NOT_FOUND', 'Unknown decision');
     }
     const decision = rowDecision(decisions[0]);
+    // Same closer_scope rules as select_winner: a delegated_closer may only
+    // stamp a human verdict on a decision whose surface and every
+    // constraint are in scope. agent_harness evidence is unaffected, and
+    // the contender ban above still applies to closers regardless of tier.
+    if (
+      targetType === 'decision' &&
+      tier === 'real_surface_verdict' &&
+      principal.role === 'delegated_closer'
+    ) {
+      if (!closerAllowsSurface(principal, decision.surface)) {
+        throw new IntentMeansError('FORBIDDEN_SCOPE', 'decision.surface is outside closer_scope');
+      }
+      if (decision.constraint_ids.length === 0) {
+        throw new IntentMeansError(
+          'FORBIDDEN_SCOPE',
+          'delegated_closer verdict requires non-empty constraint_ids',
+        );
+      }
+      if (!decision.constraint_ids.every((id) => closerAllowsConstraint(principal, id))) {
+        throw new IntentMeansError(
+          'FORBIDDEN_SCOPE',
+          'decision.constraint_ids must be a subset of closer_scope',
+        );
+      }
+    }
     if (targetType === 'contender') {
       if (!decision.contenders.some((contender) => contender.id === targetId)) {
         throw new IntentMeansError('NOT_FOUND', 'Unknown contender');
@@ -2173,6 +2233,54 @@ export async function grantException(
   if (githubRepoId !== null) {
     await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);
   }
+  // Validate scope_value before writing anything: an exception the scope
+  // gate can never honour must fail loudly instead of returning an id.
+  const rawScopeValue = body.scope_value;
+  if (!rawScopeValue || typeof rawScopeValue !== 'object' || Array.isArray(rawScopeValue)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'scope_value is required');
+  }
+  const scopeValue = rawScopeValue as Record<string, unknown>;
+  let validatedScopeValue: Record<string, unknown>;
+  if (scopeType === 'paths') {
+    const rawPaths = scopeValue.paths;
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'scope_value.paths must be a non-empty string array',
+      );
+    }
+    // parsePaths validates each entry with normalizePrefix ('' stays valid
+    // and means repo-wide) and enforces the entry length cap.
+    const paths = parsePaths(rawPaths);
+    if (paths.length === 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'scope_value.paths must be a non-empty string array',
+      );
+    }
+    validatedScopeValue = { paths };
+  } else {
+    const outcomeId = scopeValue.outcome_id;
+    if (typeof outcomeId !== 'string' || outcomeId.length === 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'scope_value.outcome_id must be a non-empty string',
+      );
+    }
+    const intent = await loadCurrentIntent(
+      runtime.db,
+      principal.projectId,
+      asNumber(project.intent_version),
+    );
+    const outcome = intent.outcomes.find(
+      (item) => item.id === outcomeId && item.status === 'active',
+    );
+    if (!outcome) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown active outcome');
+    }
+    validatedScopeValue = { outcome_id: outcomeId };
+  }
+  const reason = requireString(body, 'reason');
   const exceptionId = randomId('exc');
   const expiresAt = new Date(Date.now() + ttlHours * 60 * 60 * 1000).toISOString();
   await runtime.db.query(
@@ -2184,8 +2292,8 @@ export async function grantException(
       githubRepoId,
       principal.principalId,
       scopeType,
-      JSON.stringify(body.scope_value ?? {}),
-      requireString(body, 'reason'),
+      JSON.stringify(validatedScopeValue),
+      reason,
       expiresAt,
     ],
   );
@@ -2208,10 +2316,21 @@ async function revokeException(
   const body = asObject(bodyUnknown);
   const exceptionId = requireString(body, 'exception_id');
   await runtime.db.transaction(async (tx) => {
-    await tx.query(
-      `UPDATE exceptions SET revoked_at = now() WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL`,
+    const updated = await tx.query(
+      `UPDATE exceptions SET revoked_at = now()
+       WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL
+       RETURNING id`,
       [principal.projectId, exceptionId],
     );
+    if (!updated[0]) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown exception');
+    }
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'exception_changed',
+      refId: exceptionId,
+      principalId: principal.principalId,
+    });
     await enqueueProjectPrs(tx, principal.projectId);
   });
   return { exception_id: exceptionId, revoked: true };

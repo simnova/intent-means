@@ -1,7 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -12,6 +11,7 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const distDir = join(dirname(fileURLToPath(import.meta.url)), '../dist');
 const shippedEngine = readdirSync(distDir)
@@ -23,7 +23,7 @@ describe('dev console secrets and reset scope', () => {
   let runtime: Runtime;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
