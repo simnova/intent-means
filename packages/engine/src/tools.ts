@@ -29,6 +29,7 @@ import {
   type AuthPrincipal,
   authenticateBearer,
   closerAllowsConstraint,
+  closerAllowsSurface,
   requireOwner,
   requireRole,
 } from './auth.js';
@@ -1721,6 +1722,15 @@ export async function recordEvidence(
       throw new IntentMeansError('NOT_FOUND', 'Unknown outcome');
     }
     definitionSha = outcome.definition_sha256;
+    // closer_scope carries surfaces and constraint ids only, never outcome
+    // ids, so a delegated_closer can never stamp a human verdict on an
+    // outcome. agent_harness evidence is unaffected.
+    if (principal.role === 'delegated_closer' && tier === 'real_surface_verdict') {
+      throw new IntentMeansError(
+        'FORBIDDEN_SCOPE',
+        'delegated_closer cannot stamp real_surface_verdict on an outcome',
+      );
+    }
   } else if (targetType === 'decision' || targetType === 'contender') {
     if (principal.role === 'delegated_closer' && targetType === 'contender') {
       throw new IntentMeansError('FORBIDDEN_ROLE', 'delegated_closer cannot grade contenders');
@@ -1734,6 +1744,31 @@ export async function recordEvidence(
       throw new IntentMeansError('NOT_FOUND', 'Unknown decision');
     }
     const decision = rowDecision(decisions[0]);
+    // Same closer_scope rules as select_winner: a delegated_closer may only
+    // stamp a human verdict on a decision whose surface and every
+    // constraint are in scope. agent_harness evidence is unaffected, and
+    // the contender ban above still applies to closers regardless of tier.
+    if (
+      targetType === 'decision' &&
+      tier === 'real_surface_verdict' &&
+      principal.role === 'delegated_closer'
+    ) {
+      if (!closerAllowsSurface(principal, decision.surface)) {
+        throw new IntentMeansError('FORBIDDEN_SCOPE', 'decision.surface is outside closer_scope');
+      }
+      if (decision.constraint_ids.length === 0) {
+        throw new IntentMeansError(
+          'FORBIDDEN_SCOPE',
+          'delegated_closer verdict requires non-empty constraint_ids',
+        );
+      }
+      if (!decision.constraint_ids.every((id) => closerAllowsConstraint(principal, id))) {
+        throw new IntentMeansError(
+          'FORBIDDEN_SCOPE',
+          'decision.constraint_ids must be a subset of closer_scope',
+        );
+      }
+    }
     if (targetType === 'contender') {
       if (!decision.contenders.some((contender) => contender.id === targetId)) {
         throw new IntentMeansError('NOT_FOUND', 'Unknown contender');
