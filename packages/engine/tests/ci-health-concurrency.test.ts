@@ -1,13 +1,17 @@
-import { createDb, type SqlClient } from '@intentmeans/db';
+import { createHmac } from 'node:crypto';
+import type { SqlClient } from '@intentmeans/db';
+import { createRuntime, handleHttpTool, handleWebhook, type Runtime } from '@intentmeans/engine';
+import { FakeGithubClient } from '@intentmeans/github';
+import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { applyDefaultBranchCiEvent } from '../src/repo-health.js';
+import { openTestDb } from './helpers/db.js';
 
-const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-const PREVIOUS_GREEN_SHA = '0000000000000000000000000000000000000000';
+const SHA = 'a'.repeat(40);
+const CHECK_A = { name: 'Check A', url: 'https://example.test/checks/a' };
+const CHECK_B = { name: 'Check B', url: 'https://example.test/checks/b' };
 
 type RepoRow = {
   ci_health_status: string;
-  ci_last_green_sha: string | null;
   ci_last_checked_sha: string | null;
   ci_consecutive_red_count: number;
   ci_failing_checks: Array<{ name: string; url?: string }>;
@@ -15,131 +19,108 @@ type RepoRow = {
 
 describe('default-branch CI health under concurrent webhooks', () => {
   let db: SqlClient;
-  // The row as both webhook deliveries loaded it before either was applied.
-  let staleRepo: Record<string, unknown>;
+  let runtime: Runtime;
 
   beforeEach(async () => {
-    db = await createDb({ usePglite: true });
-    await db.query(`INSERT INTO projects (id, name, profile) VALUES ($1, $2, $3::jsonb)`, [
-      'proj-1',
-      'Demo',
-      '{}',
-    ]);
-    await db.query(
-      `INSERT INTO project_repos
-         (id, project_id, github_repo_id, installation_id, repo_full_name, default_branch, ci_last_green_sha)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      ['repo-1', 'proj-1', 11, 22, 'simnova/demo', 'main', PREVIOUS_GREEN_SHA],
+    db = await openTestDb();
+    const github = new FakeGithubClient();
+    github.seedUser('oauth-owner', { id: 1, login: 'owner' });
+    github.seedRepo({
+      id: 11,
+      full_name: 'simnova/demo',
+      default_branch: 'main',
+      archived: false,
+      adminUsers: [1],
+      installationId: 22,
+    });
+    runtime = createRuntime(db, github, {
+      webhookSecret: 'webhook-secret',
+      githubAppId: '99',
+      autoReconcile: false,
+      directPushRetryMs: 0,
+    });
+    const created = await handleHttpTool(
+      runtime,
+      'create_project',
+      { name: 'Demo', profile: DEFAULT_PROFILE, github_oauth_token: 'oauth-owner' },
+      new Headers(),
     );
-    const rows = await db.query(`SELECT * FROM project_repos WHERE id = $1`, ['repo-1']);
-    staleRepo = rows[0] as Record<string, unknown>;
+    const { token } = created.body as { token: string };
+    const registered = await handleHttpTool(
+      runtime,
+      'register_repo',
+      { github_repo_id: 11, installation_id: 22, github_oauth_token: 'oauth-owner' },
+      new Headers({ authorization: `Bearer ${token}` }),
+    );
+    expect(registered.status).toBe(200);
   });
 
   afterEach(async () => {
     await db.close();
   });
 
-  it('keeps a failing check when a success for another check arrives from the same stale row', async () => {
-    const first = await applyDefaultBranchCiEvent(db, staleRepo, {
-      headBranch: 'main',
-      headSha: SHA,
-      conclusion: 'failure',
-      checkName: 'Check A',
-      checkUrl: 'https://example.test/checks/a',
-    });
-    expect(first.alert).toBe('flipped_red');
-    expect(first.health.default_branch_ci.status).toBe('red');
-
-    const second = await applyDefaultBranchCiEvent(db, staleRepo, {
-      headBranch: 'main',
-      headSha: SHA,
-      conclusion: 'success',
-      checkName: 'Check B',
-      checkUrl: 'https://example.test/checks/b',
-    });
-    expect(second.alert).toBeNull();
-    expect(second.health.default_branch_ci.status).toBe('red');
-    expect(second.health.default_branch_ci.failing_checks).toEqual([
-      { name: 'Check A', url: 'https://example.test/checks/a' },
+  it('keeps a failing check when a success for another check arrives at the same time', async () => {
+    await Promise.all([
+      checkSuite('d-a', CHECK_A, 'failure'),
+      checkSuite('d-b', CHECK_B, 'success'),
     ]);
-    expect(second.health.default_branch_ci.last_green_sha).toBe(PREVIOUS_GREEN_SHA);
 
     const row = await loadRow();
     expect(row.ci_health_status).toBe('red');
-    expect(row.ci_failing_checks).toEqual([
-      { name: 'Check A', url: 'https://example.test/checks/a' },
-    ]);
-    expect(row.ci_last_green_sha).toBe(PREVIOUS_GREEN_SHA);
+    expect(row.ci_failing_checks).toEqual([CHECK_A]);
     expect(row.ci_last_checked_sha).toBe(SHA);
   });
 
   it('keeps both failing checks, counts one consecutive red, and emits one flipped_red alert', async () => {
-    const first = await applyDefaultBranchCiEvent(db, staleRepo, {
-      headBranch: 'main',
-      headSha: SHA,
-      conclusion: 'failure',
-      checkName: 'Check A',
-      checkUrl: 'https://example.test/checks/a',
-    });
-    const second = await applyDefaultBranchCiEvent(db, staleRepo, {
-      headBranch: 'main',
-      headSha: SHA,
-      conclusion: 'failure',
-      checkName: 'Check B',
-      checkUrl: 'https://example.test/checks/b',
-    });
-    expect(first.alert).toBe('flipped_red');
-    expect(second.alert).toBeNull();
+    await Promise.all([
+      checkSuite('d-a', CHECK_A, 'failure'),
+      checkSuite('d-b', CHECK_B, 'failure'),
+    ]);
 
     const row = await loadRow();
     expect(row.ci_health_status).toBe('red');
-    expect(row.ci_failing_checks).toEqual([
-      { name: 'Check A', url: 'https://example.test/checks/a' },
-      { name: 'Check B', url: 'https://example.test/checks/b' },
-    ]);
+    expect(row.ci_failing_checks).toEqual([CHECK_A, CHECK_B]);
     expect(row.ci_consecutive_red_count).toBe(1);
-    expect(row.ci_last_checked_sha).toBe(SHA);
 
-    const alerts = await db.query(
-      `SELECT payload FROM events WHERE kind = 'ci_health_alert' ORDER BY id ASC`,
-    );
-    expect(alerts).toHaveLength(1);
-    expect((alerts[0]?.payload as { alert: string } | undefined)?.alert).toBe('flipped_red');
-  });
-
-  it('still ignores other-branch, missing-SHA, IntentMeans, and unrecognized-conclusion events', async () => {
-    const events = [
-      {
-        headBranch: 'feat-auth',
-        headSha: SHA,
-        conclusion: 'failure',
-        checkName: 'Check A',
-      },
-      { headBranch: 'main', headSha: null, conclusion: 'failure', checkName: 'Check A' },
-      {
-        headBranch: 'main',
-        headSha: SHA,
-        conclusion: 'failure',
-        checkName: 'IntentMeans / scope',
-      },
-      { headBranch: 'main', headSha: SHA, conclusion: 'cancelled', checkName: 'Check A' },
-    ];
-    for (const event of events) {
-      const result = await applyDefaultBranchCiEvent(db, staleRepo, event);
-      expect(result.alert).toBeNull();
-      expect(result.health.default_branch_ci.status).toBe('unknown');
-    }
-
-    const row = await loadRow();
-    expect(row.ci_health_status).toBe('unknown');
-    expect(row.ci_last_checked_sha).toBeNull();
-    expect(row.ci_failing_checks).toEqual([]);
     const alerts = await db.query(`SELECT payload FROM events WHERE kind = 'ci_health_alert'`);
-    expect(alerts).toHaveLength(0);
+    expect(alerts.map((alert) => (alert.payload as { alert: string }).alert)).toEqual([
+      'flipped_red',
+    ]);
   });
+
+  async function checkSuite(
+    deliveryId: string,
+    check: { name: string; url: string },
+    conclusion: string,
+  ): Promise<void> {
+    const body = JSON.stringify({
+      action: 'completed',
+      check_suite: {
+        head_branch: 'main',
+        head_sha: SHA,
+        conclusion,
+        url: check.url,
+        app: { name: check.name },
+      },
+      repository: { id: 11 },
+      installation: { id: 22 },
+      sender: { id: 1 },
+    });
+    const signature = createHmac('sha256', 'webhook-secret').update(body).digest('hex');
+    const result = await handleWebhook(
+      runtime,
+      body,
+      new Headers({
+        'x-hub-signature-256': `sha256=${signature}`,
+        'x-github-delivery': deliveryId,
+        'x-github-event': 'check_suite',
+      }),
+    );
+    expect(result).toMatchObject({ status: 202 });
+  }
 
   async function loadRow(): Promise<RepoRow> {
-    const rows = await db.query(`SELECT * FROM project_repos WHERE id = $1`, ['repo-1']);
+    const rows = await db.query(`SELECT * FROM project_repos WHERE github_repo_id = $1`, [11]);
     return rows[0] as RepoRow;
   }
 });

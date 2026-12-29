@@ -1,6 +1,6 @@
 import { assertNoNulBytesInPostgresConnectionString } from './connection-string.js';
 
-export function isBuildPhase(env: NodeJS.ProcessEnv = process.env): boolean {
+function isBuildPhase(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.npm_lifecycle_event === 'build' || env.NEXT_PHASE === 'phase-production-build';
 }
 

@@ -1,8 +1,9 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { LanTeamClient } from '@intentmeans/kernel';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { LanTeamClient, type LanTeamServer, startLanTeamServer } from './lan-team.js';
+import { type LanTeamServer, startLanTeamServer } from './helpers/lan-server.js';
 
 type Json = Record<string, unknown>;
 type Task = Json & { id: string; version: number };
