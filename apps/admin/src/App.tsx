@@ -165,14 +165,18 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
         </div>
       </div>
       <div className="grid-2" style={{ marginTop: 16 }}>
-        <UnsealedSocket>
-          AUTOMATED · UNSEALED (160/160 BENCH PASS) — zero settlement authority
-        </UnsealedSocket>
-        <StruckVerdictStamp
-          title="SEALED · DR. MAYA CHEN (QUEST 3)"
-          quote="Zero judder & crisp chart legibility over 7 min worn test."
-          meta="SHA 2a5c992 · DEC 25, 2026"
-        />
+        <div data-testid="brand-unsealed-example">
+          <div className="kicker">STYLE EXAMPLE · UNSEALED SOCKET</div>
+          <UnsealedSocket>AUTOMATED · UNSEALED — zero settlement authority</UnsealedSocket>
+        </div>
+        <div className="card" data-testid="brand-seal-explanation">
+          <div className="kicker">HOW SEALING WORKS</div>
+          <p>
+            Automated runs stay unsealed and carry no settlement authority. Signal Green needs a
+            SHA-pinned human verdict recorded against a specific commit; this page shows no verdict,
+            person, SHA, date, or test count unless it is in console state.
+          </p>
+        </div>
       </div>
       {(state?.personas ?? [])
         .filter((persona) => persona.automated && persona.harness !== 'human')
