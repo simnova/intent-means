@@ -15,6 +15,25 @@ const outcome = { id: 'O-1', observable: 'works', proof: 'seen' };
 const constraint = { id: 'C-1', invariant: 'holds', watch_paths: [], blocks_merge: false };
 
 describe('parseOutcomes', () => {
+  it('pins definition_sha256 for valid outcome and constraint inputs', () => {
+    expect(parseOutcomes([outcome], profile)[0]?.definition_sha256).toBe(
+      '9c027b993d4de076b54f516d9cede5aadf8f4fe06d32e067709087dba4a839f5',
+    );
+    expect(parseConstraints([constraint], profile)[0]?.definition_sha256).toBe(
+      'e6a697000bf72dfa65671dfb43770ca864dd8be320e3babdb8abd3b36f2826a9',
+    );
+  });
+
+  it('accepts null surface and rationale as not set and preserves valid ids verbatim', () => {
+    const [parsed] = parseOutcomes(
+      [{ ...outcome, id: ' O-1 ', surface: null, rationale: null }],
+      profile,
+    );
+    expect(parsed?.id).toBe(' O-1 ');
+    expect(parsed?.surface).toBeUndefined();
+    expect(parsed?.rationale).toBeUndefined();
+  });
+
   it('keeps every optional field and folds definition fields into the hash', () => {
     const full = {
       ...outcome,
@@ -84,12 +103,72 @@ describe('parseOutcomes', () => {
       ],
       'contains a cycle',
     ],
+    ['a numeric surface', [{ ...outcome, surface: 5 }], 'outcomes[0].surface must be a string'],
+    ['an object surface', [{ ...outcome, surface: {} }], 'outcomes[0].surface must be a string'],
+    [
+      'a numeric rationale',
+      [{ ...outcome, rationale: 5 }],
+      'outcomes[0].rationale must be a string',
+    ],
+    [
+      'an object rationale',
+      [{ ...outcome, rationale: {} }],
+      'outcomes[0].rationale must be a string',
+    ],
+    ['an empty id', [{ ...outcome, id: '' }], 'outcomes[0].id must not be empty'],
+    ['a whitespace-only id', [{ ...outcome, id: '   ' }], 'outcomes[0].id must not be empty'],
+    [
+      'a tab-and-newline-only id',
+      [{ ...outcome, id: '\t\n ' }],
+      'outcomes[0].id must not be empty',
+    ],
+    [
+      'a NaN github_repo_id',
+      [{ ...outcome, watch_paths: [{ github_repo_id: Number.NaN, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'a zero github_repo_id',
+      [{ ...outcome, watch_paths: [{ github_repo_id: 0, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'a negative github_repo_id',
+      [{ ...outcome, watch_paths: [{ github_repo_id: -1, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'a fractional github_repo_id',
+      [{ ...outcome, watch_paths: [{ github_repo_id: 1.5, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'an unsafe github_repo_id',
+      [
+        {
+          ...outcome,
+          watch_paths: [{ github_repo_id: Number.MAX_SAFE_INTEGER + 1, prefix: 'a/' }],
+        },
+      ],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'an infinite github_repo_id',
+      [{ ...outcome, watch_paths: [{ github_repo_id: Number.POSITIVE_INFINITY, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
   ])('rejects %s', (_label, input, message) => {
     expect(() => parseOutcomes(input, profile)).toThrow(message);
   });
 });
 
 describe('parseConstraints', () => {
+  it('accepts null surface and null rationale as not set', () => {
+    const [parsed] = parseConstraints([{ ...constraint, surface: null, rationale: null }], profile);
+    expect(parsed?.surface).toBeNull();
+    expect(parsed?.rationale).toBeUndefined();
+  });
+
   it('keeps optional fields and hashes the required review surface', () => {
     const [plain] = parseConstraints([constraint], profile);
     const [worn] = parseConstraints(
@@ -126,6 +205,48 @@ describe('parseConstraints', () => {
       'an unprovable pathless gate',
       [{ ...constraint, blocks_merge: true }],
       'requires surface != null',
+    ],
+    [
+      'a numeric rationale',
+      [{ ...constraint, rationale: 5 }],
+      'constraints[0].rationale must be a string',
+    ],
+    [
+      'an object rationale',
+      [{ ...constraint, rationale: {} }],
+      'constraints[0].rationale must be a string',
+    ],
+    ['an empty id', [{ ...constraint, id: '' }], 'constraints[0].id must not be empty'],
+    ['a whitespace-only id', [{ ...constraint, id: '   ' }], 'constraints[0].id must not be empty'],
+    [
+      'a NaN github_repo_id',
+      [{ ...constraint, watch_paths: [{ github_repo_id: Number.NaN, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'a zero github_repo_id',
+      [{ ...constraint, watch_paths: [{ github_repo_id: 0, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'a negative github_repo_id',
+      [{ ...constraint, watch_paths: [{ github_repo_id: -3, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'a fractional github_repo_id',
+      [{ ...constraint, watch_paths: [{ github_repo_id: 2.5, prefix: 'a/' }] }],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
+    ],
+    [
+      'an unsafe github_repo_id',
+      [
+        {
+          ...constraint,
+          watch_paths: [{ github_repo_id: Number.MAX_SAFE_INTEGER + 1, prefix: 'a/' }],
+        },
+      ],
+      'watch_paths[0].github_repo_id must be a positive safe integer',
     ],
   ])('rejects %s', (_label, input, message) => {
     expect(() => parseConstraints(input, profile)).toThrow(message);
