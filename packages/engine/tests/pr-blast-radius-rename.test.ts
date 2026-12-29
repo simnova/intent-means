@@ -1,5 +1,4 @@
 import { createHmac } from 'node:crypto';
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleWebhook,
@@ -10,6 +9,7 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient, type PullRequestFile } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const REPO_ID = 1485145991;
 const INSTALLATION_ID = 9001;
@@ -59,7 +59,7 @@ describe('PR blast radius for renamed files', () => {
       installationId: INSTALLATION_ID,
     });
     github.trees.set(`${REPO_ID}:${HEAD_SHA}`, 'treeoidtreeoidtreeoidtreeoidtreeoidtreeo');
-    runtime = createRuntime(await createDb({ usePglite: true }), github, {
+    runtime = createRuntime(await openTestDb(), github, {
       webhookSecret: 'webhook-secret',
       githubAppId: '99',
       autoReconcile: false,

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
-import { createDb, getDb } from '@intentmeans/db';
+import { getDb } from '@intentmeans/db';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -21,6 +21,11 @@ function stubDevMemoryEnv(): void {
   vi.stubEnv('INTENTMEANS_PGLITE_DATA_DIR', '');
   vi.stubEnv('CURSOR_APP_ID', '');
   vi.stubEnv('NEXT_PHASE', '');
+}
+
+function stubOnDiskEnv(dir: string): void {
+  stubDevMemoryEnv();
+  vi.stubEnv('INTENTMEANS_PGLITE_DATA_DIR', dir);
 }
 
 afterEach(() => {
@@ -55,21 +60,19 @@ describe('shared getDb()', () => {
 });
 
 describe('one PGLite instance per directory', () => {
-  it('refuses a second open of the same directory, including via a relative path', async () => {
+  it('shares one client per directory and refuses to reopen it while it is closing', async () => {
     const dir = await tempDir();
-    const first = await createDb({ usePglite: true, pgliteDataDir: dir });
-    try {
-      const relative = path.relative(process.cwd(), dir);
-      await expect(createDb({ usePglite: true, pgliteDataDir: relative })).rejects.toThrow(
-        'PGLite data directory is already open in this process; use getDb()',
-      );
-      await expect(createDb({ usePglite: true, pgliteDataDir: dir })).rejects.toThrow(
-        /already open in this process/,
-      );
-    } finally {
-      await first.close();
-    }
-    const reopened = await createDb({ usePglite: true, pgliteDataDir: dir });
+    stubOnDiskEnv(dir);
+    const first = await getDb();
+    stubOnDiskEnv(path.relative(process.cwd(), dir));
+    expect(await getDb()).toBe(first);
+    const closing = first.close();
+    await expect(getDb()).rejects.toThrow(
+      'PGLite data directory is already open in this process; use getDb()',
+    );
+    await closing;
+    const reopened = await getDb();
+    expect(reopened).not.toBe(first);
     await reopened.close();
     await rm(dir, { recursive: true, force: true });
   });
@@ -77,10 +80,11 @@ describe('one PGLite instance per directory', () => {
   it('releases the guard after a failed open so the directory can be retried', async () => {
     const dir = await tempDir();
     const blocker = path.join(dir, 'blocker');
+    stubOnDiskEnv(blocker);
     await writeFile(blocker, 'not a directory');
-    await expect(createDb({ usePglite: true, pgliteDataDir: blocker })).rejects.toThrow();
+    await expect(getDb()).rejects.toThrow();
     await rm(blocker, { force: true });
-    const db = await createDb({ usePglite: true, pgliteDataDir: blocker });
+    const db = await getDb();
     await db.query('SELECT 1 AS ok');
     await db.close();
     await rm(dir, { recursive: true, force: true });
@@ -88,7 +92,8 @@ describe('one PGLite instance per directory', () => {
 
   it('releases the guard after a failed migration so the directory can be retried', async () => {
     const dir = await tempDir();
-    const seeded = await createDb({ usePglite: true, pgliteDataDir: dir });
+    stubOnDiskEnv(dir);
+    const seeded = await getDb();
     const appliedBefore = await seeded.query<{ id: string }>(
       'SELECT id FROM schema_migrations ORDER BY id',
     );
@@ -96,12 +101,10 @@ describe('one PGLite instance per directory', () => {
     await seeded.exec('CREATE TABLE schema_migrations (nope TEXT)');
     await seeded.close();
 
-    await expect(createDb({ usePglite: true, pgliteDataDir: dir })).rejects.toThrow(/nope|id/);
+    await expect(getDb()).rejects.toThrow(/nope|id/);
     // A retry must get past the directory guard and fail on migration again,
     // not with "already open".
-    await expect(createDb({ usePglite: true, pgliteDataDir: dir })).rejects.not.toThrow(
-      /already open in this process/,
-    );
+    await expect(getDb()).rejects.not.toThrow(/already open in this process/);
 
     const repair = new PGlite(dir);
     await repair.waitReady;
@@ -114,7 +117,7 @@ describe('one PGLite instance per directory', () => {
     }
     await repair.close();
 
-    const repaired = await createDb({ usePglite: true, pgliteDataDir: dir });
+    const repaired = await getDb();
     const rows = await repaired.query<{ id: string }>('SELECT id FROM schema_migrations');
     expect(rows.length).toBeGreaterThan(0);
     await repaired.close();
@@ -183,20 +186,12 @@ async function waitForOutput(result: ChildResult, marker: string): Promise<void>
 }
 
 const CHILD_SETUP = `
-import { createDb, getDb } from '@intentmeans/db';
+import { getDb } from '@intentmeans/db';
 const db = await getDb();
 const again = await getDb();
 console.log('SAME:' + (again === db));
 await db.exec('CREATE TABLE IF NOT EXISTS probe (id INTEGER PRIMARY KEY, payload TEXT)');
 await db.query("INSERT INTO probe VALUES (1, $1) ON CONFLICT (id) DO NOTHING", ['x'.repeat(1500)]);
-let refused = false;
-try {
-  const other = await createDb({ usePglite: true });
-  await other.close();
-} catch (error) {
-  refused = /already open in this process/.test(error instanceof Error ? error.message : String(error));
-}
-console.log('REFUSED:' + refused);
 for (let id = 2; id <= 60; id += 1) {
   await db.query('INSERT INTO probe VALUES ($1, $2) ON CONFLICT (id) DO NOTHING', [
     id,
@@ -214,7 +209,6 @@ describe('shared database across processes', () => {
     try {
       await waitForOutput(child, 'READY');
       expect(child.stdout).toContain('SAME:true');
-      expect(child.stdout).toContain('REFUSED:true');
       process.kill(child.pid, 'SIGKILL');
       const exit = await child.exited;
       expect(exit.signal).toBe('SIGKILL');
@@ -224,7 +218,8 @@ describe('shared database across processes', () => {
       } catch {
         // Child already exited.
       }
-      const reopened = await createDb({ usePglite: true, pgliteDataDir: dir });
+      stubOnDiskEnv(dir);
+      const reopened = await getDb();
       try {
         const rows = await reopened.query<{ id: number; n: number }>(
           'SELECT id, length(payload) AS n FROM probe ORDER BY id',
@@ -255,7 +250,8 @@ describe('shared database across processes', () => {
       } catch {
         // Child already exited.
       }
-      const reopened = await createDb({ usePglite: true, pgliteDataDir: dir });
+      stubOnDiskEnv(dir);
+      const reopened = await getDb();
       try {
         const rows = await reopened.query<{ n: number }>('SELECT count(*)::int AS n FROM probe');
         expect(Number(rows[0]?.n)).toBe(60);
