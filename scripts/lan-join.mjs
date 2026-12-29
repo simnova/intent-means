@@ -8,14 +8,25 @@
  * under a 0o700 directory. The credential value is never printed.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { sanitizeTerminal } from './lan-shared.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-join.mjs --server <url> --code <CODE> [--tls-cert <base64url-der-or-pem-path>]
-      [--tls-pin sha256:<fp>] [--name <nodeName>] [--config <path>] [--json]
+      [--tls-pin sha256:<fp>] [--name <nodeName>] [--config <path>] [--force] [--json]
 
 Options:
   --server <url>     LAN coordinator URL, e.g. https://<lan-ip>:4310 for the
@@ -33,6 +44,10 @@ Options:
   --code <CODE>      Short-lived pairing code from the coordinator (required).
   --name <nodeName>  Node name advertised to the coordinator (default: hostname).
   --config <path>    Config file to write (default ~/.intentmeans/lan-node.json).
+                     Refuses to overwrite an existing file unless --force is given.
+  --force            Replace an existing config file at --config (default: refuse,
+                     leaving the existing credential untouched and the pairing
+                     code unredeemed).
   --json             Print the join result as JSON (credential value omitted).
   -h, --help         Show this help.
 `;
@@ -59,7 +74,7 @@ const VALUE_ALIASES = new Map([
   ['tlsCert', 'tls-cert'],
   ['tls-cert-pem', 'tls-cert'],
 ]);
-const BOOLEAN_FLAGS = new Set(['json', 'help']);
+const BOOLEAN_FLAGS = new Set(['json', 'help', 'force']);
 
 class UsageError extends Error {}
 
@@ -141,6 +156,114 @@ function defaultConfigPath() {
   return path.join(homedir(), '.intentmeans', 'lan-node.json');
 }
 
+function tempConfigPath(configPath) {
+  return `${configPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+}
+
+// Runs before the pairing code is redeemed: refuse to overwrite an existing
+// credential (unless --force), create the config directory if needed, and
+// prove the directory is writable with a throwaway probe file. Any failure
+// here exits before a single network request, so the one-time pairing code
+// is never spent on a result that cannot be saved.
+function ensureConfigCanBeWritten(configPath, force) {
+  if (!force && existsSync(configPath)) {
+    throw new Error(
+      `Config file already exists: ${configPath}. ` +
+        'Refusing to overwrite an existing node credential. ' +
+        'Pass --config <other path> to save to a different file, or --force to replace this file.',
+    );
+  }
+  const configDir = path.dirname(configPath);
+  const configDirExisted = existsSync(configDir);
+  try {
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    if (!statSync(configDir).isDirectory()) {
+      throw new Error(`config directory ${configDir} is not a directory`);
+    }
+  } catch (error) {
+    throw new Error(
+      `Cannot create config directory ${configDir} for ${configPath}: ` +
+        `${error instanceof Error ? error.message : String(error)}. ` +
+        'The pairing code has not been redeemed. ' +
+        'Fix the path or pass --config <other path>.',
+    );
+  }
+  // Only tighten a directory this invocation created. Never chmod a
+  // pre-existing directory such as /tmp or the user's home directory.
+  if (!configDirExisted) {
+    try {
+      chmodSync(configDir, 0o700);
+    } catch {
+      // Directory was just created with mode 0o700 where the platform allows it.
+    }
+  }
+  let targetStat;
+  try {
+    targetStat = lstatSync(configPath);
+  } catch {
+    targetStat = undefined;
+  }
+  if (targetStat?.isDirectory()) {
+    throw new Error(
+      `Config path is a directory: ${configPath}. ` +
+        'Pass --config <other path> to save the node credential to a file. ' +
+        'The pairing code has not been redeemed.',
+    );
+  }
+  const probePath = tempConfigPath(configPath);
+  try {
+    writeFileSync(probePath, '', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    unlinkSync(probePath);
+  } catch (error) {
+    try {
+      unlinkSync(probePath);
+    } catch {
+      // Probe file was never created, or is already gone.
+    }
+    throw new Error(
+      `Cannot write to config directory ${configDir} for ${configPath}: ` +
+        `${error instanceof Error ? error.message : String(error)}. ` +
+        'The pairing code has not been redeemed. ' +
+        'Fix the directory permissions or pass --config <other path>.',
+    );
+  }
+}
+
+// Persist the credential through a 0600 temp file in the same directory,
+// then rename it over the target. A failed write never truncates an old
+// config, and the temp file is cleaned up on failure.
+function writeConfigAtomically(configPath, config) {
+  const tempPath = tempConfigPath(configPath);
+  let renamed = false;
+  try {
+    writeFileSync(tempPath, `${JSON.stringify(config, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+      flag: 'wx',
+    });
+    try {
+      chmodSync(tempPath, 0o600);
+    } catch {
+      // Mode was already requested at creation time.
+    }
+    renameSync(tempPath, configPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        // Temp file was never created, or is already gone.
+      }
+    }
+  }
+  try {
+    chmodSync(configPath, 0o600);
+  } catch {
+    // Mode was already requested at creation time.
+  }
+}
+
 function formatError(error) {
   if (error !== null && typeof error === 'object') {
     const status = typeof error.status === 'number' ? error.status : undefined;
@@ -206,7 +329,6 @@ async function main() {
     console.log(USAGE);
     return;
   }
-  const kernel = await loadKernel();
   const serverUrl = requireValue(values, 'server').trim().replace(/\/+$/g, '');
   warnIfNonLoopbackHttp(serverUrl);
   const code = requireValue(values, 'code').trim();
@@ -218,6 +340,13 @@ async function main() {
     typeof values.name === 'string' && values.name.trim() !== ''
       ? values.name.trim()
       : hostname().trim() || 'unknown-node';
+
+  // Refuse to overwrite an existing credential (unless --force) and prove
+  // the config directory can be created and written before any network
+  // request, so the one-time pairing code is never spent unsalvageably.
+  ensureConfigCanBeWritten(configPath, booleans.has('force'));
+
+  const kernel = await loadKernel();
 
   // Detection only inspects binary presence, non-empty credential/config
   // file presence, and top-level JSON key names. No credential values are
@@ -291,27 +420,7 @@ async function main() {
     ...(tlsFingerprint !== null ? { tlsFingerprint } : {}),
   };
 
-  const configDir = path.dirname(configPath);
-  const configDirExisted = existsSync(configDir);
-  mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  // Only tighten a directory this invocation created. Never chmod a
-  // pre-existing directory such as /tmp or the user's home directory.
-  if (!configDirExisted) {
-    try {
-      chmodSync(configDir, 0o700);
-    } catch {
-      // Directory was just created with mode 0o700 where the platform allows it.
-    }
-  }
-  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  try {
-    chmodSync(configPath, 0o600);
-  } catch {
-    // Mode was already requested at creation time.
-  }
+  writeConfigAtomically(configPath, config);
 
   const publicResult = {
     serverUrl,
