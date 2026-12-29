@@ -424,7 +424,7 @@ describe('lan-model CLI and server integration', () => {
       },
       body: JSON.stringify({
         title: 'Imported-model task',
-        intentId: 'INT-IMPORTED',
+        intentId: 'OUT-1',
         resultSummary: 'PR https://github.com/owner/TestRepo/pull/5',
         filesHint: ['src/a/file.ts'],
       }),
@@ -544,7 +544,7 @@ describe('lan-model CLI and server integration', () => {
         authorization: `Bearer ${ownerToken}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ title: 'Writable CLI task', intentId: 'INT-WRITABLE' }),
+      body: JSON.stringify({ title: 'Writable CLI task', intentId: 'OUT-1' }),
     });
     assert.equal(createdTask.status, 201);
     const taskId = (await createdTask.json()).task.id;

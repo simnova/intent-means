@@ -2261,6 +2261,7 @@ describe('lan CLI scripts', () => {
       assert.equal(project.latestEventSeq, listedProject.latestSeq);
       assert.deepEqual(overview.totals, {
         open: 1,
+        deferred: 0,
         claimed: 2,
         expiredLeases: 0,
         completed: 1,

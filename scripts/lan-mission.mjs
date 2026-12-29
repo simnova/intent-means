@@ -801,7 +801,12 @@ function resolveTaskIntent({ projectId, task, links, hierarchy, mergedNodes, der
             intentId,
             resolved: true,
             via: 'project-default',
-            legacyLabel: legacyCandidates.find((c) => !isKnownNode(mergedNodes, c)) ?? null,
+            // legacyCandidates is only populated below, so derive the legacy
+            // label from the raw task/link labels here; with no specific
+            // intent found, any present label is by definition unknown.
+            legacyLabel:
+              [taskIntentId, linkIntentLabel].find((c) => c && !isKnownNode(mergedNodes, c)) ??
+              null,
             explicit,
             autoDefault: true,
           };
@@ -1880,7 +1885,10 @@ async function handleTaskCreateIntercept(
       if (!principal) return;
       const summaries = await loadModelSummariesForProjects(server, req, [projectId], dataDir);
       const { merged, derivedMeta } = mergeHierarchy(dataDir, summaries);
-      if (!intentBelongsToProject(merged, derivedMeta, projectId, intentId)) {
+      if (
+        projectHasIntentGraph(merged, derivedMeta, projectId) &&
+        !intentBelongsToProject(merged, derivedMeta, projectId, intentId)
+      ) {
         sendJson(realRes, 400, {
           error: 'UNKNOWN_INTENT',
           message: `Intent node "${intentId}" was not found in project "${projectId}"`,
@@ -1956,6 +1964,21 @@ async function handleTaskCreateIntercept(
   } catch {
     // best-effort
   }
+}
+
+// UNKNOWN_INTENT validation is only authoritative when this project actually
+// has an intent graph: nodes derived from its model intent, or stored nodes
+// that list the project. A freshly spawned server with neither a model-db
+// nor a seeded hierarchy has no graph to validate against, so intentId stays
+// a free-form label there (the kernel's task filters key off the raw string);
+// rejecting every value would make --intent unusable on a clean server.
+function projectHasIntentGraph(merged, derivedMeta, projectId) {
+  if (derivedMeta?.[projectId]?.projectIntentNodeId) return true;
+  const projectFallback = merged[`project:${projectId}`];
+  if (projectFallback?.level === 'project') return true;
+  return Object.values(merged).some(
+    (node) => Array.isArray(node?.projects) && node.projects.includes(projectId),
+  );
 }
 
 function intentBelongsToProject(merged, derivedMeta, projectId, intentId) {
@@ -2042,7 +2065,10 @@ async function handleTaskPatchIntentValidation(
       if (intentId !== '') {
         const summaries = await loadModelSummariesForProjects(server, req, [projectId], dataDir);
         const { merged, derivedMeta } = mergeHierarchy(dataDir, summaries);
-        if (!intentBelongsToProject(merged, derivedMeta, projectId, intentId)) {
+        if (
+          projectHasIntentGraph(merged, derivedMeta, projectId) &&
+          !intentBelongsToProject(merged, derivedMeta, projectId, intentId)
+        ) {
           sendJson(realRes, 400, {
             error: 'UNKNOWN_INTENT',
             message: `Intent node "${intentId}" was not found in project "${projectId}"`,
