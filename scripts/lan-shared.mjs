@@ -41,9 +41,13 @@ export function computeCertFingerprintSha256(pem) {
 }
 
 // Strip ANSI escape sequences and replace terminal control characters
-// (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted server-supplied
-// strings (node/agent names, event kind/summary, ...) cannot forge extra
-// terminal lines or smuggle escape sequences into human-readable output.
+// (\r, \n, \t, \x00-\x1f, \x7f, C1 \x80-\x9f) with spaces so untrusted
+// server-supplied strings (node/agent names, event kind/summary, ...)
+// cannot forge extra terminal lines or smuggle escape sequences into
+// human-readable output. Single-character CSI/OSC forms (U+009B/U+009D)
+// are removed like their ESC [ / ESC ] forms, and bidirectional controls
+// (U+202A-U+202E, U+2066-U+2069) are removed so they cannot visually
+// reorder output lines.
 export function sanitizeTerminal(value) {
   if (value === null || value === undefined) {
     return '';
@@ -97,7 +101,41 @@ export function sanitizeTerminal(value) {
       }
       continue;
     }
-    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
+    if (code === 0x9b) {
+      // Single-character CSI (U+009B), the one-char form of ESC [.
+      index += 1;
+      while (index < text.length) {
+        const inner = text.charCodeAt(index);
+        index += 1;
+        if (inner >= 0x40 && inner <= 0x7e) {
+          break;
+        }
+      }
+      index -= 1;
+      continue;
+    }
+    if (code === 0x9d) {
+      // Single-character OSC (U+009D), the one-char form of ESC ].
+      // Terminated by BEL, ESC \, or single-character ST (U+009C).
+      index += 1;
+      while (index < text.length) {
+        const inner = text.charCodeAt(index);
+        index += 1;
+        if (inner === 0x07 || inner === 0x9c || (inner === 0x1b && text[index] === '\\')) {
+          if (inner === 0x1b) {
+            index += 1;
+          }
+          break;
+        }
+      }
+      index -= 1;
+      continue;
+    }
+    if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
+      // Bidirectional controls can visually reorder surrounding text.
+      continue;
+    }
+    result += code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) ? ' ' : text[index];
   }
   return result;
 }

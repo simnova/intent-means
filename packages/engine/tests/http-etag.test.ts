@@ -1,14 +1,14 @@
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, type Runtime, seedDevConsole } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 describe('HTTP If-None-Match handling for get_intent_context', () => {
   let runtime: Runtime;
   let ownerToken: string;
 
   beforeAll(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,

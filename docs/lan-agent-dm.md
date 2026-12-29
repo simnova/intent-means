@@ -18,7 +18,7 @@ The implementation is kernel-native:
 - `scripts/lan-server.mjs` — still calls the shim for compatibility; the kernel
   already serves the capability
 
-A plain `createLanTeamServer()` / `startLanTeamServer()` serves all DM routes
+A plain `createLanTeamServer()` serves all DM routes
 and linked-agent context/handoff enrichment without `attachAgentDm`.
 
 ## Design
