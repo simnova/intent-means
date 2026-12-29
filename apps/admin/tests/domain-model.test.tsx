@@ -273,4 +273,62 @@ describe('UbiquitousLanguageList', () => {
       [ordering],
     );
   });
+
+  it('renders examples as a labeled list in supplied order on the owning term only', async () => {
+    await openDomainModel({
+      terms: [
+        term({
+          term_key: 'intent',
+          canonical_term: 'Intent',
+          definition: 'The durable human-owned purpose recorded for a project.',
+          bounded_context_key: null,
+          forbidden_aliases: ['wish'],
+          examples: ['Record the project purpose before coding.', 'Pin the decision to a SHA.'],
+        }),
+        term({
+          forbidden_aliases: ['purchase request'],
+          examples: [],
+        }),
+      ],
+    });
+
+    const articles = screen.getAllByTestId('glossary-term');
+    expect(articles).toHaveLength(2);
+
+    const withExamples = articleContaining(articles, 'The durable human-owned purpose recorded');
+    const withoutExamples = articleContaining(articles, 'A customer commitment to buy');
+
+    // Placement: definition, then examples label/list, then forbidden aliases.
+    const text = withExamples.textContent ?? '';
+    expect(text.indexOf('The durable human-owned purpose recorded for a project.')).toBeLessThan(
+      text.indexOf('Examples'),
+    );
+    expect(text.indexOf('Examples')).toBeLessThan(
+      text.indexOf('Record the project purpose before coding.'),
+    );
+    expect(text.indexOf('Record the project purpose before coding.')).toBeLessThan(
+      text.indexOf('Pin the decision to a SHA.'),
+    );
+    expect(text.indexOf('Pin the decision to a SHA.')).toBeLessThan(
+      text.indexOf('Do not conflate with: wish'),
+    );
+
+    expect(within(withExamples).getByText('Examples')).toBeInTheDocument();
+    expect(
+      within(withExamples)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent),
+    ).toEqual(['Record the project purpose before coding.', 'Pin the decision to a SHA.']);
+    // No leakage into the adjacent term.
+    expect(within(withExamples).queryByText('purchase request')).toBeNull();
+
+    // Zero examples: omit label and list entirely, keep other content.
+    expect(within(withoutExamples).queryByText('Examples')).toBeNull();
+    expect(within(withoutExamples).queryByRole('list')).toBeNull();
+    expect(withoutExamples).toHaveTextContent('Do not conflate with: purchase request');
+    expect(
+      within(withoutExamples).queryByText('Record the project purpose before coding.'),
+    ).toBeNull();
+    expect(within(withoutExamples).queryByText('Pin the decision to a SHA.')).toBeNull();
+  });
 });

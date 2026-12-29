@@ -332,6 +332,74 @@ describe('Cage Match settlement binding', () => {
     expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-1 recorded');
   });
 
+  it('keeps charter recording confirmation tied to the selected decision', async () => {
+    const recordable = (id: string) =>
+      decisionWith(id, {
+        proof_attached: true,
+        settle_unlocked: true,
+        settleable_contender_id: `${id}:opt-2`,
+        verified_head_sha: PROVEN_SHA,
+        contenders: [contender(1, 'fail', false, id), contender(2, 'pass', true, id)],
+      });
+    consoleState = {
+      ...stateWith({}),
+      decisions: [
+        recordable('D-A'),
+        {
+          ...recordable('D-B'),
+          status: 'certified',
+          settle_unlocked: false,
+        },
+        decisionWith('D-C', {
+          contenders: [contender(1, null, false, 'D-C'), contender(2, null, false, 'D-C')],
+        }),
+      ],
+    };
+    stateAfterSettle = {
+      ...(consoleState as object),
+      decisions: [
+        { ...recordable('D-A'), status: 'certified', settle_unlocked: false },
+        {
+          ...recordable('D-B'),
+          status: 'certified',
+          settle_unlocked: false,
+        },
+        decisionWith('D-C', {
+          contenders: [contender(1, null, false, 'D-C'), contender(2, null, false, 'D-C')],
+        }),
+      ],
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+
+    // Record A.
+    expect(await screen.findByTestId('settle-decision-picker')).toHaveValue('D-A');
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() => expect(toolCalls).toHaveLength(1));
+    expect(toolCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: { decision_id: 'D-A' },
+    });
+    expect(await screen.findByTestId('charter-recorded')).toHaveTextContent('D-A recorded');
+
+    // Switch to already certified B: status names B only.
+    await user.selectOptions(screen.getByTestId('settle-decision-picker'), 'D-B');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
+    const recorded = screen.getByTestId('charter-recorded');
+    expect(recorded).toHaveTextContent('D-B recorded');
+    expect(recorded).not.toHaveTextContent('D-A');
+
+    // Switch to unrecorded pending C: no status.
+    await user.selectOptions(screen.getByTestId('settle-decision-picker'), 'D-C');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-C');
+    expect(screen.queryByTestId('charter-recorded')).toBeNull();
+
+    // Switching must issue no extra select_winner calls.
+    expect(toolCalls).toHaveLength(1);
+    expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1);
+  });
+
   it('locks settlement when the surface has no accepted kind in the profile', async () => {
     consoleState = stateWith({
       surface: 'avatar-hair-asset-pipeline',

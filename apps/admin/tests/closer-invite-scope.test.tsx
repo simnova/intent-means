@@ -126,6 +126,25 @@ describe('delegated closer invite scope', () => {
     vi.restoreAllMocks();
   });
 
+  it('labels the invite role selector and blocks submit until closer scope is complete', async () => {
+    installFetch();
+    const user = userEvent.setup();
+    await renderProjectPage();
+
+    await user.type(screen.getByLabelText(/Invite by GitHub username/i), 'closer1');
+    const roleSelect = screen.getByRole('combobox', { name: /Invite role/i });
+    expect(roleSelect).toHaveValue('worker');
+
+    await user.selectOptions(roleSelect, 'delegated_closer');
+
+    expect(screen.getByLabelText(/Closer constraint IDs/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Closer surfaces/)).toBeInTheDocument();
+    expect(screen.getByTestId('invite-submit')).toBeDisabled();
+    expect(screen.getByTestId('invite-closer-scope-hint')).toHaveTextContent(
+      'Both constraint IDs and surfaces are required',
+    );
+  });
+
   async function expectScopeBlocked(constraintIds: string, surfaces: string) {
     const calls = installFetch();
     const user = userEvent.setup();

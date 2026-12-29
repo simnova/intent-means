@@ -11,11 +11,13 @@ type CrossedContext = {
 function makePr({
   prNumber = 13,
   githubRepoId = 111,
+  repoFullName,
   headShaShort = 'abc1234',
   crossed,
 }: {
   prNumber?: number;
   githubRepoId?: number;
+  repoFullName?: string;
   headShaShort?: string;
   crossed?: CrossedContext[];
 } = {}) {
@@ -25,6 +27,7 @@ function makePr({
     head_sha_short: headShaShort,
     head_branch: 'feat/test',
     github_repo_id: githubRepoId,
+    ...(repoFullName !== undefined ? { repo_full_name: repoFullName } : {}),
     amber: false,
     cleared: false,
     path_group_limit: 2,
@@ -231,6 +234,56 @@ describe('state map crossed Bounded Contexts', () => {
     expect(rows[1]).toHaveTextContent('PR #7');
     expect(rows[1]).toHaveTextContent('def5678');
     expect(rows[1]).toHaveTextContent('exam-encounter');
+  });
+
+  it('pairs each repo with its own paths when PR number and short SHA are shared', async () => {
+    renderMap([
+      makePr({
+        prNumber: 7,
+        githubRepoId: 111,
+        repoFullName: 'simnova/openclinxr',
+        headShaShort: 'abc1234',
+        crossed: [
+          {
+            context_key: 'learner-xr-runtime',
+            name: 'Learner XR Runtime',
+            matched_paths: ['apps/ui-xr/src/main.ts'],
+          },
+        ],
+      }),
+      makePr({
+        prNumber: 7,
+        githubRepoId: 222,
+        headShaShort: 'abc1234',
+        crossed: [
+          {
+            context_key: 'exam-encounter',
+            name: 'Exam and Encounter Runtime',
+            matched_paths: ['packages/openclinxr/exam-assembly/session.ts'],
+          },
+        ],
+      }),
+    ]);
+
+    const card = await screen.findByTestId('crossed-contexts');
+    const rows = within(card).getAllByTestId('crossed-context-row');
+    expect(rows).toHaveLength(2);
+
+    expect(rows[0]).toHaveTextContent('PR #7');
+    expect(rows[0]).toHaveTextContent('abc1234');
+    expect(rows[0]).toHaveTextContent('simnova/openclinxr');
+    expect(rows[0]).toHaveTextContent('learner-xr-runtime');
+    expect(rows[0]).toHaveTextContent('apps/ui-xr/src/main.ts');
+    expect(rows[0]).not.toHaveTextContent('packages/openclinxr/exam-assembly/session.ts');
+    expect(rows[0]).not.toHaveTextContent('222');
+
+    expect(rows[1]).toHaveTextContent('PR #7');
+    expect(rows[1]).toHaveTextContent('abc1234');
+    expect(rows[1]).toHaveTextContent('222');
+    expect(rows[1]).toHaveTextContent('exam-encounter');
+    expect(rows[1]).toHaveTextContent('packages/openclinxr/exam-assembly/session.ts');
+    expect(rows[1]).not.toHaveTextContent('apps/ui-xr/src/main.ts');
+    expect(rows[1]).not.toHaveTextContent('simnova/openclinxr');
   });
 
   it('omits a PR with missing blast_radius and still shows a crossing PR', async () => {
