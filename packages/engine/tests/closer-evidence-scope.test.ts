@@ -1,8 +1,8 @@
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -58,7 +58,7 @@ describe('record_evidence closer_scope on decision and outcome verdicts', () => 
   let emptyConstraintsDecisionId: string;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
