@@ -5,6 +5,7 @@ import {
   readSessionCookie,
   readUiSession,
 } from '@intentmeans/engine';
+import { isIntentMeansError } from '@intentmeans/kernel';
 import { jsonError, jsonOk, requireSameOrigin } from '../../../../lib/admin-api';
 import { localDogfoodEnabled } from '../../../../lib/dogfood';
 import { getRuntime } from '../../../../lib/runtime';
@@ -33,12 +34,19 @@ export async function GET(request: Request): Promise<Response> {
       oauth_configured: oauthConfigured,
       user: { login: session.login, github_user_id: session.githubUserId },
     });
-  } catch {
-    return jsonOk({
-      authenticated: false,
-      dogfood,
-      oauth_configured: oauthConfigured,
-    });
+  } catch (error) {
+    if (isIntentMeansError(error) && error.code === 'UNAUTHORIZED') {
+      return jsonOk({
+        authenticated: false,
+        dogfood,
+        oauth_configured: oauthConfigured,
+      });
+    }
+    console.error(
+      'ui session lookup failed',
+      error instanceof Error ? error.message : String(error),
+    );
+    return jsonOk({ error: 'UNAVAILABLE', message: 'session unavailable' }, { status: 503 });
   }
 }
 
