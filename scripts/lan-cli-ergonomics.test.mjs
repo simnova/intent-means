@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { LanTeamClient, startLanTeamServer } from '../packages/kernel/dist/index.js';
+import { LanTeamClient } from '../packages/kernel/dist/index.js';
 import { runCoordCli } from './lan-coord.mjs';
 import { attachMissionBriefs } from './lan-mission.mjs';
+import { startLanTeamServer } from './lan-test-server.mjs';
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const clientScript = path.join(scriptsDir, 'lan-client.mjs');
