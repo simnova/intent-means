@@ -4,8 +4,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -358,7 +360,11 @@ describe('scanManagedWorktrees safety classifications', { timeout: 15_000 }, () 
       lockRoot: fixture.locks,
       protectedPathsFile: fixture.protectedFile,
     });
-    expect(entryFor(withoutPreserve, worktree).classification).toBe('removable-clean');
+    // Ignored files are always backed up, but only preserved extensions count as assets.
+    const withoutEntry = entryFor(withoutPreserve, worktree);
+    expect(withoutEntry.classification).toBe('removable-after-backup');
+    expect(withoutEntry.ignoredFiles).toEqual(['data.bin']);
+    expect(withoutEntry.nonRegenerableAssets).toEqual([]);
 
     const withPreserve = scanManagedWorktrees({
       managedRoots: [fixture.managed],
@@ -728,6 +734,322 @@ describe('verified backup before removal', () => {
     expect(entry.backupPath).toBeDefined();
     expect(existsSync(worktree)).toBe(true);
     expect(readFileSync(path.join(worktree, 'assets', 'model.glb')).equals(glbBytes)).toBe(true);
+  });
+});
+
+describe('never deletes work it has not backed up', { timeout: 30_000 }, () => {
+  type Overrides = Partial<Parameters<typeof cleanupManagedWorktrees>[0]>;
+
+  function run(fixture: Fixture, overrides: Overrides = {}) {
+    return cleanupManagedWorktrees({
+      managedRoots: [fixture.managed],
+      minAgeHours: 0,
+      lockRoot: fixture.locks,
+      protectedPathsFile: fixture.protectedFile,
+      backupRoot: fixture.backups,
+      checkLiveProcesses: false,
+      dryRun: false,
+      ...overrides,
+    });
+  }
+
+  function write(root: string, relative: string, content: string | Buffer): void {
+    const target = path.join(root, relative);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  }
+
+  function readManifest(backupDir: string) {
+    return JSON.parse(readFileSync(path.join(backupDir, 'manifest.json'), 'utf8')) as {
+      files: Array<{ path: string; sha256: string; kind?: string; mode?: string }>;
+      entries: unknown[];
+      symlinks: Array<{ path: string; target: string }>;
+    };
+  }
+
+  /** Asserts the worktree is gone and every file is restorable byte for byte. */
+  function expectRestorable(
+    entry: ReturnType<typeof entryFor>,
+    files: Record<string, string | Buffer>,
+  ): string {
+    expect(entry.error).toBeUndefined();
+    expect(entry.removed).toBe(true);
+    expect(entry.backupVerified).toBe(true);
+    expect(existsSync(entry.path)).toBe(false);
+    const backupDir = entry.backupPath ?? '';
+    const manifest = readManifest(backupDir);
+    for (const [relative, content] of Object.entries(files)) {
+      const copy = path.join(backupDir, 'preserved', relative);
+      expect(readFileSync(copy).equals(Buffer.from(content))).toBe(true);
+      const listed = manifest.files.find((file) => file.path === `preserved/${relative}`);
+      expect(listed?.sha256).toBe(sha256Hex(copy));
+    }
+    return backupDir;
+  }
+
+  it('backs up every untracked file even when status.showUntrackedFiles is no', async () => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'untracked-wt');
+    git(fixture.main, ['config', 'status.showUntrackedFiles', 'no']);
+    const files = {
+      'newmod/work.ts': 'export const work = 1;\n',
+      'newmod/deep/raw.dat': Buffer.from([0, 255, 13, 10, 0, 128]),
+      'with space/ünï\ncode.txt': 'odd name\n',
+      build: 'a file, not a build directory\n',
+    };
+    for (const [relative, content] of Object.entries(files)) {
+      write(worktree, relative, content);
+    }
+    write(worktree, 'node_modules/pkg/index.js', 'regenerable\n');
+    write(worktree, 'dist/out.js', 'regenerable\n');
+    write(worktree, 'newmod/dist/out.js', 'regenerable\n');
+
+    const dry = entryFor(await run(fixture, { dryRun: true }), worktree);
+    expect(dry.classification).toBe('removable-after-backup');
+    expect(dry.reasons).toContain('untracked-files');
+    expect(dry.reasons.join(' ')).toContain('not backed up (regenerable): dist, newmod/dist');
+    expect([...dry.untrackedFiles].sort()).toEqual(Object.keys(files).sort());
+    expect(existsSync(fixture.backups)).toBe(false);
+
+    const backupDir = expectRestorable(entryFor(await run(fixture), worktree), files);
+    const paths = readManifest(backupDir).files.map((file) => file.path);
+    expect(paths.filter((file) => /node_modules|dist/.test(file))).toEqual([]);
+  });
+
+  it('backs up ignored files owner-only and never reports their contents', async () => {
+    const fixture = makeFixture();
+    write(fixture.main, '.gitignore', '.env.local\nprivate/\nnode_modules/\ndist/\n');
+    git(fixture.main, ['commit', '-am', 'ignore rules']);
+    git(fixture.main, ['push', 'origin', 'main']);
+    const worktree = addWorktree(fixture, 'ignored-wt');
+    const files = {
+      '.env.local': 'TOKEN=not-a-real-value\n',
+      'private/nested/key.txt': 'not-a-real-key\n',
+    };
+    for (const [relative, content] of Object.entries(files)) {
+      write(worktree, relative, content);
+    }
+    write(worktree, 'private/node_modules/x.js', 'regenerable\n');
+    write(worktree, 'dist/out.js', 'regenerable\n');
+
+    const dry = entryFor(await run(fixture, { dryRun: true }), worktree);
+    expect(dry.classification).toBe('removable-after-backup');
+    expect(dry.dirty).toBe(false);
+    expect(dry.reasons).toEqual(['ignored-files']);
+    expect([...dry.ignoredFiles].sort()).toEqual(Object.keys(files).sort());
+
+    const report = await run(fixture);
+    const backupDir = expectRestorable(entryFor(report, worktree), files);
+    const everything = readdirSync(backupDir, { recursive: true, encoding: 'utf8' });
+    expect(everything.some((file) => /node_modules|dist/.test(file))).toBe(false);
+    for (const relative of ['.', ...everything]) {
+      const stat = statSync(path.join(backupDir, relative));
+      expect([relative, stat.mode & 0o777]).toEqual([relative, stat.isDirectory() ? 0o700 : 0o600]);
+    }
+    const reported =
+      JSON.stringify(report) + readFileSync(path.join(backupDir, 'manifest.json'), 'utf8');
+    expect(reported).not.toContain('not-a-real');
+  });
+
+  it('records symlinks without following them', async () => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'symlink-wt');
+    const outside = path.join(fixture.base, 'outside');
+    write(outside, 'keep.txt', 'outside content\n');
+    symlinkSync(path.join(outside, 'keep.txt'), path.join(worktree, 'file-link'));
+    symlinkSync(outside, path.join(worktree, 'dir-link'));
+    symlinkSync('missing', path.join(worktree, 'broken-link'));
+
+    const backupDir = expectRestorable(entryFor(await run(fixture), worktree), {});
+    const manifest = readManifest(backupDir);
+    expect([...manifest.symlinks].sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+      { path: 'broken-link', target: 'missing' },
+      { path: 'dir-link', target: outside },
+      { path: 'file-link', target: path.join(outside, 'keep.txt') },
+    ]);
+    expect(readdirSync(path.join(backupDir, 'preserved'))).toEqual([]);
+    expect(readFileSync(path.join(outside, 'keep.txt'), 'utf8')).toBe('outside content\n');
+  });
+
+  it.each([
+    ['a file dropped from the manifest', 'missing file: work.ts'],
+    ['a symlink dropped from the manifest', 'missing symlink: link'],
+    ['a file created during the backup', 'missing file: late.ts'],
+    ['a file edited during the backup', 'changed during backup: work.ts'],
+    ['a tracked file edited during the backup', 'does not match worktree: uncommitted.patch'],
+  ])('keeps the worktree when verification finds %s', async (scenario, message) => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'verify-wt');
+    write(worktree, 'work.ts', 'original\n');
+    symlinkSync('work.ts', path.join(worktree, 'link'));
+    const report = await run(fixture, {
+      onBackupCreated: (info) => {
+        const manifest = readManifest(info.backupDir);
+        if (scenario.startsWith('a file dropped')) {
+          manifest.files = manifest.files.filter((file) => file.path !== 'preserved/work.ts');
+        } else if (scenario.startsWith('a symlink dropped')) {
+          manifest.symlinks = [];
+        } else if (scenario.startsWith('a file created')) {
+          write(worktree, 'late.ts', 'late\n');
+        } else if (scenario.startsWith('a file edited')) {
+          write(worktree, 'work.ts', 'edited\n');
+        } else {
+          write(worktree, 'a.txt', 'edited\n');
+        }
+        writeFileSync(info.manifestPath, JSON.stringify(manifest));
+      },
+    });
+    const entry = entryFor(report, worktree);
+    expect(entry.classification).toBe('skip-backup-failed');
+    expect(entry.error).toContain(message);
+    expect(entry.removed).toBe(false);
+    expect(readFileSync(path.join(worktree, 'work.ts'), 'utf8')).toBe(
+      scenario.startsWith('a file edited') ? 'edited\n' : 'original\n',
+    );
+  });
+
+  it('skips locked worktrees, including one locked while its backup runs', async () => {
+    const fixture = makeFixture();
+    const clean = addWorktree(fixture, 'locked-clean');
+    const dirty = addWorktree(fixture, 'locked-dirty');
+    const late = addWorktree(fixture, 'locked-late');
+    write(dirty, 'work.ts', 'dirty work\n');
+    write(late, 'work.ts', 'late work\n');
+    git(fixture.main, ['worktree', 'lock', '--reason', 'on a USB drive', clean]);
+    git(fixture.main, ['worktree', 'lock', dirty]);
+
+    const dry = await run(fixture, { dryRun: true });
+    expect(entryFor(dry, clean).classification).toBe('skip-locked');
+    expect(entryFor(dry, clean).reasons.join(' ')).toContain('on a USB drive');
+    expect(entryFor(dry, dirty).classification).toBe('skip-locked');
+    expect(entryFor(dry, late).classification).toBe('removable-after-backup');
+
+    const report = await run(fixture, {
+      onBackupCreated: () => {
+        git(fixture.main, ['worktree', 'lock', late]);
+      },
+    });
+    for (const worktree of [clean, dirty, late]) {
+      const entry = entryFor(report, worktree);
+      expect(entry.classification).toBe('skip-locked');
+      expect(entry.reasons.join(' ')).toContain('Worktree is locked');
+      expect(entry.removed).toBe(false);
+      expect(readFileSync(path.join(worktree, 'a.txt'), 'utf8')).toBe('a-one\n');
+    }
+    expect(readFileSync(path.join(dirty, 'work.ts'), 'utf8')).toBe('dirty work\n');
+    expect(readFileSync(path.join(late, 'work.ts'), 'utf8')).toBe('late work\n');
+  });
+
+  it.each([
+    ['status', 'git-status-failed'],
+    ['ls-files', 'git-ls-files-failed'],
+    ['for-each-ref', 'git-for-each-ref-failed'],
+    ['merge-base', 'git-merge-base-failed'],
+    ['rev-list', 'git-rev-list-failed'],
+    ['branch', 'git-branch-failed'],
+    ['--git-common-dir', 'git-common-dir-unavailable'],
+  ])('treats a failed git %s as uncertain', async (failing, reason) => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'failing-git');
+    write(worktree, 'committed.txt', 'unpushed\n');
+    git(worktree, ['add', '.']);
+    git(worktree, ['commit', '-m', 'unpushed']);
+    const gitPath = path.join(fixture.base, 'failing-git.sh');
+    writeFileSync(
+      gitPath,
+      `#!/bin/sh\nfor arg in "$@"; do [ "$arg" = "${failing}" ] && exit 128; done\nexec "${GIT_BIN}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    const entry = entryFor(await run(fixture, { gitPath }), worktree);
+    expect(entry.classification).toBe('skip-uncertain');
+    expect(entry.reasons).toContain(reason);
+    expect(entry.removed).toBe(false);
+    expect(readFileSync(path.join(worktree, 'committed.txt'), 'utf8')).toBe('unpushed\n');
+  });
+
+  it('bundles unpushed commits from a detached worktree', async () => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'detached-wt');
+    write(worktree, 'committed.txt', 'detached work\n');
+    git(worktree, ['add', '.']);
+    git(worktree, ['commit', '-m', 'detached']);
+    const head = git(worktree, ['rev-parse', 'HEAD']).trim();
+
+    const backupDir = expectRestorable(entryFor(await run(fixture), worktree), {});
+    const restored = path.join(fixture.base, 'restored');
+    git(fixture.base, ['init', restored]);
+    git(restored, ['fetch', path.join(backupDir, 'repo.bundle'), 'HEAD']);
+    expect(git(restored, ['show', `${head}:committed.txt`])).toBe('detached work\n');
+  });
+
+  it('backs up edits hidden by skip-worktree and assume-unchanged', async () => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'hidden-wt');
+    git(worktree, ['update-index', '--skip-worktree', 'a.txt']);
+    git(worktree, ['update-index', '--assume-unchanged', 'b.txt']);
+    write(worktree, 'a.txt', 'hidden a\n');
+    write(worktree, 'b.txt', 'hidden b\n');
+    const entry = entryFor(await run(fixture), worktree);
+    expect(entry.reasons).toEqual(['tracked-files-hidden-from-status']);
+    expectRestorable(entry, { 'a.txt': 'hidden a\n', 'b.txt': 'hidden b\n' });
+  });
+
+  it('backs up an embedded repository including its git metadata', async () => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'embedded-wt');
+    const embedded = path.join(worktree, 'embedded');
+    git(worktree, ['init', embedded]);
+    write(embedded, 'inner.txt', 'inner work\n');
+    git(embedded, ['add', '.']);
+    git(embedded, ['commit', '-m', 'inner']);
+    git(embedded, ['checkout', '-b', 'build/inner']);
+
+    const backupDir = expectRestorable(entryFor(await run(fixture), worktree), {
+      'embedded/inner.txt': 'inner work\n',
+    });
+    const copy = path.join(backupDir, 'preserved', 'embedded');
+    expect(git(copy, ['show', 'build/inner:inner.txt'])).toBe('inner work\n');
+  });
+
+  it('skips worktrees containing a nested worktree or populated submodule', async () => {
+    const fixture = makeFixture();
+    const outer = addWorktree(fixture, 'outer-wt');
+    const nested = path.join(outer, 'nested');
+    git(fixture.main, ['worktree', 'add', '--detach', nested, 'HEAD']);
+    write(nested, 'work.ts', 'nested work\n');
+    const parent = addWorktree(fixture, 'submodule-wt');
+    git(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'add', fixture.remote, 'sub']);
+    write(parent, 'sub/work.ts', 'submodule work\n');
+
+    const report = await run(fixture);
+    expect(entryFor(report, outer).classification).toBe('skip-uncertain');
+    expect(entryFor(report, outer).reasons).toContain('nested-git-worktree');
+    expect(entryFor(report, parent).classification).toBe('skip-uncertain');
+    expect(entryFor(report, parent).reasons).toContain('populated-submodule');
+    expect(readFileSync(path.join(nested, 'work.ts'), 'utf8')).toBe('nested work\n');
+    expect(readFileSync(path.join(parent, 'sub/work.ts'), 'utf8')).toBe('submodule work\n');
+  });
+
+  it('keeps a clean worktree that gained work after it was inspected', async () => {
+    const fixture = makeFixture();
+    const first = addWorktree(fixture, 'a-dirty');
+    const second = addWorktree(fixture, 'b-clean');
+    write(first, 'work.ts', 'first\n');
+    const report = await run(fixture, {
+      onBackupCreated: () => write(second, 'late.ts', 'late work\n'),
+    });
+    expect(entryFor(report, first).removed).toBe(true);
+    expect(entryFor(report, second).classification).toBe('skip-uncertain');
+    expect(readFileSync(path.join(second, 'late.ts'), 'utf8')).toBe('late work\n');
+  });
+
+  it('refuses a backup root inside the worktree being removed', async () => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'self-backup');
+    write(worktree, 'work.ts', 'work\n');
+    const report = await run(fixture, { backupRoot: path.join(worktree, 'backups') });
+    expect(entryFor(report, worktree).classification).toBe('skip-backup-failed');
+    expect(readFileSync(path.join(worktree, 'work.ts'), 'utf8')).toBe('work\n');
   });
 });
 

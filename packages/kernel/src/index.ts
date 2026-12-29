@@ -378,6 +378,7 @@ export {
   type WorktreeBackupInfo,
   type WorktreeBackupManifest,
   type WorktreeBackupManifestFile,
+  type WorktreeBackupManifestSymlink,
   type WorktreeCleanupCandidate,
   type WorktreeCleanupClassification,
   type WorktreeCleanupEntry,
