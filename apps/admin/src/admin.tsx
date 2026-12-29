@@ -67,6 +67,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [inviteActionId, setInviteActionId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!session?.authenticated) return;
@@ -123,20 +124,30 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function onAccept(inviteId: string) {
+    if (inviteActionId) return;
+    setInviteActionId(inviteId);
+    setError(null);
     try {
       await acceptAdminInvite(inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setInviteActionId(null);
     }
   }
 
   async function onDecline(inviteId: string) {
+    if (inviteActionId) return;
+    setInviteActionId(inviteId);
+    setError(null);
     try {
       await declineAdminInvite(inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setInviteActionId(null);
     }
   }
 
@@ -207,6 +218,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                       className="switch"
                       type="button"
                       onClick={() => void onAccept(inv.id)}
+                      disabled={inviteActionId === inv.id}
                       data-testid={`accept-invite-${inv.id}`}
                     >
                       ACCEPT
@@ -215,6 +227,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                       className="switch"
                       type="button"
                       onClick={() => void onDecline(inv.id)}
+                      disabled={inviteActionId === inv.id}
                       data-testid={`decline-invite-${inv.id}`}
                     >
                       DECLINE
