@@ -23,7 +23,15 @@ import {
   requireRole,
 } from './auth.js';
 import { enqueueProjectPrs, recordEvent } from './events.js';
-import { asJson, asNumber, asString, rowDecision, rowIntent, rowProfile } from './json.js';
+import {
+  asJson,
+  asNumber,
+  asNumberOrNull,
+  asString,
+  rowDecision,
+  rowIntent,
+  rowProfile,
+} from './json.js';
 import { isLegacyNullReviewSurface, reviewSurfaceLegacyCutoffMs } from './review-surface.js';
 import { pathLookupFor, type Runtime } from './runtime.js';
 
@@ -657,7 +665,7 @@ export async function selectWinner(
             target_id: asString(item.target_id),
             definition_sha256:
               typeof item.definition_sha256 === 'string' ? item.definition_sha256 : null,
-            github_repo_id: typeof item.github_repo_id === 'number' ? item.github_repo_id : null,
+            github_repo_id: asNumberOrNull(item.github_repo_id),
             head_sha: typeof item.head_sha === 'string' ? item.head_sha : null,
             watch_tree_sha: typeof item.watch_tree_sha === 'string' ? item.watch_tree_sha : null,
             tier: asString(item.tier),
