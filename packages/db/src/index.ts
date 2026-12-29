@@ -4,6 +4,7 @@ export {
   isBuildPhase,
   isProductionRuntime,
   isPublishedHost,
+  resolveDatabaseTarget,
 } from './production.js';
 export { readLastReconcileAt, recordReconcileSuccess } from './runtime-status.js';
 export {
