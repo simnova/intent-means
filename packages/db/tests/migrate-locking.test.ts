@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
-import { createDb } from '@intentmeans/db';
+import { getDb, type SqlClient } from '@intentmeans/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 interface Statement {
@@ -28,7 +28,7 @@ function current(): Harness {
 
 /**
  * Replace pg.Pool with a recorder in front of a real PGLite database, so
- * createDb() runs the production Postgres client and real migration SQL while
+ * getDb() runs the production Postgres client and real migration SQL while
  * every statement is attributed to the connection it was sent on. PGLite has a
  * single session, so real lock contention is simulated through `before`.
  */
@@ -54,6 +54,8 @@ vi.mock('pg', () => {
       return {
         query: (sql: string, params?: unknown[]) => run(session, sql, params),
         release: () => undefined,
+        on: () => undefined,
+        removeListener: () => undefined,
       };
     };
     on = () => this;
@@ -84,11 +86,18 @@ function normalize(sql: string): string {
   return sql.replace(/--.*$/gm, '').replace(/\s+/g, ' ').trim();
 }
 
-function openDb() {
-  return createDb({
-    databaseUrl: 'postgres://intentmeans@db.internal/intentmeans',
-    usePglite: false,
-  });
+let opened: SqlClient | undefined;
+
+/** getDb caches per URL, so a reopen has to close the earlier client. */
+async function closeDb(): Promise<void> {
+  await opened?.close();
+  opened = undefined;
+}
+
+async function openDb(): Promise<void> {
+  await closeDb();
+  vi.stubEnv('DATABASE_URL', 'postgres://intentmeans@db.internal/intentmeans');
+  opened = await getDb();
 }
 
 function insertedIds(): unknown[] {
@@ -131,6 +140,7 @@ describe('runtime migration locking', () => {
   });
 
   afterEach(async () => {
+    await closeDb();
     vi.unstubAllEnvs();
     await current().database.close();
   });
