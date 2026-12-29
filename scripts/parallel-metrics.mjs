@@ -19,13 +19,25 @@
  * JSON shapes so unit tests run deterministically without a network.
  */
 
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  base64UrlToBuffer,
+  computeCertFingerprintSha256,
+  derToCertPem,
+  sanitizeTerminal,
+} from './lan-shared.mjs';
+
+export {
+  base64UrlToBuffer,
+  certPemToDer,
+  computeCertFingerprintSha256,
+  derToCertPem,
+} from './lan-shared.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -34,6 +46,7 @@ import { fileURLToPath } from 'node:url';
 export const DEFAULT_NODE_STALE_HOURS = 0.5;
 
 const HOUR_MS = 3_600_000;
+
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -99,34 +112,6 @@ function round2(value) {
 // ---------------------------------------------------------------------------
 // TLS certificate helpers (pure; exported for tests)
 // ---------------------------------------------------------------------------
-
-/** Decode compact base64url (no padding) into a Buffer. */
-export function base64UrlToBuffer(input) {
-  let normalized = input.replace(/-/g, '+').replace(/_/g, '/');
-  while (normalized.length % 4 !== 0) {
-    normalized += '=';
-  }
-  return Buffer.from(normalized, 'base64');
-}
-
-/** Extract the DER bytes from a PEM certificate (whitespace tolerant). */
-export function certPemToDer(pem) {
-  const match = pem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
-  const body = match !== null ? match[1] : pem.replace(/-----[^-]*-----/g, '');
-  return Buffer.from(body.replace(/\s+/g, ''), 'base64');
-}
-
-/** Wrap DER bytes as a canonical PEM certificate. */
-export function derToCertPem(der) {
-  const base64 = der.toString('base64');
-  const lines = base64.match(/.{1,64}/g) ?? [];
-  return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
-}
-
-/** SHA-256 fingerprint of a PEM certificate, as `sha256:<64 hex>`. */
-export function computeCertFingerprintSha256(pem) {
-  return `sha256:${createHash('sha256').update(certPemToDer(pem)).digest('hex')}`;
-}
 
 /** Normalize `sha256:<64 hex>` (case/prefix tolerant); null when invalid. */
 function normalizeFingerprintSha256(raw) {
@@ -310,7 +295,9 @@ function analyzeClaims(rawClaims, nowMs) {
   const conflicts = [];
   let conflictPairs = 0;
   const conflictingClaimKeys = new Set();
-  for (const file of [...ownersByFile.keys()].sort()) {
+  for (const file of [...ownersByFile.keys()].sort((left, right) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  )) {
     const owners = ownersByFile.get(file);
     if (owners.size < 2) {
       continue;
@@ -1083,64 +1070,6 @@ async function runMetrics(parsed) {
 // ---------------------------------------------------------------------------
 // CLI: human output
 // ---------------------------------------------------------------------------
-
-// Strip ANSI escape sequences and terminal control characters so
-// untrusted server-supplied strings cannot forge extra terminal lines.
-// Mirrors the sanitizer in scripts/lan-client.mjs and audit-records.mjs.
-function sanitizeTerminal(value) {
-  if (value === null || value === undefined) {
-    return '';
-  }
-  const text = String(value);
-  let result = '';
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (code === 0x1b) {
-      const next = text[index + 1];
-      if (next === '[') {
-        index += 2;
-        while (index < text.length) {
-          const inner = text.charCodeAt(index);
-          index += 1;
-          if (inner >= 0x40 && inner <= 0x7e) {
-            break;
-          }
-        }
-        index -= 1;
-      } else if (next === ']') {
-        index += 2;
-        while (index < text.length) {
-          const inner = text.charCodeAt(index);
-          index += 1;
-          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
-            if (inner === 0x1b) {
-              index += 1;
-            }
-            break;
-          }
-        }
-        index -= 1;
-      } else if (next !== undefined) {
-        let cursor = index + 1;
-        while (cursor < text.length) {
-          const inner = text.charCodeAt(cursor);
-          if (inner >= 0x20 && inner <= 0x2f) {
-            cursor += 1;
-            continue;
-          }
-          if (inner >= 0x30 && inner <= 0x7e) {
-            cursor += 1;
-          }
-          break;
-        }
-        index = cursor - 1;
-      }
-      continue;
-    }
-    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
-  }
-  return result;
-}
 
 function formatError(error) {
   if (error !== null && typeof error === 'object') {

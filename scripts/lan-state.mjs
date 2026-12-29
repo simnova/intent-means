@@ -56,7 +56,7 @@ export function cursorScopeKey(
     return arr
       .map((s) => String(s).trim())
       .filter(Boolean)
-      .sort()
+      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
       .join(',');
   };
   const t = norm(taskIds);

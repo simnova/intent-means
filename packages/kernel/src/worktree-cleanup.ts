@@ -23,6 +23,13 @@ import {
   readMachineCoordinatorStatus,
 } from './machine-coordinator.js';
 
+// Resolve `du` by absolute path so a caller-supplied PATH cannot shadow it
+// when measuring directory sizes.
+const DU_BIN =
+  ['/opt/homebrew/bin/du', '/usr/local/bin/du', '/usr/bin/du'].find((candidate) =>
+    existsSync(candidate),
+  ) ?? '/usr/bin/du';
+
 export const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
   'node_modules',
   '.next',
@@ -1489,7 +1496,7 @@ function measureDirectorySizeJs(dirPath: string): number {
 
 function measureDirectorySizeWithDu(dirPath: string): number | null {
   try {
-    const output = execFileSync('du', ['-sk', dirPath], {
+    const output = execFileSync(DU_BIN, ['-sk', dirPath], {
       encoding: 'utf8',
       maxBuffer: 1024 * 1024,
     });

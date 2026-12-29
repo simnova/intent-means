@@ -1362,5 +1362,5 @@ export function goConflictingNames(ours: GoSideAnalysis, theirs: GoSideAnalysis)
       names.add(display);
     }
   }
-  return [...names].sort();
+  return [...names].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
 }

@@ -82,7 +82,7 @@ function readJsonFile(filePath, fallback) {
 
 function writeJsonAtomic(filePath, value) {
   mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+  const tmp = `${filePath}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
   const serialized = `${JSON.stringify(value, null, 2)}\n`;
   try {
     writeFileSync(tmp, serialized, { encoding: 'utf8', mode: 0o600 });

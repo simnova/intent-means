@@ -1639,7 +1639,7 @@ export class PgliteLanModelStore implements LanModelStoreLike {
       const known = profileSurfaces.length > 0 ? new Set(profileSurfaces) : intentSurfaces;
       if (known.size > 0 && !known.has(surface)) {
         throw new LanModelValidationError(
-          `Unknown surface "${surface}": must be one of ${[...known].sort().join(', ')}`,
+          `Unknown surface "${surface}": must be one of ${[...known].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)).join(', ')}`,
         );
       }
       return surface;
