@@ -74,6 +74,13 @@ export async function handleMcp(
   const id = request.id ?? null;
   const sessionId = headers.get('mcp-session-id') ?? randomId('mcp');
   try {
+    if (
+      (request.id === undefined || request.id === null) &&
+      typeof request.method === 'string' &&
+      request.method.startsWith('notifications/')
+    ) {
+      return { status: 202, headers: { 'mcp-session-id': sessionId }, body: '' };
+    }
     if (request.method === 'initialize') {
       const persona = personaFromUnknown(request.params ?? {});
       sessions.set(sessionId, { persona });
@@ -87,7 +94,7 @@ export async function handleMcp(
         }),
       };
     }
-    if (request.method === 'notifications/initialized' || request.method === 'ping') {
+    if (request.method === 'ping') {
       return { status: 200, headers: { 'mcp-session-id': sessionId }, body: rpcResult(id, {}) };
     }
     if (request.method === 'tools/list') {
