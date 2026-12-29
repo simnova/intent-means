@@ -11,16 +11,17 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
 import {
   claimLane,
   getSyncStatus,
-  type LaneClaim,
-  type PublishBroadcastOptions,
   pollSync,
   publishBroadcast,
   releaseLane,
-} from './live-sync.js';
+} from '@intentmeans/kernel';
+import { afterEach, describe, expect, it } from 'vitest';
+
+type LaneClaim = ReturnType<typeof claimLane>['claim'];
+type PublishBroadcastOptions = Parameters<typeof publishBroadcast>[1];
 
 const T0 = '2026-01-01T00:00:00.000Z';
 const tmpRoots: string[] = [];
@@ -539,8 +540,8 @@ describe('publishBroadcast', () => {
     const liveSyncPath = path.join(
       path.dirname(fileURLToPath(import.meta.url)),
       '..',
-      'src',
-      'live-sync.ts',
+      'dist',
+      'index.js',
     );
     const markerPath = path.join(dir, 'publisher-started.txt');
     const resultPath = path.join(dir, 'publisher-result.json');
