@@ -189,7 +189,8 @@ describe('IntentMeans admin persona flows', () => {
     renderAt('/');
     expect(await screen.findByText(/Pin the proof/)).toBeInTheDocument();
     expect(screen.getAllByTestId('unsealed-socket').length).toBeGreaterThan(0);
-    expect(screen.getByTestId('struck-verdict-stamp')).toBeInTheDocument();
+    expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(document.body.textContent ?? '').not.toMatch(/MAYA CHEN|2a5c992|BENCH PASS/);
     const drawer = screen.getByTestId('provenance-drawer');
     expect(drawer).not.toHaveAttribute('open');
   });
