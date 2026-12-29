@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { LanTeamClient, startLanTeamServer } from '../packages/kernel/dist/index.js';
+import { LanTeamClient } from '../packages/kernel/dist/index.js';
 import { buildBootstrapPrompt, buildLaunchSpec } from './lan-coord.mjs';
 import {
   cursorStatePath,
@@ -11,6 +11,7 @@ import {
   getSavedCursor,
   readCursorState,
 } from './lan-state.mjs';
+import { startLanTeamServer } from './lan-test-server.mjs';
 
 describe('bothy followups', () => {
   let tmpDir;
