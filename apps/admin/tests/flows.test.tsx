@@ -113,6 +113,8 @@ const consoleState = {
       question: 'Which live lip-sync tier?',
       proof_attached: false,
       settle_unlocked: false,
+      settleable_contender_id: null,
+      verified_head_sha: null,
       current_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       constraint_ids: ['CON-CLIN-03'],
       contenders: [
@@ -180,7 +182,8 @@ describe('IntentMeans admin persona flows', () => {
     openAdmin('/');
     expect(await screen.findByText(/Pin the proof/)).toBeInTheDocument();
     expect(screen.getAllByTestId('unsealed-socket').length).toBeGreaterThan(0);
-    expect(screen.getByTestId('struck-verdict-stamp')).toBeInTheDocument();
+    expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(document.body.textContent ?? '').not.toMatch(/MAYA CHEN|2a5c992|BENCH PASS/);
     const drawer = screen.getByTestId('provenance-drawer');
     expect(drawer).not.toHaveAttribute('open');
   });
