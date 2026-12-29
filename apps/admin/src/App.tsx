@@ -892,6 +892,8 @@ function SettlePage({
         review_surface: reviewSurfaceChoice,
       });
       setRecordedId(decision.id);
+      // Without ?decision= the reload would otherwise move to another Decision.
+      setSelectedId(decision.id);
       setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {

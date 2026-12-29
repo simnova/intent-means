@@ -1,4 +1,3 @@
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -8,6 +7,7 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const REPO_ID = 1230462619;
 const REPO = 'simnova/OpenClinXR';
@@ -39,7 +39,7 @@ describe('settlement is bound to the proven contender and its verdict SHA', () =
 
   beforeEach(async () => {
     github = new FakeGithubClient();
-    runtime = createRuntime(await createDb({ usePglite: true }), github, {
+    runtime = createRuntime(await openTestDb(), github, {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
     });

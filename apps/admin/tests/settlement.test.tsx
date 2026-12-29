@@ -1,8 +1,7 @@
-import { App } from '@intentmeans/admin';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 const PR_SHA = '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const PROVEN_SHA = '6ffe6eeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -110,9 +109,11 @@ const provenSecond = stateWith({
 describe('Cage Match settlement binding', () => {
   let consoleState: unknown;
   const toolCalls: Array<{ name: string; body: Record<string, unknown> }> = [];
+  let stateAfterSettle: unknown;
 
   beforeEach(() => {
     toolCalls.length = 0;
+    stateAfterSettle = undefined;
     sessionStorage.clear();
     vi.stubGlobal(
       'fetch',
@@ -140,6 +141,7 @@ describe('Cage Match settlement binding', () => {
             name: url.split('/v1/')[1] ?? '',
             body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
           });
+          if (stateAfterSettle) consoleState = stateAfterSettle;
           return json({ ok: true });
         }
         return json({}, 404);
@@ -148,11 +150,7 @@ describe('Cage Match settlement binding', () => {
   });
 
   function renderAt(path: string) {
-    render(
-      <MemoryRouter initialEntries={[path]}>
-        <App />
-      </MemoryRouter>,
-    );
+    openAdmin(path);
   }
 
   it('submits the proven contender and its verdict SHA', async () => {
@@ -302,6 +300,36 @@ describe('Cage Match settlement binding', () => {
         review_surface: 'headset_worn',
       },
     });
+  });
+
+  it('keeps the settled decision and its message on /owner/settle after the reload', async () => {
+    const unlocked = (id: string) =>
+      decisionWith(id, {
+        proof_attached: true,
+        settle_unlocked: true,
+        settleable_contender_id: `${id}:opt-2`,
+        verified_head_sha: PROVEN_SHA,
+        contenders: [contender(1, 'fail', false, id), contender(2, 'pass', true, id)],
+      });
+    consoleState = { ...stateWith({}), decisions: [unlocked('D-1'), unlocked('D-2')] };
+    stateAfterSettle = {
+      ...stateWith({}),
+      decisions: [
+        { ...unlocked('D-1'), status: 'certified', settle_unlocked: false },
+        unlocked('D-2'),
+      ],
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+    expect(await screen.findByTestId('settle-decision-picker')).toHaveValue('D-1');
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('settlement-diff')).toHaveTextContent('Certified Means'),
+    );
+    expect(screen.getByTestId('settle-decision-picker')).toHaveValue('D-1');
+    expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-1 recorded');
   });
 
   it('locks settlement when the surface has no accepted kind in the profile', async () => {

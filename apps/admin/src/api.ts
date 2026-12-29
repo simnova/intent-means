@@ -132,16 +132,35 @@ export type ConsoleState = {
   }>;
 };
 
+const MAX_ERROR_TEXT = 200;
+
+/** The body as JSON, or undefined when it is empty or not JSON. */
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A short plain-text error is worth showing; an HTML error page is not. */
+function plainErrorText(response: Response, text: string): string {
+  const isHtml = /html/i.test(response.headers.get('content-type') ?? '') || text.startsWith('<');
+  return isHtml || text.length > MAX_ERROR_TEXT ? '' : text;
+}
+
 async function parse(response: Response): Promise<unknown> {
-  const body = await response.json().catch(() => ({}));
+  const text = (await response.text().catch(() => '')).trim();
+  const body = parseJson(text);
   if (!response.ok) {
     const message =
       body && typeof body === 'object' && 'message' in body
-        ? String((body as { message: unknown }).message)
-        : `HTTP ${response.status}`;
-    throw new Error(message);
+        ? String((body as { message: unknown }).message).trim()
+        : '';
+    const plain = body === undefined ? plainErrorText(response, text) : '';
+    throw new Error(message || plain || `HTTP ${response.status}`);
   }
-  return body;
+  return body === undefined ? {} : body;
 }
 
 let bootstrapPromise: Promise<Bootstrap | null> | undefined;
