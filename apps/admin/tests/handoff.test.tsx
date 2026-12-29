@@ -1,7 +1,6 @@
-import { App } from '@intentmeans/admin';
-import { render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { act, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 const HEAD_SHA = '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -80,11 +79,7 @@ function stubFetch() {
 }
 
 function renderHandoff() {
-  return render(
-    <MemoryRouter initialEntries={['/engineer/handoff']}>
-      <App />
-    </MemoryRouter>,
-  );
+  return openAdmin('/engineer/handoff');
 }
 
 beforeEach(() => {
@@ -149,5 +144,24 @@ describe('HandoffPage green seal', () => {
     expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
     expect(document.body.textContent).not.toMatch(/SHA/);
     expect(screen.getByRole('heading', { level: 1 })).not.toHaveTextContent(/green/i);
+  });
+
+  it('does not claim there is no PR when console state fails to load', async () => {
+    const stubbed = globalThis.fetch;
+    const failing = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).includes('/v1/get_console_state')
+        ? json({ error: 'console unavailable' }, 500)
+        : stubbed(input),
+    );
+    vi.stubGlobal('fetch', failing);
+    renderHandoff();
+
+    await waitFor(() =>
+      expect(failing.mock.calls.map((call) => String(call[0]))).toContain('/v1/get_console_state'),
+    );
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(screen.getByTestId('handoff-no-state')).toHaveTextContent(/loading or unavailable/);
+    expect(screen.queryByTestId('handoff-no-pr')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/No open pull request/);
   });
 });

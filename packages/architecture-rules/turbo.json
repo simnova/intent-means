@@ -7,7 +7,10 @@
         "../../packages/*/tests/**",
         "../../apps/*/src/**",
         "../../apps/*/tests/**",
+        "../../apps/*/index.html",
         "../../src/**",
+        "../../scripts/**",
+        "../../package.json",
         "tests/**",
         "vitest.config.ts",
         "package.json"

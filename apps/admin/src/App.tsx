@@ -320,6 +320,18 @@ function HandoffPage({ state }: { state: ConsoleState | null }) {
   // Gate cleared is not a sealed verdict: green and the struck stamp require
   // a human verdict attached to this SHA as well as a cleared gate.
   const sealed = cleared && humanVerdictAttached;
+  if (!state) {
+    return (
+      <section>
+        <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
+        <h1>From pinned handoff through the gate</h1>
+        <div className="card" data-testid="handoff-no-state">
+          <div className="kicker">CONSOLE STATE</div>
+          <p>Console state is loading or unavailable.</p>
+        </div>
+      </section>
+    );
+  }
   if (!pr) {
     return (
       <section>
