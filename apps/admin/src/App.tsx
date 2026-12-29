@@ -523,6 +523,12 @@ function ConfirmPage({
       setError('Choose the review surface (web-reviewed or headset-worn) before sealing.');
       return;
     }
+    if (!outcome || notes.trim().length < 8) {
+      setError(
+        'Choose a verdict and enter observation notes (at least 8 characters) before sealing.',
+      );
+      return;
+    }
     setError(null);
     try {
       const submittedResult = outcome === 'pass' ? 'pass' : outcome === 'fail' ? 'fail' : 'partial';
@@ -589,7 +595,7 @@ function ConfirmPage({
           <ThrowSwitch
             testId="confirm-strike-seal"
             tone="go"
-            disabled={stale || !outcome || !reviewSurfaceChoice}
+            disabled={stale || !outcome || notes.trim().length < 8 || !reviewSurfaceChoice}
             onClick={() => void seal()}
           >
             CONFIRM & STRIKE VERDICT SEAL
@@ -958,10 +964,8 @@ export function App() {
     oauth_configured: boolean;
     user?: { login: string; github_user_id: number };
   } | null>(null);
-  const [notes, setNotes] = useState(
-    'Wore Quest 3 for 7 minutes through full exam bay walkthrough and vital-chart check. Zero judder on quick head turns, crisp chart legibility at 60cm, and zero eye fatigue.',
-  );
-  const [outcome, setOutcome] = useState<'pass' | 'tweak' | 'fail' | null>('pass');
+  const [notes, setNotes] = useState('');
+  const [outcome, setOutcome] = useState<'pass' | 'tweak' | 'fail' | null>(null);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [dogfoodProject, setDogfoodProject] = useState<DogfoodProject>(() => {
     const stored = sessionStorage.getItem('im-project');

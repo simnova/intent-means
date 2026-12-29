@@ -1,5 +1,5 @@
 import { App } from '@intentmeans/admin';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -216,6 +216,9 @@ describe('IntentMeans admin persona flows', () => {
     renderAt('/closer');
     expect(await screen.findByText(/Does the new Quest 3 build feel smooth/)).toBeInTheDocument();
     await user.click(screen.getByTestId('verdict-pass'));
+    fireEvent.change(screen.getByTestId('verdict-notes'), {
+      target: { value: 'Observed smooth turns and readable charts in the browser.' },
+    });
     expect(screen.getByTestId('review-confirm-verdict')).toBeEnabled();
     for (const drawer of screen.getAllByTestId('provenance-drawer')) {
       expect(drawer).not.toHaveAttribute('open');
