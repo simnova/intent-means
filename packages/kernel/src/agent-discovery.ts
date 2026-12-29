@@ -5,7 +5,7 @@ import path from 'node:path';
 
 export type CodingAgentId = 'claude' | 'codex' | 'grok' | 'opencode' | 'cursor' | 'antigravity';
 
-export type AgentAuthSource = 'local-subscription' | 'local-cli' | 'none';
+type AgentAuthSource = 'local-subscription' | 'local-cli' | 'none';
 
 export interface DiscoveredAgent {
   id: CodingAgentId;
@@ -26,7 +26,7 @@ export interface AgentDiscoveryReport {
   agents: DiscoveredAgent[];
 }
 
-export interface AgentProbeDeps {
+interface AgentProbeDeps {
   which: (command: string) => string | null | undefined;
   exists: (targetPath: string) => boolean;
   isNonEmptyFile: (targetPath: string) => boolean;
