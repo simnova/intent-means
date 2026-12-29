@@ -1,8 +1,8 @@
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const REPO_ID = 11;
 const OTHER_REPO_ID = 12;
@@ -47,7 +47,7 @@ describe('console human_verdict_attached covers touched constraints', () => {
   let evidenceCounter = 0;
 
   beforeAll(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
