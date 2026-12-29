@@ -73,9 +73,14 @@ function deferred<T>() {
 
 type DeferredResponse = ReturnType<typeof deferred<Response>>;
 
-function stubFetch(options?: { recordNote?: DeferredResponse[] }) {
+function stubFetch(options?: {
+  recordNote?: DeferredResponse[];
+  getConsoleState?: DeferredResponse[];
+}) {
   const recordNoteBodies: unknown[] = [];
   const recordNoteQueue = [...(options?.recordNote ?? [])];
+  const consoleStateQueue = [...(options?.getConsoleState ?? [])];
+  let consoleStateCalls = 0;
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/ui/session')) {
@@ -93,6 +98,12 @@ function stubFetch(options?: { recordNote?: DeferredResponse[] }) {
       });
     }
     if (url.includes('/v1/get_console_state')) {
+      consoleStateCalls += 1;
+      // The refresh after a record_note is the one we may want to gate.
+      if (consoleStateCalls > 1 && recordNoteBodies.length > 0) {
+        const next = consoleStateQueue.shift();
+        if (next) return next.promise;
+      }
       return json(consoleState);
     }
     if (url.includes('/v1/record_note')) {
@@ -203,5 +214,63 @@ describe('Owner request human proof', () => {
       message: 'Request human proof for D-1',
     });
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+
+  it('keeps the selected decision after a successful reload and sends the next proof to it', async () => {
+    const note = deferred<Response>();
+    const refresh = deferred<Response>();
+    const { recordNoteBodies } = stubFetch({
+      recordNote: [note],
+      getConsoleState: [refresh],
+    });
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    const button = await screen.findByTestId('request-human-proof');
+    await waitFor(() => expect(button).toBeEnabled());
+
+    // Start a proof request for D-1.
+    await user.click(button);
+    expect(recordNoteBodies).toHaveLength(1);
+    expect(recordNoteBodies[0]).toMatchObject({
+      kind: 'blocker',
+      ref_id: 'D-1',
+      message: 'Request human proof for D-1',
+    });
+
+    // Switch to D-2 while the D-1 write is still pending.
+    await user.selectOptions(screen.getByTestId('owner-decision-picker'), 'D-2');
+    expect(screen.getByRole('heading', { name: /D-2 · Open Cage Match/ })).toBeInTheDocument();
+
+    // Resolve the D-1 write; the console refresh is deferred so we can await it.
+    await act(async () => {
+      note.resolve(json({ ok: true }));
+    });
+    // The request is still in flight until the refresh completes.
+    expect(button).toBeDisabled();
+
+    await act(async () => {
+      refresh.resolve(json(consoleState));
+    });
+    await waitFor(() => expect(button).toBeEnabled());
+
+    // The successful reload must not change the selected decision or send another note.
+    expect(screen.getByTestId('owner-decision-picker')).toHaveValue('D-2');
+    expect(screen.getByRole('heading', { name: /D-2 · Open Cage Match/ })).toBeInTheDocument();
+    expect(recordNoteBodies).toHaveLength(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // The next click targets the currently selected decision.
+    await user.click(button);
+
+    await waitFor(() => expect(recordNoteBodies).toHaveLength(2));
+    expect(recordNoteBodies[1]).toMatchObject({
+      kind: 'blocker',
+      ref_id: 'D-2',
+      message: 'Request human proof for D-2',
+    });
+    expect(
+      recordNoteBodies.filter((body) => (body as { ref_id?: string }).ref_id === 'D-2'),
+    ).toHaveLength(1);
   });
 });
