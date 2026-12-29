@@ -1,5 +1,11 @@
 import { FakeGithubClient } from '@intentmeans/github';
-import { hashToken, randomId, randomToken } from '@intentmeans/kernel';
+import {
+  anyPathMatches,
+  filterRepoPrefixes,
+  hashToken,
+  randomId,
+  randomToken,
+} from '@intentmeans/kernel';
 import {
   OPENCLINXR_HEAD_SHA,
   OPENCLINXR_PROJECT_ID,
@@ -38,13 +44,6 @@ const DEMO_PR_FILES = [
   },
 ];
 
-function demoPathMatchesPrefix(path: string, prefix: string): boolean {
-  const normalizedPath = path.replace(/\/+$/, '');
-  if (prefix === '') return true;
-  const base = prefix.endsWith('/') ? prefix.slice(0, -1) : prefix;
-  return normalizedPath === base || normalizedPath.startsWith(`${base}/`);
-}
-
 function touchedConstraintsForDemoPr(): string[] {
   const model = openclinxrModelV4Json as {
     intent: {
@@ -52,7 +51,7 @@ function touchedConstraintsForDemoPr(): string[] {
         id: string;
         status?: string;
         surface?: string | null;
-        watch_paths?: Array<{ github_repo_id?: number; prefix: string }>;
+        watch_paths?: Array<{ github_repo_id: number; prefix: string }>;
       }>;
     };
   };
@@ -62,10 +61,7 @@ function touchedConstraintsForDemoPr(): string[] {
       if (constraint.status !== 'active' || constraint.surface == null) {
         return false;
       }
-      const prefixes = (constraint.watch_paths ?? [])
-        .filter((entry) => entry.github_repo_id === DEMO_REPO_ID)
-        .map((entry) => entry.prefix);
-      return changed.some((path) => prefixes.some((prefix) => demoPathMatchesPrefix(path, prefix)));
+      return anyPathMatches(changed, filterRepoPrefixes(constraint.watch_paths, DEMO_REPO_ID));
     })
     .map((constraint) => constraint.id);
 }
