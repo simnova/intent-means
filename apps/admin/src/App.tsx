@@ -216,7 +216,10 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           ? 'IntentMeans Bounded Contexts map this repository onto Durable Intent'
           : 'How work moves from a pull request to a settled charter entry'}
       </h1>
-      <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      <LockedIntentBar
+        intentVersion={state?.project.intent_version}
+        constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+      />
       {state?.intent.purpose ? (
         <div className="card" data-testid="state-map-purpose" style={{ marginBottom: 12 }}>
           <div className="kicker">DURABLE INTENT · PURPOSE</div>
@@ -768,6 +771,7 @@ function OwnerPage({
         )}
       </div>
       <LockedIntentBar
+        intentVersion={state?.project.intent_version}
         constraints={(decision?.constraint_ids ?? state?.locked_constraints ?? []).map((item) =>
           typeof item === 'string' ? item : item.id,
         )}
@@ -835,7 +839,10 @@ function SettlePage({
       <section>
         <div className="kicker">INTENTMEANS SELF-MODEL · LIVING CHARTER</div>
         <h1>Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository</h1>
-        <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+        <LockedIntentBar
+          intentVersion={state?.project.intent_version}
+          constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+        />
         <div className="card" data-testid="self-model-charter">
           <div className="kicker">PURPOSE</div>
           <p>{state?.intent.purpose}</p>
@@ -857,7 +864,10 @@ function SettlePage({
     <section>
       <div className="kicker">OPENCLINXR · LIVING CHARTER</div>
       <h1>Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches</h1>
-      <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      <LockedIntentBar
+        intentVersion={state?.project.intent_version}
+        constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+      />
       <div className="card" data-testid="openclinxr-charter">
         <div className="kicker">PURPOSE</div>
         <p>{state?.intent.purpose}</p>

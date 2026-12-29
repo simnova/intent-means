@@ -37,7 +37,7 @@ export type GlossaryTermView = {
 };
 
 export type ConsoleState = {
-  project: { id: string; name: string };
+  project: { id: string; name: string; intent_version?: number };
   viewer: { principal_id: string; role: string };
   intent: {
     purpose: string;
