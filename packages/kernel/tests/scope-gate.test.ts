@@ -180,6 +180,13 @@ function decision(patch: Partial<DecisionRecord> = {}): DecisionRecord {
   };
 }
 
+function certifiedOn(prefixes: string[]): DecisionRecord {
+  const base = decision();
+  return base.verdict
+    ? { ...base, verdict: { ...base.verdict, certified_prefixes: prefixes } }
+    : base;
+}
+
 const manyFiles = modified('src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts');
 
 describe('evaluateScopeGate size limits and exceptions', () => {
@@ -418,6 +425,12 @@ describe('evaluateScopeGate decisions and proof', () => {
     ],
     ['certified for another tree', {}, {}, 'PROOF pending CONTENDER_DRIFTED D-1'],
     ['certified without a tree', { verdict: null }, {}, 'PROOF pending CONTENDER_DRIFTED D-1'],
+    [
+      'certified with no paths',
+      certifiedOn([]),
+      { decisionTreeShaById: { 'D-1': 'dtree' } },
+      'PROOF pending CERTIFIED_PATHS_MISSING D-1',
+    ],
     ['still open', { status: 'open' }, {}, 'PROOF pending Decision D-1 is open'],
   ])('blocks on a decision %s', (_label, patch, input, line) => {
     const result = evaluateScopeGate(
@@ -539,6 +552,11 @@ describe('evaluateMergeGroupGate', () => {
       'PROOF pending Decision D-1 is open',
     ],
     ['a drifted tree', { decisionTreeShaById: {} }, 'PROOF pending CONTENDER_DRIFTED D-1'],
+    [
+      'a decision certified with no paths',
+      { decisions: [certifiedOn([])] },
+      'PROOF pending CERTIFIED_PATHS_MISSING D-1',
+    ],
   ])('is pending on %s, and only advisory in notify_only', (_label, patch, line) => {
     const enforced = evaluateMergeGroupGate(group(patch));
     expect(enforced).toMatchObject({ proofStatus: 'pending', conclusion: 'failure' });

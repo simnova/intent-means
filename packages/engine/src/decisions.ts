@@ -702,6 +702,7 @@ export async function selectWinner(
       github_repo_id: winner.github_repo_id,
       head_sha: resolved,
       certified_tree_sha: tree.sha,
+      certified_prefixes: prefixes.map((entry) => entry.prefix),
       result: 'pass' as const,
       rationale,
       assumptions,

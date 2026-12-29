@@ -49,6 +49,40 @@ export function decisionCertifiedPrefixes(
   return prefixes.map((prefix) => ({ github_repo_id: githubRepoId, prefix }));
 }
 
+/**
+ * Prefixes a certified Decision must be compared on. Verdicts that recorded
+ * certified_prefixes use exactly those. Older verdicts re-derive them from the
+ * constraints; null means only the winning contender's scope can tell.
+ */
+export function verdictCertifiedPrefixes(
+  decision: Pick<DecisionRecord, 'constraint_ids' | 'verdict'>,
+  constraints: HardConstraint[],
+  githubRepoId: number,
+): Array<{ github_repo_id: number; prefix: string }> | null {
+  const stored = decision.verdict?.certified_prefixes;
+  if (stored) {
+    return decision.verdict?.github_repo_id === githubRepoId
+      ? stored.map((prefix) => ({ github_repo_id: githubRepoId, prefix }))
+      : [];
+  }
+  const derived = decisionCertifiedPrefixes(decision, constraints, githubRepoId, null);
+  return derived.length > 0 ? derived : null;
+}
+
+/** Proof diagnosis for a certified Decision, or null when its certified tree is unchanged. */
+export function certifiedTreeDiagnosis(
+  decision: Pick<DecisionRecord, 'id' | 'verdict'>,
+  currentTree: string | undefined,
+): string | null {
+  if (decision.verdict?.certified_prefixes?.length === 0) {
+    return `PROOF pending CERTIFIED_PATHS_MISSING ${decision.id}`;
+  }
+  const certified = decision.verdict?.certified_tree_sha;
+  return certified && certified === currentTree
+    ? null
+    : `PROOF pending CONTENDER_DRIFTED ${decision.id}`;
+}
+
 function pathsOverlapAny(left: string[], right: string[]): boolean {
   if (left.length === 0 || right.length === 0) {
     return false;

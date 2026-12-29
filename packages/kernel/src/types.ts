@@ -103,6 +103,8 @@ export type DecisionVerdict = {
   github_repo_id?: number;
   head_sha?: string;
   certified_tree_sha?: string;
+  /** Exact prefixes hashed into certified_tree_sha, in github_repo_id. Absent on older verdicts. */
+  certified_prefixes?: string[];
   result: SelectWinnerResult;
   rationale: string;
   assumptions: string[];

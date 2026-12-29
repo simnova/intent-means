@@ -14,6 +14,7 @@ export {
   findContender,
   mintContenderIds,
   publicDecision,
+  verdictCertifiedPrefixes,
 } from './decision.js';
 export {
   type BoundedContext,

@@ -1,4 +1,4 @@
-import { matchDecisionsForPull, resolveContenderId } from './decision.js';
+import { certifiedTreeDiagnosis, matchDecisionsForPull, resolveContenderId } from './decision.js';
 import { sha256Hex } from './hash.js';
 import {
   anyPathMatches,
@@ -380,11 +380,10 @@ function applyDecisionGate(args: {
         diagnosis.push(`FAULT Decision ${decision.id} contender unresolved`);
         continue;
       }
-      const currentTree = args.decisionTreeShaById[decision.id];
-      const certified = decision.verdict?.certified_tree_sha;
-      if (!certified || !currentTree || certified !== currentTree) {
+      const treeDiagnosis = certifiedTreeDiagnosis(decision, args.decisionTreeShaById[decision.id]);
+      if (treeDiagnosis) {
         proofPending = true;
-        diagnosis.push(`PROOF pending CONTENDER_DRIFTED ${decision.id}`);
+        diagnosis.push(treeDiagnosis);
       }
       continue;
     }
@@ -769,11 +768,10 @@ export function evaluateMergeGroupGate(input: MergeGroupGateInput): MergeGroupGa
       diagnosis.push(`PROOF pending Decision ${decision.id} is ${decision.status}`);
       continue;
     }
-    const currentTree = input.decisionTreeShaById[decision.id];
-    const certified = decision.verdict?.certified_tree_sha;
-    if (!certified || !currentTree || certified !== currentTree) {
+    const treeDiagnosis = certifiedTreeDiagnosis(decision, input.decisionTreeShaById[decision.id]);
+    if (treeDiagnosis) {
       proofStatus = 'pending';
-      diagnosis.push(`PROOF pending CONTENDER_DRIFTED ${decision.id}`);
+      diagnosis.push(treeDiagnosis);
     }
   }
 
