@@ -222,10 +222,22 @@ function isSession(value: unknown): value is {
 } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
+  if (
+    typeof record.authenticated !== 'boolean' ||
+    typeof record.dogfood !== 'boolean' ||
+    typeof record.oauth_configured !== 'boolean'
+  ) {
+    return false;
+  }
+  if (!('user' in record)) return true;
+  const user = record.user;
+  if (!user || typeof user !== 'object' || Array.isArray(user)) return false;
+  const u = user as Record<string, unknown>;
   return (
-    typeof record.authenticated === 'boolean' &&
-    typeof record.dogfood === 'boolean' &&
-    typeof record.oauth_configured === 'boolean'
+    typeof u.login === 'string' &&
+    u.login.trim().length > 0 &&
+    typeof u.github_user_id === 'number' &&
+    Number.isFinite(u.github_user_id)
   );
 }
 

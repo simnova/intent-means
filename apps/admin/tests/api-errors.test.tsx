@@ -97,6 +97,48 @@ describe('what the admin app shows when the session response is malformed', () =
     expect(await screen.findByText('Invalid session response')).toBeInTheDocument();
   });
 
+  it.each([
+    [
+      'user is null',
+      '{"authenticated":false,"dogfood":false,"oauth_configured":true,"user":null,"leaked":"LEAKED_NULL_USER"}',
+      'LEAKED_NULL_USER',
+    ],
+    [
+      'user is an array',
+      '{"authenticated":true,"dogfood":false,"oauth_configured":true,"user":[{"login":"leaked-login","github_user_id":1}]}',
+      'leaked-login',
+    ],
+    [
+      'user is missing login',
+      '{"authenticated":true,"dogfood":false,"oauth_configured":true,"user":{"github_user_id":778899}}',
+      '778899',
+    ],
+    [
+      'user is missing github_user_id',
+      '{"authenticated":true,"dogfood":false,"oauth_configured":true,"user":{"login":"leaked-login"}}',
+      'leaked-login',
+    ],
+    [
+      'user has a blank login',
+      '{"authenticated":true,"dogfood":false,"oauth_configured":true,"user":{"login":"   ","github_user_id":778899}}',
+      '778899',
+    ],
+    [
+      'user has a non-string login',
+      '{"authenticated":true,"dogfood":false,"oauth_configured":true,"user":{"login":12345,"github_user_id":778899}}',
+      '12345',
+    ],
+    [
+      'user has a non-numeric github_user_id',
+      '{"authenticated":true,"dogfood":false,"oauth_configured":true,"user":{"login":"leaked-login","github_user_id":"778899"}}',
+      'leaked-login',
+    ],
+  ])('shows a session error for %s and hides payload details', async (_name, body, leaked) => {
+    openWithSessionResponse(new Response(body, { status: 200 }));
+    expect(await screen.findByText('Invalid session response')).toBeInTheDocument();
+    expect(screen.queryByText(leaked)).not.toBeInTheDocument();
+  });
+
   it('never echoes session payload data', async () => {
     openWithSessionResponse(
       new Response(
