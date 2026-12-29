@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   type AdminInvite,
@@ -247,6 +247,27 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
 
 export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const { projectId = '' } = useParams();
+
+  if (!session?.authenticated) {
+    return (
+      <section>
+        <div className="kicker">ADMIN / PROJECT</div>
+        <h1>Project</h1>
+        <p>Sign in required.</p>
+        <Link className="switch" to="/admin">
+          Back to admin
+        </Link>
+      </section>
+    );
+  }
+
+  // Keyed by projectId: switching projects remounts the body, so no token,
+  // member, invite, role, error, or form state from the previous project
+  // can survive under the new project's heading.
+  return <AdminProjectPageBody key={projectId} session={session} projectId={projectId} />;
+}
+
+function AdminProjectPageBody({ session, projectId }: { session: SessionInfo; projectId: string }) {
   const navigate = useNavigate();
   const [projects, setProjects] = useState<AdminProject[]>([]);
   const [members, setMembers] = useState<AdminMember[]>([]);
@@ -263,9 +284,27 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const [inviteSurfaces, setInviteSurfaces] = useState('');
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
   const [busy, setBusy] = useState(false);
+  const loadSeqRef = useRef(0);
+  const issueSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  // This body is keyed by projectId, so unmount means the URL switched to
+  // another project. Invalidate in-flight work so a late response for the
+  // previous project can never write into this (now gone) instance.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      issueSeqRef.current += 1;
+    };
+  }, []);
 
   const load = useCallback(async () => {
-    if (!session?.authenticated || !projectId) return;
+    if (!session?.authenticated || !projectId || !mountedRef.current) return;
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
+    const isCurrent = () => mountedRef.current && loadSeqRef.current === seq;
     setBusy(true);
     setError(null);
     setInvitesError(null);
@@ -278,14 +317,17 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
           pending_invites: [] as PendingInvite[],
         })),
       ]);
+      if (!isCurrent()) return;
       setMembers(m.members);
       setViewerRole(m.viewer_role);
       setProjects(p.projects);
 
       try {
         const t = await fetchProjectTokens(projectId);
+        if (!isCurrent()) return;
         setTokens(t.tokens);
       } catch (e) {
+        if (!isCurrent()) return;
         // Token inventory is owner-only.
         setTokens([]);
         setTokensError(errorMessage(e));
@@ -293,16 +335,19 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
 
       try {
         const inv = await fetchProjectInvites(projectId);
+        if (!isCurrent()) return;
         setInvites(inv.invites);
       } catch (e) {
+        if (!isCurrent()) return;
         // Non-owners get 403; show clear message.
         setInvites([]);
         setInvitesError(errorMessage(e));
       }
     } catch (e) {
+      if (!isCurrent()) return;
       setError(errorMessage(e));
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }, [projectId, session?.authenticated]);
 
@@ -310,28 +355,16 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     void load();
   }, [load]);
 
-  if (!session?.authenticated) {
-    return (
-      <section>
-        <div className="kicker">ADMIN / PROJECT</div>
-        <h1>Project</h1>
-        <p>Sign in required.</p>
-        <Link className="switch" to="/admin">
-          Back to admin
-        </Link>
-      </section>
-    );
-  }
-
   const isOwner = viewerRole === 'owner';
 
   async function onRevokeMember(principalId: string) {
     setError(null);
     try {
       await revokeProjectMember(projectId, principalId);
+      if (!mountedRef.current) return;
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (mountedRef.current) setError(errorMessage(e));
     }
   }
 
@@ -339,13 +372,21 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     e.preventDefault();
     setError(null);
     setIssuedToken(null);
+    const seq = issueSeqRef.current + 1;
+    issueSeqRef.current = seq;
+    const isCurrent = () => mountedRef.current && issueSeqRef.current === seq;
+    const startedFor = projectId;
     try {
-      const result = await issueProjectToken(projectId, issuePrincipalId);
+      const result = await issueProjectToken(startedFor, issuePrincipalId);
+      // Ignore a token issued for an earlier project: if the switcher moved
+      // on while this request was in flight, this instance is unmounted (or
+      // the sequence was invalidated) and the token must not appear here.
+      if (!isCurrent() || startedFor !== projectId) return;
       setIssuedToken({ token: result.token, warning: result.warning });
       setIssuePrincipalId('');
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (isCurrent()) setError(errorMessage(e));
     }
   }
 
@@ -353,9 +394,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     setError(null);
     try {
       await revokeProjectToken(projectId, tokenId);
+      if (!mountedRef.current) return;
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (mountedRef.current) setError(errorMessage(e));
     }
   }
 
@@ -382,12 +424,13 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         }
       }
       await createProjectInvite(projectId, body);
+      if (!mountedRef.current) return;
       setInviteLogin('');
       setInviteConstraintIds('');
       setInviteSurfaces('');
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (mountedRef.current) setError(errorMessage(e));
     }
   }
 
@@ -395,9 +438,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     setError(null);
     try {
       await revokeProjectInvite(projectId, inviteId);
+      if (!mountedRef.current) return;
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (mountedRef.current) setError(errorMessage(e));
     }
   }
 

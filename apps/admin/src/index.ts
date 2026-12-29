@@ -1,4 +1,5 @@
 export { App } from './App';
+export { AdminProjectPage } from './admin';
 export {
   type BoundedContextView,
   type GlossaryTermView,
