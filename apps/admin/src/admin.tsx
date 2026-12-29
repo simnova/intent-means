@@ -42,6 +42,24 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function parseScopeInput(value: string): string[] {
+  return value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function closerScopeText(invite: AdminInvite): string {
+  if (invite.role !== 'delegated_closer') return '—';
+  const constraintIds = invite.closer_scope?.constraint_ids.filter(Boolean) ?? [];
+  const surfaces = invite.closer_scope?.surfaces.filter(Boolean) ?? [];
+  if (constraintIds.length === 0 && surfaces.length === 0) return 'No scope';
+  const parts: string[] = [];
+  if (constraintIds.length > 0) parts.push(`Constraints: ${constraintIds.join(', ')}`);
+  if (surfaces.length > 0) parts.push(`Surfaces: ${surfaces.join(', ')}`);
+  return parts.join(' · ');
+}
+
 export function AdminPage({ session }: { session: SessionInfo | null }) {
   const navigate = useNavigate();
   const [projects, setProjects] = useState<AdminProject[]>([]);
@@ -339,6 +357,11 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   }
 
   const isOwner = viewerRole === 'owner';
+  const inviteConstraintIdList = parseScopeInput(inviteConstraintIds);
+  const inviteSurfaceList = parseScopeInput(inviteSurfaces);
+  const closerScopeComplete =
+    inviteRole !== 'delegated_closer' ||
+    (inviteConstraintIdList.length > 0 && inviteSurfaceList.length > 0);
 
   async function onRevokeMember(principalId: string) {
     setError(null);
@@ -377,6 +400,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   async function onCreateInvite(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    if (!closerScopeComplete) return;
     try {
       const body: {
         github_login: string;
@@ -384,17 +408,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         closer_scope?: { constraint_ids: string[]; surfaces: string[] };
       } = { github_login: inviteLogin, role: inviteRole };
       if (inviteRole === 'delegated_closer') {
-        const constraintIds = inviteConstraintIds
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const surfaces = inviteSurfaces
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (constraintIds.length > 0 || surfaces.length > 0) {
-          body.closer_scope = { constraint_ids: constraintIds, surfaces };
-        }
+        body.closer_scope = {
+          constraint_ids: inviteConstraintIdList,
+          surfaces: inviteSurfaceList,
+        };
       }
       await createProjectInvite(projectId, body);
       setInviteLogin('');
@@ -667,29 +684,52 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!inviteLogin.trim()}
+                disabled={!inviteLogin.trim() || !closerScopeComplete}
                 data-testid="invite-submit"
               >
                 CREATE INVITE
               </button>
             </div>
             {inviteRole === 'delegated_closer' ? (
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-                <input
-                  className="fi-input"
-                  value={inviteConstraintIds}
-                  onChange={(e) => setInviteConstraintIds(e.target.value)}
-                  placeholder="closer constraint ids (comma-separated)"
-                  data-testid="invite-closer-constraint-ids"
-                />
-                <input
-                  className="fi-input"
-                  value={inviteSurfaces}
-                  onChange={(e) => setInviteSurfaces(e.target.value)}
-                  placeholder="closer surfaces (comma-separated)"
-                  data-testid="invite-closer-surfaces"
-                />
-              </div>
+              <>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                  <div>
+                    <label className="mono" htmlFor="invite-closer-constraint-ids">
+                      Closer constraint IDs (comma-separated)
+                    </label>
+                    <div>
+                      <input
+                        id="invite-closer-constraint-ids"
+                        className="fi-input"
+                        value={inviteConstraintIds}
+                        onChange={(e) => setInviteConstraintIds(e.target.value)}
+                        placeholder="C-UX-ANTI-SLOP, C-UX-EVIDENCE-SCARCITY"
+                        data-testid="invite-closer-constraint-ids"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mono" htmlFor="invite-closer-surfaces">
+                      Closer surfaces (comma-separated)
+                    </label>
+                    <div>
+                      <input
+                        id="invite-closer-surfaces"
+                        className="fi-input"
+                        value={inviteSurfaces}
+                        onChange={(e) => setInviteSurfaces(e.target.value)}
+                        placeholder="owner_review"
+                        data-testid="invite-closer-surfaces"
+                      />
+                    </div>
+                  </div>
+                </div>
+                {!closerScopeComplete ? (
+                  <p className="mono" data-testid="invite-closer-scope-hint">
+                    Both constraint IDs and surfaces are required for a Delegated Closer.
+                  </p>
+                ) : null}
+              </>
             ) : null}
           </form>
         ) : null}
@@ -701,6 +741,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                 <th>GitHub login</th>
                 <th>GitHub ID</th>
                 <th>Role</th>
+                <th>Closer scope</th>
                 <th>Status</th>
                 <th>Expires</th>
                 <th>Action</th>
@@ -715,6 +756,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                   <td>
                     <RoleLabel role={inv.role} />
                   </td>
+                  <td className="mono">{closerScopeText(inv)}</td>
                   <td>
                     <StatusLabel status={inv.status} />
                   </td>
