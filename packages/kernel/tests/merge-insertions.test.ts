@@ -1,11 +1,4 @@
-import {
-  analyzeGoSide,
-  combineDiff3Insertions,
-  goConflictingNames,
-  isGoMergeInsertionsPath,
-  isSupportedMergeInsertionsPath,
-  parseDiff3Conflicts,
-} from '@intentmeans/kernel';
+import { combineDiff3Insertions, parseDiff3Conflicts } from '@intentmeans/kernel';
 import { describe, expect, it } from 'vitest';
 
 interface ConflictSpec {
@@ -99,6 +92,14 @@ describe('parseDiff3Conflicts', () => {
     expect(parseDiff3Conflicts('plain\ntext\n').sections).toEqual([]);
   });
 });
+
+function mergeReason(filePath: string, ours: string[], theirs: string[]) {
+  const [section] = combineDiff3Insertions(diff3Text({ ours, theirs }), { filePath }).sections;
+  return { reason: section?.reason, names: section?.conflictingNames };
+}
+
+const isSupportedMergeInsertionsPath = (filePath: string) =>
+  mergeReason(filePath, ['one'], ['two']).reason !== 'unsupported-file-type';
 
 describe('supported paths', () => {
   it('accepts only the listed code extensions and JSON files', () => {
@@ -1457,15 +1458,18 @@ describe('exported variable declarations', () => {
 
 describe('Go supported paths and side analysis', () => {
   it('recognizes only .go files as Go paths', () => {
-    expect(isGoMergeInsertionsPath('src/main.go')).toBe(true);
-    expect(isGoMergeInsertionsPath('src\\main.GO')).toBe(true);
-    expect(isGoMergeInsertionsPath('src/main.go.txt')).toBe(false);
-    expect(isGoMergeInsertionsPath('src/main.ts')).toBe(false);
-    expect(isGoMergeInsertionsPath('go')).toBe(false);
+    // `func Run()` declares a name in Go only.
+    const isGoPath = (filePath: string) =>
+      mergeReason(filePath, ['func Run() { a() }'], ['func Run() { b() }']).names?.includes('Run');
+    expect(isGoPath('src/main.go')).toBe(true);
+    expect(isGoPath('src\\main.GO')).toBe(true);
+    expect(isGoPath('src/main.go.txt')).toBe(false);
+    expect(isGoPath('src/main.ts')).toBe(false);
+    expect(isGoPath('go')).toBe(false);
   });
 
   it('ignores braces in raw strings, rune literals, and comments', () => {
-    const analysis = analyzeGoSide([
+    const side = [
       "// comment with {[( \"unterminated and 'rune'",
       '/* block {[( "quoted" \'x\' `raw` */',
       // biome-ignore lint/suspicious/noTemplateCurlyInString: Go raw string content, not a TS template
@@ -1473,11 +1477,12 @@ describe('Go supported paths and side analysis', () => {
       "const alphaBrace = '{'",
       "const alphaQuote = '\\''",
       "const alphaDouble = '\"'",
-    ]);
-    expect(analysis.balanced).toBe(true);
-    expect(goConflictingNames(analysis, analyzeGoSide(['const alphaRaw = 1']))).toEqual([
-      'alphaRaw',
-    ]);
+    ];
+    expect(mergeReason('a.go', side, ['const beta = 1']).reason).toBe('independent-insertions');
+    expect(mergeReason('a.go', side, ['const alphaRaw = 1'])).toEqual({
+      reason: 'duplicate-declaration',
+      names: ['alphaRaw'],
+    });
   });
 
   it('reports unbalanced Go snippets', () => {
@@ -1492,7 +1497,9 @@ describe('Go supported paths and side analysis', () => {
       ['/* unterminated'],
     ];
     for (const snippet of unbalancedSnippets) {
-      expect(analyzeGoSide(snippet).balanced).toBe(false);
+      expect(mergeReason('a.go', snippet, ['const beta = 1']).reason, snippet[0]).toBe(
+        'unbalanced',
+      );
     }
   });
 });
@@ -2264,19 +2271,13 @@ describe('Go duplicate fragment statements and case order hazards', () => {
   it('detects a declaration after postfix ++/-- (statement terminators, not continuations)', () => {
     for (const increment of ['count++', 'count--']) {
       expect(
-        goConflictingNames(
-          analyzeGoSide([increment, 'result := compute()']),
-          analyzeGoSide(['result := other()']),
-        ),
+        mergeReason('a.go', [increment, 'result := compute()'], ['result := other()']).names,
       ).toEqual(['result']);
     }
     // A spaced binary `+` at end of line is still a continuation, so the
     // following line is not a new entry and declares nothing.
     expect(
-      goConflictingNames(
-        analyzeGoSide(['count = count +', 'result := compute()']),
-        analyzeGoSide(['result := other()']),
-      ),
+      mergeReason('a.go', ['count = count +', 'result := compute()'], ['result := other()']).names,
     ).toEqual([]);
   });
 
