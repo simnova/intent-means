@@ -1,5 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Link,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from 'react-router-dom';
 import { AdminPage, AdminProjectPage } from './admin';
 import {
   type Bootstrap,
@@ -11,9 +19,29 @@ import {
   type PersonaKey,
 } from './api';
 import {
+  type CloserDraft,
+  type ConstraintWrite,
+  closeBlocker,
+  draftFor,
+  editVerdict,
+  evidenceKind,
+  isProjectWide,
+  MIN_NOTES,
+  meetsRequiredSurface,
+  pinReviewedHead,
+  pullRequestSearch,
+  type ReceiptView,
+  reviewedHead,
+  selectPullRequest,
+  storedReceipt,
+  type TriggeredConstraint,
+  touchedConstraints,
+} from './closer-binding';
+import {
   CaliperMark,
   LockedIntentBar,
   ProvenanceDrawer,
+  type ReviewSurface,
   ReviewSurfaceBadge,
   ReviewSurfaceChoice,
   type ReviewSurfaceChoiceValue,
@@ -72,10 +100,12 @@ function Shell({
       <div className="main">
         {dogfood ? (
           <>
-            <div className="persona-bar" role="tablist" aria-label="Dogfood project">
+            {/* biome-ignore lint/a11y/useSemanticElements: keep the existing div layout; role="group" with aria-label exposes this switcher to assistive tech */}
+            <div className="persona-bar" role="group" aria-label="Dogfood project">
               <ThrowSwitch
                 testId="project-openclinxr"
                 tone={dogfoodProject === 'openclinxr' ? 'dark' : 'default'}
+                pressed={dogfoodProject === 'openclinxr'}
                 onClick={() => setDogfoodProject('openclinxr')}
               >
                 OpenClinXR
@@ -83,17 +113,20 @@ function Shell({
               <ThrowSwitch
                 testId="project-intentmeans"
                 tone={dogfoodProject === 'intentmeans' ? 'dark' : 'default'}
+                pressed={dogfoodProject === 'intentmeans'}
                 onClick={() => setDogfoodProject('intentmeans')}
               >
                 IntentMeans self-model
               </ThrowSwitch>
             </div>
-            <div className="persona-bar" role="tablist" aria-label="Dogfood persona">
+            {/* biome-ignore lint/a11y/useSemanticElements: keep the existing div layout; role="group" with aria-label exposes this switcher to assistive tech */}
+            <div className="persona-bar" role="group" aria-label="Dogfood persona">
               {(['engineer', 'closer', 'owner'] as const).map((key) => (
                 <ThrowSwitch
                   key={key}
                   testId={`persona-${key}`}
                   tone={persona === key ? 'dark' : 'default'}
+                  pressed={persona === key}
                   onClick={() => setPersona(key)}
                 >
                   {key}
@@ -165,14 +198,18 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
         </div>
       </div>
       <div className="grid-2" style={{ marginTop: 16 }}>
-        <UnsealedSocket>
-          AUTOMATED · UNSEALED (160/160 BENCH PASS) — zero settlement authority
-        </UnsealedSocket>
-        <StruckVerdictStamp
-          title="SEALED · DR. MAYA CHEN (QUEST 3)"
-          quote="Zero judder & crisp chart legibility over 7 min worn test."
-          meta="SHA 2a5c992 · DEC 25, 2026"
-        />
+        <div data-testid="brand-unsealed-example">
+          <div className="kicker">STYLE EXAMPLE · UNSEALED SOCKET</div>
+          <UnsealedSocket>AUTOMATED · UNSEALED — zero settlement authority</UnsealedSocket>
+        </div>
+        <div className="card" data-testid="brand-seal-explanation">
+          <div className="kicker">HOW SEALING WORKS</div>
+          <p>
+            Automated runs stay unsealed and carry no settlement authority. Signal Green needs a
+            SHA-pinned human verdict recorded against a specific commit; this page shows no verdict,
+            person, SHA, date, or test count unless it is in console state.
+          </p>
+        </div>
       </div>
       {(state?.personas ?? [])
         .filter((persona) => persona.automated && persona.harness !== 'human')
@@ -194,6 +231,9 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
 
 function MapPage({ state }: { state: ConsoleState | null }) {
   const selfModel = state?.project.id === 'prj_intentmeans';
+  const crossingPrs = (state?.pull_requests ?? []).filter(
+    (pr) => (pr.blast_radius?.crossed_bounded_contexts ?? []).length > 0,
+  );
   return (
     <section>
       <div className="kicker">
@@ -204,7 +244,10 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           ? 'IntentMeans Bounded Contexts map this repository onto Durable Intent'
           : 'How work moves from a pull request to a settled charter entry'}
       </h1>
-      <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      <LockedIntentBar
+        intentVersion={state?.project.intent_version}
+        constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+      />
       {state?.intent.purpose ? (
         <div className="card" data-testid="state-map-purpose" style={{ marginBottom: 12 }}>
           <div className="kicker">DURABLE INTENT · PURPOSE</div>
@@ -212,14 +255,27 @@ function MapPage({ state }: { state: ConsoleState | null }) {
         </div>
       ) : null}
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-      {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? []).length > 0 ? (
+      {crossingPrs.length > 0 ? (
         <div className="card" data-testid="crossed-contexts" style={{ marginTop: 12 }}>
           <div className="kicker">PR SCOPE · CROSSED BOUNDED CONTEXTS</div>
-          <p>
-            {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? [])
-              .map((entry) => entry.context_key)
-              .join(' · ')}
-          </p>
+          {crossingPrs.map((pr) => (
+            <div
+              key={`${pr.github_repo_id}-${pr.pr_number}`}
+              data-testid="crossed-context-row"
+              style={{ marginTop: 8 }}
+            >
+              <p>
+                <strong>PR #{pr.pr_number}</strong>{' '}
+                <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
+              </p>
+              {(pr.blast_radius?.crossed_bounded_contexts ?? []).map((entry) => (
+                <p key={entry.context_key} className="mono">
+                  {entry.name ? `${entry.context_key} (${entry.name})` : entry.context_key}
+                  {entry.matched_paths.length > 0 ? `: ${entry.matched_paths.join(' · ')}` : ''}
+                </p>
+              ))}
+            </div>
+          ))}
         </div>
       ) : null}
       {selfModel ? (
@@ -316,71 +372,317 @@ function EngineerPage({ state }: { state: ConsoleState | null }) {
 function HandoffPage({ state }: { state: ConsoleState | null }) {
   const pr = state?.pull_requests[0];
   const cleared = Boolean(pr?.cleared);
+  const humanVerdictAttached = Boolean(pr?.human_verdict_attached);
+  // Gate cleared is not a sealed verdict: green and the struck stamp require
+  // a human verdict attached to this SHA as well as a cleared gate.
+  const sealed = cleared && humanVerdictAttached;
+  if (!state) {
+    return (
+      <section>
+        <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
+        <h1>From pinned handoff through the gate</h1>
+        <div className="card" data-testid="handoff-no-state">
+          <div className="kicker">CONSOLE STATE</div>
+          <p>Console state is loading or unavailable.</p>
+        </div>
+      </section>
+    );
+  }
+  if (!pr) {
+    return (
+      <section>
+        <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
+        <h1>From pinned handoff through the gate</h1>
+        <div className="card" data-testid="handoff-no-pr">
+          <div className="kicker">NO OPEN PR</div>
+          <p>No open pull request.</p>
+        </div>
+      </section>
+    );
+  }
   return (
     <section>
       <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
-      <h1>From pinned handoff to a cleared Green gate</h1>
+      <h1>
+        {sealed
+          ? 'From pinned handoff to a cleared Green gate'
+          : 'From pinned handoff through the gate'}
+      </h1>
       <div className="grid-2">
         <div className="card amber" data-testid="handoff-before">
           <div className="kicker">BEFORE · HANDOFF PINNED</div>
-          <p className="mono">SHA {pr?.head_sha_short}</p>
+          <p className="mono">SHA {pr.head_sha_short}</p>
           <UnsealedSocket>
             Waiting on commit split or Owner attestation. New push auto-refreshes SHA.
           </UnsealedSocket>
         </div>
-        <div className={`card ${cleared ? 'green' : ''}`} data-testid="handoff-after">
-          <div className="kicker">AFTER · GREEN CLEARED</div>
-          {cleared ? (
+        <div className={`card ${sealed ? 'green' : ''}`} data-testid="handoff-after">
+          <div className="kicker">
+            {sealed
+              ? 'AFTER · GREEN CLEARED'
+              : cleared
+                ? 'AFTER · GATE CLEARED · NO HUMAN VERDICT ATTACHED'
+                : 'AFTER · PENDING'}
+          </div>
+          {sealed ? (
             <StruckVerdictStamp
               title="SEALED · GATE CLEARED"
-              quote="Scope budget satisfied and linked clinical verdict verified."
-              meta={`SHA ${pr?.head_sha_short}`}
+              quote="Scope budget satisfied and a human verdict is attached to this SHA."
+              meta={`SHA ${pr.head_sha_short}`}
             />
+          ) : cleared ? (
+            <p>The gate is cleared with no human verdict attached.</p>
           ) : (
             <p>Gate stays Amber until the watched path-group budget is restored.</p>
           )}
         </div>
       </div>
-      <ProvenanceDrawer>Pinned SHA {pr?.head_sha}</ProvenanceDrawer>
+      <ProvenanceDrawer>Pinned SHA {pr.head_sha}</ProvenanceDrawer>
     </section>
   );
 }
 
-function CloserPage({
-  state,
-  notes,
-  setNotes,
-  outcome,
-  setOutcome,
-}: {
+type CloserPageProps = {
   state: ConsoleState | null;
-  notes: string;
-  setNotes: (value: string) => void;
-  outcome: 'pass' | 'tweak' | 'fail' | null;
-  setOutcome: (value: 'pass' | 'tweak' | 'fail') => void;
-}) {
+  draft: CloserDraft | null;
+  setDraft: React.Dispatch<React.SetStateAction<CloserDraft | null>>;
+};
+
+function useCloserReview({ state, draft, setDraft }: CloserPageProps) {
+  const { search } = useLocation();
   const navigate = useNavigate();
+  const pr = selectPullRequest(state, search);
+  const projectId = state?.project.id ?? '';
+  const head = pr ? reviewedHead(projectId, pr) : { pinned: '', current: '', stale: false };
+  const key = pr ? `${projectId}:${pr.github_repo_id}:${pr.pr_number}@${head.pinned}` : '';
+  const review = draftFor(draft, key);
+  const touched = touchedConstraints(pr).map((constraint) => ({
+    constraint,
+    blocker: state ? closeBlocker(state.viewer, constraint) : null,
+  }));
+  const targets = touched
+    .filter((item) => !item.blocker && review.ticked.includes(item.constraint.id))
+    .map((item) => item.constraint);
+
+  // The first look at a PR pins its head; only an explicit re-pin replaces it.
+  useEffect(() => {
+    if (pr) pinReviewedHead(projectId, pr, head.pinned);
+  }, [projectId, pr, head.pinned]);
+
+  const ready =
+    Boolean(pr && head.current) &&
+    !head.stale &&
+    targets.length > 0 &&
+    targets.every((constraint) => evidenceKind(constraint, review.verdict.kinds)) &&
+    review.verdict.outcome !== null &&
+    review.verdict.notes.trim().length >= MIN_NOTES;
+
+  return {
+    pr,
+    head,
+    review,
+    touched,
+    targets,
+    ready,
+    canClose: touched.some((item) => !item.blocker),
+    update: (change: (current: CloserDraft) => CloserDraft) =>
+      setDraft((current) => change(draftFor(current, key))),
+    repin: () => {
+      if (!pr) return;
+      pinReviewedHead(projectId, pr, head.current);
+      // The verdict was formed on the old commit, so it is dropped with the old pin.
+      setDraft(null);
+      navigate(`/closer${pullRequestSearch(pr)}`);
+    },
+  };
+}
+
+type CloserReview = ReturnType<typeof useCloserReview>;
+
+// Says why nothing can be sealed, or renders nothing when something can.
+function CloserEmptyState({ state, review }: { state: ConsoleState | null; review: CloserReview }) {
+  const { search } = useLocation();
+  let message: string | null = null;
+  if (!state) {
+    message = 'Pull requests have not loaded. Nothing can be sealed yet.';
+  } else if (state.pull_requests.length === 0) {
+    message = 'No open pull request. There is nothing to review or seal.';
+  } else if (!review.pr) {
+    message = search
+      ? 'The selected pull request is not open in this project. Pick another one.'
+      : 'Pick the pull request you reviewed. Nothing is selected for you.';
+  } else if (review.touched.length === 0) {
+    message = 'This pull request touches no constraint that needs a human verdict.';
+  } else if (!review.canClose) {
+    message = 'This pull request touches no constraint you can close.';
+  }
+  return message ? (
+    <div data-testid="closer-empty">
+      <UnsealedSocket>{message}</UnsealedSocket>
+    </div>
+  ) : null;
+}
+
+function SelectedPullRequest({ review }: { review: CloserReview }) {
+  const { pr, head } = review;
+  if (!pr) return null;
+  return (
+    <div className="card titanium" data-testid="selected-pr">
+      <strong>
+        {pr.repo_full_name} · PR #{pr.pr_number}
+      </strong>
+      <p className="mono">{pr.head_branch}</p>
+      <p className="mono">Head SHA {pr.head_sha}</p>
+      {head.stale ? <p className="mono">Reviewed SHA {head.pinned}</p> : null}
+      {pr.evaluation_pending ? (
+        <p>This PR is being re-evaluated. The touched constraints may change.</p>
+      ) : null}
+    </div>
+  );
+}
+
+function StaleHeadInterlock({ review }: { review: CloserReview }) {
+  const { head } = review;
+  return head.stale ? (
+    <>
+      <StaleHeadGuard reviewedSha={head.pinned} newestSha={head.current || 'unknown'} />
+      {head.current ? (
+        <ThrowSwitch testId="repin-newest-head" onClick={review.repin}>
+          PIN STRICTLY TO NEW HEAD {head.current.slice(0, 7)}
+        </ThrowSwitch>
+      ) : null}
+    </>
+  ) : null;
+}
+
+function ConstraintIdentity({ constraint }: { constraint: TriggeredConstraint }) {
+  return (
+    <>
+      <strong className="mono">{constraint.id}</strong>
+      <p>{constraint.invariant}</p>
+      {constraint.requires_review_surface ? (
+        <p className="mono">
+          Requires a {constraint.requires_review_surface.replaceAll('_', '-')} verdict
+        </p>
+      ) : null}
+      {isProjectWide(constraint) ? (
+        <p className="mono">Project-wide: this verdict is not pinned to a commit</p>
+      ) : null}
+    </>
+  );
+}
+
+function CloserPage(props: CloserPageProps) {
+  const { state } = props;
+  const navigate = useNavigate();
+  const review = useCloserReview(props);
+  const { pr, touched, update } = review;
+  const { outcome, notes, kinds } = review.review.verdict;
   return (
     <section>
-      <div className="kicker">PLAIN-LANGUAGE CLINICAL ATTESTATION · WORN META QUEST 3 CHECK</div>
-      <h1>Does the new Quest 3 build feel smooth and clear for clinical use?</h1>
+      <div className="kicker">PLAIN-LANGUAGE ATTESTATION · ONE PULL REQUEST, ONE COMMIT</div>
+      <h1>
+        {pr
+          ? `Does PR #${pr.pr_number} respect the constraints it touches?`
+          : 'Which pull request did you review?'}
+      </h1>
       <p>
-        Welcome. No engineering tools or code review required — wear the Quest 3 build and record
-        your verdict.
+        No code review required. Pick the pull request, try its build, then record your verdict on
+        the constraints you checked.
       </p>
+      <fieldset data-testid="closer-pr-picker">
+        <legend className="kicker">OPEN PULL REQUESTS</legend>
+        <div className="grid-3">
+          {(state?.pull_requests ?? []).map((item) => (
+            <button
+              key={`${item.github_repo_id}:${item.pr_number}`}
+              type="button"
+              className="choice"
+              data-testid={`closer-pr-${item.github_repo_id}-${item.pr_number}`}
+              aria-pressed={item === pr}
+              onClick={() => navigate(`/closer${pullRequestSearch(item)}`)}
+            >
+              {item.repo_full_name} · PR #{item.pr_number}
+              <br />
+              <span className="mono">
+                {item.head_branch} · {item.head_sha.slice(0, 7)}
+              </span>
+            </button>
+          ))}
+        </div>
+      </fieldset>
+      <CloserEmptyState state={state} review={review} />
+      <StaleHeadInterlock review={review} />
       <div className="grid-2">
         <div className="card">
-          <div className="kicker">01 / WHAT YOU ARE TESTING</div>
-          <h2>Foveated OpenXR Compositor (v2.4)</h2>
-          <ol>
-            <li>Visual comfort for 5+ minutes.</li>
-            <li>Chart legibility at exam distance.</li>
-            <li>Motion smoothness around the exam bay.</li>
-          </ol>
-          <div className="card titanium">
-            Your review confirms visual comfort and legibility for this specific prototype build
-            only. It is NOT a formal FDA regulatory sign-off or general medical clearance.
-          </div>
+          <div className="kicker">01 / WHAT YOUR VERDICT COVERS</div>
+          <SelectedPullRequest review={review} />
+          {touched.map(({ constraint, blocker }) => {
+            const ticked = review.review.ticked.includes(constraint.id);
+            return (
+              <div
+                key={constraint.id}
+                className="card"
+                data-testid={`touched-constraint-${constraint.id}`}
+              >
+                <ConstraintIdentity constraint={constraint} />
+                {blocker ? (
+                  <p className="mono">{blocker}</p>
+                ) : (
+                  <>
+                    <label>
+                      <input
+                        type="checkbox"
+                        data-testid={`cover-${constraint.id}`}
+                        checked={ticked}
+                        onChange={() =>
+                          update((draft) => ({
+                            ...draft,
+                            ticked: ticked
+                              ? draft.ticked.filter((id) => id !== constraint.id)
+                              : [...draft.ticked, constraint.id],
+                          }))
+                        }
+                      />{' '}
+                      I checked this constraint
+                    </label>
+                    {constraint.accepted_kinds.length > 1 ? (
+                      <p>
+                        <label>
+                          Evidence kind{' '}
+                          <select
+                            data-testid={`kind-${constraint.id}`}
+                            value={evidenceKind(constraint, kinds) ?? ''}
+                            onChange={(event) => {
+                              const kind = event.target.value;
+                              update((draft) =>
+                                editVerdict(draft, {
+                                  kinds: { ...draft.verdict.kinds, [constraint.id]: kind },
+                                }),
+                              );
+                            }}
+                          >
+                            <option value="">Choose…</option>
+                            {constraint.accepted_kinds.map((kind) => (
+                              <option key={kind} value={kind}>
+                                {kind}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </p>
+                    ) : (
+                      <p className="mono">Evidence kind {constraint.accepted_kinds[0]}</p>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
+          <p>
+            Your verdict covers only the constraints you tick, at this commit. It is not a general
+            approval of the pull request.
+          </p>
         </div>
         <div className="card">
           <div className="kicker">02 / RECORD YOUR REAL-SURFACE VERDICT</div>
@@ -398,7 +700,8 @@ function CloserPage({
                 className="choice"
                 data-testid={`verdict-${value}`}
                 aria-pressed={outcome === value}
-                onClick={() => setOutcome(value)}
+                disabled={!review.canClose}
+                onClick={() => update((draft) => editVerdict(draft, { outcome: value }))}
               >
                 {label}
               </button>
@@ -409,7 +712,11 @@ function CloserPage({
             <textarea
               data-testid="verdict-notes"
               value={notes}
-              onChange={(event) => setNotes(event.target.value)}
+              disabled={!review.canClose}
+              onChange={(event) => {
+                const value = event.target.value;
+                update((draft) => editVerdict(draft, { notes: value }));
+              }}
               rows={5}
               style={{ width: '100%', marginTop: 8 }}
             />
@@ -418,111 +725,212 @@ function CloserPage({
           <ThrowSwitch
             testId="review-confirm-verdict"
             tone="go"
-            disabled={!outcome || notes.trim().length < 8}
-            onClick={() => navigate('/closer/confirm')}
+            disabled={!review.ready}
+            onClick={() => pr && navigate(`/closer/confirm${pullRequestSearch(pr)}`)}
           >
             REVIEW & CONFIRM VERDICT →
           </ThrowSwitch>
         </div>
       </div>
       <ProvenanceDrawer>
-        SHA {state?.pull_requests[0]?.head_sha} · Quest 3 runtime hash
+        {pr ? `SHA ${pr.head_sha} · repo ${pr.github_repo_id}` : 'No pull request selected'}
       </ProvenanceDrawer>
     </section>
   );
 }
 
-const REVIEWED_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
+function receiptTitle(receipt: ReceiptView): string {
+  const result = receipt.result?.toUpperCase() ?? 'VERDICT';
+  if (receipt.reviewSurface === 'headset_worn') return `SEALED · REAL-SURFACE ${result}`;
+  return receipt.reviewSurface === 'web_reviewed'
+    ? `WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN) · ${result}`
+    : `HUMAN VERDICT · SURFACE UNSPECIFIED · ${result}`;
+}
 
-function ConfirmPage({
-  state,
-  notes,
-  outcome,
-  token,
-  dogfood,
-  onDone,
+// Every constraint has its own receipt and its own green state. There is no combined green,
+// so a recorded constraint can never cover one that failed or was not submitted.
+function ConstraintReceipt({
+  constraint,
+  blocker,
+  write,
+  receipt,
+  stale,
 }: {
-  state: ConsoleState | null;
-  notes: string;
-  outcome: 'pass' | 'tweak' | 'fail' | null;
-  token: string;
-  dogfood: boolean;
-  onDone: () => Promise<void>;
+  constraint: TriggeredConstraint;
+  blocker: string | null;
+  write: ConstraintWrite | undefined;
+  receipt: ReceiptView | null;
+  stale: boolean;
 }) {
-  const rawCurrent = state?.pull_requests[0]?.head_sha ?? '';
-  // Only a well-formed commit SHA may be pinned in browser storage: the
-  // value arrives from the server response, so an unexpected shape is
-  // treated as absent rather than stored and trusted later.
-  const current = REVIEWED_SHA_PATTERN.test(rawCurrent) ? rawCurrent : '';
-  const [pinned] = useState(() => {
-    const stored = sessionStorage.getItem('im-reviewed-sha');
-    if (stored && REVIEWED_SHA_PATTERN.test(stored)) return stored;
-    if (current) sessionStorage.setItem('im-reviewed-sha', current);
-    return current;
-  });
-  const stale = Boolean(pinned && current && pinned !== current);
-  const [receipt, setReceipt] = useState<string | null>(null);
+  const meetsSurface = receipt ? meetsRequiredSurface(constraint, receipt.reviewSurface) : false;
+  // Signal Green is reserved for a passing human verdict pinned to the head under review.
+  const green = receipt?.result === 'pass' && Boolean(receipt.headSha) && meetsSurface && !stale;
+  return (
+    <div className={`card ${green ? 'green' : ''}`} data-testid={`receipt-${constraint.id}`}>
+      <ConstraintIdentity constraint={constraint} />
+      {blocker ? <p className="mono">{blocker}</p> : null}
+      {write?.status === 'writing' ? <p role="status">Recording…</p> : null}
+      {write?.status === 'failed' ? (
+        <p>
+          <strong>NOT RECORDED</strong> · {write.message}
+        </p>
+      ) : null}
+      {receipt ? (
+        <>
+          {receipt.headSha ? (
+            <StruckVerdictStamp
+              title={receiptTitle(receipt)}
+              quote={receipt.summary || 'No notes recorded'}
+              meta={`SHA ${receipt.headSha.slice(0, 7)}`}
+            />
+          ) : (
+            <p>
+              {receiptTitle(receipt)} · {receipt.summary}
+            </p>
+          )}
+          <ReviewSurfaceBadge
+            reviewSurface={receipt.reviewSurface as ReviewSurface}
+            environmentTier={receipt.environmentTier}
+          />
+          {meetsSurface ? null : (
+            <p>This verdict does not meet the review surface the constraint requires.</p>
+          )}
+          <p className="mono">
+            {receipt.evidenceId ? `receipt ${receipt.evidenceId} · ` : ''}result {receipt.result}
+          </p>
+        </>
+      ) : write ? null : (
+        <UnsealedSocket>No human verdict recorded for this constraint.</UnsealedSocket>
+      )}
+    </div>
+  );
+}
+
+function ConfirmPage(
+  props: CloserPageProps & { token: string; dogfood: boolean; onDone: () => Promise<void> },
+) {
+  const { state, setDraft, token, dogfood, onDone } = props;
+  const review = useCloserReview(props);
+  const { pr, head, touched, targets } = review;
+  const { verdict, writes } = review.review;
+  const { outcome, notes } = verdict;
   const [error, setError] = useState<string | null>(null);
   // No default: the reviewer must explicitly choose where the verdict
   // happened. headset_worn is never assumed silently.
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
-  // Signal Green is reserved for a SHA-pinned human verdict: the receipt
-  // card (and its stamp) turn green only once a receipt exists.
-  const hasReceipt = Boolean(receipt || state?.receipts[0]);
+  const writing = targets.some((constraint) => writes[constraint.id]?.status === 'writing');
+  const recorded = targets.filter((constraint) => writes[constraint.id]?.status === 'recorded');
+  const failed = targets.filter((constraint) => writes[constraint.id]?.status === 'failed');
+  // A retry sends only what has no receipt yet, so nothing is recorded twice.
+  const unsent = targets.filter((constraint) => writes[constraint.id]?.status !== 'recorded');
+
+  // While a write is unresolved or failed, an earlier receipt is not shown in its place.
+  function receiptFor(constraint: TriggeredConstraint): ReceiptView | null {
+    const write = writes[constraint.id];
+    if (write) return write.status === 'recorded' ? write.receipt : null;
+    return pr ? storedReceipt(state?.receipts ?? [], pr, constraint, head.pinned) : null;
+  }
 
   async function simulateStaleHead() {
     setError(null);
     try {
       await fetch('/api/dev/stale-head', { method: 'POST' });
-      await onDone();
+      await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load newer head');
     }
   }
 
   async function seal() {
-    if (!reviewSurfaceChoice) {
-      setError('Choose the review surface (web-reviewed or headset-worn) before sealing.');
-      return;
-    }
+    if (!pr || !review.ready || !reviewSurfaceChoice || writing || unsent.length === 0) return;
+    const reviewSurface = reviewSurfaceChoice;
+    const result = outcome === 'tweak' ? 'partial' : outcome;
+    const key = review.review.key;
+    const note = (entries: Array<[string, ConstraintWrite]>) =>
+      setDraft((current) =>
+        current?.key === key && current.verdict === verdict
+          ? { ...current, writes: { ...current.writes, ...Object.fromEntries(entries) } }
+          : current,
+      );
     setError(null);
+    note(unsent.map((constraint) => [constraint.id, { status: 'writing' }]));
+
+    for (const [index, constraint] of unsent.entries()) {
+      try {
+        // Re-checked before every write: the head can move between two constraints.
+        await callTool(token, 'confirm_human_verdict', {
+          expected_head_sha: head.pinned,
+          github_repo_id: pr.github_repo_id,
+          pr_number: pr.pr_number,
+        });
+        const response = await callTool(token, 'record_evidence', {
+          target_type: 'constraint',
+          target_id: constraint.id,
+          ...(isProjectWide(constraint)
+            ? {}
+            : { github_repo_id: pr.github_repo_id, head_sha: head.pinned }),
+          kind: evidenceKind(constraint, verdict.kinds),
+          uri: `intentmeans://closer/${pr.github_repo_id}/pull/${pr.pr_number}`,
+          tier: 'real_surface_verdict',
+          review_surface: reviewSurface,
+          result,
+          summary: notes,
+        });
+        const row = (response ?? {}) as Record<string, unknown>;
+        const text = (value: unknown) => (typeof value === 'string' && value ? value : null);
+        note([
+          [
+            constraint.id,
+            {
+              status: 'recorded',
+              receipt: {
+                evidenceId: text(row.evidence_id),
+                result,
+                summary: notes,
+                reviewSurface: text(row.review_surface) ?? reviewSurface,
+                environmentTier: text(row.environment_tier),
+                headSha: isProjectWide(constraint) ? null : head.pinned,
+              },
+            },
+          ],
+        ]);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Seal failed';
+        if (message.includes('STALE_HEAD')) {
+          note(unsent.slice(index).map((item) => [item.id, { status: 'failed', message }]));
+          break;
+        }
+        note([[constraint.id, { status: 'failed', message }]]);
+      }
+    }
+    await refresh();
+  }
+
+  async function refresh() {
     try {
-      await callTool(token, 'confirm_human_verdict', {
-        expected_head_sha: pinned,
-        github_repo_id: state?.pull_requests[0]?.github_repo_id,
-        pr_number: state?.pull_requests[0]?.pr_number,
-      });
-      await callTool(token, 'record_evidence', {
-        target_type: 'constraint',
-        target_id: 'CON-CLIN-03',
-        github_repo_id: state?.pull_requests[0]?.github_repo_id,
-        head_sha: pinned,
-        kind: 'trace',
-        uri: 'intentmeans://closer/quest3',
-        tier: 'real_surface_verdict',
-        review_surface: reviewSurfaceChoice,
-        result: outcome === 'pass' ? 'pass' : outcome === 'fail' ? 'fail' : 'partial',
-        summary: notes,
-      });
-      setReceipt('EV-2026-1225-041');
       await onDone();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Seal failed');
+      setError(`Console refresh failed: ${err instanceof Error ? err.message : 'unknown error'}`);
     }
   }
 
   return (
     <section>
-      <div className="kicker">
-        CLINICAL CLOSER COMPLETION · CONFIRMATION, STALE-HEAD INTERLOCK & RECEIPT
-      </div>
+      <div className="kicker">CLOSER COMPLETION · CONFIRMATION, STALE-HEAD INTERLOCK & RECEIPT</div>
       <h1>Confirm verdict, guard against silent head drift, and strike the receipt</h1>
+      <CloserEmptyState state={state} review={review} />
       <div className="grid-3">
         <div className="card">
           <div className="kicker">01 / CONFIRMATION PREVIEW</div>
-          <p>Before: Pending worn Quest 3 review</p>
+          <SelectedPullRequest review={review} />
+          <p data-testid="verdict-targets">
+            {targets.length > 0
+              ? `Covers ${targets.map((constraint) => constraint.id).join(', ')}`
+              : 'Covers no constraint yet. Tick the ones you checked on the Closer page.'}
+          </p>
+          <p>Before: Pending human review</p>
           <p>After: Pass ({outcome ?? 'unset'})</p>
           <p className="serif">{notes}</p>
           <ReviewSurfaceChoice
@@ -530,18 +938,38 @@ function ConfirmPage({
             onChange={setReviewSurfaceChoice}
             testIdPrefix="review-surface-choice"
           />
+          {reviewSurfaceChoice
+            ? targets
+                .filter((constraint) => !meetsRequiredSurface(constraint, reviewSurfaceChoice))
+                .map((constraint) => (
+                  <p key={constraint.id}>
+                    {constraint.id} will stay open: this review surface does not meet its
+                    requirement.
+                  </p>
+                ))
+            : null}
           <ThrowSwitch
             testId="confirm-strike-seal"
             tone="go"
-            disabled={stale || !outcome || !reviewSurfaceChoice}
+            disabled={!review.ready || !reviewSurfaceChoice || writing || unsent.length === 0}
             onClick={() => void seal()}
           >
-            CONFIRM & STRIKE VERDICT SEAL
+            {failed.length > 0 ? 'RETRY UNRECORDED CONSTRAINTS' : 'CONFIRM & STRIKE VERDICT SEAL'}
           </ThrowSwitch>
+          {!writing && failed.length > 0 ? (
+            <p role="alert" data-testid="seal-summary">
+              {recorded.length} of {targets.length} constraints recorded. Not recorded:{' '}
+              {failed.map((constraint) => constraint.id).join(', ')}.
+            </p>
+          ) : !writing && recorded.length > 0 ? (
+            <p role="status" data-testid="seal-summary">
+              {recorded.length} of {targets.length} constraints recorded.
+            </p>
+          ) : null}
         </div>
         <div>
-          {stale || error?.includes('STALE_HEAD') ? (
-            <StaleHeadGuard reviewedSha={pinned} newestSha={current || '8b4d110'} />
+          {head.stale ? (
+            <StaleHeadInterlock review={review} />
           ) : (
             <div className="card carbon">
               <div className="kicker">STALE-HEAD GUARD ARMED</div>
@@ -557,53 +985,114 @@ function ConfirmPage({
               LOAD NEWER HEAD & RE-TEST
             </ThrowSwitch>
           ) : null}
-          {stale ? (
-            <ThrowSwitch
-              testId="repin-newest-head"
-              onClick={() => {
-                sessionStorage.setItem('im-reviewed-sha', current);
-                window.location.reload();
-              }}
-            >
-              PIN STRICTLY TO NEW HEAD {current.slice(0, 7)}
-            </ThrowSwitch>
-          ) : null}
         </div>
-        <div className={`card ${hasReceipt ? 'green' : ''}`} data-testid="sealed-receipt">
-          <div className="kicker">02 / RECORDED RECEIPT</div>
-          {hasReceipt ? (
-            <>
-              <StruckVerdictStamp
-                title={
-                  state?.receipts[0]?.review_surface === 'web_reviewed'
-                    ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
-                    : 'SEALED · REAL-SURFACE PASS'
-                }
-                quote={notes || state?.receipts[0]?.summary || 'Verdict sealed'}
-                meta={`SHA ${(pinned || '').slice(0, 7)}`}
-              />
-              <ReviewSurfaceBadge
-                reviewSurface={
-                  receipt
-                    ? reviewSurfaceChoice
-                    : (state?.receipts[0]?.review_surface as
-                        | 'web_reviewed'
-                        | 'headset_worn'
-                        | 'automated'
-                        | null
-                        | undefined)
-                }
-                environmentTier={receipt ? undefined : state?.receipts[0]?.environment_tier}
-              />
-            </>
-          ) : (
-            <UnsealedSocket>Receipt issues only after a SHA-pinned human seal.</UnsealedSocket>
-          )}
+        <div data-testid="sealed-receipt">
+          <div className="kicker">02 / RECEIPT PER CONSTRAINT</div>
+          {pr
+            ? touched.map(({ constraint, blocker }) => (
+                <ConstraintReceipt
+                  key={constraint.id}
+                  constraint={constraint}
+                  blocker={blocker}
+                  write={writes[constraint.id]}
+                  receipt={receiptFor(constraint)}
+                  stale={head.stale}
+                />
+              ))
+            : null}
         </div>
       </div>
       {error ? <p role="alert">{error}</p> : null}
-      <ProvenanceDrawer>commit {pinned} · receipt EV-2026-1225-041</ProvenanceDrawer>
+      <ProvenanceDrawer>
+        {pr ? `commit ${head.pinned} · repo ${pr.github_repo_id}` : 'No pull request selected'}
+        {touched.map(({ constraint }) => {
+          const receipt = receiptFor(constraint);
+          return receipt ? (
+            <div key={constraint.id}>
+              {constraint.id}
+              {receipt.evidenceId ? ` · receipt ${receipt.evidenceId}` : ''} · result{' '}
+              {receipt.result}
+            </div>
+          ) : null;
+        })}
+      </ProvenanceDrawer>
     </section>
+  );
+}
+
+type ConsoleDecision = ConsoleState['decisions'][number];
+
+// The contender and SHA settlement may submit. Null keeps settlement locked.
+function settlementTarget(decision: ConsoleDecision | undefined) {
+  if (decision?.status !== 'awaiting_real_surface' || !decision.settle_unlocked) {
+    return null;
+  }
+  const index = decision.contenders.findIndex(
+    (item) => item.id === decision.settleable_contender_id,
+  );
+  const contender = decision.contenders[index];
+  if (!contender?.proof_attached || !decision.verified_head_sha) {
+    return null;
+  }
+  return { contender, number: index + 1, headSha: decision.verified_head_sha };
+}
+
+// Default to the first decision settlement may actually submit, then the
+// first awaiting one. The picker can override either.
+function defaultDecision(decisions: ConsoleDecision[]) {
+  return (
+    decisions.find((item) => settlementTarget(item)) ??
+    decisions.find((item) => item.status === 'awaiting_real_surface') ??
+    decisions[0]
+  );
+}
+
+function selectedDecision(decisions: ConsoleDecision[], selectedId: string | null) {
+  return decisions.find((item) => item.id === selectedId) ?? defaultDecision(decisions);
+}
+
+// select_winner rejects any kind outside the decision surface's
+// accepted_kinds, so never fall back to a hard-coded kind: prefer 'trace'
+// only when the surface accepts it, otherwise its first accepted kind.
+function settlementKind(state: ConsoleState | null, decision: ConsoleDecision | undefined) {
+  const accepted =
+    state?.profile?.surfaces?.find((surface) => surface.id === decision?.surface)?.accepted_kinds ??
+    [];
+  const kinds = accepted.filter((kind) => typeof kind === 'string' && kind.length > 0);
+  return kinds.includes('trace') ? 'trace' : kinds[0];
+}
+
+function DecisionPicker({
+  decisions,
+  value,
+  onChange,
+  testId,
+}: {
+  decisions: ConsoleDecision[];
+  value: string;
+  onChange: (decisionId: string) => void;
+  testId: string;
+}) {
+  if (decisions.length <= 1) {
+    return null;
+  }
+  return (
+    <label style={{ display: 'block', marginTop: 12 }}>
+      Decision to settle
+      <select
+        data-testid={testId}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        style={{ display: 'block', marginTop: 8 }}
+      >
+        {decisions.map((item) => (
+          <option key={item.id} value={item.id}>
+            {item.id} · {item.status}
+            {settlementTarget(item) ? ' · settle unlocked' : ''} — {item.question}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }
 
@@ -618,9 +1107,9 @@ function OwnerPage({
 }) {
   const navigate = useNavigate();
   const decisions = state?.decisions ?? [];
-  const decision =
-    decisions.find((item) => item.status === 'awaiting_real_surface') ?? decisions[0];
-  const unlocked = Boolean(decision?.settle_unlocked);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const decision = selectedDecision(decisions, selectedId);
+  const target = settlementTarget(decision);
   const [error, setError] = useState<string | null>(null);
 
   async function requestHumanProof() {
@@ -644,11 +1133,18 @@ function OwnerPage({
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
       </p>
+      <DecisionPicker
+        decisions={decisions}
+        value={decision?.id ?? ''}
+        onChange={setSelectedId}
+        testId="owner-decision-picker"
+      />
       {decisions.map((item) => (
         <div
           key={item.id}
           className="card"
           data-testid="cage-match-decision"
+          data-selected={item.id === decision?.id ? 'true' : undefined}
           style={{ marginTop: 12 }}
         >
           <div className="kicker">
@@ -685,6 +1181,21 @@ function OwnerPage({
                       environmentTier={contender.human_verdict?.environment_tier}
                     />
                   </>
+                ) : contender.human_verdict ? (
+                  <div data-testid="unproven-human-verdict">
+                    <p>
+                      <strong>
+                        HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
+                        {contender.human_verdict.result === 'pass'
+                          ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
+                          : ''}
+                      </strong>
+                    </p>
+                    <p className="serif">{contender.human_verdict.summary}</p>
+                    <p className="mono">
+                      SHA {contender.human_verdict.head_sha?.slice(0, 7) ?? 'not recorded'}
+                    </p>
+                  </div>
                 ) : (
                   <UnsealedSocket>
                     AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
@@ -709,9 +1220,15 @@ function OwnerPage({
         >
           REQUEST HUMAN PROOF
         </ThrowSwitch>
-        {unlocked ? (
-          <ThrowSwitch testId="settle-decision" tone="go" onClick={() => navigate('/owner/settle')}>
-            SETTLE {decision?.id} ON CONTENDER 1
+        {target ? (
+          <ThrowSwitch
+            testId="settle-decision"
+            tone="go"
+            onClick={() =>
+              navigate(`/owner/settle?decision=${encodeURIComponent(decision?.id ?? '')}`)
+            }
+          >
+            SETTLE {decision?.id} ON CONTENDER {target.number}
           </ThrowSwitch>
         ) : (
           <ThrowSwitch testId="settle-decision-locked" disabled>
@@ -721,6 +1238,7 @@ function OwnerPage({
       </div>
       {error ? <p role="alert">{error}</p> : null}
       <LockedIntentBar
+        intentVersion={state?.project.intent_version}
         constraints={(decision?.constraint_ids ?? state?.locked_constraints ?? []).map((item) =>
           typeof item === 'string' ? item : item.id,
         )}
@@ -741,14 +1259,28 @@ function SettlePage({
   token: string;
   onDone: () => Promise<void>;
 }) {
-  const decision =
-    state?.decisions.find((item) => item.status === 'awaiting_real_surface') ?? state?.decisions[0];
-  const certified = decision?.status === 'certified' || Boolean(decision?.proof_attached);
+  const [searchParams] = useSearchParams();
+  // OwnerPage names the decision it was settling; the picker can change it.
+  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get('decision'));
+  const decisions = state?.decisions ?? [];
+  const decision = selectedDecision(decisions, selectedId);
+  const target = settlementTarget(decision);
+  const kind = settlementKind(state, decision);
+  const sealed = decision?.status === 'certified' || target !== null;
+  const rationale = target
+    ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
+    : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
   const [error, setError] = useState<string | null>(null);
-  const [recorded, setRecorded] = useState(decision?.status === 'certified');
+  const [recordedId, setRecordedId] = useState<string | null>(null);
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
+
+  function pickDecision(decisionId: string) {
+    setSelectedId(decisionId);
+    setError(null);
+    setReviewSurfaceChoice(null);
+  }
   const selfModel = state?.project.id === 'prj_intentmeans';
 
   async function recordCharter() {
@@ -757,27 +1289,36 @@ function SettlePage({
       if (!token) {
         throw new Error('Owner session token missing');
       }
-      if (decision && decision.status === 'awaiting_real_surface') {
-        if (!reviewSurfaceChoice) {
-          throw new Error(
-            'Choose the review surface (web-reviewed or headset-worn) before settling.',
-          );
-        }
-        await callTool(token, 'select_winner', {
-          decision_id: decision.id,
-          expected_version: decision.version,
-          result: 'pass',
-          winner_id: `${decision.id}:opt-1`,
-          head_sha: state?.pull_requests[0]?.head_sha,
-          kind: 'trace',
-          rationale: 'Selected Contender 1 after a SHA-pinned human verdict.',
-          assumptions: [
-            reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
-          ],
-          review_surface: reviewSurfaceChoice,
-        });
+      if (!decision || !target) {
+        throw new Error('No contender holds a passing human verdict for its current head.');
       }
-      setRecorded(true);
+      if (!reviewSurfaceChoice) {
+        throw new Error(
+          'Choose the review surface (web-reviewed or headset-worn) before settling.',
+        );
+      }
+      if (!kind) {
+        throw new Error(
+          `No accepted evidence kind for surface ${decision.surface ?? 'unknown'} in the console profile.`,
+        );
+      }
+      await callTool(token, 'select_winner', {
+        decision_id: decision.id,
+        expected_version: decision.version,
+        result: 'pass',
+        winner_id: target.contender.id,
+        head_sha: target.headSha,
+        kind,
+        rationale,
+        assumptions: [
+          reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
+        ],
+        review_surface: reviewSurfaceChoice,
+      });
+      setRecordedId(decision.id);
+      // Without ?decision= the reload would otherwise move to another Decision.
+      setSelectedId(decision.id);
+      setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Charter record failed');
@@ -788,7 +1329,10 @@ function SettlePage({
       <section>
         <div className="kicker">INTENTMEANS SELF-MODEL · LIVING CHARTER</div>
         <h1>Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository</h1>
-        <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+        <LockedIntentBar
+          intentVersion={state?.project.intent_version}
+          constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+        />
         <div className="card" data-testid="self-model-charter">
           <div className="kicker">PURPOSE</div>
           <p>{state?.intent.purpose}</p>
@@ -810,7 +1354,10 @@ function SettlePage({
     <section>
       <div className="kicker">OPENCLINXR · LIVING CHARTER</div>
       <h1>Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches</h1>
-      <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      <LockedIntentBar
+        intentVersion={state?.project.intent_version}
+        constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+      />
       <div className="card" data-testid="openclinxr-charter">
         <div className="kicker">PURPOSE</div>
         <p>{state?.intent.purpose}</p>
@@ -836,12 +1383,18 @@ function SettlePage({
           ))}
         </div>
       ) : null}
+      <DecisionPicker
+        decisions={decisions}
+        value={decision?.id ?? ''}
+        onChange={pickDecision}
+        testId="settle-decision-picker"
+      />
       {decision ? (
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
             <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
-            <p>Decision status: Active Cage Match → {certified ? 'Certified Means' : 'Pending'}</p>
-            <p>Human proof seal: {certified ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
+            <p>Decision status: Active Cage Match → {sealed ? 'Certified Means' : 'Pending'}</p>
+            <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
             <p>Durable Intent: Unchanged · Locked in Carbon</p>
             <ReviewSurfaceChoice
               value={reviewSurfaceChoice}
@@ -851,27 +1404,25 @@ function SettlePage({
             <ThrowSwitch
               testId="confirm-record-charter"
               tone="go"
-              disabled={
-                !certified || (decision.status === 'awaiting_real_surface' && !reviewSurfaceChoice)
-              }
+              disabled={!target || !kind || !reviewSurfaceChoice}
               onClick={() => void recordCharter()}
             >
               CONFIRM & RECORD IN CHARTER
             </ThrowSwitch>
-            {recorded ? (
+            {recordedId === decision.id || decision.status === 'certified' ? (
               <p data-testid="charter-recorded" role="status">
-                {decision.id} recorded in the Living Charter.
+                {recordedId ?? decision.id} recorded in the Living Charter.
               </p>
             ) : null}
             {error ? <p role="alert">{error}</p> : null}
           </div>
           <div className="card">
             <div className="kicker">CHARTER ENTRY · {decision.id}</div>
-            {certified ? (
+            {sealed ? (
               <StruckVerdictStamp
                 title="SEALED · HUMAN VERDICT"
-                quote="Selected Contender 1 after a SHA-pinned human verdict."
-                meta={decision.id}
+                quote={rationale}
+                meta={target?.contender.id ?? decision.verdict?.winner_id ?? decision.id}
               />
             ) : (
               <UnsealedSocket>
@@ -902,18 +1453,19 @@ export function App() {
     oauth_configured: boolean;
     user?: { login: string; github_user_id: number };
   } | null>(null);
-  const [notes, setNotes] = useState(
-    'Wore Quest 3 for 7 minutes through full exam bay walkthrough and vital-chart check. Zero judder on quick head turns, crisp chart legibility at 60cm, and zero eye fatigue.',
-  );
-  const [outcome, setOutcome] = useState<'pass' | 'tweak' | 'fail' | null>('pass');
+  const [draft, setDraft] = useState<CloserDraft | null>(null);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [dogfoodProject, setDogfoodProject] = useState<DogfoodProject>(() => {
     const stored = sessionStorage.getItem('im-project');
     return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
   });
 
+  const consoleRequestRef = useRef(0);
+
   const reload = useCallback(
     async (nextPersona = persona, boot = bootstrap, nextProject = dogfoodProject) => {
+      consoleRequestRef.current += 1;
+      const requestId = consoleRequestRef.current;
       const nextToken =
         nextProject === 'intentmeans' && boot?.self_model
           ? nextPersona === 'engineer'
@@ -921,9 +1473,31 @@ export function App() {
             : boot.self_model.owner.token
           : boot?.personas[nextPersona]?.token;
       if (!nextToken) return;
-      setConsoleState(await fetchConsole(nextToken));
+      let state: ConsoleState;
+      try {
+        state = await fetchConsole(nextToken);
+      } catch (error) {
+        if (requestId !== consoleRequestRef.current) return;
+        throw error;
+      }
+      if (requestId !== consoleRequestRef.current) return;
+      setConsoleState(state);
+      setSessionNote('Local dogfood mode');
     },
     [bootstrap, dogfoodProject, persona],
+  );
+
+  const reloadForSwitch = useCallback(
+    async (nextPersona = persona, boot = bootstrap, nextProject = dogfoodProject) => {
+      setConsoleState(null);
+      try {
+        await reload(nextPersona, boot, nextProject);
+      } catch (error) {
+        setConsoleState(null);
+        setSessionNote(error instanceof Error ? error.message : 'Failed to load console state');
+      }
+    },
+    [bootstrap, dogfoodProject, persona, reload],
   );
 
   useEffect(() => {
@@ -951,7 +1525,18 @@ export function App() {
                 : boot.self_model.owner.token
               : boot.personas[initial]?.token;
           if (initialToken) {
-            setConsoleState(await fetchConsole(initialToken));
+            consoleRequestRef.current += 1;
+            const requestId = consoleRequestRef.current;
+            try {
+              const initialState = await fetchConsole(initialToken);
+              if (requestId === consoleRequestRef.current) {
+                setConsoleState(initialState);
+              }
+            } catch (error) {
+              if (requestId === consoleRequestRef.current) {
+                setSessionNote(error instanceof Error ? error.message : 'Failed to load');
+              }
+            }
           }
         } else if (session.authenticated) {
           setSessionNote(`Signed in as ${session.user?.login ?? 'GitHub user'}`);
@@ -991,26 +1576,19 @@ export function App() {
         <Route path="/engineer/handoff" element={<HandoffPage state={consoleState} />} />
         <Route
           path="/closer"
-          element={
-            <CloserPage
-              state={consoleState}
-              notes={notes}
-              setNotes={setNotes}
-              outcome={outcome}
-              setOutcome={setOutcome}
-            />
-          }
+          element={<CloserPage state={consoleState} draft={draft} setDraft={setDraft} />}
         />
         <Route
           path="/closer/confirm"
           element={
             <ConfirmPage
               state={consoleState}
-              notes={notes}
-              outcome={outcome}
-              token={bootstrap?.personas.closer.token ?? token}
+              draft={draft}
+              setDraft={setDraft}
+              // The viewer whose scope is shown must be the principal who seals.
+              token={token}
               dogfood={dogfood}
-              onDone={() => reload('closer')}
+              onDone={() => reload()}
             />
           }
         />
@@ -1046,9 +1624,8 @@ export function App() {
     consoleState,
     dogfood,
     location.pathname,
-    notes,
+    draft,
     oauthConfigured,
-    outcome,
     reload,
     sessionInfo,
     token,
@@ -1061,14 +1638,14 @@ export function App() {
       setPersona={(next) => {
         sessionStorage.setItem('im-persona', next);
         setPersona(next);
-        void reload(next);
+        void reloadForSwitch(next);
       }}
       dogfood={dogfood}
       dogfoodProject={dogfoodProject}
       setDogfoodProject={(next) => {
         sessionStorage.setItem('im-project', next);
         setDogfoodProject(next);
-        void reload(persona, bootstrap, next);
+        void reloadForSwitch(persona, bootstrap, next);
       }}
     >
       {body}

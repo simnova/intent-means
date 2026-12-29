@@ -245,6 +245,15 @@ The site must be published as **public**. GitHub webhooks and coding agents cann
 
 Production visibility is org-scoped GitHub OAuth: a signed-in user with read access to a registered repository can inspect the console. Mutations stay gated to explicit IntentMeans roles (`owner`, `delegated_closer`) or repository admins. Local dogfood mode is off by default: `INTENTMEANS_USE_PGLITE=1` or a non-production `NODE_ENV` alone no longer enables it — set `INTENTMEANS_DEV_UI=1` explicitly, or configure `INTENTMEANS_OPERATOR_SECRET` and send the matching `X-Operator-Secret` header (`INTENTMEANS_DEV_UI=0` forces it off; on the published host and in production the operator secret is always required). When enabled it seeds the OpenClinXR v4 IntentMeans model so Org Engineer, Delegated Closer, and Project Owner flows can be exercised before GitHub OAuth secrets exist. Dogfood tokens are minted at runtime. The same bootstrap also seeds the IntentMeans self-model so Charter and State Map can inspect this repository's Bounded Contexts and Ubiquitous Language. Local dev servers bind to `127.0.0.1` (API `dev`/`start`, root `start`, and the Vite admin dev/preview servers).
 
+### Closer review
+
+The Closer reviews one open PR at one commit. The first look at a PR pins its head SHA for that PR only. If the head moves, sealing is blocked until the closer re-pins, which discards the verdict formed on the old commit.
+
+- One verdict can cover several touched constraints, but only the ones the closer ticks. Constraints outside `closer_scope`, or whose surface accepts no evidence kind, are shown and never submitted.
+- Each ticked constraint is a separate `record_evidence` write, and the head is re-checked before each one. Writes are not atomic: those that succeed stand.
+- After a partial failure, the page names every constraint that was not recorded, and a retry sends only those. A moved head stops all remaining writes.
+- Each constraint has its own receipt and its own green state. There is no combined green. Constraints without watched paths are project-wide, so their verdicts carry no repo or SHA and never turn green.
+
 ## On-Mac MCP setup
 
 Coding agents connect with a worker bearer token. Remote Streamable HTTP / SSE:
@@ -294,9 +303,14 @@ Agents announce personality and capabilities on `initialize` (`params.intentmean
 | `GITHUB_APP_PRIVATE_KEY`                    | GitHub App PEM private key (`\n` escaped)                                                                       |
 | `GITHUB_WEBHOOK_SECRET`                     | HMAC secret for `X-Hub-Signature-256` (required in production)                                                  |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth app credentials for hosted bootstrap                                                               |
+| `INTENTMEANS_SESSION_SECRET`                | Encrypts UI session OAuth tokens; falls back to `GITHUB_CLIENT_SECRET` if unset/blank; rotating signs users out |
 | `INTENTMEANS_OPERATOR_SECRET`               | Required in production for `create_project`                                                                     |
 | `CRON_SECRET`                               | Bearer secret for `/api/cron/reconcile` (required in production)                                                |
 
 `project_repos.enforcement_status` defaults to `notify_only`. After `set_enforcement_status('enforced')`, default-branch PRs post `failure` for `spill`, `fault`, or `pending` proof. Feature branches stay advisory.
 
 `set_enforcement_status('enforced')` returns `422 DEFAULT_BRANCH_UNPROTECTED` unless the default branch requires pull requests (classic protection or an active ruleset). `get_repo_status` and the Intent Capsule expose `default_branch_protection` and advisory `default_branch_ci`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
