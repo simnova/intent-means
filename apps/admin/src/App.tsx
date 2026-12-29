@@ -461,16 +461,62 @@ function ConfirmPage({
     return current;
   });
   const stale = Boolean(pinned && current && pinned !== current);
-  const [receipt, setReceipt] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<{
+    evidenceId: string | null;
+    result: string | null;
+    summary: string | null;
+    reviewSurface: string | null;
+    environmentTier?: string | null;
+    headSha: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   // No default: the reviewer must explicitly choose where the verdict
   // happened. headset_worn is never assumed silently.
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
-  // Signal Green is reserved for a SHA-pinned human verdict: the receipt
-  // card (and its stamp) turn green only once a receipt exists.
-  const hasReceipt = Boolean(receipt || state?.receipts[0]);
+  // Signal Green is reserved for a SHA-pinned pass verdict. A stored
+  // receipt is used only when its head_sha exactly equals the pinned SHA
+  // (falling back to the current head only when no pin was captured, e.g.
+  // on a deep link mounted before console state loaded); otherwise the
+  // card stays non-green and unsealed rather than borrowing an old
+  // verdict's legitimacy for this commit. A fresh seal takes precedence
+  // because it carries the evidence_id returned by record_evidence.
+  const reviewedSha = pinned || current;
+  const storedReceipt = reviewedSha
+    ? state?.receipts.find((item) => item.head_sha === reviewedSha)
+    : undefined;
+  const effectiveReceipt =
+    receipt ??
+    (storedReceipt
+      ? {
+          evidenceId: storedReceipt.id,
+          result: storedReceipt.result ?? null,
+          summary: storedReceipt.summary,
+          reviewSurface: storedReceipt.review_surface ?? null,
+          environmentTier: storedReceipt.environment_tier ?? null,
+          headSha: storedReceipt.head_sha ?? '',
+        }
+      : null);
+  const normalizedResult = effectiveReceipt?.result?.toLowerCase() ?? null;
+  const resultLabel =
+    normalizedResult === 'pass'
+      ? 'PASS'
+      : normalizedResult === 'fail'
+        ? 'FAIL'
+        : normalizedResult === 'partial'
+          ? 'PARTIAL'
+          : null;
+  const receiptTitle = !effectiveReceipt
+    ? ''
+    : effectiveReceipt.reviewSurface === 'web_reviewed'
+      ? resultLabel
+        ? `WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN) · ${resultLabel}`
+        : 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+      : resultLabel
+        ? `SEALED · REAL-SURFACE ${resultLabel}`
+        : 'SEALED · REAL-SURFACE VERDICT';
+  const hasReceipt = Boolean(effectiveReceipt);
 
   async function seal() {
     if (!reviewSurfaceChoice) {
@@ -479,12 +525,13 @@ function ConfirmPage({
     }
     setError(null);
     try {
+      const submittedResult = outcome === 'pass' ? 'pass' : outcome === 'fail' ? 'fail' : 'partial';
       await callTool(token, 'confirm_human_verdict', {
         expected_head_sha: pinned,
         github_repo_id: state?.pull_requests[0]?.github_repo_id,
         pr_number: state?.pull_requests[0]?.pr_number,
       });
-      await callTool(token, 'record_evidence', {
+      const evidence = await callTool(token, 'record_evidence', {
         target_type: 'constraint',
         target_id: 'CON-CLIN-03',
         github_repo_id: state?.pull_requests[0]?.github_repo_id,
@@ -493,10 +540,29 @@ function ConfirmPage({
         uri: 'intentmeans://closer/quest3',
         tier: 'real_surface_verdict',
         review_surface: reviewSurfaceChoice,
-        result: outcome === 'pass' ? 'pass' : outcome === 'fail' ? 'fail' : 'partial',
+        result: submittedResult,
         summary: notes,
       });
-      setReceipt('EV-2026-1225-041');
+      const evidenceRecord =
+        evidence && typeof evidence === 'object' ? (evidence as Record<string, unknown>) : {};
+      const evidenceId =
+        typeof evidenceRecord.evidence_id === 'string' && evidenceRecord.evidence_id
+          ? evidenceRecord.evidence_id
+          : null;
+      setReceipt({
+        evidenceId,
+        result: submittedResult,
+        summary: notes,
+        reviewSurface:
+          typeof evidenceRecord.review_surface === 'string'
+            ? evidenceRecord.review_surface
+            : reviewSurfaceChoice,
+        environmentTier:
+          typeof evidenceRecord.environment_tier === 'string'
+            ? evidenceRecord.environment_tier
+            : undefined,
+        headSha: reviewedSha,
+      });
       await onDone();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Seal failed');
@@ -561,32 +627,36 @@ function ConfirmPage({
             </ThrowSwitch>
           ) : null}
         </div>
-        <div className={`card ${hasReceipt ? 'green' : ''}`} data-testid="sealed-receipt">
+        <div
+          className={`card ${hasReceipt && normalizedResult === 'pass' ? 'green' : ''}`}
+          data-testid="sealed-receipt"
+        >
           <div className="kicker">02 / RECORDED RECEIPT</div>
-          {hasReceipt ? (
+          {hasReceipt && effectiveReceipt ? (
             <>
               <StruckVerdictStamp
-                title={
-                  state?.receipts[0]?.review_surface === 'web_reviewed'
-                    ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
-                    : 'SEALED · REAL-SURFACE PASS'
-                }
-                quote={notes || state?.receipts[0]?.summary || 'Verdict sealed'}
-                meta={`SHA ${(pinned || '').slice(0, 7)}`}
+                title={receiptTitle}
+                quote={effectiveReceipt.summary || 'Verdict sealed'}
+                meta={`SHA ${(effectiveReceipt.headSha || '').slice(0, 7)}`}
               />
               <ReviewSurfaceBadge
                 reviewSurface={
-                  receipt
-                    ? reviewSurfaceChoice
-                    : (state?.receipts[0]?.review_surface as
-                        | 'web_reviewed'
-                        | 'headset_worn'
-                        | 'automated'
-                        | null
-                        | undefined)
+                  effectiveReceipt.reviewSurface as
+                    | 'web_reviewed'
+                    | 'headset_worn'
+                    | 'automated'
+                    | null
+                    | undefined
                 }
-                environmentTier={receipt ? undefined : state?.receipts[0]?.environment_tier}
+                environmentTier={effectiveReceipt.environmentTier}
               />
+              {effectiveReceipt.evidenceId || effectiveReceipt.result ? (
+                <p className="mono">
+                  {effectiveReceipt.evidenceId ? `receipt ${effectiveReceipt.evidenceId}` : null}
+                  {effectiveReceipt.evidenceId && effectiveReceipt.result ? ' · ' : null}
+                  {effectiveReceipt.result ? `result ${effectiveReceipt.result}` : null}
+                </p>
+              ) : null}
             </>
           ) : (
             <UnsealedSocket>Receipt issues only after a SHA-pinned human seal.</UnsealedSocket>
@@ -594,7 +664,11 @@ function ConfirmPage({
         </div>
       </div>
       {error ? <p role="alert">{error}</p> : null}
-      <ProvenanceDrawer>commit {pinned} · receipt EV-2026-1225-041</ProvenanceDrawer>
+      <ProvenanceDrawer>
+        commit {pinned}
+        {effectiveReceipt?.evidenceId ? ` · receipt ${effectiveReceipt.evidenceId}` : ''}
+        {effectiveReceipt?.result ? ` · result ${effectiveReceipt.result}` : ''}
+      </ProvenanceDrawer>
     </section>
   );
 }

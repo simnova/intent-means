@@ -366,6 +366,7 @@ describe('IntentMeans admin persona flows', () => {
             receipts: [
               {
                 id: 'EV-2026-1225-041',
+                result: 'pass',
                 summary: 'Verdict sealed',
                 review_surface: 'headset_worn',
                 environment_tier: 'real_surface_verdict',
