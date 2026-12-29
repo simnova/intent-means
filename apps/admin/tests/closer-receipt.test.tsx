@@ -298,4 +298,115 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
     expect(card.textContent).not.toMatch(/EV-/);
     expect(card.textContent).not.toContain('EV-2026-1225-041');
   });
+
+  it('a newer fail overrides an older pass for the same repo, SHA, constraint and definition', async () => {
+    receipts = [
+      {
+        id: 'EV-FAIL-NEW',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
+        result: 'fail',
+        summary: 'Newer web-reviewed fail',
+        review_surface: 'web_reviewed',
+        head_sha: PINNED_SHA,
+        actor_id: 'cls_maya',
+      },
+      {
+        id: 'EV-PASS-OLD',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
+        result: 'pass',
+        summary: 'Older web-reviewed pass',
+        review_surface: 'web_reviewed',
+        head_sha: PINNED_SHA,
+        actor_id: 'cls_maya',
+      },
+    ];
+
+    const card = await renderConfirm();
+    const stamp = await within(card).findByTestId('struck-verdict-stamp');
+
+    expect(stamp).toHaveTextContent('WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN) · FAIL');
+    expect(stamp).toHaveTextContent('Newer web-reviewed fail');
+    expect(stamp).not.toHaveTextContent('Older web-reviewed pass');
+    expect(card).toHaveTextContent('receipt EV-FAIL-NEW');
+    expect(card).not.toHaveTextContent('EV-PASS-OLD');
+    expect(card).not.toHaveTextContent('Older web-reviewed pass');
+    expect(card.textContent).not.toContain('PASS');
+    expect(card).not.toHaveClass('green');
+    expect(screen.getByTestId('provenance-drawer-body')).toHaveTextContent('receipt EV-FAIL-NEW');
+    expect(screen.getByTestId('provenance-drawer-body')).toHaveTextContent('result fail');
+    expect(screen.getByTestId('provenance-drawer-body')).not.toHaveTextContent('EV-PASS-OLD');
+  });
+
+  it('skips a leading info row and uses the next real verdict', async () => {
+    receipts = [
+      {
+        id: 'EV-INFO-NEW',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
+        result: 'info',
+        summary: 'Automated observation only',
+        review_surface: 'web_reviewed',
+        head_sha: PINNED_SHA,
+        actor_id: 'cls_maya',
+      },
+      {
+        id: 'EV-FAIL-REAL',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
+        result: 'fail',
+        summary: 'Real web-reviewed fail after info',
+        review_surface: 'web_reviewed',
+        head_sha: PINNED_SHA,
+        actor_id: 'cls_maya',
+      },
+    ];
+
+    const card = await renderConfirm();
+    const stamp = await within(card).findByTestId('struck-verdict-stamp');
+
+    expect(stamp).toHaveTextContent('WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN) · FAIL');
+    expect(stamp).toHaveTextContent('Real web-reviewed fail after info');
+    expect(card).toHaveTextContent('receipt EV-FAIL-REAL');
+    expect(card).not.toHaveTextContent('EV-INFO-NEW');
+    expect(card).not.toHaveTextContent('Automated observation only');
+    expect(card).not.toHaveClass('green');
+  });
+
+  it('leaves the constraint unsealed when only an info receipt exists', async () => {
+    receipts = [
+      {
+        id: 'EV-INFO-ONLY',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
+        result: 'info',
+        summary: 'Info-only observation',
+        review_surface: 'web_reviewed',
+        head_sha: PINNED_SHA,
+        actor_id: 'cls_maya',
+      },
+    ];
+
+    const card = await renderConfirm();
+    await waitFor(() => {
+      expect(card).toHaveTextContent('No human verdict recorded for this constraint.');
+    });
+
+    expect(card).not.toHaveClass('green');
+    expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(card).not.toHaveTextContent('EV-INFO-ONLY');
+    expect(card).not.toHaveTextContent('Info-only observation');
+    expect(screen.getByTestId('provenance-drawer-body')).not.toHaveTextContent('EV-INFO-ONLY');
+  });
 });
