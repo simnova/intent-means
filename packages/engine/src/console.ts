@@ -10,6 +10,7 @@ import {
   asIso,
   asJson,
   asNumber,
+  asNumberOrNull,
   asString,
   asStringOrNull,
   rowDecision,
@@ -152,20 +153,46 @@ export async function getConsoleState(
       scopeStatus === 'spill' ||
       pathGroups.length > profile.scope_gate.amber_max_path_groups ||
       proofStatus === 'pending';
-    const humanVerdict = evidence.find(
-      (row) =>
-        asString(row.tier) === 'real_surface_verdict' &&
-        asStringOrNull(row.head_sha) === asString(pr.head_sha) &&
-        asString(row.result) === 'pass' &&
-        touched.every((constraintId) => {
-          const constraint = intent.constraints.find((item) => item.id === constraintId);
-          return reviewSurfaceSatisfies(
-            constraint?.requires_review_surface,
+    const prHeadSha = asString(pr.head_sha);
+    let hasShaPinnedPass = false;
+    let allTouchedPass = touched.length > 0;
+    for (const constraintId of touched) {
+      const constraint = intent.constraints.find((item) => item.id === constraintId);
+      if (!constraint) {
+        allTouchedPass = false;
+        break;
+      }
+      const pathless = !constraint.watch_paths || constraint.watch_paths.length === 0;
+      const candidates = evidence.filter(
+        (row) =>
+          asString(row.target_type) === 'constraint' &&
+          asString(row.target_id) === constraintId &&
+          asString(row.tier) === 'real_surface_verdict' &&
+          asString(row.result) !== 'info' &&
+          asStringOrNull(row.definition_sha256) === constraint.definition_sha256 &&
+          reviewSurfaceSatisfies(
+            constraint.requires_review_surface,
             asStringOrNull(row.review_surface),
             { legacyNull: rowLegacyNull(row) },
-          );
-        }),
-    );
+          ) &&
+          (pathless
+            ? asNumberOrNull(row.github_repo_id) === null && asStringOrNull(row.head_sha) === null
+            : asNumberOrNull(row.github_repo_id) === githubRepoId &&
+              asStringOrNull(row.head_sha) === prHeadSha),
+      );
+      candidates.sort(
+        (left, right) => (asNumberOrNull(right.seq) ?? 0) - (asNumberOrNull(left.seq) ?? 0),
+      );
+      const latest = candidates[0];
+      if (!latest || asString(latest.result) !== 'pass') {
+        allTouchedPass = false;
+        break;
+      }
+      if (!pathless) {
+        hasShaPinnedPass = true;
+      }
+    }
+    const humanVerdictAttached = allTouchedPass && hasShaPinnedPass;
     pullRequests.push({
       github_repo_id: githubRepoId,
       repo_full_name: repo ? asString(repo.repo_full_name) : String(githubRepoId),
@@ -182,7 +209,7 @@ export async function getConsoleState(
       triggered_constraints: triggered,
       amber,
       cleared: scopeStatus === 'ok' && proofStatus === 'verified',
-      human_verdict_attached: Boolean(humanVerdict),
+      human_verdict_attached: humanVerdictAttached,
       blast_radius: blastRadius,
       details,
     });
