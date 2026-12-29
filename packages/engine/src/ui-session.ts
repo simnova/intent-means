@@ -179,15 +179,23 @@ function hasControlOrLineSeparator(value: string): boolean {
   return false;
 }
 
+function isUnsafeRedirectTarget(value: string): boolean {
+  return (
+    !value.startsWith('/') ||
+    value.startsWith('//') ||
+    value.startsWith('/\\') ||
+    value.includes('\\') ||
+    hasControlOrLineSeparator(value) ||
+    /^\/[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)
+  );
+}
+
 export function safeInternalRedirect(raw: string | null | undefined): string {
   if (typeof raw !== 'string') {
     return '/';
   }
   const value = raw.trim();
-  if (!value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) {
-    return '/';
-  }
-  if (value.includes('\\') || hasControlOrLineSeparator(value)) {
+  if (isUnsafeRedirectTarget(value)) {
     return '/';
   }
   let decoded = value;
@@ -196,13 +204,7 @@ export function safeInternalRedirect(raw: string | null | undefined): string {
   } catch {
     return '/';
   }
-  if (
-    hasControlOrLineSeparator(decoded) ||
-    decoded.startsWith('//') ||
-    decoded.startsWith('/\\') ||
-    decoded.includes('\\') ||
-    /^\/[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded)
-  ) {
+  if (isUnsafeRedirectTarget(decoded)) {
     return '/';
   }
   try {
@@ -212,7 +214,13 @@ export function safeInternalRedirect(raw: string | null | undefined): string {
     if (url.origin !== base) {
       return '/';
     }
-    return `${url.pathname}${url.search}${url.hash}` || '/';
+    const result = `${url.pathname}${url.search}${url.hash}` || '/';
+    // Path normalization can turn "/..//evil.example" into "//evil.example".
+    // Validate the final normalized result, not only the input.
+    if (isUnsafeRedirectTarget(result)) {
+      return '/';
+    }
+    return result;
   } catch {
     return '/';
   }

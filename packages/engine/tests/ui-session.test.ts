@@ -88,6 +88,53 @@ describe('safeInternalRedirect', () => {
     expect(safeInternalRedirect('/ok%0aSet-Cookie:%20forged')).toBe('/');
     expect(safeInternalRedirect('/%E0%A4%A')).toBe('/');
   });
+
+  it('rejects inputs that normalize into protocol-relative URLs', () => {
+    const cases = [
+      '/..//evil.example',
+      '/.//evil.example',
+      '/a/..//evil.example',
+      '/%2e%2e//evil.example',
+    ];
+    for (const input of cases) {
+      expect(safeInternalRedirect(input)).toBe('/');
+    }
+  });
+
+  it('keeps normalized internal paths with query and hash intact', () => {
+    expect(safeInternalRedirect('/a/../b')).toBe('/b');
+    expect(safeInternalRedirect('/closer/review?task=t1#top')).toBe('/closer/review?task=t1#top');
+  });
+
+  it('is idempotent for normalized-unsafe inputs and valid cases', () => {
+    const cases = [
+      '/..//evil.example',
+      '/.//evil.example',
+      '/a/..//evil.example',
+      '/%2e%2e//evil.example',
+      null,
+      undefined,
+      '',
+      '   ',
+      '/dashboard',
+      '/closer/review?task=t1#top',
+      '  /padded  ',
+      '/a/../b',
+      '//evil.example/phish',
+      '/\\evil.example',
+      '/path\\with-backslash',
+      'https://evil.example/phish',
+      'javascript:alert(1)',
+      'relative/path',
+      '/ok\nSet-Cookie: forged',
+      '/ok%0aSet-Cookie:%20forged',
+      '/%E0%A4%A',
+    ];
+    for (const input of cases) {
+      const once = safeInternalRedirect(input);
+      expect(safeInternalRedirect(once)).toBe(once);
+    }
+  });
 });
 
 describe('session and oauth cookies', () => {
