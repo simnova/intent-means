@@ -134,21 +134,558 @@ function addImportNames(text: string, names: Set<string>): void {
   }
 }
 
-function addVariableNamesFromLine(rawLine: string, names: Set<string>): void {
-  const line = rawLine.trimStart();
-  const declaration = /^(?:export\s+)?(?:declare\s+)?(?:const|let|var)\s+/.exec(line);
-  if (!declaration) {
-    return;
+interface BindingPatternResult {
+  next: number;
+  ok: boolean;
+}
+
+function skipBindingWhitespace(text: string, start: number): number {
+  let index = start;
+  while (index < text.length && /\s/.test(text[index] ?? '')) {
+    index += 1;
   }
-  const rest = line.slice(declaration[0].length);
-  // Destructured bindings are not declarations for duplicate purposes:
-  // `const { a, b } = ...` must not register a or b.
-  if (rest.startsWith('{') || rest.startsWith('[')) {
-    return;
+  return index;
+}
+
+function readBindingIdentifier(text: string, start: number): { name: string; next: number } | null {
+  const match = IDENTIFIER_AT_START.exec(text.slice(start));
+  if (match?.[1] === undefined) {
+    return null;
   }
-  const declarator = new RegExp(`(?:^|,)\\s*(${IDENTIFIER})\\s*(?::[^=,;]+)?=(?![=>])`, 'g');
-  for (const match of rest.matchAll(declarator)) {
-    addName(names, match[1]);
+  return { name: match[1], next: start + match[1].length };
+}
+
+function isBindingNameTerminatorProblem(text: string, index: number): boolean {
+  if (index >= text.length) {
+    return false;
+  }
+  const ch = text[index] ?? '';
+  return ch === '\\' || ch.charCodeAt(0) > 127;
+}
+
+function skipQuotedBindingLiteral(text: string, start: number): number {
+  const quote = text[start] ?? '';
+  let index = start + 1;
+  while (index < text.length) {
+    const ch = text[index] ?? '';
+    if (ch === '\\') {
+      index += 2;
+    } else if (ch === quote || ch === '\n') {
+      return ch === quote ? index + 1 : index;
+    } else {
+      index += 1;
+    }
+  }
+  return index;
+}
+
+function skipBindingLiteralAt(text: string, index: number): number | null {
+  const ch = text[index] ?? '';
+  if (ch === "'" || ch === '"') {
+    return skipQuotedBindingLiteral(text, index);
+  }
+  if (ch === '`') {
+    return skipTemplateBindingLiteral(text, index);
+  }
+  if (ch === '/' && isRegexStart(text, index)) {
+    return skipRegex(text, index);
+  }
+  return null;
+}
+
+function skipTemplateBindingExpression(text: string, start: number): number {
+  let depth = 1;
+  let index = start;
+  while (index < text.length) {
+    const literal = skipBindingLiteralAt(text, index);
+    if (literal !== null) {
+      index = literal;
+      continue;
+    }
+    const ch = text[index] ?? '';
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return index + 1;
+      }
+    }
+    index += 1;
+  }
+  return index;
+}
+
+function skipTemplateBindingLiteral(text: string, start: number): number {
+  let index = start + 1;
+  while (index < text.length) {
+    const ch = text[index] ?? '';
+    if (ch === '\\') {
+      index += 2;
+    } else if (ch === '`') {
+      return index + 1;
+    } else if (ch === '$' && text[index + 1] === '{') {
+      index = skipTemplateBindingExpression(text, index + 2);
+    } else {
+      index += 1;
+    }
+  }
+  return index;
+}
+
+function skipBalancedBindingBracket(text: string, start: number): BindingPatternResult {
+  let depth = 0;
+  let index = start;
+  while (index < text.length) {
+    const literal = skipBindingLiteralAt(text, index);
+    if (literal !== null) {
+      index = literal;
+      continue;
+    }
+    const ch = text[index] ?? '';
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return { next: index + 1, ok: true };
+      }
+      if (depth < 0) {
+        return { next: index, ok: false };
+      }
+    }
+    index += 1;
+  }
+  return { next: index, ok: false };
+}
+
+function skipUntilBindingPatternDelimiter(text: string, start: number): number {
+  let depth = 0;
+  let index = start;
+  while (index < text.length) {
+    const literal = skipBindingLiteralAt(text, index);
+    if (literal !== null) {
+      index = literal;
+      continue;
+    }
+    const ch = text[index] ?? '';
+    if (depth === 0 && (ch === ',' || ch === ')' || ch === ']' || ch === '}')) {
+      return index;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+    }
+    index += 1;
+  }
+  return index;
+}
+
+function parseBindingTarget(text: string, start: number, names: Set<string>): BindingPatternResult {
+  const index = skipBindingWhitespace(text, start);
+  if (index >= text.length) {
+    return { next: index, ok: false };
+  }
+  const ch = text[index] ?? '';
+  if (ch === '{') {
+    return parseObjectBindingPattern(text, index, names);
+  }
+  if (ch === '[') {
+    return parseArrayBindingPattern(text, index, names);
+  }
+  const identifier = readBindingIdentifier(text, index);
+  if (identifier === null || isBindingNameTerminatorProblem(text, identifier.next)) {
+    return { next: identifier?.next ?? index, ok: false };
+  }
+  names.add(identifier.name);
+  return { next: identifier.next, ok: true };
+}
+
+function parseObjectBindingElement(
+  text: string,
+  start: number,
+  names: Set<string>,
+): BindingPatternResult {
+  const ch = text[start] ?? '';
+  if (ch === "'" || ch === '"') {
+    const cursor = skipBindingWhitespace(text, skipQuotedBindingLiteral(text, start));
+    if (text[cursor] !== ':') {
+      return { next: cursor, ok: false };
+    }
+    return parseBindingTarget(text, cursor + 1, names);
+  }
+  if (ch === '[') {
+    const balanced = skipBalancedBindingBracket(text, start);
+    if (!balanced.ok) {
+      return balanced;
+    }
+    const cursor = skipBindingWhitespace(text, balanced.next);
+    if (text[cursor] !== ':') {
+      return { next: cursor, ok: false };
+    }
+    return parseBindingTarget(text, cursor + 1, names);
+  }
+  if (/[0-9]/.test(ch)) {
+    const match = /^[0-9][0-9A-Za-z._]*/.exec(text.slice(start));
+    if (match === null) {
+      return { next: start, ok: false };
+    }
+    const cursor = skipBindingWhitespace(text, start + match[0].length);
+    if (text[cursor] !== ':') {
+      return { next: cursor, ok: false };
+    }
+    return parseBindingTarget(text, cursor + 1, names);
+  }
+  const identifier = readBindingIdentifier(text, start);
+  if (identifier === null || isBindingNameTerminatorProblem(text, identifier.next)) {
+    return { next: identifier?.next ?? start, ok: false };
+  }
+  const cursor = skipBindingWhitespace(text, identifier.next);
+  if (text[cursor] === ':') {
+    return parseBindingTarget(text, cursor + 1, names);
+  }
+  names.add(identifier.name);
+  return { next: identifier.next, ok: true };
+}
+
+function parseObjectBindingPattern(
+  text: string,
+  start: number,
+  names: Set<string>,
+): BindingPatternResult {
+  let index = start + 1;
+  while (true) {
+    index = skipBindingWhitespace(text, index);
+    if (index >= text.length) {
+      return { next: index, ok: false };
+    }
+    const ch = text[index] ?? '';
+    if (ch === '}') {
+      return { next: index + 1, ok: true };
+    }
+    if (ch === ',') {
+      index += 1;
+      continue;
+    }
+    const parsed = text.startsWith('...', index)
+      ? parseBindingTarget(text, index + 3, names)
+      : parseObjectBindingElement(text, index, names);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    index = skipBindingWhitespace(text, parsed.next);
+    if (text[index] === '=') {
+      index = skipUntilBindingPatternDelimiter(text, index + 1);
+    }
+    index = skipBindingWhitespace(text, index);
+    if (index >= text.length) {
+      return { next: index, ok: false };
+    }
+    const delimiter = text[index] ?? '';
+    if (delimiter !== ',' && delimiter !== '}') {
+      return { next: index, ok: false };
+    }
+  }
+}
+
+function parseArrayBindingPattern(
+  text: string,
+  start: number,
+  names: Set<string>,
+): BindingPatternResult {
+  let index = start + 1;
+  while (true) {
+    index = skipBindingWhitespace(text, index);
+    if (index >= text.length) {
+      return { next: index, ok: false };
+    }
+    const ch = text[index] ?? '';
+    if (ch === ']') {
+      return { next: index + 1, ok: true };
+    }
+    if (ch === ',') {
+      index += 1;
+      continue;
+    }
+    const parsed = text.startsWith('...', index)
+      ? parseBindingTarget(text, index + 3, names)
+      : parseBindingTarget(text, index, names);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    index = skipBindingWhitespace(text, parsed.next);
+    if (text[index] === '=') {
+      index = skipUntilBindingPatternDelimiter(text, index + 1);
+    }
+    index = skipBindingWhitespace(text, index);
+    if (index >= text.length) {
+      return { next: index, ok: false };
+    }
+    const delimiter = text[index] ?? '';
+    if (delimiter !== ',' && delimiter !== ']') {
+      return { next: index, ok: false };
+    }
+  }
+}
+
+function isBindingFollower(text: string, end: number): boolean {
+  let cursor = end;
+  while (cursor < text.length && ' \t\r'.includes(text[cursor] ?? '')) {
+    cursor += 1;
+  }
+  if (cursor >= text.length) {
+    return true;
+  }
+  const ch = text[cursor] ?? '';
+  if (ch === ':') {
+    return true;
+  }
+  if (ch === '=') {
+    const next = text[cursor + 1] ?? '';
+    return next !== '=' && next !== '>';
+  }
+  if (ch === '\n') {
+    const after = skipBindingWhitespace(text, cursor);
+    if (after >= text.length) {
+      return true;
+    }
+    const afterCh = text[after] ?? '';
+    if (afterCh === ':') {
+      return true;
+    }
+    if (afterCh === '=') {
+      const next = text[after + 1] ?? '';
+      return next !== '=' && next !== '>';
+    }
+    // Automatic semicolon insertion ends this declarator.
+    return true;
+  }
+  return ch === ',' || ch === ';' || ch === '!' || ch === ')' || ch === ']' || ch === '}';
+}
+
+function looksLikeBindingDeclarator(text: string, start: number): boolean {
+  const tentative = new Set<string>();
+  const parsed = parseBindingTarget(text, start, tentative);
+  if (!parsed.ok) {
+    return false;
+  }
+  return isBindingFollower(text, parsed.next);
+}
+
+const DECLARATION_STATEMENT_KEYWORDS = new Set([
+  'abstract',
+  'async',
+  'class',
+  'const',
+  'declare',
+  'enum',
+  'export',
+  'function',
+  'import',
+  'interface',
+  'let',
+  'namespace',
+  'type',
+  'var',
+]);
+
+function isStatementStartAfterNewline(text: string, index: number): boolean {
+  const cursor = skipBindingWhitespace(text, index + 1);
+  const word = readBindingIdentifier(text, cursor);
+  return word !== null && DECLARATION_STATEMENT_KEYWORDS.has(word.name);
+}
+
+interface DeclaratorTailResult {
+  nextDeclarator: boolean;
+  index: number;
+}
+
+function scanDeclaratorTail(text: string, start: number): DeclaratorTailResult {
+  let depth = 0;
+  let angleDepth = 0;
+  let seenInitializer = false;
+  let index = start;
+  while (index < text.length) {
+    const literal = skipBindingLiteralAt(text, index);
+    if (literal !== null) {
+      index = literal;
+      continue;
+    }
+    const ch = text[index] ?? '';
+    const previous = index > 0 ? (text[index - 1] ?? '') : '';
+    if (depth === 0 && angleDepth === 0) {
+      if (ch === ',') {
+        const candidateStart = skipBindingWhitespace(text, index + 1);
+        if (candidateStart < text.length && looksLikeBindingDeclarator(text, candidateStart)) {
+          return { nextDeclarator: true, index };
+        }
+        index += 1;
+        continue;
+      }
+      if (ch === ';') {
+        return { nextDeclarator: false, index };
+      }
+      if (ch === '\n' && isStatementStartAfterNewline(text, index)) {
+        return { nextDeclarator: false, index };
+      }
+      if (ch === '=') {
+        const next = text[index + 1] ?? '';
+        if (next !== '=' && next !== '>' && !'<>!'.includes(previous)) {
+          seenInitializer = true;
+        }
+      }
+    }
+    if (!seenInitializer && depth === 0) {
+      if (ch === '<') {
+        angleDepth += 1;
+      } else if (ch === '>' && angleDepth > 0 && previous !== '=') {
+        angleDepth -= 1;
+      }
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) {
+        return { nextDeclarator: false, index };
+      }
+      depth -= 1;
+    }
+    index += 1;
+  }
+  return { nextDeclarator: false, index };
+}
+
+interface BindingPatternRange {
+  start: number;
+  end: number;
+}
+
+function parseVariableDeclaration(
+  text: string,
+  start: number,
+  kind: string,
+  names: Set<string>,
+  patternRanges?: BindingPatternRange[],
+): number {
+  const firstWord = readBindingIdentifier(text, skipBindingWhitespace(text, start));
+  if (kind === 'const' && firstWord?.name === 'enum') {
+    return start;
+  }
+  let index = start;
+  while (true) {
+    const tentative = new Set<string>();
+    const targetStart = skipBindingWhitespace(text, index);
+    const parsed = parseBindingTarget(text, index, tentative);
+    if (!parsed.ok) {
+      return parsed.next;
+    }
+    const targetCh = text[targetStart] ?? '';
+    if ((targetCh === '{' || targetCh === '[') && patternRanges !== undefined) {
+      patternRanges.push({ start: targetStart, end: parsed.next });
+    }
+    if (!isBindingFollower(text, parsed.next)) {
+      return parsed.next;
+    }
+    for (const name of tentative) {
+      names.add(name);
+    }
+    const tail = scanDeclaratorTail(text, parsed.next);
+    if (!tail.nextDeclarator) {
+      return tail.index;
+    }
+    index = tail.index + 1;
+  }
+}
+
+function isVariableDeclarationStart(text: string, start: number): boolean {
+  const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+  const beforeOnLine = text.slice(lineStart, start);
+  if (/^[ \t\r]*$/.test(beforeOnLine)) {
+    return true;
+  }
+  let cursor = start - 1;
+  while (cursor >= lineStart && ' \t\r'.includes(text[cursor] ?? '')) {
+    cursor -= 1;
+  }
+  if (cursor < lineStart) {
+    return true;
+  }
+  const ch = text[cursor] ?? '';
+  if (ch === ';' || ch === '}') {
+    return true;
+  }
+  if (/[A-Za-z0-9_$]/.test(ch)) {
+    let wordStart = cursor;
+    while (wordStart >= lineStart && /[A-Za-z0-9_$]/.test(text[wordStart] ?? '')) {
+      wordStart -= 1;
+    }
+    const word = text.slice(wordStart + 1, cursor + 1);
+    return word === 'export' || word === 'declare';
+  }
+  return false;
+}
+
+// Only bindings at the top level of the inserted text can clash when both
+// sides are kept: a `const { x } = ...` inside each side's own function body
+// (brace depth above zero here) is scoped to that body. Destructured
+// bindings count by the names they actually bind, and a declarator needs no
+// initializer (`let a: number;`) to redeclare a name. Patterns are parsed at
+// any depth so their ranges can be reported (their continuation lines are
+// binding elements, not member declarations); only top-level names commit.
+function addTopLevelVariableNames(
+  text: string,
+  names: Set<string>,
+  patternRanges: BindingPatternRange[],
+): void {
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let index = 0;
+  while (index < text.length) {
+    const literal = skipBindingLiteralAt(text, index);
+    if (literal !== null) {
+      index = literal;
+      continue;
+    }
+    const ch = text[index] ?? '';
+    if (/[A-Za-z_$]/.test(ch)) {
+      const word = readBindingIdentifier(text, index);
+      if (word === null) {
+        index += 1;
+        continue;
+      }
+      if (
+        (word.name === 'const' || word.name === 'let' || word.name === 'var') &&
+        isVariableDeclarationStart(text, index)
+      ) {
+        const atTopLevel = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0;
+        index = parseVariableDeclaration(
+          text,
+          word.next,
+          word.name,
+          atTopLevel ? names : new Set<string>(),
+          patternRanges,
+        );
+        continue;
+      }
+      index = word.next;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+    } else if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+    } else if (ch === '(') {
+      parenDepth += 1;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === '[') {
+      bracketDepth += 1;
+    } else if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    }
+    index += 1;
   }
 }
 
@@ -565,10 +1102,26 @@ function extractDeclaredNames(lines: string[]): Set<string> {
     }
   }
 
-  for (const line of lines) {
-    addVariableNamesFromLine(line, names);
-    addMemberNameFromLine(line, names);
-  }
+  const patternRanges: BindingPatternRange[] = [];
+  addTopLevelVariableNames(declarationText, names, patternRanges);
+
+  const lineDepths = braceDepthsAtLineStarts(lines);
+  let lineOffset = 0;
+  lines.forEach((line, lineIndex) => {
+    // A continuation line of a destructuring pattern holds binding
+    // elements (`a: b,`), not member declarations, even though it starts
+    // with an identifier followed by a colon. Member names also only count
+    // at the top level of the inserted text: a method or statement inside
+    // each side's own function or class body is scoped to that body.
+    const inPattern = patternRanges.some(
+      (range) => lineOffset > range.start && lineOffset < range.end,
+    );
+    const nested = lineDepths !== null && (lineDepths[lineIndex] ?? 0) > 0;
+    if (!inPattern && !nested) {
+      addMemberNameFromLine(line, names);
+    }
+    lineOffset += line.length + 1;
+  });
 
   return names;
 }
@@ -610,6 +1163,13 @@ function isBlockingDuplicateLine(trimmed: string): boolean {
     return false;
   }
 
+  // An opening destructuring line is scaffolding too: the names it binds
+  // are checked by the variable scan, and identical `const {` lines with
+  // disjoint bindings combine cleanly.
+  if (/^(?:export\s+)?(?:declare\s+)?(?:const|let|var)\s*[{[]\s*(?:\/\/.*)?$/.test(trimmed)) {
+    return false;
+  }
+
   if (/^import\b/.test(trimmed)) {
     return true;
   }
@@ -632,15 +1192,56 @@ function isBlockingDuplicateLine(trimmed: string): boolean {
   return IDENTIFIER_AT_START.test(trimmed) && trimmed.endsWith(';');
 }
 
+function braceDepthsAtLineStarts(lines: string[]): number[] | null {
+  const text = stripCommentsPreservingStrings(lines.join('\n'));
+  const depths: number[] = [];
+  let depth = 0;
+  let index = 0;
+  while (index < text.length) {
+    depths.push(depth);
+    while (index < text.length && text[index] !== '\n') {
+      const literal = skipBindingLiteralAt(text, index);
+      if (literal !== null) {
+        const segment = text.slice(index, literal);
+        const newlineCount = segment.split('\n').length - 1;
+        for (let count = 0; count < newlineCount; count += 1) {
+          depths.push(depth);
+        }
+        index = literal;
+        continue;
+      }
+      const ch = text[index] ?? '';
+      if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth = Math.max(0, depth - 1);
+      }
+      index += 1;
+    }
+    index += 1;
+  }
+  if (text.endsWith('\n') || text.length === 0) {
+    depths.push(depth);
+  }
+  return depths.length === lines.length ? depths : null;
+}
+
 function duplicateLineIntersection(ours: string[], theirs: string[]): boolean {
   const blockingLines = (lines: string[]): Set<string> => {
     const normalized = new Set<string>();
-    for (const line of lines) {
+    // Only lines at the top level of the inserted text can duplicate each
+    // other when both sides are kept; the same line inside each side's own
+    // function body (for example `return x;`) is scoped to that body.
+    const depths = braceDepthsAtLineStarts(lines);
+    lines.forEach((line, lineIndex) => {
+      if (depths !== null && (depths[lineIndex] ?? 0) > 0) {
+        return;
+      }
       const trimmed = line.trim();
       if (trimmed !== '' && isBlockingDuplicateLine(trimmed)) {
         normalized.add(trimmed);
       }
-    }
+    });
     return normalized;
   };
   const oursLines = blockingLines(ours);
