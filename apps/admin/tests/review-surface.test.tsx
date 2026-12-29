@@ -39,7 +39,11 @@ function json(data: unknown, status = 200) {
 
 const confirmConsoleState = {
   project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
-  viewer: { principal_id: 'cls_maya', role: 'delegated_closer' },
+  viewer: {
+    principal_id: 'cls_maya',
+    role: 'delegated_closer',
+    closer_scope: { constraint_ids: ['CON-CLIN-03'], surfaces: ['quest3-webxr-runtime'] },
+  },
   intent: {
     purpose: 'OpenClinXR gives medical students repeatable, formative practice.',
     constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
@@ -57,7 +61,18 @@ const confirmConsoleState = {
       cleared: false,
       path_group_limit: 2,
       path_groups: [],
-      triggered_constraints: [],
+      triggered_constraints: [
+        {
+          id: 'CON-CLIN-03',
+          invariant: 'comfort',
+          touched: true,
+          surface: 'quest3-webxr-runtime',
+          requires_review_surface: null,
+          accepted_kinds: ['trace'],
+          watch_paths: ['apps/ui-xr/'],
+          definition_sha256: 'def-3',
+        },
+      ],
       changed_files: [],
     },
   ],
@@ -109,7 +124,8 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
         <App />
       </MemoryRouter>,
     );
-    await user.click(await screen.findByTestId('verdict-pass'));
+    await user.click(await screen.findByTestId('cover-CON-CLIN-03'));
+    await user.click(screen.getByTestId('verdict-pass'));
     fireEvent.change(screen.getByTestId('verdict-notes'), {
       target: { value: 'Observed readable charts during this browser review.' },
     });
@@ -123,7 +139,7 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
     expect(webChoice).toHaveAttribute('aria-pressed', 'false');
     expect(wornChoice).toHaveAttribute('aria-pressed', 'false');
     expect(seal).toBeDisabled();
-    expect(screen.getByTestId('sealed-receipt')).not.toHaveClass('green');
+    expect(screen.getByTestId('receipt-CON-CLIN-03')).not.toHaveClass('green');
 
     await user.click(webChoice);
     expect(webChoice).toHaveAttribute('aria-pressed', 'true');
@@ -141,7 +157,7 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
       summary: 'Observed readable charts during this browser review.',
     });
     await waitFor(() => {
-      expect(screen.getByTestId('sealed-receipt')).toHaveClass('green');
+      expect(screen.getByTestId('receipt-CON-CLIN-03')).toHaveClass('green');
     });
   });
 
@@ -152,7 +168,8 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
         <App />
       </MemoryRouter>,
     );
-    await user.click(await screen.findByTestId('verdict-pass'));
+    await user.click(await screen.findByTestId('cover-CON-CLIN-03'));
+    await user.click(screen.getByTestId('verdict-pass'));
     fireEvent.change(screen.getByTestId('verdict-notes'), {
       target: { value: 'Observed smooth motion while wearing the headset.' },
     });

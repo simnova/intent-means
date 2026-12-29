@@ -21,7 +21,11 @@ const toolCalls: Array<{ name: string; body: Record<string, unknown> }> = [];
 function consoleState() {
   return {
     project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
-    viewer: { principal_id: 'cls_maya', role: 'delegated_closer' },
+    viewer: {
+      principal_id: 'cls_maya',
+      role: 'delegated_closer',
+      closer_scope: { constraint_ids: ['CON-CLIN-03'], surfaces: ['quest3-webxr-runtime'] },
+    },
     intent: {
       purpose: 'OpenClinXR gives medical students repeatable, formative practice.',
       constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
@@ -39,7 +43,18 @@ function consoleState() {
         cleared: false,
         path_group_limit: 2,
         path_groups: [],
-        triggered_constraints: [],
+        triggered_constraints: [
+          {
+            id: 'CON-CLIN-03',
+            invariant: 'comfort',
+            touched: true,
+            surface: 'quest3-webxr-runtime',
+            requires_review_surface: null,
+            accepted_kinds: ['trace'],
+            watch_paths: ['apps/ui-xr/'],
+            definition_sha256: 'def-3',
+          },
+        ],
         changed_files: [],
       },
     ],
@@ -86,13 +101,26 @@ beforeEach(() => {
 
 async function renderConfirm() {
   // Simulate arriving via the closer flow, where the reviewed SHA was pinned.
-  sessionStorage.setItem('im-reviewed-sha', PINNED_SHA);
+  sessionStorage.setItem('im-reviewed-sha:prj_openclinxr:1230462619:13', PINNED_SHA);
   render(
     <MemoryRouter initialEntries={['/closer/confirm']}>
       <App />
     </MemoryRouter>,
   );
-  return screen.findByTestId('sealed-receipt');
+  return screen.findByTestId('receipt-CON-CLIN-03');
+}
+
+async function renderSealable(user: ReturnType<typeof userEvent.setup>) {
+  render(
+    <MemoryRouter initialEntries={['/closer']}>
+      <App />
+    </MemoryRouter>,
+  );
+  await user.click(await screen.findByTestId('cover-CON-CLIN-03'));
+  await user.click(screen.getByTestId('verdict-pass'));
+  await user.type(screen.getByTestId('verdict-notes'), 'Fresh observation notes');
+  await user.click(screen.getByTestId('review-confirm-verdict'));
+  return screen.findByTestId('receipt-CON-CLIN-03');
 }
 
 describe('closer receipt card binds to the reviewed SHA and real result', () => {
@@ -100,6 +128,10 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
     receipts = [
       {
         id: 'EV-MATCH-1',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
         result: 'pass',
         summary: 'Stored matching summary',
         review_surface: 'headset_worn',
@@ -126,6 +158,10 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
     receipts = [
       {
         id: 'EV-OLD-1',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
         result: 'pass',
         summary: 'Old verdict for another commit',
         review_surface: 'headset_worn',
@@ -136,7 +172,7 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
 
     const card = await renderConfirm();
     await waitFor(() => {
-      expect(card).toHaveTextContent('Receipt issues only after a SHA-pinned human seal.');
+      expect(card).toHaveTextContent('No human verdict recorded for this constraint.');
     });
 
     expect(card).not.toHaveClass('green');
@@ -153,6 +189,10 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
     receipts = [
       {
         id: 'EV-FAIL-1',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
         result: 'fail',
         summary: 'Stored fail summary',
         review_surface: 'headset_worn',
@@ -177,6 +217,10 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
     receipts = [
       {
         id: 'EV-PARTIAL-1',
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
         result: 'partial',
         summary: 'Stored partial summary',
         review_surface: 'web_reviewed',
@@ -200,7 +244,7 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
   it('after a fresh seal shows the evidence_id returned by record_evidence and the submitted result', async () => {
     recordEvidenceResponse = { evidence_id: 'EV-REAL-777', review_surface: 'headset_worn' };
     const user = userEvent.setup();
-    const card = await renderConfirm();
+    const card = await renderSealable(user);
 
     await user.click(screen.getByTestId('review-surface-choice-headset-worn'));
     await user.click(screen.getByTestId('confirm-strike-seal'));
@@ -223,7 +267,7 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
   it('after a fresh seal with no evidence_id returned invents no receipt ID', async () => {
     recordEvidenceResponse = { ok: true };
     const user = userEvent.setup();
-    const card = await renderConfirm();
+    const card = await renderSealable(user);
 
     await user.click(screen.getByTestId('review-surface-choice-web-reviewed'));
     await user.click(screen.getByTestId('confirm-strike-seal'));

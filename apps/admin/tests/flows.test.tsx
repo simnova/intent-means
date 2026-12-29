@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const consoleState = {
   project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
-  viewer: { principal_id: 'wrk_engineer', role: 'worker' },
+  viewer: { principal_id: 'own_patrick', role: 'owner', closer_scope: null },
   intent: {
     purpose: 'OpenClinXR gives medical students repeatable, formative practice.',
     end_state: 'A deterministic, blueprint-driven encounter factory.',
@@ -92,7 +92,18 @@ const consoleState = {
           over_limit: true,
         },
       ],
-      triggered_constraints: [{ id: 'CON-POLICY-01', invariant: 'limit 2', touched: true }],
+      triggered_constraints: [
+        {
+          id: 'CON-CLIN-03',
+          invariant: 'comfort',
+          touched: true,
+          surface: 'quest3-webxr-runtime',
+          requires_review_surface: null,
+          accepted_kinds: ['trace'],
+          watch_paths: ['apps/ui-xr/'],
+          definition_sha256: 'def-3',
+        },
+      ],
       changed_files: ['packages/kernel/src/context.ts'],
       blast_radius: {
         crossed_context_count: 1,
@@ -216,7 +227,10 @@ describe('IntentMeans admin persona flows', () => {
   it('lets the closer choose a verdict and keeps provenance collapsed', async () => {
     const user = userEvent.setup();
     renderAt('/closer');
-    expect(await screen.findByText(/Does the new Quest 3 build feel smooth/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Does PR #13 respect the constraints it touches/),
+    ).toBeInTheDocument();
+    await user.click(screen.getByTestId('cover-CON-CLIN-03'));
     await user.click(screen.getByTestId('verdict-pass'));
     fireEvent.change(screen.getByTestId('verdict-notes'), {
       target: { value: 'Observed smooth turns and readable charts in the browser.' },
@@ -340,9 +354,9 @@ describe('IntentMeans admin persona flows', () => {
 
   it('keeps the closer receipt card non-green before any receipt exists', async () => {
     renderAt('/closer/confirm');
-    const card = await screen.findByTestId('sealed-receipt');
+    const card = await screen.findByTestId('receipt-CON-CLIN-03');
     expect(card).not.toHaveClass('green');
-    expect(card).toHaveTextContent('Receipt issues only after a SHA-pinned human seal.');
+    expect(card).toHaveTextContent('No human verdict recorded for this constraint.');
     expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
   });
 
@@ -371,6 +385,10 @@ describe('IntentMeans admin persona flows', () => {
             receipts: [
               {
                 id: 'EV-2026-1225-041',
+                target_type: 'constraint',
+                target_id: 'CON-CLIN-03',
+                definition_sha256: 'def-3',
+                github_repo_id: 1230462619,
                 result: 'pass',
                 summary: 'Verdict sealed',
                 review_surface: 'headset_worn',
@@ -388,9 +406,9 @@ describe('IntentMeans admin persona flows', () => {
       }),
     );
     renderAt('/closer/confirm');
-    const card = await screen.findByTestId('sealed-receipt');
+    const card = await screen.findByTestId('receipt-CON-CLIN-03');
     await waitFor(() => expect(card).toHaveClass('green'));
     expect(screen.getByTestId('struck-verdict-stamp')).toBeInTheDocument();
-    expect(card).not.toHaveTextContent('Receipt issues only after a SHA-pinned human seal.');
+    expect(card).not.toHaveTextContent('No human verdict recorded for this constraint.');
   });
 });

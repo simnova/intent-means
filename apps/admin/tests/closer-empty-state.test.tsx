@@ -13,7 +13,11 @@ function json(data: unknown, status = 200) {
 
 const consoleState = {
   project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
-  viewer: { principal_id: 'cls_maya', role: 'delegated_closer' },
+  viewer: {
+    principal_id: 'cls_maya',
+    role: 'delegated_closer',
+    closer_scope: { constraint_ids: ['CON-CLIN-03'], surfaces: ['quest3-webxr-runtime'] },
+  },
   intent: {
     purpose: 'OpenClinXR gives medical students repeatable, formative practice.',
     constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
@@ -31,7 +35,18 @@ const consoleState = {
       cleared: false,
       path_group_limit: 2,
       path_groups: [],
-      triggered_constraints: [],
+      triggered_constraints: [
+        {
+          id: 'CON-CLIN-03',
+          invariant: 'comfort',
+          touched: true,
+          surface: 'quest3-webxr-runtime',
+          requires_review_surface: null,
+          accepted_kinds: ['trace'],
+          watch_paths: ['apps/ui-xr/'],
+          definition_sha256: 'def-3',
+        },
+      ],
       changed_files: [],
     },
   ],
@@ -95,7 +110,8 @@ describe('closer empty starting state', () => {
     }
     expect(screen.getByTestId('review-confirm-verdict')).toBeDisabled();
 
-    // Valid notes alone are not enough: a verdict is still required.
+    await user.click(screen.getByTestId('cover-CON-CLIN-03'));
+    // A covered constraint and valid notes are not enough: a verdict is still required.
     fireEvent.change(notes, { target: { value: 'Valid observation notes' } });
     expect(screen.getByTestId('review-confirm-verdict')).toBeDisabled();
 
@@ -132,7 +148,7 @@ describe('closer empty starting state', () => {
     fireEvent.click(seal);
     expect(toolCalls.filter((call) => call.name === 'confirm_human_verdict')).toEqual([]);
     expect(toolCalls.filter((call) => call.name === 'record_evidence')).toEqual([]);
-    expect(screen.getByTestId('sealed-receipt')).not.toHaveClass('green');
+    expect(screen.getByTestId('receipt-CON-CLIN-03')).not.toHaveClass('green');
   });
 
   it('carries the entered verdict and notes to confirm and records exactly them', async () => {
@@ -140,6 +156,7 @@ describe('closer empty starting state', () => {
     renderAt('/closer');
 
     const notes = await screen.findByTestId('verdict-notes');
+    await user.click(screen.getByTestId('cover-CON-CLIN-03'));
     await user.click(screen.getByTestId('verdict-tweak'));
     const enteredNotes = 'Reviewer note: steady motion, readable charts.';
     fireEvent.change(notes, { target: { value: enteredNotes } });

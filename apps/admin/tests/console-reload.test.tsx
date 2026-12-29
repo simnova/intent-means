@@ -64,6 +64,8 @@ function makeConsoleState(projectName: string) {
         question: 'Which contender?',
         proof_attached: true,
         settle_unlocked: true,
+        settleable_contender_id: 'D-1:opt-1',
+        verified_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
         current_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
         constraint_ids: ['CON-CLIN-03'],
         contenders: [
