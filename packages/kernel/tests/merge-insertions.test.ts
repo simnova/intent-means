@@ -1761,6 +1761,35 @@ describe('Go top-level declarations', () => {
     });
   });
 
+  it('registers every spec on a semicolon-separated grouped declaration line', () => {
+    const cases: { ours: string[]; theirs: string[]; name: string }[] = [
+      { ours: ['const ( Alpha; Beta )'], theirs: ['const Beta = 2'], name: 'Beta' },
+      { ours: ['var ( Alpha; Beta )'], theirs: ['var Beta string'], name: 'Beta' },
+      { ours: ['type ( Alpha; Beta )'], theirs: ['type Beta int'], name: 'Beta' },
+      {
+        ours: ['const ( Alpha = 1; Beta; Gamma )'],
+        theirs: ['const Gamma = 3'],
+        name: 'Gamma',
+      },
+      {
+        ours: ['const (', 'Alpha = iota', 'Beta', 'Gamma', ')'],
+        theirs: ['const Gamma = 3'],
+        name: 'Gamma',
+      },
+    ];
+    for (const testCase of cases) {
+      const result = combineDiff3Insertions(
+        diff3Text({ ours: testCase.ours, theirs: testCase.theirs }),
+        { filePath: 'src/main.go' },
+      );
+      expect(result.sections[0]).toMatchObject({
+        resolved: false,
+        reason: 'duplicate-declaration',
+        conflictingNames: [testCase.name],
+      });
+    }
+  });
+
   it('keeps independent interface methods and fails closed on duplicates', () => {
     const independent = combineDiff3Insertions(
       diff3Text({
