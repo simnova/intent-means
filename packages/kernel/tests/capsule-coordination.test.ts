@@ -175,6 +175,51 @@ describe('active_work coordination', () => {
     expect(capsule.active_work_context_only_count).toBe(1);
   });
 
+  it('does not count the viewer own context-only scope', () => {
+    const capsule = capsuleFor([
+      scope({
+        branch: 'wt/my-context-only',
+        holder_id: 'me',
+        paths: ['packages/billing/payments/'],
+      }),
+    ]);
+    expect(work(capsule)).toEqual([]);
+    expect(capsule.active_work_context_only_count).toBeUndefined();
+  });
+
+  it('counts only the peer when an own and a peer context-only scope exist', () => {
+    const capsule = capsuleFor([
+      scope({
+        branch: 'wt/my-context-only',
+        holder_id: 'me',
+        paths: ['packages/billing/payments/'],
+      }),
+      scope({ branch: 'wt/peer-context-only', paths: ['packages/billing/payments/'] }),
+    ]);
+    expect(work(capsule)).toEqual([]);
+    expect(capsule.active_work_context_only_count).toBe(1);
+  });
+
+  it('counts every context-only scope when there is no viewer', () => {
+    const capsule = capsuleFor(
+      [
+        scope({
+          branch: 'wt/my-context-only',
+          holder_id: 'me',
+          paths: ['packages/billing/payments/'],
+        }),
+        scope({ branch: 'wt/peer-context-only', paths: ['packages/billing/payments/'] }),
+      ],
+      {
+        github_repo_id: REPO_ID,
+        paths: ['packages/billing/invoice.ts'],
+        now: NOW,
+      },
+    );
+    expect(work(capsule)).toEqual([]);
+    expect(capsule.active_work_context_only_count).toBe(2);
+  });
+
   it('keeps the most specific overlaps and counts omitted ones under a tight budget', () => {
     const deep = 'packages/billing/deep/nested/folder/file.ts';
     const scopes: CapsuleScopeSnapshot[] = [
