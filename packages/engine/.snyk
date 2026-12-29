@@ -1,0 +1,13 @@
+# Snyk (https://snyk.io) policy file, patches or ignores known vulnerabilities.
+version: v1.25.0
+ignore:
+  SNYK-JS-PGPROTOCOL-23400642:
+    - '*':
+        reason: 'CVE-2026-142201 in pg-protocol <= 1.16.1 has no upstream fix yet; IntentMeans uses server-side DB config rather than user-controlled StartupMessage parameters.'
+        expires: '2027-01-27T23:59:59.000Z'
+        created: '2026-12-28T17:48:00.000Z'
+  javascript/HttpToHttps:
+    - 'packages/kernel/src/lan-team.ts':
+        reason: 'Plaintext HTTP is only served on loopback binds (SSH-tunnel setups); the kernel refuses non-loopback binds without TLS unless allowCleartextHttp is explicitly opted in (lan-server --allow-insecure-lan-http), and LAN binds default to HTTPS with certificate pinning.'
+        expires: '2027-01-27T23:59:59.000Z'
+        created: '2026-12-29T04:10:00.000Z'

@@ -1924,24 +1924,19 @@ async function listNotes(
   const { limit, offset } = parsePagination(body);
   const kind = optionalEnum(body, 'kind', ['blocker', 'adaptation', 'means']);
   const refId = optionalString(body, 'ref_id');
-  const clauses: string[] = ['project_id = $1', `kind = 'note'`];
-  const params: unknown[] = [principal.projectId];
-  if (kind !== undefined) {
-    params.push(kind);
-    clauses.push(`payload->>'kind' = $${params.length}`);
-  }
-  if (refId !== undefined) {
-    params.push(refId);
-    clauses.push(`ref_id = $${params.length}`);
-  }
-  const where = clauses.join(' AND ');
+  // Fully static SQL: optional filters are bound parameters compared
+  // against NULL, so no caller- or database-derived value is ever
+  // interpolated into the query text.
+  const where =
+    "project_id = $1 AND kind = 'note' AND ($2::text IS NULL OR payload->>'kind' = $2) AND ($3::text IS NULL OR ref_id = $3)";
+  const params: unknown[] = [principal.projectId, kind ?? null, refId ?? null];
   const totalRows = await runtime.db.query(
     `SELECT COUNT(*)::int AS total FROM events WHERE ${where}`,
     params,
   );
   const total = asNumber(totalRows[0]?.total ?? 0);
   const rows = await runtime.db.query(
-    `SELECT id, ref_id, principal_id, payload, at FROM events WHERE ${where} ORDER BY id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    `SELECT id, ref_id, principal_id, payload, at FROM events WHERE ${where} ORDER BY id DESC LIMIT $4 OFFSET $5`,
     [...params, limit, offset],
   );
   const notes = rows.map((row) => {

@@ -493,6 +493,12 @@ export interface LanTeamServerOptions {
    */
   tls?: boolean | { cert: string; key: string };
   /**
+   * Explicit opt-in to plaintext HTTP on a non-loopback bind. Without TLS
+   * material the server refuses non-loopback hosts unless this is `true`
+   * (loopback HTTP stays allowed for SSH-tunnel setups). Prefer `tls: true`.
+   */
+  allowCleartextHttp?: boolean;
+  /**
    * PGLite full-model database directory served through the `/model`
    * routes and the authenticated writable decision/evidence routes. It is
    * the single authoritative writable store, opened only in this server
@@ -2061,6 +2067,7 @@ export class LanTeamServer {
   private readonly maxBodyBytes: number;
   private readonly timeSource: LanTimeSource | undefined;
   private readonly allowLanEnabled: boolean;
+  private readonly allowCleartextHttpEnabled: boolean;
   private state: PersistedState;
   private readonly pairExchangeAttempts = new Map<string, number[]>();
   readonly modelDbDir: string | null;
@@ -2125,6 +2132,7 @@ export class LanTeamServer {
     this.timeSource = options.now;
     this.allowLanEnabled =
       options.allowLan === true || options.allowNetwork === true || options.lan === true;
+    this.allowCleartextHttpEnabled = options.allowCleartextHttp === true;
     this.assertBindAllowed(this.host);
 
     const requestedDataDir =
@@ -2182,6 +2190,14 @@ export class LanTeamServer {
         resolvedKeyPath = keyResolved.filePath;
       }
       tlsMaterial = { cert: certResolved.pem, key: keyResolved.pem };
+    }
+    if (tlsMaterial === null && !isLoopbackHost(this.host) && !this.allowCleartextHttpEnabled) {
+      throw new Error(
+        `Refusing to serve the LAN team server on non-loopback host "${this.host}" over cleartext HTTP. ` +
+          'Bearer tokens and pairing codes would travel unencrypted. ' +
+          'Pass tls: true for encrypted direct LAN, bind loopback and tunnel (e.g. SSH), ' +
+          'or pass allowCleartextHttp: true only on an isolated private LAN.',
+      );
     }
     this.protocol = tlsMaterial !== null ? 'https' : 'http';
     this.tlsFingerprint =
@@ -2288,6 +2304,15 @@ export class LanTeamServer {
       this.assertBindAllowed(host);
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    if (this.protocol === 'http' && !isLoopbackHost(host) && !this.allowCleartextHttpEnabled) {
+      return Promise.reject(
+        new Error(
+          `Refusing to serve the LAN team server on non-loopback host "${host}" over cleartext HTTP. ` +
+            'Pass tls: true for encrypted direct LAN, bind loopback and tunnel (e.g. SSH), ' +
+            'or pass allowCleartextHttp: true only on an isolated private LAN.',
+        ),
+      );
     }
     if (this.server.listening) {
       callback?.();

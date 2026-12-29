@@ -2,12 +2,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import path from 'node:path';
 
 function safeName(value) {
-  return (
-    String(value ?? '')
-      .trim()
-      .replace(/[^a-zA-Z0-9._-]+/g, '_')
-      .slice(0, 120) || 'default'
-  );
+  // Allowlist only: no path separators and no dots, so a sanitized segment
+  // can never be (or contain) a `.`/`..` traversal component.
+  const cleaned = String(value ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .slice(0, 120);
+  return cleaned || 'default';
 }
 
 export function resolveConfigDir(configPath) {
@@ -15,12 +16,13 @@ export function resolveConfigDir(configPath) {
 }
 
 export function cursorStatePath(configDir, nodeId, agent, projectId) {
-  return path.join(
-    configDir,
-    'state',
-    'cursors',
-    `${safeName(nodeId || 'node')}__${safeName(agent || 'agent')}__${safeName(projectId)}.json`,
-  );
+  const cursorsDir = path.resolve(configDir, 'state', 'cursors');
+  const fileName = `${safeName(nodeId || 'node')}__${safeName(agent || 'agent')}__${safeName(projectId)}.json`;
+  const resolved = path.resolve(cursorsDir, fileName);
+  if (!resolved.startsWith(cursorsDir + path.sep)) {
+    throw new Error('Invalid cursor state path');
+  }
+  return resolved;
 }
 
 export function readCursorState(filePath) {
@@ -35,10 +37,18 @@ export function readCursorState(filePath) {
 }
 
 export function writeCursorState(filePath, state) {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  // Rebuild the destination from the validated basename only, so no
+  // caller-supplied path segment can traverse outside the state directory.
+  const dir = path.dirname(path.resolve(filePath));
+  const base = path.basename(filePath);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(base) || base.includes('..')) {
+    throw new Error('Invalid cursor state file name');
+  }
+  const resolvedPath = path.join(dir, base);
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${resolvedPath}.tmp-${process.pid}-${Date.now()}`;
   writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-  renameSync(tmp, filePath);
+  renameSync(tmp, resolvedPath);
 }
 
 export function getSavedCursor(state) {

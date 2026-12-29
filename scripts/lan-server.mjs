@@ -652,6 +652,7 @@ async function runServe(values, booleans) {
     allowLan,
     seedProjects: projects,
     tls: tlsEnabled,
+    allowCleartextHttp: allowInsecureLanHttp && !tlsEnabled,
     ...(typeof modelDbRaw === 'string' && modelDbRaw.trim() !== ''
       ? { modelDb: path.resolve(expandHome(modelDbRaw.trim())) }
       : {}),

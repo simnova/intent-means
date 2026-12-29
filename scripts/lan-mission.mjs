@@ -1362,8 +1362,8 @@ async function handlePutNode(server, req, res, dataDir, nodeId, principal) {
     body = buf.length === 0 ? {} : JSON.parse(buf.toString('utf8'));
   } catch (err) {
     sendJson(res, err?.statusCode === 413 ? 413 : 400, {
-      error: err?.code ?? 'INVALID_JSON',
-      message: err?.message ?? 'Invalid JSON body',
+      error: err?.statusCode === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON',
+      message: err?.statusCode === 413 ? 'Request body too large' : 'Invalid JSON body',
     });
     return { bodyConsumed: true };
   }
@@ -1485,8 +1485,8 @@ async function handleLinkTaskIntent(server, req, res, dataDir, projectId, taskId
     body = buf.length === 0 ? {} : JSON.parse(buf.toString('utf8'));
   } catch (err) {
     sendJson(res, err?.statusCode === 413 ? 413 : 400, {
-      error: err?.code ?? 'INVALID_JSON',
-      message: err?.message ?? 'Invalid JSON body',
+      error: err?.statusCode === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON',
+      message: err?.statusCode === 413 ? 'Request body too large' : 'Invalid JSON body',
     });
     return { bodyConsumed: true };
   }
@@ -1750,7 +1750,7 @@ function callOriginal(originalListeners, req, res) {
       // If a listener throws synchronously, try to send 500
       if (!res.headersSent && !res.writableEnded) {
         try {
-          sendJson(res, 500, { error: 'INTERNAL_ERROR', message: err?.message ?? String(err) });
+          sendJson(res, 500, { error: 'INTERNAL_ERROR', message: 'Internal server error' });
         } catch {
           /* ignore */
         }
@@ -1847,8 +1847,8 @@ async function handleTaskCreateIntercept(
     bodyBuf = await readBodyBuffer(req);
   } catch (err) {
     sendJson(realRes, err?.statusCode === 413 ? 413 : 400, {
-      error: err?.code ?? 'INVALID_JSON',
-      message: err?.message ?? 'Invalid body',
+      error: err?.statusCode === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON',
+      message: err?.statusCode === 413 ? 'Request body too large' : 'Invalid body',
     });
     return;
   }
@@ -2012,8 +2012,8 @@ async function handleTaskPatchIntentValidation(
     bodyBuf = await readBodyBuffer(req);
   } catch (err) {
     sendJson(realRes, err?.statusCode === 413 ? 413 : 400, {
-      error: err?.code ?? 'INVALID_JSON',
-      message: err?.message ?? 'Invalid body',
+      error: err?.statusCode === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON',
+      message: err?.statusCode === 413 ? 'Request body too large' : 'Invalid body',
     });
     return;
   }
@@ -2114,7 +2114,7 @@ export function attachMissionBriefs(server, { dataDir }) {
           if (!res.headersSent && !res.writableEnded) {
             sendJson(res, 500, {
               error: 'MISSION_BRIEF_ERROR',
-              message: err?.message ?? String(err),
+              message: 'Internal server error',
             });
           }
           return;
@@ -2171,7 +2171,7 @@ export function attachMissionBriefs(server, { dataDir }) {
         try {
           sendJson(res, 500, {
             error: 'MISSION_BRIEF_ERROR',
-            message: err?.message ?? String(err),
+            message: 'Internal server error',
           });
         } catch {
           /* ignore */

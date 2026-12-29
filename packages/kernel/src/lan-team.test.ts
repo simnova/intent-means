@@ -286,6 +286,22 @@ describe('host helpers and bind policy', () => {
     ).toThrow(/non-private/);
   });
 
+  it('refuses non-loopback cleartext HTTP without TLS or explicit opt-in', () => {
+    const dataDir = makeDataDir();
+    expect(() =>
+      createLanTeamServer({ dataDir, host: '192.168.1.50', port: 0, allowLan: true }),
+    ).toThrow(/cleartext HTTP/);
+    expect(() =>
+      createLanTeamServer({
+        dataDir,
+        host: '0.0.0.0',
+        port: 0,
+        allowLan: true,
+        tls: false,
+      }),
+    ).toThrow(/cleartext HTTP/);
+  });
+
   it('allows private LAN bind with allowLan and generates a 0o600 owner token file', () => {
     const dataDir = makeDataDir();
     const server = createLanTeamServer({
@@ -293,6 +309,7 @@ describe('host helpers and bind policy', () => {
       host: '192.168.1.50',
       port: 0,
       allowLan: true,
+      tls: true,
     });
     servers.push(server);
     const tokenPath = path.join(dataDir, 'owner-token.txt');

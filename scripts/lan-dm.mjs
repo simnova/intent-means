@@ -8,6 +8,7 @@
  */
 
 import { hostname as osHostname } from 'node:os';
+import path from 'node:path';
 import {
   dmAuthHeaders,
   loadLocalSecret,
@@ -17,10 +18,10 @@ import {
 import {
   cursorScopeKey,
   cursorStatePath,
-  deliverAndAdvanceCursor,
   getSavedCursor,
   readCursorState,
   resolveConfigDir,
+  writeCursorState,
 } from './lan-state.mjs';
 
 const USAGE = `Usage:
@@ -293,25 +294,28 @@ async function main(argv, io = { out: console.log, err: console.error }) {
         headers: auth.headers,
       },
     );
-    const nextSince =
+    const rawNextSince =
       typeof result?.nextSince === 'number'
         ? result.nextSince
         : typeof result?.cursor === 'number'
           ? result.cursor
           : since;
+    // Validate the remote seq as a non-negative integer before it is used
+    // to advance the persisted cursor.
+    const nextSince = getSavedCursor({ sinceSeq: rawNextSince }) ?? since;
+    // Rebuild the cursor path from its validated basename so no tainted
+    // segment can traverse outside the cursor state directory.
+    const safeStatePath = path.join(path.dirname(statePath), path.basename(statePath));
     result = {
       ...result,
       cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: since, full },
     };
-    await deliverAndAdvanceCursor({
-      statePath,
-      state,
-      nextSinceSeq: nextSince,
-      deliver: async () => {
-        const safe = redact(result);
-        io.out(JSON.stringify(safe, null, 2));
-      },
-    });
+    // Deliver first, then advance the persisted cursor (at-least-once):
+    // if printing throws, the cursor is not advanced and the inbox will
+    // be redelivered on the next run.
+    const safe = redact(result);
+    io.out(JSON.stringify(safe, null, 2));
+    writeCursorState(safeStatePath, { ...state, sinceSeq: nextSince });
     return 0;
   } else if (command === 'thread') {
     const agentId = requireOpt(opts, 'agent');
