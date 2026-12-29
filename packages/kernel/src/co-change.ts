@@ -88,6 +88,20 @@ function pathMatchesPattern(changedPath: string, pattern: string): boolean {
   return changedPath === pattern;
 }
 
+/**
+ * Whether a left and a right path cover a common file: equal paths, or a
+ * directory prefix (ending in `/`) on one side covering the other.
+ * Overlap involving glob patterns (`*` or `?`) is out of scope and stays
+ * accepted: validatePath rejects `*`, and `?` is compared literally here.
+ */
+function pathsOverlap(leftPath: string, rightPath: string): boolean {
+  return (
+    leftPath === rightPath ||
+    (leftPath.endsWith('/') && rightPath.startsWith(leftPath)) ||
+    (rightPath.endsWith('/') && leftPath.startsWith(rightPath))
+  );
+}
+
 function touchedPathsFor(changedPaths: readonly string[], patterns: readonly string[]): string[] {
   return changedPaths.filter((changedPath) =>
     patterns.some((pattern) => pathMatchesPattern(changedPath, pattern)),
@@ -223,12 +237,13 @@ export function validateCoChangePairs(input: unknown): CoChangePair[] {
       required: true,
     });
 
-    const rightSet = new Set(rightPaths);
-    const overlapping = leftPaths.find((path) => rightSet.has(path));
-    if (overlapping !== undefined) {
-      throw validationError(
-        `${fieldPrefix} left_paths and right_paths must not overlap: ${overlapping}`,
-      );
+    for (const leftPath of leftPaths) {
+      const rightPath = rightPaths.find((candidate) => pathsOverlap(leftPath, candidate));
+      if (rightPath !== undefined) {
+        throw validationError(
+          `${fieldPrefix} left_paths and right_paths must not overlap: "${leftPath}" overlaps "${rightPath}"`,
+        );
+      }
     }
 
     const hasParityTestPaths =

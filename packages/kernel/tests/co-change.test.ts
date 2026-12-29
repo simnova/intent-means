@@ -284,6 +284,78 @@ describe('validateCoChangePairs', () => {
     ).toThrow(/must not overlap/);
   });
 
+  it('rejects equal left/right paths, naming both paths', () => {
+    let message = '';
+    try {
+      validateCoChangePairs([makePair({ left_paths: ['src/a.ts'], right_paths: ['src/a.ts'] })]);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('must not overlap');
+    expect(message).toContain('"src/a.ts"');
+    // Both sides are named even though the strings are equal.
+    expect(message.match(/src\/a\.ts/g)).toHaveLength(2);
+  });
+
+  it('rejects a left directory prefix covering a right path, naming both paths', () => {
+    expect(() =>
+      validateCoChangePairs([makePair({ left_paths: ['src/'], right_paths: ['src/a.ts'] })]),
+    ).toThrow(/must not overlap: "src\/" overlaps "src\/a\.ts"/);
+    expect(() =>
+      validateCoChangePairs([makePair({ left_paths: ['src/'], right_paths: ['src/sub/'] })]),
+    ).toThrow(/must not overlap/);
+  });
+
+  it('rejects a right directory prefix covering a left path, naming both paths', () => {
+    expect(() =>
+      validateCoChangePairs([makePair({ left_paths: ['src/a.ts'], right_paths: ['src/'] })]),
+    ).toThrow(/must not overlap: "src\/a\.ts" overlaps "src\/"/);
+    expect(() =>
+      validateCoChangePairs([makePair({ left_paths: ['src/sub/'], right_paths: ['src/'] })]),
+    ).toThrow(/must not overlap/);
+  });
+
+  it('accepts sibling paths that share a string prefix but no segment', () => {
+    expect(
+      validateCoChangePairs([makePair({ left_paths: ['src/foo'], right_paths: ['src/foobar'] })]),
+    ).toHaveLength(1);
+    expect(
+      validateCoChangePairs([
+        makePair({ left_paths: ['src/foo/'], right_paths: ['src/foobar/a.ts'] }),
+      ]),
+    ).toHaveLength(1);
+    expect(
+      validateCoChangePairs([makePair({ left_paths: ['src/'], right_paths: ['srcfoo/a.ts'] })]),
+    ).toHaveLength(1);
+  });
+
+  it('accepts a plain prefix without a trailing slash covering the other side', () => {
+    // Without a trailing slash a path is exact-only in co-change.ts, so
+    // `src/foo` does not cover `src/foo/bar.ts`.
+    expect(
+      validateCoChangePairs([
+        makePair({ left_paths: ['src/foo'], right_paths: ['src/foo/bar.ts'] }),
+      ]),
+    ).toHaveLength(1);
+  });
+
+  it('accepts overlap involving a ? glob-like path (out of scope)', () => {
+    expect(
+      validateCoChangePairs([makePair({ left_paths: ['src/?.ts'], right_paths: ['src/a.ts'] })]),
+    ).toHaveLength(1);
+  });
+
+  it('allows parity_test_paths to repeat a side path', () => {
+    const validated = validateCoChangePairs([
+      makePair({
+        left_paths: ['internal/transport/audio_wire.go'],
+        right_paths: ['internal/viewer/test/audio_wire.test.mjs'],
+        parity_test_paths: ['internal/viewer/test/audio_wire.test.mjs'],
+      }),
+    ]);
+    expect(validated[0]?.parity_test_paths).toEqual(['internal/viewer/test/audio_wire.test.mjs']);
+  });
+
   it('round-trips through evaluateCoChangePairs after validation', () => {
     const validated = validateCoChangePairs([
       {

@@ -514,6 +514,119 @@ describe('parseRepoManifest: invalid manifests', () => {
   });
 });
 
+describe('parseRepoManifest: co-change pair overlap', () => {
+  function manifestWithPair(
+    leftPaths: string[],
+    rightPaths: string[],
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return minimalManifest({
+      co_change_pairs: [
+        {
+          id: 'x',
+          label: 'L',
+          left_paths: leftPaths,
+          right_paths: rightPaths,
+          rationale: 'r',
+          ...extra,
+        },
+      ],
+    });
+  }
+
+  it('rejects equal left/right patterns, naming the pair field and both paths', () => {
+    let message = '';
+    try {
+      parseRepoManifest(manifestWithPair(['src/a.ts'], ['src/a.ts']));
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('manifest.co_change_pairs[0]');
+    expect(message).toContain('must not overlap');
+    expect(message).toContain('"src/a.ts"');
+    expect(message.match(/src\/a\.ts/g)).toHaveLength(2);
+  });
+
+  it('rejects a left parent pattern covering a right child pattern', () => {
+    expect(() => parseRepoManifest(manifestWithPair(['src'], ['src/a.ts']))).toThrow(
+      /co_change_pairs\[0\].*must not overlap: "src" overlaps "src\/a\.ts"/,
+    );
+    expect(() => parseRepoManifest(manifestWithPair(['src/'], ['src/a.ts']))).toThrow(
+      /must not overlap/,
+    );
+    expect(() => parseRepoManifest(manifestWithPair(['src'], ['src/sub/']))).toThrow(
+      /must not overlap/,
+    );
+  });
+
+  it('rejects a right parent pattern covering a left child pattern', () => {
+    expect(() => parseRepoManifest(manifestWithPair(['src/a.ts'], ['src']))).toThrow(
+      /co_change_pairs\[0\].*must not overlap: "src\/a\.ts" overlaps "src"/,
+    );
+    expect(() => parseRepoManifest(manifestWithPair(['src/a.ts'], ['src/']))).toThrow(
+      /must not overlap/,
+    );
+  });
+
+  it('accepts sibling patterns that share a string prefix but no segment', () => {
+    expect(
+      parseRepoManifest(manifestWithPair(['src/foo'], ['src/foobar'])).co_change_pairs,
+    ).toHaveLength(1);
+    expect(
+      parseRepoManifest(manifestWithPair(['src/foo'], ['src/foobar/a.ts'])).co_change_pairs,
+    ).toHaveLength(1);
+    expect(
+      parseRepoManifest(manifestWithPair(['src/foobar/a.ts'], ['src/foo'])).co_change_pairs,
+    ).toHaveLength(1);
+  });
+
+  it('accepts overlap involving glob patterns (* or ?), which is out of scope', () => {
+    expect(
+      parseRepoManifest(manifestWithPair(['src/**'], ['src/**'])).co_change_pairs,
+    ).toHaveLength(1);
+    expect(
+      parseRepoManifest(manifestWithPair(['src/**'], ['src/a.ts'])).co_change_pairs,
+    ).toHaveLength(1);
+    expect(
+      parseRepoManifest(manifestWithPair(['src/*.ts'], ['src/a.ts'])).co_change_pairs,
+    ).toHaveLength(1);
+    expect(
+      parseRepoManifest(manifestWithPair(['src/a.ts'], ['src/*.ts'])).co_change_pairs,
+    ).toHaveLength(1);
+    expect(
+      parseRepoManifest(manifestWithPair(['src/?.ts'], ['src/a.ts'])).co_change_pairs,
+    ).toHaveLength(1);
+    expect(
+      parseRepoManifest(manifestWithPair(['src/a?.ts'], ['src/a?.ts'])).co_change_pairs,
+    ).toHaveLength(1);
+  });
+
+  it('allows parity_test_paths to repeat a side path', () => {
+    const manifest = parseRepoManifest(
+      manifestWithPair(['src/a.ts'], ['src/b.ts'], { parity_test_paths: ['src/b.ts'] }),
+    );
+    expect(manifest.co_change_pairs?.[0]?.parity_test_paths).toEqual(['src/b.ts']);
+    const manifestLeft = parseRepoManifest(
+      manifestWithPair(['src/a.ts'], ['src/b.ts'], { parity_test_paths: ['src/a.ts'] }),
+    );
+    expect(manifestLeft.co_change_pairs?.[0]?.parity_test_paths).toEqual(['src/a.ts']);
+  });
+
+  it('collects an overlap error alongside other problems instead of failing fast', () => {
+    let message = '';
+    try {
+      parseRepoManifest({
+        ...manifestWithPair(['src'], ['src/a.ts']),
+        workflow_mode: 'nope',
+      });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('must not overlap');
+    expect(message).toContain('workflow_mode must be one of');
+  });
+});
+
 describe('computeCoChangeWarnings', () => {
   const pairs = [
     {
