@@ -1,6 +1,6 @@
 import { IntentMeansError } from './errors.js';
 import { sha256Hex } from './hash.js';
-import { type RepoPath, stripTrailingSlash } from './paths.js';
+import { containsParentSegment, type RepoPath, stripTrailingSlash } from './paths.js';
 
 type GitObjectRef = {
   oid: string;
@@ -18,7 +18,7 @@ type PathTreeShaResult = {
   prefixes: string[];
 };
 
-const MALFORMED_EXPRESSION = /[\0\n\r:]/;
+const MALFORMED_EXPRESSION = /(?:\/\/|\\|[\0\n\r:])/;
 const HEAD_SHA = /^([0-9a-f]{7,40}|[0-9a-f]{64})$/i;
 
 function assertHeadSha(headSha: string): void {
@@ -45,7 +45,7 @@ function graphqlExpression(headSha: string, prefix: string): string {
   }
   if (
     MALFORMED_EXPRESSION.test(normalized) ||
-    normalized.includes('..') ||
+    containsParentSegment(normalized) ||
     normalized.startsWith('/')
   ) {
     throw new IntentMeansError('VALIDATION_ERROR', `Malformed GraphQL expression path: ${prefix}`);
