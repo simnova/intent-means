@@ -20,6 +20,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -213,14 +214,29 @@ function writeJsonAtomic(filePath: string, value: unknown): void {
   const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${randomHex(4)}`);
-  const fd = openSync(tmp, 'w', 0o600);
+  let fd: number | null = null;
   try {
+    fd = openSync(tmp, 'w', 0o600);
     writeSync(fd, `${JSON.stringify(value, null, 2)}\n`, null, 'utf8');
     fsyncSync(fd);
-  } finally {
     closeSync(fd);
+    fd = null;
+    renameSync(tmp, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // best effort; preserve the original error
+      }
+    }
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // best effort; preserve the original error
+    }
+    throw err;
   }
-  renameSync(tmp, filePath);
   try {
     chmodSync(filePath, 0o600);
   } catch {
@@ -310,6 +326,21 @@ export class LanAgentDmStore {
     writeJsonAtomic(this.filePath, this.state);
   }
 
+  private snapshotState(): AgentDmState {
+    // State is plain JSON data (loaded from JSON and mutated only with JSON
+    // values), so a JSON round-trip is a faithful deep clone.
+    return JSON.parse(JSON.stringify(this.state)) as AgentDmState;
+  }
+
+  private persistOrRollback(snapshot: AgentDmState): void {
+    try {
+      this.persist();
+    } catch (err) {
+      this.state = snapshot;
+      throw err;
+    }
+  }
+
   project(projectId: string): AgentDmProjectState {
     if (!isPlainObject(this.state.projects[projectId])) {
       this.state.projects[projectId] = emptyProjectState();
@@ -389,6 +420,7 @@ export class LanAgentDmStore {
         },
       };
     }
+    const snapshot = this.snapshotState();
     const p = this.project(projectId);
     const existing = isPlainObject(p.agents[agentId])
       ? (p.agents[agentId] as unknown as AgentDmAgent)
@@ -419,7 +451,7 @@ export class LanAgentDmStore {
       };
       this.upsertLinks(agent, taskIds, sessionId ?? agent.sessionId ?? null, undefined);
       p.agents[agentId] = agent;
-      this.persist();
+      this.persistOrRollback(snapshot);
       return {
         status: 201,
         body: {
@@ -453,7 +485,7 @@ export class LanAgentDmStore {
       sessionId !== undefined ? sessionId : (agent.sessionId ?? null),
       undefined,
     );
-    this.persist();
+    this.persistOrRollback(snapshot);
     return {
       status: 200,
       body: {
@@ -469,6 +501,7 @@ export class LanAgentDmStore {
     secret: unknown,
     body: JsonRecord,
   ): { status: number; body: JsonRecord } {
+    const snapshot = this.snapshotState();
     const auth = this.requireAgentSecret(projectId, agentId, secret);
     if (!auth.ok)
       return { status: auth.status, body: { error: auth.error, message: auth.message } };
@@ -498,7 +531,7 @@ export class LanAgentDmStore {
         link.linkedAt = now;
       }
     }
-    this.persist();
+    this.persistOrRollback(snapshot);
     const link = agent.links.find((l) => l && l.taskId === taskId);
     return {
       status: 200,
@@ -544,6 +577,7 @@ export class LanAgentDmStore {
     secret: unknown,
     body: JsonRecord,
   ): { status: number; body: JsonRecord } {
+    const snapshot = this.snapshotState();
     const fromAgentId = normalizeAgentId(body.fromAgentId);
     if (!fromAgentId) {
       return { status: 400, body: { error: 'INVALID_INPUT', message: 'fromAgentId is required' } };
@@ -650,7 +684,7 @@ export class LanAgentDmStore {
     const sender = auth.agent;
     sender.lastSeenAt = now;
     sender.updatedAt = now;
-    this.persist();
+    this.persistOrRollback(snapshot);
     this.notify(projectId, message);
     return { status: 201, body: { message: publicMessage(message) } };
   }
