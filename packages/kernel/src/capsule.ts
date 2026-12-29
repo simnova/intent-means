@@ -450,7 +450,14 @@ export function buildCapsule(args: {
     .slice(0, constraintCap)
     .map((row) => publicConstraint(row.constraint, includeRationale));
 
-  const activeExceptions = [...exceptions]
+  const applicableExceptions =
+    githubRepoId === undefined
+      ? exceptions
+      : exceptions.filter(
+          (exception) =>
+            exception.github_repo_id === null || exception.github_repo_id === githubRepoId,
+        );
+  const activeExceptions = [...applicableExceptions]
     .sort(
       (left, right) =>
         left.expires_at.localeCompare(right.expires_at) || left.id.localeCompare(right.id),
@@ -691,7 +698,7 @@ export function buildCapsule(args: {
   const capsTruncated =
     truncatedOutcomes ||
     truncatedConstraints ||
-    exceptions.length > 10 ||
+    applicableExceptions.length > 10 ||
     truncatedScopes ||
     truncatedDecisions ||
     truncatedRepos ||
