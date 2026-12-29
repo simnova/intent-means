@@ -198,6 +198,9 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
 
 function MapPage({ state }: { state: ConsoleState | null }) {
   const selfModel = state?.project.id === 'prj_intentmeans';
+  const crossingPrs = (state?.pull_requests ?? []).filter(
+    (pr) => (pr.blast_radius?.crossed_bounded_contexts ?? []).length > 0,
+  );
   return (
     <section>
       <div className="kicker">
@@ -216,14 +219,27 @@ function MapPage({ state }: { state: ConsoleState | null }) {
         </div>
       ) : null}
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-      {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? []).length > 0 ? (
+      {crossingPrs.length > 0 ? (
         <div className="card" data-testid="crossed-contexts" style={{ marginTop: 12 }}>
           <div className="kicker">PR SCOPE · CROSSED BOUNDED CONTEXTS</div>
-          <p>
-            {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? [])
-              .map((entry) => entry.context_key)
-              .join(' · ')}
-          </p>
+          {crossingPrs.map((pr) => (
+            <div
+              key={`${pr.github_repo_id}-${pr.pr_number}`}
+              data-testid="crossed-context-row"
+              style={{ marginTop: 8 }}
+            >
+              <p>
+                <strong>PR #{pr.pr_number}</strong>{' '}
+                <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
+              </p>
+              {(pr.blast_radius?.crossed_bounded_contexts ?? []).map((entry) => (
+                <p key={entry.context_key} className="mono">
+                  {entry.name ? `${entry.context_key} (${entry.name})` : entry.context_key}
+                  {entry.matched_paths.length > 0 ? `: ${entry.matched_paths.join(' · ')}` : ''}
+                </p>
+              ))}
+            </div>
+          ))}
         </div>
       ) : null}
       {selfModel ? (
