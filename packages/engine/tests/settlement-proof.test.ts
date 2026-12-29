@@ -1,0 +1,246 @@
+import { createDb } from '@intentmeans/db';
+import {
+  createRuntime,
+  handleHttpTool,
+  OPENCLINXR_PROJECT_ID,
+  type Runtime,
+  seedDevConsole,
+} from '@intentmeans/engine';
+import { FakeGithubClient } from '@intentmeans/github';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+const REPO_ID = 1230462619;
+const REPO = 'simnova/OpenClinXR';
+const REF_ONE = 'feat/api-friction-fixes-v2';
+const REF_TWO = 'feat/contender-two';
+// Seeded commits; each has a different apps/ui-xr tree.
+const SHA_ONE = '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SHA_TWO = '6ffe6eeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SHA_NEW = '8b4d110aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+type ConsoleDecision = {
+  id: string;
+  version: number;
+  proof_attached: boolean;
+  settle_unlocked: boolean;
+  settleable_contender_id: string | null;
+  verified_head_sha: string | null;
+  contenders: Array<{
+    id: string;
+    proof_attached: boolean;
+    human_verdict: { result: string; head_sha: string | null } | null;
+  }>;
+};
+
+describe('settlement is bound to the proven contender and its verdict SHA', () => {
+  let runtime: Runtime;
+  let github: FakeGithubClient;
+  let owner: Headers;
+
+  beforeEach(async () => {
+    github = new FakeGithubClient();
+    runtime = createRuntime(await createDb({ usePglite: true }), github, {
+      webhookSecret: 'webhook-secret',
+      autoReconcile: false,
+    });
+    const tokens = await seedDevConsole(runtime);
+    owner = new Headers({ authorization: `Bearer ${tokens.owner}` });
+    github.refs.set(`${REPO}:${REF_TWO}`, SHA_TWO);
+  });
+
+  afterEach(async () => {
+    await runtime.db.close();
+  });
+
+  async function call(name: string, body: Record<string, unknown>): Promise<unknown> {
+    const res = await handleHttpTool(runtime, name, body, owner);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    return res.body;
+  }
+
+  async function openDecision(refs = [REF_ONE, REF_TWO]): Promise<string> {
+    const opened = (await call('decision', {
+      action: 'open',
+      outcome_id: 'OUT-XR-07',
+      surface: 'quest3-webxr-runtime',
+      question: 'Which build ships?',
+      constraint_ids: ['CON-CLIN-03'],
+      budget: { max_rounds: 3 },
+      contenders: refs.map((ref, index) => ({
+        label: `Build ${index + 1}`,
+        github_repo_id: REPO_ID,
+        ref,
+      })),
+    })) as { decision: { id: string; version: number } };
+    await call('decision', {
+      action: 'finish',
+      decision_id: opened.decision.id,
+      expected_version: opened.decision.version,
+    });
+    return opened.decision.id;
+  }
+
+  const verdict = (
+    targetType: 'constraint' | 'contender',
+    targetId: string,
+    headSha: string,
+    result = 'pass',
+    reviewSurface = 'headset_worn',
+  ) =>
+    call('record_evidence', {
+      target_type: targetType,
+      target_id: targetId,
+      github_repo_id: REPO_ID,
+      head_sha: headSha,
+      kind: 'trace',
+      uri: 'https://example.test/verdict',
+      tier: 'real_surface_verdict',
+      review_surface: reviewSurface,
+      result,
+      summary: `${targetType} ${result}`,
+    });
+
+  async function view(id: string): Promise<ConsoleDecision> {
+    const body = (await call('get_console_state', {})) as { decisions: ConsoleDecision[] };
+    const found = body.decisions.find((item) => item.id === id);
+    if (!found) throw new Error(`missing ${id}`);
+    return found;
+  }
+
+  const locked = {
+    settle_unlocked: false,
+    settleable_contender_id: null,
+    verified_head_sha: null,
+  };
+
+  it.each(['fail', 'partial'])(
+    'keeps a %s contender verdict visible but unproven',
+    async (result) => {
+      const id = await openDecision();
+      await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+      await verdict('contender', `${id}:opt-1`, SHA_ONE, result);
+      const decision = await view(id);
+      expect(decision).toMatchObject({ ...locked, proof_attached: false });
+      expect(decision.contenders[0]).toMatchObject({
+        proof_attached: false,
+        human_verdict: { result, head_sha: SHA_ONE },
+      });
+    },
+  );
+
+  it.each(['fail', 'partial'])('does not unlock on a %s constraint verdict', async (result) => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE, result);
+    expect(await view(id)).toMatchObject({ ...locked, proof_attached: false });
+  });
+
+  it('unlocks contender 1 on a pass at its current head', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    const decision = await view(id);
+    expect(decision).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id}:opt-1`,
+      verified_head_sha: SHA_ONE,
+    });
+    expect(decision.contenders.map((item) => item.proof_attached)).toEqual([true, false]);
+  });
+
+  it('attributes a pass on contender 2 to contender 2 only, and it settles', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_TWO);
+    await verdict('contender', `${id}:opt-2`, SHA_TWO);
+    const decision = await view(id);
+    expect(decision).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id}:opt-2`,
+      verified_head_sha: SHA_TWO,
+    });
+    expect(decision.contenders.map((item) => item.proof_attached)).toEqual([false, true]);
+
+    const settled = (await call('select_winner', {
+      decision_id: id,
+      expected_version: decision.version,
+      result: 'pass',
+      winner_id: decision.settleable_contender_id,
+      head_sha: decision.verified_head_sha,
+      kind: 'trace',
+      rationale: 'Worn session.',
+      review_surface: 'headset_worn',
+    })) as { decision: { verdict: unknown } };
+    expect(settled.decision.verdict).toMatchObject({ winner_id: `${id}:opt-2`, head_sha: SHA_TWO });
+    expect(await view(id)).toMatchObject({ ...locked, proof_attached: true });
+  });
+
+  it('drops a pass once the contender head moves to a different watch tree', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    await verdict('contender', `${id}:opt-1`, SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(true);
+    await runtime.db.query(
+      `UPDATE pr_evaluations SET head_sha = $1 WHERE project_id = $2 AND pr_number = 13`,
+      [SHA_NEW, OPENCLINXR_PROJECT_ID],
+    );
+    const decision = await view(id);
+    expect(decision).toMatchObject({ ...locked, proof_attached: false });
+    expect(decision.contenders[0]).toMatchObject({
+      proof_attached: false,
+      human_verdict: { result: 'pass', head_sha: SHA_ONE },
+    });
+  });
+
+  it('keeps a pass, and its own SHA, when a new head leaves the watch tree unchanged', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    const tree = github.objects.get(`${REPO_ID}:${SHA_ONE}:apps/ui-xr`);
+    github.objects.set(`${REPO_ID}:${SHA_NEW}:apps/ui-xr`, tree ?? null);
+    await runtime.db.query(
+      `UPDATE pr_evaluations SET head_sha = $1 WHERE project_id = $2 AND pr_number = 13`,
+      [SHA_NEW, OPENCLINXR_PROJECT_ID],
+    );
+    expect(await view(id)).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id}:opt-1`,
+      verified_head_sha: SHA_ONE,
+    });
+  });
+
+  it('needs a contender verdict when constraint proof fits several contenders', async () => {
+    const id = await openDecision([REF_ONE, REF_ONE]);
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect(await view(id)).toMatchObject({ ...locked, proof_attached: false });
+    await verdict('contender', `${id}:opt-2`, SHA_ONE);
+    expect(await view(id)).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id}:opt-2`,
+    });
+    // Two proven contenders are a human choice, never an automatic one.
+    await verdict('contender', `${id}:opt-1`, SHA_ONE);
+    expect(await view(id)).toMatchObject({ ...locked, proof_attached: true });
+  });
+
+  it('stays locked without constraint proof, on the wrong surface, or when GitHub is down', async () => {
+    const id = await openDecision();
+    await verdict('contender', `${id}:opt-1`, SHA_ONE, 'pass', 'web_reviewed');
+    expect(await view(id)).toMatchObject({ ...locked, proof_attached: false });
+    await verdict('contender', `${id}:opt-1`, SHA_ONE);
+    expect(await view(id)).toMatchObject({ ...locked, proof_attached: true });
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(true);
+    github.failGraphql = true;
+    expect(await view(id)).toMatchObject({ ...locked, proof_attached: false });
+  });
+
+  it('does not let a fork PR with the same branch name set the contender head', async () => {
+    const id = await openDecision([REF_TWO]);
+    await runtime.db.query(
+      `UPDATE pr_evaluations SET head_repo_id = 999, head_branch = $1 WHERE project_id = $2 AND pr_number = 13`,
+      [REF_TWO, OPENCLINXR_PROJECT_ID],
+    );
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(false);
+    await verdict('constraint', 'CON-CLIN-03', SHA_TWO);
+    expect((await view(id)).verified_head_sha).toBe(SHA_TWO);
+  });
+});
