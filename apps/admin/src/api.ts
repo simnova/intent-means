@@ -341,14 +341,28 @@ export async function fetchProjectInvites(projectId: string): Promise<{
   return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/invites`);
 }
 
+const UNUSABLE_TOKEN_ISSUANCE_MESSAGE =
+  'Token issuance returned an unusable response. Check token inventory before issuing again.';
+
 export async function issueProjectToken(
   projectId: string,
   principalId: string,
 ): Promise<{ token: string; token_record: AdminToken; warning: string }> {
-  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/tokens`, {
-    method: 'POST',
-    body: JSON.stringify({ principal_id: principalId }),
-  });
+  const body = await adminRequest<unknown>(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/tokens`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ principal_id: principalId }),
+    },
+  );
+  const token =
+    body && typeof body === 'object' && 'token' in body
+      ? (body as { token?: unknown }).token
+      : undefined;
+  if (typeof token !== 'string' || token.trim().length === 0) {
+    throw new Error(UNUSABLE_TOKEN_ISSUANCE_MESSAGE);
+  }
+  return body as { token: string; token_record: AdminToken; warning: string };
 }
 
 export async function revokeProjectToken(projectId: string, tokenId: string): Promise<unknown> {
