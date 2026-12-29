@@ -1,8 +1,7 @@
-import { App } from '@intentmeans/admin';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 const PINNED_SHA = '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const OTHER_SHA = '1111111111111111111111111111111111111111';
@@ -102,20 +101,12 @@ beforeEach(() => {
 async function renderConfirm() {
   // Simulate arriving via the closer flow, where the reviewed SHA was pinned.
   sessionStorage.setItem('im-reviewed-sha:prj_openclinxr:1230462619:13', PINNED_SHA);
-  render(
-    <MemoryRouter initialEntries={['/closer/confirm']}>
-      <App />
-    </MemoryRouter>,
-  );
+  openAdmin('/closer/confirm');
   return screen.findByTestId('receipt-CON-CLIN-03');
 }
 
 async function renderSealable(user: ReturnType<typeof userEvent.setup>) {
-  render(
-    <MemoryRouter initialEntries={['/closer']}>
-      <App />
-    </MemoryRouter>,
-  );
+  openAdmin('/closer');
   await user.click(await screen.findByTestId('cover-CON-CLIN-03'));
   await user.click(screen.getByTestId('verdict-pass'));
   await user.type(screen.getByTestId('verdict-notes'), 'Fresh observation notes');
@@ -183,6 +174,34 @@ describe('closer receipt card binds to the reviewed SHA and real result', () => 
     expect(provenance).toContain(PINNED_SHA);
     expect(provenance).not.toContain('EV-OLD-1');
     expect(provenance).not.toContain('EV-2026-1225-041');
+  });
+
+  it.each([
+    ['another constraint', { target_type: 'constraint', target_id: 'CON-CLIN-01' }],
+    ['a decision that shares the id', { target_type: 'decision', target_id: 'CON-CLIN-03' }],
+  ])('does not treat a verdict on %s as the receipt', async (_label, target) => {
+    receipts = [
+      {
+        id: 'EV-ELSEWHERE-1',
+        ...target,
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
+        result: 'pass',
+        summary: 'Verdict on a different target',
+        review_surface: 'headset_worn',
+        head_sha: PINNED_SHA,
+        actor_id: 'cls_maya',
+      },
+    ];
+
+    const card = await renderConfirm();
+    await waitFor(() => {
+      expect(card).toHaveTextContent('No human verdict recorded for this constraint.');
+    });
+
+    expect(card).not.toHaveClass('green');
+    expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(card).not.toHaveTextContent('EV-ELSEWHERE-1');
   });
 
   it('labels a matching fail receipt as FAIL, never PASS', async () => {

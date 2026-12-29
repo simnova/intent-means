@@ -1,7 +1,7 @@
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, type Runtime, seedDevConsole } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const REPO_ID = 1230462619;
 const HEAD_SHA = '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -27,7 +27,7 @@ describe('console fields the Closer review binds to', () => {
   let closer: Headers;
 
   beforeEach(async () => {
-    runtime = createRuntime(await createDb({ usePglite: true }), new FakeGithubClient(), {
+    runtime = createRuntime(await openTestDb(), new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
     });

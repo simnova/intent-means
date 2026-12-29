@@ -1,8 +1,7 @@
-import { App } from '@intentmeans/admin';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 type Deferred<T> = {
   promise: Promise<T>;
@@ -61,6 +60,7 @@ function makeConsoleState(projectName: string) {
         id: 'D-1',
         version: 1,
         status: 'awaiting_real_surface',
+        surface: 'quest3-webxr-runtime',
         question: 'Which contender?',
         proof_attached: true,
         settle_unlocked: true,
@@ -80,6 +80,8 @@ function makeConsoleState(projectName: string) {
       },
     ],
     receipts: [],
+    // Settlement stays locked unless the surface names an accepted evidence kind.
+    profile: { surfaces: [{ id: 'quest3-webxr-runtime', accepted_kinds: ['trace'] }] },
   };
 }
 
@@ -123,17 +125,19 @@ function trackUnhandledRejections() {
 }
 
 function renderAt(path: string) {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <App />
-    </MemoryRouter>,
-  );
+  return openAdmin(path);
 }
 
 async function renderWithInitialState(path: string, projectName: string) {
   renderAt(path);
-  await waitFor(() => expect(consoleRequests).toHaveLength(1));
-  await resolveConsoleAt(0, projectName);
+  await waitFor(() => expect(consoleRequests.length).toBeGreaterThan(0));
+  // StrictMode may run the initial load twice. Answer every initial request and count
+  // them as one, so index 1 is the first request a test itself causes.
+  await flushUnhandledRejections();
+  for (const index of consoleRequests.keys()) {
+    await resolveConsoleAt(index, projectName);
+  }
+  consoleRequests.splice(1);
 }
 
 function expectProjectShown(projectName: string) {

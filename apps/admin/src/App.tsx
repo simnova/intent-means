@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
+import {
+  Link,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from 'react-router-dom';
 import { AdminPage, AdminProjectPage } from './admin';
 import {
   type Bootstrap,
@@ -92,10 +100,12 @@ function Shell({
       <div className="main">
         {dogfood ? (
           <>
-            <div className="persona-bar" role="tablist" aria-label="Dogfood project">
+            {/* biome-ignore lint/a11y/useSemanticElements: keep the existing div layout; role="group" with aria-label exposes this switcher to assistive tech */}
+            <div className="persona-bar" role="group" aria-label="Dogfood project">
               <ThrowSwitch
                 testId="project-openclinxr"
                 tone={dogfoodProject === 'openclinxr' ? 'dark' : 'default'}
+                pressed={dogfoodProject === 'openclinxr'}
                 onClick={() => setDogfoodProject('openclinxr')}
               >
                 OpenClinXR
@@ -103,17 +113,20 @@ function Shell({
               <ThrowSwitch
                 testId="project-intentmeans"
                 tone={dogfoodProject === 'intentmeans' ? 'dark' : 'default'}
+                pressed={dogfoodProject === 'intentmeans'}
                 onClick={() => setDogfoodProject('intentmeans')}
               >
                 IntentMeans self-model
               </ThrowSwitch>
             </div>
-            <div className="persona-bar" role="tablist" aria-label="Dogfood persona">
+            {/* biome-ignore lint/a11y/useSemanticElements: keep the existing div layout; role="group" with aria-label exposes this switcher to assistive tech */}
+            <div className="persona-bar" role="group" aria-label="Dogfood persona">
               {(['engineer', 'closer', 'owner'] as const).map((key) => (
                 <ThrowSwitch
                   key={key}
                   testId={`persona-${key}`}
                   tone={persona === key ? 'dark' : 'default'}
+                  pressed={persona === key}
                   onClick={() => setPersona(key)}
                 >
                   {key}
@@ -185,14 +198,18 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
         </div>
       </div>
       <div className="grid-2" style={{ marginTop: 16 }}>
-        <UnsealedSocket>
-          AUTOMATED · UNSEALED (160/160 BENCH PASS) — zero settlement authority
-        </UnsealedSocket>
-        <StruckVerdictStamp
-          title="SEALED · DR. MAYA CHEN (QUEST 3)"
-          quote="Zero judder & crisp chart legibility over 7 min worn test."
-          meta="SHA 2a5c992 · DEC 25, 2026"
-        />
+        <div data-testid="brand-unsealed-example">
+          <div className="kicker">STYLE EXAMPLE · UNSEALED SOCKET</div>
+          <UnsealedSocket>AUTOMATED · UNSEALED — zero settlement authority</UnsealedSocket>
+        </div>
+        <div className="card" data-testid="brand-seal-explanation">
+          <div className="kicker">HOW SEALING WORKS</div>
+          <p>
+            Automated runs stay unsealed and carry no settlement authority. Signal Green needs a
+            SHA-pinned human verdict recorded against a specific commit; this page shows no verdict,
+            person, SHA, date, or test count unless it is in console state.
+          </p>
+        </div>
       </div>
       {(state?.personas ?? [])
         .filter((persona) => persona.automated && persona.harness !== 'human')
@@ -214,6 +231,9 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
 
 function MapPage({ state }: { state: ConsoleState | null }) {
   const selfModel = state?.project.id === 'prj_intentmeans';
+  const crossingPrs = (state?.pull_requests ?? []).filter(
+    (pr) => (pr.blast_radius?.crossed_bounded_contexts ?? []).length > 0,
+  );
   return (
     <section>
       <div className="kicker">
@@ -224,7 +244,10 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           ? 'IntentMeans Bounded Contexts map this repository onto Durable Intent'
           : 'How work moves from a pull request to a settled charter entry'}
       </h1>
-      <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      <LockedIntentBar
+        intentVersion={state?.project.intent_version}
+        constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+      />
       {state?.intent.purpose ? (
         <div className="card" data-testid="state-map-purpose" style={{ marginBottom: 12 }}>
           <div className="kicker">DURABLE INTENT · PURPOSE</div>
@@ -232,14 +255,27 @@ function MapPage({ state }: { state: ConsoleState | null }) {
         </div>
       ) : null}
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-      {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? []).length > 0 ? (
+      {crossingPrs.length > 0 ? (
         <div className="card" data-testid="crossed-contexts" style={{ marginTop: 12 }}>
           <div className="kicker">PR SCOPE · CROSSED BOUNDED CONTEXTS</div>
-          <p>
-            {(state?.pull_requests[0]?.blast_radius?.crossed_bounded_contexts ?? [])
-              .map((entry) => entry.context_key)
-              .join(' · ')}
-          </p>
+          {crossingPrs.map((pr) => (
+            <div
+              key={`${pr.github_repo_id}-${pr.pr_number}`}
+              data-testid="crossed-context-row"
+              style={{ marginTop: 8 }}
+            >
+              <p>
+                <strong>PR #{pr.pr_number}</strong>{' '}
+                <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
+              </p>
+              {(pr.blast_radius?.crossed_bounded_contexts ?? []).map((entry) => (
+                <p key={entry.context_key} className="mono">
+                  {entry.name ? `${entry.context_key} (${entry.name})` : entry.context_key}
+                  {entry.matched_paths.length > 0 ? `: ${entry.matched_paths.join(' · ')}` : ''}
+                </p>
+              ))}
+            </div>
+          ))}
         </div>
       ) : null}
       {selfModel ? (
@@ -336,32 +372,72 @@ function EngineerPage({ state }: { state: ConsoleState | null }) {
 function HandoffPage({ state }: { state: ConsoleState | null }) {
   const pr = state?.pull_requests[0];
   const cleared = Boolean(pr?.cleared);
+  const humanVerdictAttached = Boolean(pr?.human_verdict_attached);
+  // Gate cleared is not a sealed verdict: green and the struck stamp require
+  // a human verdict attached to this SHA as well as a cleared gate.
+  const sealed = cleared && humanVerdictAttached;
+  if (!state) {
+    return (
+      <section>
+        <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
+        <h1>From pinned handoff through the gate</h1>
+        <div className="card" data-testid="handoff-no-state">
+          <div className="kicker">CONSOLE STATE</div>
+          <p>Console state is loading or unavailable.</p>
+        </div>
+      </section>
+    );
+  }
+  if (!pr) {
+    return (
+      <section>
+        <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
+        <h1>From pinned handoff through the gate</h1>
+        <div className="card" data-testid="handoff-no-pr">
+          <div className="kicker">NO OPEN PR</div>
+          <p>No open pull request.</p>
+        </div>
+      </section>
+    );
+  }
   return (
     <section>
       <div className="kicker">STATE TRANSITION · HOW AMBER RESOLVES WITHOUT DEAD ENDS</div>
-      <h1>From pinned handoff to a cleared Green gate</h1>
+      <h1>
+        {sealed
+          ? 'From pinned handoff to a cleared Green gate'
+          : 'From pinned handoff through the gate'}
+      </h1>
       <div className="grid-2">
         <div className="card amber" data-testid="handoff-before">
           <div className="kicker">BEFORE · HANDOFF PINNED</div>
-          <p className="mono">SHA {pr?.head_sha_short}</p>
+          <p className="mono">SHA {pr.head_sha_short}</p>
           <UnsealedSocket>
             Waiting on commit split or Owner attestation. New push auto-refreshes SHA.
           </UnsealedSocket>
         </div>
-        <div className={`card ${cleared ? 'green' : ''}`} data-testid="handoff-after">
-          <div className="kicker">AFTER · GREEN CLEARED</div>
-          {cleared ? (
+        <div className={`card ${sealed ? 'green' : ''}`} data-testid="handoff-after">
+          <div className="kicker">
+            {sealed
+              ? 'AFTER · GREEN CLEARED'
+              : cleared
+                ? 'AFTER · GATE CLEARED · NO HUMAN VERDICT ATTACHED'
+                : 'AFTER · PENDING'}
+          </div>
+          {sealed ? (
             <StruckVerdictStamp
               title="SEALED · GATE CLEARED"
-              quote="Scope budget satisfied and linked clinical verdict verified."
-              meta={`SHA ${pr?.head_sha_short}`}
+              quote="Scope budget satisfied and a human verdict is attached to this SHA."
+              meta={`SHA ${pr.head_sha_short}`}
             />
+          ) : cleared ? (
+            <p>The gate is cleared with no human verdict attached.</p>
           ) : (
             <p>Gate stays Amber until the watched path-group budget is restored.</p>
           )}
         </div>
       </div>
-      <ProvenanceDrawer>Pinned SHA {pr?.head_sha}</ProvenanceDrawer>
+      <ProvenanceDrawer>Pinned SHA {pr.head_sha}</ProvenanceDrawer>
     </section>
   );
 }
@@ -951,6 +1027,65 @@ function settlementTarget(decision: ConsoleDecision | undefined) {
   return { contender, number: index + 1, headSha: decision.verified_head_sha };
 }
 
+// Default to the first decision settlement may actually submit, then the
+// first awaiting one. The picker can override either.
+function defaultDecision(decisions: ConsoleDecision[]) {
+  return (
+    decisions.find((item) => settlementTarget(item)) ??
+    decisions.find((item) => item.status === 'awaiting_real_surface') ??
+    decisions[0]
+  );
+}
+
+function selectedDecision(decisions: ConsoleDecision[], selectedId: string | null) {
+  return decisions.find((item) => item.id === selectedId) ?? defaultDecision(decisions);
+}
+
+// select_winner rejects any kind outside the decision surface's
+// accepted_kinds, so never fall back to a hard-coded kind: prefer 'trace'
+// only when the surface accepts it, otherwise its first accepted kind.
+function settlementKind(state: ConsoleState | null, decision: ConsoleDecision | undefined) {
+  const accepted =
+    state?.profile?.surfaces?.find((surface) => surface.id === decision?.surface)?.accepted_kinds ??
+    [];
+  const kinds = accepted.filter((kind) => typeof kind === 'string' && kind.length > 0);
+  return kinds.includes('trace') ? 'trace' : kinds[0];
+}
+
+function DecisionPicker({
+  decisions,
+  value,
+  onChange,
+  testId,
+}: {
+  decisions: ConsoleDecision[];
+  value: string;
+  onChange: (decisionId: string) => void;
+  testId: string;
+}) {
+  if (decisions.length <= 1) {
+    return null;
+  }
+  return (
+    <label style={{ display: 'block', marginTop: 12 }}>
+      Decision to settle
+      <select
+        data-testid={testId}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        style={{ display: 'block', marginTop: 8 }}
+      >
+        {decisions.map((item) => (
+          <option key={item.id} value={item.id}>
+            {item.id} · {item.status}
+            {settlementTarget(item) ? ' · settle unlocked' : ''} — {item.question}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 function OwnerPage({
   state,
   token,
@@ -962,8 +1097,8 @@ function OwnerPage({
 }) {
   const navigate = useNavigate();
   const decisions = state?.decisions ?? [];
-  const decision =
-    decisions.find((item) => item.status === 'awaiting_real_surface') ?? decisions[0];
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const decision = selectedDecision(decisions, selectedId);
   const target = settlementTarget(decision);
   return (
     <section>
@@ -973,11 +1108,18 @@ function OwnerPage({
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
       </p>
+      <DecisionPicker
+        decisions={decisions}
+        value={decision?.id ?? ''}
+        onChange={setSelectedId}
+        testId="owner-decision-picker"
+      />
       {decisions.map((item) => (
         <div
           key={item.id}
           className="card"
           data-testid="cage-match-decision"
+          data-selected={item.id === decision?.id ? 'true' : undefined}
           style={{ marginTop: 12 }}
         >
           <div className="kicker">
@@ -1060,7 +1202,13 @@ function OwnerPage({
           REQUEST HUMAN PROOF
         </ThrowSwitch>
         {target ? (
-          <ThrowSwitch testId="settle-decision" tone="go" onClick={() => navigate('/owner/settle')}>
+          <ThrowSwitch
+            testId="settle-decision"
+            tone="go"
+            onClick={() =>
+              navigate(`/owner/settle?decision=${encodeURIComponent(decision?.id ?? '')}`)
+            }
+          >
             SETTLE {decision?.id} ON CONTENDER {target.number}
           </ThrowSwitch>
         ) : (
@@ -1070,6 +1218,7 @@ function OwnerPage({
         )}
       </div>
       <LockedIntentBar
+        intentVersion={state?.project.intent_version}
         constraints={(decision?.constraint_ids ?? state?.locked_constraints ?? []).map((item) =>
           typeof item === 'string' ? item : item.id,
         )}
@@ -1090,9 +1239,13 @@ function SettlePage({
   token: string;
   onDone: () => Promise<void>;
 }) {
-  const decision =
-    state?.decisions.find((item) => item.status === 'awaiting_real_surface') ?? state?.decisions[0];
+  const [searchParams] = useSearchParams();
+  // OwnerPage names the decision it was settling; the picker can change it.
+  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get('decision'));
+  const decisions = state?.decisions ?? [];
+  const decision = selectedDecision(decisions, selectedId);
   const target = settlementTarget(decision);
+  const kind = settlementKind(state, decision);
   const sealed = decision?.status === 'certified' || target !== null;
   const rationale = target
     ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
@@ -1102,6 +1255,12 @@ function SettlePage({
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
+
+  function pickDecision(decisionId: string) {
+    setSelectedId(decisionId);
+    setError(null);
+    setReviewSurfaceChoice(null);
+  }
   const selfModel = state?.project.id === 'prj_intentmeans';
 
   async function recordCharter() {
@@ -1118,13 +1277,18 @@ function SettlePage({
           'Choose the review surface (web-reviewed or headset-worn) before settling.',
         );
       }
+      if (!kind) {
+        throw new Error(
+          `No accepted evidence kind for surface ${decision.surface ?? 'unknown'} in the console profile.`,
+        );
+      }
       await callTool(token, 'select_winner', {
         decision_id: decision.id,
         expected_version: decision.version,
         result: 'pass',
         winner_id: target.contender.id,
         head_sha: target.headSha,
-        kind: 'trace',
+        kind,
         rationale,
         assumptions: [
           reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
@@ -1132,6 +1296,8 @@ function SettlePage({
         review_surface: reviewSurfaceChoice,
       });
       setRecordedId(decision.id);
+      // Without ?decision= the reload would otherwise move to another Decision.
+      setSelectedId(decision.id);
       setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {
@@ -1143,7 +1309,10 @@ function SettlePage({
       <section>
         <div className="kicker">INTENTMEANS SELF-MODEL · LIVING CHARTER</div>
         <h1>Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository</h1>
-        <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+        <LockedIntentBar
+          intentVersion={state?.project.intent_version}
+          constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+        />
         <div className="card" data-testid="self-model-charter">
           <div className="kicker">PURPOSE</div>
           <p>{state?.intent.purpose}</p>
@@ -1165,7 +1334,10 @@ function SettlePage({
     <section>
       <div className="kicker">OPENCLINXR · LIVING CHARTER</div>
       <h1>Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches</h1>
-      <LockedIntentBar constraints={(state?.locked_constraints ?? []).map((item) => item.id)} />
+      <LockedIntentBar
+        intentVersion={state?.project.intent_version}
+        constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+      />
       <div className="card" data-testid="openclinxr-charter">
         <div className="kicker">PURPOSE</div>
         <p>{state?.intent.purpose}</p>
@@ -1191,6 +1363,12 @@ function SettlePage({
           ))}
         </div>
       ) : null}
+      <DecisionPicker
+        decisions={decisions}
+        value={decision?.id ?? ''}
+        onChange={pickDecision}
+        testId="settle-decision-picker"
+      />
       {decision ? (
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
@@ -1206,12 +1384,12 @@ function SettlePage({
             <ThrowSwitch
               testId="confirm-record-charter"
               tone="go"
-              disabled={!target || !reviewSurfaceChoice}
+              disabled={!target || !kind || !reviewSurfaceChoice}
               onClick={() => void recordCharter()}
             >
               CONFIRM & RECORD IN CHARTER
             </ThrowSwitch>
-            {recordedId || decision.status === 'certified' ? (
+            {recordedId === decision.id || decision.status === 'certified' ? (
               <p data-testid="charter-recorded" role="status">
                 {recordedId ?? decision.id} recorded in the Living Charter.
               </p>

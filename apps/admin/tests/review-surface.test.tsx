@@ -1,34 +1,7 @@
-import { App, ReviewSurfaceBadge } from '@intentmeans/admin';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-describe('review_surface badges (A5)', () => {
-  it('renders web_reviewed visually distinct from headset_worn', () => {
-    const { rerender } = render(<ReviewSurfaceBadge reviewSurface="web_reviewed" />);
-    expect(screen.getByTestId('review-surface-web-reviewed')).toHaveTextContent(
-      'WEB-REVIEWED VERDICT · BROWSER ONLY — NOT HEADSET-WORN',
-    );
-    expect(screen.queryByTestId('review-surface-headset-worn')).toBeNull();
-
-    rerender(<ReviewSurfaceBadge reviewSurface="headset_worn" />);
-    expect(screen.getByTestId('review-surface-headset-worn')).toHaveTextContent(
-      'HEADSET-WORN VERDICT · QUEST 3',
-    );
-    expect(screen.queryByTestId('review-surface-web-reviewed')).toBeNull();
-  });
-
-  it('renders automated and legacy unspecified surfaces distinctly', () => {
-    const { rerender } = render(<ReviewSurfaceBadge reviewSurface="automated" />);
-    expect(screen.getByTestId('review-surface-automated')).toHaveTextContent('AUTOMATED');
-
-    rerender(<ReviewSurfaceBadge reviewSurface={null} />);
-    expect(screen.getByTestId('review-surface-unspecified')).toHaveTextContent(
-      'SURFACE UNSPECIFIED',
-    );
-  });
-});
+import { openAdmin } from './helpers/open-admin.js';
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -80,11 +53,14 @@ const confirmConsoleState = {
   receipts: [],
 };
 
+let receipts: Array<Record<string, unknown>> = [];
+
 describe('review-surface choice on the admin confirm screen (F3)', () => {
   const toolCalls: Array<{ name: string; body: Record<string, unknown> }> = [];
 
   beforeEach(() => {
     toolCalls.length = 0;
+    receipts = [];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -104,7 +80,7 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
           });
         }
         if (url.includes('/v1/get_console_state')) {
-          return json(confirmConsoleState);
+          return json({ ...confirmConsoleState, receipts });
         }
         if (url.includes('/v1/')) {
           const name = url.split('/v1/')[1] ?? '';
@@ -119,11 +95,7 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
 
   it('requires an explicit surface choice, defaults to neither, and records web_reviewed from the UI', async () => {
     const user = userEvent.setup();
-    render(
-      <MemoryRouter initialEntries={['/closer']}>
-        <App />
-      </MemoryRouter>,
-    );
+    openAdmin('/closer');
     await user.click(await screen.findByTestId('cover-CON-CLIN-03'));
     await user.click(screen.getByTestId('verdict-pass'));
     fireEvent.change(screen.getByTestId('verdict-notes'), {
@@ -163,11 +135,7 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
 
   it('records headset_worn only when the reviewer explicitly chooses it', async () => {
     const user = userEvent.setup();
-    render(
-      <MemoryRouter initialEntries={['/closer']}>
-        <App />
-      </MemoryRouter>,
-    );
+    openAdmin('/closer');
     await user.click(await screen.findByTestId('cover-CON-CLIN-03'));
     await user.click(screen.getByTestId('verdict-pass'));
     fireEvent.change(screen.getByTestId('verdict-notes'), {
@@ -181,5 +149,44 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
     });
     const recorded = toolCalls.find((call) => call.name === 'record_evidence');
     expect(recorded?.body.review_surface).toBe('headset_worn');
+  });
+
+  /** The badge shown beside a recorded verdict from this surface. */
+  async function badgeFor(reviewSurface: string | null): Promise<HTMLElement> {
+    receipts = [
+      {
+        id: 'ev_1',
+        // The card only shows a verdict on this constraint, definition and repo.
+        target_type: 'constraint',
+        target_id: 'CON-CLIN-03',
+        definition_sha256: 'def-3',
+        github_repo_id: 1230462619,
+        result: 'pass',
+        summary: 'Recorded verdict',
+        review_surface: reviewSurface,
+        head_sha: confirmConsoleState.pull_requests[0]?.head_sha,
+        actor_id: 'cls_maya',
+      },
+    ];
+    openAdmin('/closer/confirm');
+    const badges = await screen.findAllByTestId(
+      /^review-surface-(web-reviewed|headset-worn|automated|unspecified)$/,
+    );
+    expect(badges).toHaveLength(1);
+    return badges[0] as HTMLElement;
+  }
+
+  it.each([
+    ['web_reviewed', 'WEB-REVIEWED VERDICT · BROWSER ONLY — NOT HEADSET-WORN'],
+    ['headset_worn', 'HEADSET-WORN VERDICT · QUEST 3'],
+    ['automated', 'AUTOMATED'],
+    [null, 'SURFACE UNSPECIFIED'],
+  ])('badges a recorded %s verdict distinctly', async (reviewSurface, text) => {
+    const badge = await badgeFor(reviewSurface);
+    expect(badge).toHaveTextContent(text);
+    expect(badge).toHaveAttribute(
+      'data-testid',
+      `review-surface-${(reviewSurface ?? 'unspecified').replace('_', '-')}`,
+    );
   });
 });
