@@ -1,10 +1,5 @@
-export { createDb, getDb, pingDb } from './connect.js';
-export { createPostgresClient } from './postgres.js';
-export {
-  isBuildPhase,
-  isProductionRuntime,
-  isPublishedHost,
-} from './production.js';
+export { getDb, pingDb } from './connect.js';
+export { isProductionRuntime, isPublishedHost } from './production.js';
 export { readLastReconcileAt, recordReconcileSuccess } from './runtime-status.js';
 export {
   asBoolean,

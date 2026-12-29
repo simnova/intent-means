@@ -31,6 +31,12 @@ class PgClient implements SqlClient {
       return fn(this);
     }
     const client = await this.pool.connect();
+    // pg-pool drops its own 'error' listener while a client is checked out,
+    // so a connection dropping mid-transaction would terminate the process.
+    const onError = (error: Error): void => {
+      console.error(error.message);
+    };
+    client.on('error', onError);
     let releaseError: Error | boolean | undefined;
     try {
       await client.query('BEGIN');
@@ -49,6 +55,7 @@ class PgClient implements SqlClient {
       }
       throw error;
     } finally {
+      client.removeListener('error', onError);
       if (releaseError === undefined) {
         client.release();
       } else {

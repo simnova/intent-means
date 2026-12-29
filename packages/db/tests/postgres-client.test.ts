@@ -1,10 +1,12 @@
-import { createDb } from '@intentmeans/db';
+import { getDb, type SqlClient } from '@intentmeans/db';
 import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 
 interface MockPoolClientInstance {
   query: Mock<(sql: string) => Promise<{ rows: unknown[] }>>;
   release: Mock<(err?: Error | boolean) => void>;
+  emit(event: string, error: Error): boolean;
+  listenerCount(event: string): number;
 }
 
 interface MockPoolInstance {
@@ -20,10 +22,10 @@ vi.mock('pg', async () => {
   class MockPool extends EventEmitter {
     static instances: MockPoolInstance[] = [];
 
-    client = {
+    client = Object.assign(new EventEmitter(), {
       query: vi.fn(async (_sql: string) => ({ rows: [] as unknown[] })),
       release: vi.fn((_err?: Error | boolean) => undefined),
-    };
+    });
     connect = vi.fn(async () => this.client);
     end = vi.fn(async () => undefined);
     query = vi.fn(async (_sql: string, _params?: unknown[]) => ({
@@ -55,10 +57,17 @@ function resetMockPools(): void {
   instances.length = 0;
 }
 
-type Db = Awaited<ReturnType<typeof createDb>>;
+let opened: SqlClient | undefined;
+
+/** getDb caches per URL, so afterEach closes what each test opened. */
+async function openDb(): Promise<SqlClient> {
+  vi.stubEnv('DATABASE_URL', CONNECTION_STRING);
+  opened = await getDb();
+  return opened;
+}
 
 /**
- * Build a client against the mocked pg Pool via createDb (which runs the
+ * Build a client against the mocked pg Pool via getDb (which runs the
  * migrations against the mock), then arm the requested COMMIT/ROLLBACK
  * failures and clear the calls made during setup so each test only sees
  * its own transaction.
@@ -66,8 +75,8 @@ type Db = Awaited<ReturnType<typeof createDb>>;
 async function createMockedDb(failures: {
   commitError?: Error;
   rollbackError?: Error;
-}): Promise<{ db: Db; pool: MockPoolInstance; client: MockPoolClientInstance }> {
-  const db = await createDb({ databaseUrl: CONNECTION_STRING, usePglite: false });
+}): Promise<{ db: SqlClient; pool: MockPoolInstance; client: MockPoolClientInstance }> {
+  const db = await openDb();
   const pool = latestPool();
   const client = pool.client;
   client.query.mockImplementation(async (sql: string) => {
@@ -100,7 +109,9 @@ describe('Postgres client resilience', () => {
     vi.stubEnv('NEXT_PHASE', '');
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await opened?.close();
+    opened = undefined;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
@@ -181,9 +192,22 @@ describe('Postgres client resilience', () => {
     expect(client.release).toHaveBeenCalledTimes(1);
   });
 
+  it('handles a client error emitted during a transaction', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { db, client } = await createMockedDb({});
+
+    // An 'error' event with no listener makes emit() throw.
+    await db.transaction(async () => {
+      client.emit('error', new Error('connection dropped'));
+    });
+
+    expect(errorSpy).toHaveBeenCalledWith('connection dropped');
+    expect(client.listenerCount('error')).toBe(0);
+  });
+
   it('does not throw when the pool emits an idle client error', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    await createDb({ databaseUrl: CONNECTION_STRING, usePglite: false });
+    await openDb();
     const pool = latestPool();
     const idleError = new Error('idle client disconnected');
 
