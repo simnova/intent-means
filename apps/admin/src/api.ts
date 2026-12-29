@@ -171,14 +171,21 @@ function plainErrorText(response: Response, text: string): string {
   return isHtml || text.length > MAX_ERROR_TEXT ? '' : text;
 }
 
+/** A JSON error message is safe to show only when it is bounded plain text. */
+function jsonErrorMessage(body: unknown): string {
+  if (!body || typeof body !== 'object' || !('message' in body)) return '';
+  const raw = (body as { message: unknown }).message;
+  if (typeof raw !== 'string') return '';
+  const message = raw.trim();
+  if (!message || message.length > MAX_ERROR_TEXT || message.startsWith('<')) return '';
+  return message;
+}
+
 async function parse(response: Response): Promise<unknown> {
   const text = (await response.text().catch(() => '')).trim();
   const body = parseJson(text);
   if (!response.ok) {
-    const message =
-      body && typeof body === 'object' && 'message' in body
-        ? String((body as { message: unknown }).message).trim()
-        : '';
+    const message = jsonErrorMessage(body);
     const plain = body === undefined ? plainErrorText(response, text) : '';
     throw new Error(message || plain || `HTTP ${response.status}`);
   }
