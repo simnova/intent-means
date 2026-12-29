@@ -1325,18 +1325,52 @@ function describeLock(reason?: string): string {
   return `Worktree is locked${reason ? ` (${reason})` : ''}; run git worktree unlock to allow cleanup`;
 }
 
+function hasTrackedFilesInside(trackedFiles: ReadonlySet<string>, dirRelative: string): boolean {
+  const prefix = dirRelative.endsWith('/') ? dirRelative : `${dirRelative}/`;
+  for (const file of trackedFiles) {
+    if (file.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Returns the outermost regenerable directory containing a git-reported path,
  * or null. Only directory components count: a file named `build` is not
  * regenerable. Git marks directories with a trailing slash.
+ *
+ * A regenerable-named directory that contains git-tracked files is treated as
+ * source (not regenerable) so untracked files beside tracked ones are backed up.
+ * Dependency caches (node_modules, .venv, etc.) remain regenerable even when
+ * tracked files exist inside them.
  */
 function regenerableDirOf(
   gitRelativePath: string,
   regenerableDirs: ReadonlySet<string>,
+  trackedFiles?: ReadonlySet<string>,
 ): string | null {
   const directories = gitRelativePath.split('/').slice(0, -1);
-  const index = directories.findIndex((segment) => regenerableDirs.has(segment.toLowerCase()));
-  return index < 0 ? null : directories.slice(0, index + 1).join('/');
+  for (let index = 0; index < directories.length; index += 1) {
+    const segment = directories[index];
+    if (!segment) {
+      continue;
+    }
+    const lower = segment.toLowerCase();
+    if (!regenerableDirs.has(lower)) {
+      continue;
+    }
+    // Dependency caches are always regenerable.
+    if (DEPENDENCY_CACHE_DIRECTORY_NAMES.has(lower)) {
+      return directories.slice(0, index + 1).join('/');
+    }
+    const dirPath = directories.slice(0, index + 1).join('/');
+    if (trackedFiles && hasTrackedFilesInside(trackedFiles, dirPath)) {
+      continue;
+    }
+    return dirPath;
+  }
+  return null;
 }
 
 /**
@@ -1348,6 +1382,7 @@ function expandGitPath(
   root: string,
   gitRelativePath: string,
   regenerable: ReadonlySet<string>,
+  trackedFiles?: ReadonlySet<string>,
 ): string[] {
   if (!gitRelativePath.endsWith('/')) {
     return [gitRelativePath];
@@ -1361,7 +1396,14 @@ function expandGitPath(
         // Repository metadata may legitimately contain names such as
         // refs/heads/build, so nothing inside .git counts as regenerable.
         const insideGitDir = current.insideGitDir || child.name === '.git';
-        if (insideGitDir || !regenerable.has(child.name.toLowerCase())) {
+        const isRegenerableName = !insideGitDir && regenerable.has(child.name.toLowerCase());
+        const isDepCache =
+          isRegenerableName && DEPENDENCY_CACHE_DIRECTORY_NAMES.has(child.name.toLowerCase());
+        const hasTracked =
+          isRegenerableName && !isDepCache && trackedFiles
+            ? hasTrackedFilesInside(trackedFiles, relative)
+            : false;
+        if (insideGitDir || !isRegenerableName || hasTracked) {
           stack.push({ dir: relative, insideGitDir });
         }
       } else if (child.isFile() && child.name === '.git') {
@@ -1458,6 +1500,11 @@ function inspectGitRepository(
   base.locked = lock.locked;
   base.lockReason = lock.reason;
 
+  collectTrackedFiles(
+    base,
+    git('git-ls-files-failed', ['ls-files', '-v', '--stage', '-z']).stdout,
+    candidateReal,
+  );
   // `--untracked-files=all` overrides the user's status.showUntrackedFiles.
   const statusResult = git('git-status-failed', [
     'status',
@@ -1467,11 +1514,6 @@ function inspectGitRepository(
     '-z',
   ]);
   collectStatusRecords(base, parseStatusZ(statusResult.stdout), candidateReal, ctx);
-  collectTrackedFiles(
-    base,
-    git('git-ls-files-failed', ['ls-files', '-v', '--stage', '-z']).stdout,
-    candidateReal,
-  );
 
   const refNames = git('git-for-each-ref-failed', ['for-each-ref', '--format=%(refname)'])
     .stdout.split('\n')
@@ -1558,19 +1600,27 @@ function collectStatusRecords(
 ): void {
   const regenerableUntracked = new Set<string>();
   for (const record of records) {
+    // Untracked (non-ignored) files: only dependency caches are excluded by
+    // name, because names such as build/dist can hold source (3d68ef9).
+    // Ignored files: all regenerable names are excluded, except when the
+    // directory contains git-tracked files (then it is a source dir).
     const skippedDirs =
       record.code === '??' ? DEPENDENCY_CACHE_DIRECTORY_NAMES : ctx.regenerableDirs;
-    const regenerableDir = regenerableDirOf(record.path, skippedDirs);
+    const regenerableDir = regenerableDirOf(record.path, skippedDirs, base.trackedFiles);
     if (record.code === '!!') {
       base.ignoredPaths.push(record.path);
       if (regenerableDir === null) {
-        base.ignoredFiles.push(...expandGitPath(candidateReal, record.path, skippedDirs));
+        base.ignoredFiles.push(
+          ...expandGitPath(candidateReal, record.path, skippedDirs, base.trackedFiles),
+        );
       }
     } else if (record.code === '??') {
       base.dirty = true;
       if (regenerableDir === null) {
         base.uncommittedChanges.push(record.path);
-        base.untrackedFiles.push(...expandGitPath(candidateReal, record.path, skippedDirs));
+        base.untrackedFiles.push(
+          ...expandGitPath(candidateReal, record.path, skippedDirs, base.trackedFiles),
+        );
       } else if (!regenerableUntracked.has(regenerableDir)) {
         // Report the directory once rather than, say, all of node_modules.
         regenerableUntracked.add(regenerableDir);
@@ -1733,12 +1783,17 @@ function scanCandidateFiles(
         if (entry.name.toLowerCase() === '.git') {
           continue;
         }
-        const regenerable =
-          current.regenerableAncestor || ctx.regenerableDirs.has(entry.name.toLowerCase());
+        const nameLower = entry.name.toLowerCase();
+        const isRegenerableName =
+          !current.regenerableAncestor && ctx.regenerableDirs.has(nameLower);
+        const isDepCache = isRegenerableName && DEPENDENCY_CACHE_DIRECTORY_NAMES.has(nameLower);
+        const trackedInside =
+          isRegenerableName && !isDepCache && hasTrackedFilesInside(git.trackedFiles, relative);
+        const regenerable = current.regenerableAncestor || (isRegenerableName && !trackedInside);
         if (regenerable && !current.regenerableAncestor) {
-          // Regenerable caches never contain non-regenerable assets to
-          // preserve, so measure size quickly instead of recursing
-          // file-by-file (millions of lstatSync calls in node_modules).
+          // Regenerable caches/output never contain work to preserve, so measure
+          // size quickly instead of recursing file-by-file. Directories named
+          // like build output but containing tracked files are treated as source.
           const size = measureRegenerableDirectorySize(fullPath);
           stats.totalBytes += size;
           stats.regenerableBytes += size;
@@ -1756,7 +1811,20 @@ function scanCandidateFiles(
       stats.totalBytes += entryStat.size;
       const isRegenerable =
         current.regenerableAncestor ||
-        relative.split('/').some((segment) => ctx.regenerableDirs.has(segment.toLowerCase()));
+        (() => {
+          const segments = relative.split('/');
+          const dirs = segments.slice(0, -1);
+          for (let i = 0; i < dirs.length; i += 1) {
+            const segment = dirs[i];
+            if (!segment) continue;
+            const lower = segment.toLowerCase();
+            if (!ctx.regenerableDirs.has(lower)) continue;
+            if (DEPENDENCY_CACHE_DIRECTORY_NAMES.has(lower)) return true;
+            const dirPath = dirs.slice(0, i + 1).join('/');
+            if (!hasTrackedFilesInside(git.trackedFiles, dirPath)) return true;
+          }
+          return false;
+        })();
       if (isRegenerable) {
         stats.regenerableBytes += entryStat.size;
         continue;

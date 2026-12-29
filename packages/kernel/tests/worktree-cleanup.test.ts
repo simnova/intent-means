@@ -992,6 +992,39 @@ describe('never deletes work it has not backed up', { timeout: 30_000 }, () => {
     expectRestorable(entry, { 'a.txt': 'hidden a\n', 'b.txt': 'hidden b\n' });
   });
 
+  it('backs up an untracked source file inside a tracked build-named directory', async () => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'tracked-build-src');
+    write(worktree, 'src/build/a.ts', 'export const a = 1;\n');
+    git(worktree, ['add', '.']);
+    git(worktree, ['commit', '-m', 'add tracked build source']);
+    write(worktree, 'src/build/new.ts', 'export const n = 2;\n');
+
+    const entry = entryFor(await run(fixture), worktree);
+    expect(entry.classification).toBe('removable-after-backup');
+    expect(entry.reasons).toContain('untracked-files');
+    expect(entry.untrackedFiles).toContain('src/build/new.ts');
+    expectRestorable(entry, { 'src/build/new.ts': 'export const n = 2;\n' });
+  });
+
+  it('backs up an ignored source file inside a gitignored build dir that has tracked files', async () => {
+    const fixture = makeFixture();
+    const worktree = addWorktree(fixture, 'ignored-build-src');
+    write(worktree, '.gitignore', 'build/\n');
+    git(worktree, ['add', '.gitignore']);
+    write(worktree, 'src/build/a.ts', 'export const a = 1;\n');
+    git(worktree, ['add', '-f', 'src/build/a.ts']);
+    git(worktree, ['commit', '-m', 'add tracked build source']);
+    // new.ts matches the build/ ignore rule, so git reports it as ignored.
+    write(worktree, 'src/build/new.ts', 'export const n = 2;\n');
+
+    const entry = entryFor(await run(fixture), worktree);
+    expect(entry.classification).toBe('removable-after-backup');
+    expect(entry.reasons).toContain('ignored-files');
+    expect(entry.ignoredFiles).toContain('src/build/new.ts');
+    expectRestorable(entry, { 'src/build/new.ts': 'export const n = 2;\n' });
+  });
+
   it('backs up an embedded repository including its git metadata', async () => {
     const fixture = makeFixture();
     const worktree = addWorktree(fixture, 'embedded-wt');
