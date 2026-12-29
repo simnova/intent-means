@@ -81,7 +81,9 @@
         "$TURBO_ROOT$/scripts/lan-team.test.mjs",
         "$TURBO_ROOT$/scripts/lan-shared.mjs",
         "$TURBO_ROOT$/scripts/lan-state.mjs",
-        "$TURBO_ROOT$/scripts/lan-team.mjs"
+        "$TURBO_ROOT$/scripts/lan-team.mjs",
+        "$TURBO_ROOT$/scripts/mcp-stdio.mjs",
+        "$TURBO_ROOT$/scripts/mcp-stdio.test.mjs"
       ],
       "outputs": []
     },
