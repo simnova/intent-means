@@ -9,6 +9,8 @@ export const MAX_HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 /** Default number of consecutive failed heartbeats after which a loop stops itself. */
 export const DEFAULT_HEARTBEAT_MAX_CONSECUTIVE_FAILURES = 5;
+/** Most recent tick summaries retained by a loop; older ones are dropped to bound memory. */
+const MAX_RETAINED_TICK_SUMMARIES = 100;
 
 export interface HeartbeatOwnedTask {
   projectId: string;
@@ -165,6 +167,11 @@ export interface HeartbeatLoopResult {
   aborted: boolean;
   stoppedByMaxConsecutiveFailures: boolean;
   lastTick?: HeartbeatTickSummary;
+  /**
+   * Only the most recent ticks (at most the last 100); older summaries are
+   * dropped as the loop runs so long-lived loops stay memory-bounded. Use
+   * `ticks` and the aggregate counts for totals covering every tick.
+   */
   summaries: HeartbeatTickSummary[];
 }
 
@@ -597,6 +604,7 @@ export function createHeartbeatLoop(deps: HeartbeatLoopDeps): HeartbeatLoopHandl
 
   const done = (async (): Promise<HeartbeatLoopResult> => {
     const summaries: HeartbeatTickSummary[] = [];
+    let ticks = 0;
     let successfulTicks = 0;
     let failedTicks = 0;
     let attemptedCount = 0;
@@ -607,11 +615,15 @@ export function createHeartbeatLoop(deps: HeartbeatLoopDeps): HeartbeatLoopHandl
     try {
       while (!stopRequested && !controller.signal.aborted) {
         const summary = await executeTick(deps, {
-          tick: summaries.length + 1,
+          tick: ticks + 1,
           consecutiveFailures,
           signal: controller.signal,
         });
         summaries.push(summary);
+        ticks += 1;
+        if (summaries.length > MAX_RETAINED_TICK_SUMMARIES) {
+          summaries.shift();
+        }
         attemptedCount += summary.attemptedCount;
         renewedCount += summary.renewedCount;
         failedCount += summary.failedCount;
@@ -637,7 +649,7 @@ export function createHeartbeatLoop(deps: HeartbeatLoopDeps): HeartbeatLoopHandl
       deps.signal?.removeEventListener('abort', onExternalAbort);
     }
     return {
-      ticks: summaries.length,
+      ticks,
       successfulTicks,
       failedTicks,
       attemptedCount,
