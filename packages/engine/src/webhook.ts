@@ -360,10 +360,30 @@ async function handleRepoMetadata(
       : asString(repoRow.default_branch);
   if (event === 'repository') {
     await runtime.db.transaction(async (tx) => {
-      await tx.query(
-        `UPDATE project_repos SET repo_full_name = $2, default_branch = $3 WHERE id = $1`,
-        [asString(repoRow.id), fullName, defaultBranch],
-      );
+      if (defaultBranch !== oldDefaultBranch) {
+        // The new default branch has no CI/protection evidence yet: reset the
+        // old branch's recorded health instead of inheriting it.
+        await tx.query(
+          `UPDATE project_repos
+           SET repo_full_name = $2,
+               default_branch = $3,
+               ci_health_status = 'unknown',
+               ci_last_green_sha = NULL,
+               ci_last_checked_sha = NULL,
+               ci_health_updated_at = NULL,
+               ci_consecutive_red_count = 0,
+               ci_failing_checks = '[]'::jsonb,
+               default_branch_protection = 'unknown',
+               default_branch_protection_checked_at = NULL
+           WHERE id = $1`,
+          [asString(repoRow.id), fullName, defaultBranch],
+        );
+      } else {
+        await tx.query(
+          `UPDATE project_repos SET repo_full_name = $2, default_branch = $3 WHERE id = $1`,
+          [asString(repoRow.id), fullName, defaultBranch],
+        );
+      }
       if (defaultBranch !== oldDefaultBranch) {
         await tx.query(
           `UPDATE pr_evaluations
