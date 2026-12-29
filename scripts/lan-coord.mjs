@@ -45,6 +45,27 @@ import {
   writeCursorState,
 } from './lan-state.mjs';
 
+// Values interpolated into human-readable log lines, and cursor metadata
+// emitted in JSON output, originate from the LAN server or from local
+// cursor-state files (whose cache tokens are credential data). Normalize
+// them before they reach an output sink: sequence numbers must be
+// non-negative integers, and free text must be a single line with terminal
+// control characters removed, so a malformed or compromised value cannot
+// forge extra log lines or leak tokens into logs.
+function safeSeqNumber(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function safeSeqText(value) {
+  const seq = safeSeqNumber(value);
+  return seq === null ? '' : String(seq);
+}
+
+function oneLineText(value) {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching terminal control characters to strip them is the point of this helper
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ');
+}
+
 const USAGE = `Usage:
   node scripts/lan-coord.mjs [--config <path>] <command> [options]
 
@@ -391,12 +412,9 @@ export function applyEnvControls(baseEnv, { unsetEnv = [], envFromVars = {} } = 
   const env = { ...baseEnv };
   const unsetNames = [];
   for (const name of unsetEnv) {
-    if (Object.hasOwn(env, name) || name in env) {
-      unsetNames.push(name);
-    } else {
-      // still record intent (explicit control) without leaking values
-      unsetNames.push(name);
-    }
+    // Record intent (explicit control) without leaking values, whether or
+    // not the variable was present in the base environment.
+    unsetNames.push(name);
     delete env[name];
   }
   const loadedNames = [];
@@ -657,8 +675,19 @@ export function buildLaunchSpec({
 }
 
 async function lanFetch(cfg, kernel, urlPath, { method = 'GET', headers = {}, body, signal } = {}) {
-  const base = String(cfg.baseUrl).replace(/\/+$/, '');
-  const url = `${base}${urlPath}`;
+  let parsedBase;
+  try {
+    parsedBase = new URL(String(cfg.baseUrl));
+  } catch {
+    throw new Error('Invalid LAN server URL in configuration');
+  }
+  if (parsedBase.username || parsedBase.password) {
+    // Credentials in a URL leak into logs and proxies; the token belongs in
+    // the Authorization header below, never in the request URL.
+    throw new Error('LAN server URL must not contain credentials');
+  }
+  const basePrefix = parsedBase.pathname.replace(/\/+$/, '');
+  const url = new URL(`${parsedBase.origin}${basePrefix}${urlPath}`).href;
   const h = { authorization: `Bearer ${cfg.token}`, ...headers };
   let payload;
   if (body !== undefined) {
@@ -976,14 +1005,13 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const nextState = nextToken ? withSavedCacheToken(state, cacheKey, nextToken) : state;
     result = {
       ...result,
-      cursorState: { path: statePath, cacheKey, usedCacheToken: full ? null : savedToken, full },
+      cursorState: { path: statePath, cacheKey, usedCache: !full && savedToken !== null, full },
     };
     await deliverAndSaveState({
       statePath,
       state: nextState,
       deliver: async () => {
-        if (opts.json) io.out(JSON.stringify(result, null, 2));
-        else io.out(JSON.stringify(result, null, 2));
+        io.out(JSON.stringify(result, null, 2));
       },
     });
     return 0;
@@ -1180,8 +1208,8 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
           ...dmResult,
           cursorState: {
             path: dmCursor.statePath,
-            savedSinceSeq: dmCursor.savedSince,
-            usedSinceSeq: dmSince,
+            savedSinceSeq: safeSeqNumber(dmCursor.savedSince),
+            usedSinceSeq: safeSeqNumber(dmSince),
             full,
           },
         };
@@ -1198,7 +1226,12 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
           : result.latestSeq;
     result = {
       ...result,
-      cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: since, full },
+      cursorState: {
+        path: statePath,
+        savedSinceSeq: safeSeqNumber(savedSince),
+        usedSinceSeq: safeSeqNumber(since),
+        full,
+      },
       filter: { taskIds: taskIds ?? null, kinds },
     };
     if (dmAgent) {
@@ -1214,7 +1247,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
           io.out(JSON.stringify(result, null, 2));
         } else {
           io.out(
-            `Inbox ${project}: ${result.events.length} event(s) since ${since}, cursor=${nextSince}, latestSeq=${result.latestSeq}`,
+            `Inbox ${oneLineText(project)}: ${result.events.length} event(s) since ${safeSeqText(since)}, cursor=${safeSeqText(nextSince)}, latestSeq=${safeSeqText(result.latestSeq)}`,
           );
           for (const event of result.events) {
             io.out(
@@ -1224,14 +1257,14 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
           if (dmAgent && dmResult) {
             const dmMsgs = Array.isArray(dmResult.messages) ? dmResult.messages : [];
             io.out(
-              `DM ${dmAgent}: ${dmMsgs.length} message(s), nextSince=${dmResult.nextSince ?? ''}`,
+              `DM ${oneLineText(dmAgent)}: ${dmMsgs.length} message(s), nextSince=${safeSeqText(dmResult.nextSince)}`,
             );
             for (const msg of dmMsgs) {
               io.out(
                 `  dm#${msg.seq} from=${msg.fromAgentId ?? ''} thread=${msg.threadId ?? ''} ${(msg.body ?? '').slice(0, 120)}`.trimEnd(),
               );
             }
-            if (dmResult.error) io.out(`  dm error: ${dmResult.error}`);
+            if (dmResult.error) io.out(`  dm error: ${oneLineText(dmResult.error)}`);
           }
         }
       },
@@ -1469,7 +1502,11 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
                 nextPollMs: poll.nextPollMs,
                 events: relevant,
               },
-              cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: since },
+              cursorState: {
+                path: statePath,
+                savedSinceSeq: safeSeqNumber(savedSince),
+                usedSinceSeq: safeSeqNumber(since),
+              },
             };
             if (dmAgent) {
               out.dm = {
@@ -1477,8 +1514,8 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
                 cursorState: dmCursor
                   ? {
                       path: dmCursor.statePath,
-                      savedSinceSeq: dmCursor.savedSince,
-                      usedSinceSeq: dmSince,
+                      savedSinceSeq: safeSeqNumber(dmCursor.savedSince),
+                      usedSinceSeq: safeSeqNumber(dmSince),
                       full,
                     }
                   : undefined,
@@ -1486,12 +1523,14 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
             }
             if (opts.json) io.out(JSON.stringify(out, null, 2));
             else if (hadEvents || hadDm) {
-              io.out(`WATCH ${project}: ${relevant.length} event(s) cursor=${nextSince}`);
+              io.out(
+                `WATCH ${oneLineText(project)}: ${relevant.length} event(s) cursor=${safeSeqText(nextSince)}`,
+              );
               for (const e of relevant)
                 io.out(`#${e.seq} type=${e.type ?? 'unknown'} ${e.summary ?? ''}`.trimEnd());
               if (hadDm) {
                 io.out(
-                  `DM ${dmAgent}: ${dmMessages.length} message(s) nextSince=${dmResult?.nextSince ?? ''}`,
+                  `DM ${oneLineText(dmAgent)}: ${dmMessages.length} message(s) nextSince=${safeSeqText(dmResult?.nextSince)}`,
                 );
                 for (const msg of dmMessages) {
                   io.out(
@@ -1501,7 +1540,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
               }
             } else {
               io.out(
-                `WATCH ${project}: 0 event(s) cursor=${nextSince} latestSeq=${poll.latestSeq}`,
+                `WATCH ${oneLineText(project)}: 0 event(s) cursor=${safeSeqText(nextSince)} latestSeq=${safeSeqText(poll.latestSeq)}`,
               );
             }
           }

@@ -432,6 +432,8 @@ function CloserPage({
   );
 }
 
+const REVIEWED_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
+
 function ConfirmPage({
   state,
   notes,
@@ -447,10 +449,14 @@ function ConfirmPage({
   dogfood: boolean;
   onDone: () => Promise<void>;
 }) {
-  const current = state?.pull_requests[0]?.head_sha ?? '';
+  const rawCurrent = state?.pull_requests[0]?.head_sha ?? '';
+  // Only a well-formed commit SHA may be pinned in browser storage: the
+  // value arrives from the server response, so an unexpected shape is
+  // treated as absent rather than stored and trusted later.
+  const current = REVIEWED_SHA_PATTERN.test(rawCurrent) ? rawCurrent : '';
   const [pinned] = useState(() => {
     const stored = sessionStorage.getItem('im-reviewed-sha');
-    if (stored) return stored;
+    if (stored && REVIEWED_SHA_PATTERN.test(stored)) return stored;
     if (current) sessionStorage.setItem('im-reviewed-sha', current);
     return current;
   });

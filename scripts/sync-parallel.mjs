@@ -11,6 +11,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import path from 'node:path';
 
@@ -69,6 +70,14 @@ const STRIPPED_ENV_KEYS = [
   'GIT_CONFIG_PARAMETERS',
   'GIT_CONFIG_COUNT',
 ];
+
+// Resolve git by absolute path so a caller-supplied PATH cannot shadow it.
+// The child environment deliberately keeps the caller's PATH for git's own
+// subprocesses (hooks may legitimately invoke node/pnpm through it).
+const GIT_BIN =
+  ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git', '/bin/git'].find((candidate) =>
+    existsSync(candidate),
+  ) ?? '/usr/bin/git';
 
 function buildStrippedEnv() {
   const env = { ...process.env };
@@ -228,7 +237,7 @@ function resolveSyncDir(values) {
   const repo = values.repo !== undefined ? path.resolve(process.cwd(), values.repo) : process.cwd();
   let output;
   try {
-    output = execFileSync('git', ['-C', repo, 'rev-parse', '--git-common-dir'], {
+    output = execFileSync(GIT_BIN, ['-C', repo, 'rev-parse', '--git-common-dir'], {
       encoding: 'utf8',
       env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],

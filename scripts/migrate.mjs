@@ -20,7 +20,9 @@ if (url === '') {
 }
 
 const migrationsDir = join(root, 'packages/db/migrations');
-const files = (await readdir(migrationsDir)).filter((file) => file.endsWith('.sql')).sort();
+const files = (await readdir(migrationsDir))
+  .filter((file) => file.endsWith('.sql'))
+  .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
 const local = /localhost|127\.0\.0\.1/.test(url);
 const client = new pg.Client({
   connectionString: url,

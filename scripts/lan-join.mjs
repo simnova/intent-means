@@ -11,6 +11,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import path from 'node:path';
+import { sanitizeTerminal } from './lan-shared.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-join.mjs --server <url> --code <CODE> [--tls-cert <base64url-der-or-pem-path>]
@@ -138,68 +139,6 @@ function requireValue(values, name) {
 
 function defaultConfigPath() {
   return path.join(homedir(), '.intentmeans', 'lan-node.json');
-}
-
-// Strip ANSI escape sequences and replace terminal control characters
-// (\r, \n, \t, \x00-\x1f, \x7f) with spaces so untrusted strings (node
-// names, server URLs, ...) cannot forge extra terminal lines or smuggle
-// escape sequences into human-readable output.
-function sanitizeTerminal(value) {
-  if (value === null || value === undefined) {
-    return '';
-  }
-  const text = String(value);
-  let result = '';
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (code === 0x1b) {
-      // Skip an ANSI escape sequence: CSI (ESC [ ... final byte), OSC
-      // (ESC ] ... BEL or ESC \), or a short ESC sequence of intermediate
-      // bytes (0x20-0x2f) followed by one final printable byte.
-      const next = text[index + 1];
-      if (next === '[') {
-        index += 2;
-        while (index < text.length) {
-          const inner = text.charCodeAt(index);
-          index += 1;
-          if (inner >= 0x40 && inner <= 0x7e) {
-            break;
-          }
-        }
-        index -= 1;
-      } else if (next === ']') {
-        index += 2;
-        while (index < text.length) {
-          const inner = text.charCodeAt(index);
-          index += 1;
-          if (inner === 0x07 || (inner === 0x1b && text[index] === '\\')) {
-            if (inner === 0x1b) {
-              index += 1;
-            }
-            break;
-          }
-        }
-        index -= 1;
-      } else if (next !== undefined) {
-        let cursor = index + 1;
-        while (cursor < text.length) {
-          const inner = text.charCodeAt(cursor);
-          if (inner >= 0x20 && inner <= 0x2f) {
-            cursor += 1;
-            continue;
-          }
-          if (inner >= 0x30 && inner <= 0x7e) {
-            cursor += 1;
-          }
-          break;
-        }
-        index = cursor - 1;
-      }
-      continue;
-    }
-    result += code < 0x20 || code === 0x7f ? ' ' : text[index];
-  }
-  return result;
 }
 
 function formatError(error) {

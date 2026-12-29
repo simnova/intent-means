@@ -195,7 +195,8 @@ export function safeInternalRedirect(raw: string | null | undefined): string {
     return '/';
   }
   try {
-    const base = 'http://internal.invalid';
+    // Placeholder origin only for parsing relative redirects; never fetched.
+    const base = 'https://internal.invalid';
     const url = new URL(value, base);
     if (url.origin !== base) {
       return '/';

@@ -166,6 +166,13 @@ export {
   rankTasks,
 } from './lan-task-queue.js';
 
+// Resolve openssl by absolute path so a caller-supplied PATH cannot
+// shadow it when generating the LAN TLS certificate.
+const OPENSSL_BIN =
+  ['/opt/homebrew/bin/openssl', '/usr/local/bin/openssl', '/usr/bin/openssl'].find((candidate) =>
+    existsSync(candidate),
+  ) ?? '/usr/bin/openssl';
+
 export type LanRole = 'owner' | 'agent-worker';
 
 export interface LanProject {
@@ -917,7 +924,7 @@ export function ensureLanTlsCertificate(
     const san = sanitizeSanHosts(sanHosts).join(',');
     try {
       execFileSync(
-        'openssl',
+        OPENSSL_BIN,
         [
           'req',
           '-x509',
