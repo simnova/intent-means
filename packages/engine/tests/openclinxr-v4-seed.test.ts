@@ -188,6 +188,29 @@ describe('OpenClinXR v4 seed', () => {
     ]);
   });
 
+  it('seeds the demo PR touched constraints from the files it actually changes', async () => {
+    const tokens = await seedDevConsole(runtime);
+    const res = await handleHttpTool(runtime, 'get_console_state', {}, auth(tokens.closer));
+    expect(res.status).toBe(200);
+    const state = res.body as {
+      viewer: { closer_scope: { constraint_ids: string[] } | null };
+      pull_requests: Array<{
+        triggered_constraints: Array<{ id: string; touched: boolean }>;
+      }>;
+    };
+    const pr = state.pull_requests[0];
+    expect(pr).toBeTruthy();
+    const touched = pr!.triggered_constraints
+      .filter((constraint) => constraint.touched)
+      .map((constraint) => constraint.id)
+      .sort();
+    // Every active constraint whose watch_paths match the demo PR files is touched.
+    expect(touched).toEqual(['CON-CLIN-03', 'CON-CLIN-10', 'CON-PRIV-02', 'CON-STREAM-04'].sort());
+    // The seeded closer (Maya, CON-CLIN-03 scope) can seal at least one touched constraint.
+    const closerScope = new Set(state.viewer.closer_scope?.constraint_ids ?? []);
+    expect(touched.some((id) => closerScope.has(id))).toBe(true);
+  });
+
   it('uses negative placeholder GitHub IDs so real GitHub accounts cannot authenticate as seeded principals', async () => {
     await seedDevConsole(runtime);
 

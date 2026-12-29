@@ -1,5 +1,11 @@
 import { FakeGithubClient } from '@intentmeans/github';
-import { hashToken, randomId, randomToken } from '@intentmeans/kernel';
+import {
+  anyPathMatches,
+  filterRepoPrefixes,
+  hashToken,
+  randomId,
+  randomToken,
+} from '@intentmeans/kernel';
 import {
   OPENCLINXR_HEAD_SHA,
   OPENCLINXR_PROJECT_ID,
@@ -8,6 +14,7 @@ import {
   OPENCLOUDXR_REPO_ID,
   seedOpenClinxrModelV4,
 } from './openclinxr-model.js';
+import openclinxrModelV4Json from './openclinxr-model-v4.json' with { type: 'json' };
 import type { Runtime } from './runtime.js';
 import { type SelfModelTokens, seedIntentMeansSelfModel } from './self-model.js';
 
@@ -36,6 +43,28 @@ const DEMO_PR_FILES = [
     status: 'modified' as const,
   },
 ];
+
+function touchedConstraintsForDemoPr(): string[] {
+  const model = openclinxrModelV4Json as {
+    intent: {
+      constraints: Array<{
+        id: string;
+        status?: string;
+        surface?: string | null;
+        watch_paths?: Array<{ github_repo_id: number; prefix: string }>;
+      }>;
+    };
+  };
+  const changed = DEMO_PR_FILES.map((file) => file.filename);
+  return model.intent.constraints
+    .filter((constraint) => {
+      if (constraint.status !== 'active' || constraint.surface == null) {
+        return false;
+      }
+      return anyPathMatches(changed, filterRepoPrefixes(constraint.watch_paths, DEMO_REPO_ID));
+    })
+    .map((constraint) => constraint.id);
+}
 
 type DemoTokens = {
   owner: string;
@@ -189,6 +218,7 @@ async function ensureDogfoodPullRequest(runtime: Runtime): Promise<void> {
   if (existing[0]) {
     return;
   }
+  const touchedConstraints = touchedConstraintsForDemoPr();
   await runtime.db.query(
     `INSERT INTO pr_evaluations (
        github_repo_id, pr_number, project_id, head_repo_id, head_sha, head_branch, base_branch,
@@ -198,7 +228,7 @@ async function ensureDogfoodPullRequest(runtime: Runtime): Promise<void> {
       DEMO_REPO_ID,
       DEMO_PROJECT_ID,
       DEMO_SHA_PINNED,
-      JSON.stringify(['CON-CLIN-10', 'CON-PRIV-02']),
+      JSON.stringify(touchedConstraints),
       JSON.stringify({
         diagnosis: ['SPILL amber_max_path_groups (3)'],
         summary: '3 path groups touched; limit 2',
