@@ -12,8 +12,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { IntegrationReport } from '@intentmeans/kernel';
+import type { summarizeIntegrationReport } from '@intentmeans/kernel';
 import { expect } from 'vitest';
+
+export type IntegrationReport = Parameters<typeof summarizeIntegrationReport>[0];
 
 const helpersDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRootFromHelper = path.resolve(helpersDir, '../../../..');

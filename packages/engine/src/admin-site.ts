@@ -778,6 +778,10 @@ export async function acceptInvite(
       throw new IntentMeansError('VALIDATION_ERROR', 'Invite is no longer pending');
     }
 
+    if (role === 'owner') {
+      await enqueuePrincipalPrs(tx, projectId, session.githubUserId);
+    }
+
     await recordEvent(tx, {
       projectId,
       kind: 'admin_invite_accepted',

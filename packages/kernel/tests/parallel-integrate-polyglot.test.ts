@@ -1,8 +1,4 @@
-import {
-  type IntegrationReport,
-  parseExecutedTestCount,
-  summarizeIntegrationReport,
-} from '@intentmeans/kernel';
+import { parseExecutedTestCount, summarizeIntegrationReport } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   assertRun,
@@ -15,6 +11,8 @@ import {
   runIntegrate,
   writeNodeScript,
 } from './helpers/parallel-integrate-fixture.js';
+
+type IntegrationReport = Parameters<typeof summarizeIntegrationReport>[0];
 
 function goEvent(fields: Record<string, unknown>): string {
   return JSON.stringify(fields);

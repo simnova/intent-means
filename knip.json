@@ -9,7 +9,6 @@
         "vitest.workspace.ts",
         "scripts/mcp-stdio.mjs",
         "scripts/copy-admin.mjs",
-        "scripts/admin-public.mjs",
         "scripts/*.test.mjs",
         "scripts/lan-server.mjs",
         "scripts/lan-join.mjs",
