@@ -50,4 +50,27 @@ describe('what the admin app shows when the API answers with an error', () => {
     openWithSessionResponse(response);
     expect(await screen.findByText(shown)).toBeInTheDocument();
   });
+
+  it.each([
+    ['JSON null message', '{"message":null}', 'null'],
+    ['JSON object message', '{"message":{"detail":"boom"}}', '[object Object]'],
+    ['JSON markup message', '{"message":"<b>boom</b>"}', '<b>boom</b>'],
+    ['JSON whitespace message', '{"message":"   "}', ''],
+    ['201-character JSON message', JSON.stringify({ message: 'b'.repeat(201) }), 'b'.repeat(201)],
+  ])(
+    'falls back to status for %s and hides the rejected content',
+    async (_name, body, rejected) => {
+      openWithSessionResponse(new Response(body, { status: 500 }));
+      expect(await screen.findByText('HTTP 500')).toBeInTheDocument();
+      if (rejected) {
+        expect(screen.queryByText(rejected)).not.toBeInTheDocument();
+      }
+    },
+  );
+
+  it('shows a 200-character JSON message', async () => {
+    const message = 'a'.repeat(200);
+    openWithSessionResponse(new Response(JSON.stringify({ message }), { status: 500 }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+  });
 });
