@@ -106,7 +106,7 @@ The PR Scope Gate is driven strictly by `project_repos.enforcement_status` (`not
 | :--- | :--- | :--- | :--- | :--- |
 | `default_branch` | Always `success` (diagnosis in summary) | `failure` (+ `STOP_BUDGET` on worker-caused non-fork fault) | `failure` (no freeze) | `success` |
 | Other feature branches | Always `success` | `success` (advisory summary, no freeze) | `success` (advisory) | `success` |
-| `merge_group` (GitHub merge queue) | Always `success` | N/A (GitHub enforces `scope_status = ok` before queue entry) | `failure` if proof axis on `merge_group.head_sha` is `pending` (surfaces in Tasting Flight / `/im verdict`) | `success` (queued & stored in `merge_group_evaluations`) |
+| `merge_group` (GitHub merge queue) | Always `success` | N/A (GitHub enforces `scope_status = ok` before queue entry) | `failure` if proof axis on `merge_group.head_sha` is `pending` (surfaces in Tasting Flight / `/im verdict`). Evaluates every file in `base_sha...head_sha`; if that range is truncated or `base_sha` is unknown, every active merge-blocking constraint watching the repo counts as touched | `success` (queued & stored in `merge_group_evaluations`) |
 
 Reconciliation triggers (all set `needs_eval = true, eval_generation = eval_generation + 1` in Postgres): `pull_request` (`opened`/`synchronize`/`reopened`/`edited`/`closed`), `push` to `default_branch`, `merge_group`, `record_evidence`/`/im verdict`, Decision transitions, exception grant/revoke/cron expiry, `upsert_intent`, `upsert_profile`, `claim_branch_scope`/`release_branch_scope`, `principals.frozen_at` / `unfreeze_principal` / `revoke_principal`, `set_enforcement_status`, and `reevaluate_pr`.
 
@@ -310,6 +310,7 @@ CREATE TABLE merge_group_evaluations (
   head_sha            TEXT NOT NULL,
   project_id          TEXT NOT NULL REFERENCES projects(id),
   base_branch         TEXT NOT NULL,
+  base_sha            TEXT,                     -- NULL = unknown range, gate fails closed
   proof_status        TEXT CHECK (proof_status IN ('verified','pending')),
   check_run_id        BIGINT,
   touched_constraints JSONB NOT NULL DEFAULT '[]',
