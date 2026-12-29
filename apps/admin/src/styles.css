@@ -229,9 +229,9 @@ p {
   background: transparent;
 }
 .review-surface-badge.headset-worn {
-  border: 2px solid var(--fi-green);
-  color: var(--fi-green);
-  background: var(--fi-green-wash);
+  border: 2px solid var(--fi-carbon);
+  color: var(--fi-carbon);
+  background: var(--fi-titanium);
 }
 .review-surface-badge.automated {
   border-style: dashed;

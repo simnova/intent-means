@@ -18,12 +18,7 @@ type CssRule = {
   declarations: CssDeclaration[];
 };
 
-const SIGNAL_GREEN_ALLOWLIST = [
-  '.card.green',
-  '.stamp',
-  '.review-surface-badge.headset-worn',
-  '.swatch.green',
-] as const;
+const SIGNAL_GREEN_ALLOWLIST = ['.card.green', '.stamp', '.swatch.green'] as const;
 
 const SIGNAL_GREEN_VAR = /var\(\s*--fi-green(?:-wash)?\s*(?:,|\))/i;
 
@@ -410,10 +405,20 @@ describe('design-token helpers fail on bad samples', () => {
     const css = [
       '.card.green { border-color: var(--fi-green); }',
       '.stamp { color: var(--fi-green); background: var(--fi-green-wash); }',
-      '.review-surface-badge.headset-worn { color: var(--fi-green); }',
       '.swatch.green { background: var(--fi-green); }',
     ].join('\n');
     expect(signalGreenViolations(css)).toEqual([]);
+  });
+
+  it('rejects Signal Green or green-wash on .review-surface-badge.headset-worn', () => {
+    const green = signalGreenViolations(
+      '.review-surface-badge.headset-worn { border: 2px solid var(--fi-green); color: var(--fi-green); }',
+    );
+    const greenWash = signalGreenViolations(
+      '.review-surface-badge.headset-worn { background: var(--fi-green-wash); }',
+    );
+    expect(green.join('\n')).toContain('.review-surface-badge.headset-worn');
+    expect(greenWash.join('\n')).toContain('.review-surface-badge.headset-worn');
   });
 
   it('fails when a raw Signal Green value bypasses the token', () => {
