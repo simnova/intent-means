@@ -67,6 +67,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [inviteActionId, setInviteActionId] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
 
@@ -132,21 +133,17 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
     }
   }
 
-  async function onAccept(inviteId: string) {
+  async function decideInvite(inviteId: string, decide: typeof acceptAdminInvite) {
+    if (inviteActionId) return;
+    setInviteActionId(inviteId);
+    setError(null);
     try {
-      await acceptAdminInvite(inviteId);
+      await decide(inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
-    }
-  }
-
-  async function onDecline(inviteId: string) {
-    try {
-      await declineAdminInvite(inviteId);
-      await load();
-    } catch (e) {
-      setError(errorMessage(e));
+    } finally {
+      setInviteActionId(null);
     }
   }
 
@@ -233,7 +230,8 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                       <button
                         className="switch"
                         type="button"
-                        onClick={() => void onAccept(inv.id)}
+                        onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
+                        disabled={inviteActionId !== null}
                         data-testid={`accept-invite-${inv.id}`}
                       >
                         ACCEPT
@@ -241,7 +239,8 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                       <button
                         className="switch"
                         type="button"
-                        onClick={() => void onDecline(inv.id)}
+                        onClick={() => void decideInvite(inv.id, declineAdminInvite)}
+                        disabled={inviteActionId !== null}
                         data-testid={`decline-invite-${inv.id}`}
                       >
                         DECLINE
