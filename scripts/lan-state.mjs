@@ -1,13 +1,57 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 
-function safeName(value) {
-  return (
+const MAX_NAME_PART_LEN = 120;
+const HASH_HEX_LEN = 16;
+// Reserve room for writeCursorState's `.tmp-<pid>-<ms>` suffix (pid up to
+// 7 digits and a 13-digit ms epoch need 26 bytes) so a long cursor file
+// name plus its temp suffix still fits the 255-byte filename limit.
+const MAX_CURSOR_FILENAME_BYTES = 255 - 32;
+
+function safeName(value, maxLength = MAX_NAME_PART_LEN) {
+  const original = String(value ?? '');
+  const sanitized = original.trim().replace(/[^a-zA-Z0-9._-]+/g, '_');
+  if (!sanitized) return 'default';
+  // Unchanged by sanitizing and within budget: keep today's exact name so
+  // existing cursors survive.
+  if (sanitized === original && sanitized.length <= maxLength) return sanitized;
+  // Lossy (characters replaced/trimmed or truncated): keep a readable
+  // prefix within budget and disambiguate with a stable hash of the full
+  // original value, so distinct identities never share one cursor file.
+  const suffix = `-${createHash('sha256').update(original).digest('hex').slice(0, HASH_HEX_LEN)}`;
+  return `${sanitized.slice(0, maxLength - suffix.length)}${suffix}`;
+}
+
+/**
+ * Copies a cursor saved under the pre-hash file name to its new name, so an
+ * upgrade does not replay old messages. Skipped when the old name could belong
+ * to more than one identity: node or agent was sanitized, or a part was cut.
+ */
+function seedFromLegacyCursor(filePath, nodePart, agentPart, scope) {
+  if (existsSync(filePath)) return;
+  const sanitize = (value) =>
     String(value ?? '')
       .trim()
-      .replace(/[^a-zA-Z0-9._-]+/g, '_')
-      .slice(0, 120) || 'default'
-  );
+      .replace(/[^a-zA-Z0-9._-]+/g, '_') || 'default';
+  const parts = [nodePart, agentPart, scope].map(sanitize);
+  if (parts[0] !== String(nodePart) || parts[1] !== String(agentPart)) return;
+  if (parts.some((part) => part.length > MAX_NAME_PART_LEN)) return;
+  const legacyPath = path.join(path.dirname(filePath), `${parts.join('__')}.json`);
+  if (legacyPath === filePath || !existsSync(legacyPath)) return;
+  try {
+    copyFileSync(legacyPath, filePath, constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
 }
 
 export function resolveConfigDir(configPath) {
@@ -15,12 +59,36 @@ export function resolveConfigDir(configPath) {
 }
 
 export function cursorStatePath(configDir, nodeId, agent, projectId) {
-  return path.join(
-    configDir,
-    'state',
-    'cursors',
-    `${safeName(nodeId || 'node')}__${safeName(agent || 'agent')}__${safeName(projectId)}.json`,
-  );
+  const nodePart = nodeId || 'node';
+  const agentPart = agent || 'agent';
+  let parts = [safeName(nodePart), safeName(agentPart), safeName(projectId)];
+  let fileName = `${parts.join('__')}.json`;
+  if (Buffer.byteLength(fileName, 'utf8') > MAX_CURSOR_FILENAME_BYTES) {
+    // Three maximal parts cannot fit alongside separators, `.json`, and
+    // the temp suffix. Re-sanitize each part under an equal share of the
+    // remaining budget; safeName adds its hash whenever this truncates a
+    // part, so long values differing only past the cut stay distinct.
+    const budget = MAX_CURSOR_FILENAME_BYTES - '.json'.length - 2 * '__'.length;
+    const share = Math.floor(budget / parts.length);
+    const caps = parts.map((_, i) =>
+      i === parts.length - 1 ? budget - share * (parts.length - 1) : share,
+    );
+    parts = [
+      safeName(nodePart, caps[0]),
+      safeName(agentPart, caps[1]),
+      safeName(projectId, caps[2]),
+    ];
+    fileName = `${parts.join('__')}.json`;
+  }
+  // Path containment (as in PR #79): the sanitized name is a single
+  // segment, and the resolved path must stay under the cursors directory.
+  const cursorsDir = path.resolve(configDir, 'state', 'cursors');
+  const resolved = path.resolve(cursorsDir, fileName);
+  if (!resolved.startsWith(cursorsDir + path.sep)) {
+    throw new Error('Invalid cursor state path');
+  }
+  seedFromLegacyCursor(resolved, nodePart, agentPart, projectId);
+  return resolved;
 }
 
 export function readCursorState(filePath) {
