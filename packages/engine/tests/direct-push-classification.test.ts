@@ -1,9 +1,9 @@
 import { createHmac } from 'node:crypto';
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, handleWebhook, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const REPO = 'simnova/demo';
 const TIP = 'a'.repeat(40);
@@ -26,7 +26,7 @@ describe('direct push classification', () => {
       adminUsers: [1],
       installationId: 22,
     });
-    runtime = createRuntime(await createDb({ usePglite: true }), github, {
+    runtime = createRuntime(await openTestDb(), github, {
       webhookSecret: 'webhook-secret',
       githubAppId: '99',
       autoReconcile: false,

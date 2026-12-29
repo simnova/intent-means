@@ -1,9 +1,9 @@
-import { createDb } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 describe('migration 012 branch scope coordination', () => {
   it('adds coordination columns, keeps existing claims, and is idempotent', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const applied = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
     expect(applied.map((row) => row.id)).toContain('012_branch_scope_coordination.sql');
 

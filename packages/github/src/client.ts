@@ -1,5 +1,5 @@
 import { createPrivateKey, createSign } from 'node:crypto';
-import type { PathTreeLookup } from '@intentmeans/kernel';
+import { IntentMeansError, type PathTreeLookup } from '@intentmeans/kernel';
 import {
   type BranchRule,
   type ClassicBranchProtection,
@@ -115,7 +115,7 @@ function base64url(input: Buffer | string): string {
   return Buffer.from(input).toString('base64url');
 }
 
-export function createGithubAppJwt(
+function createGithubAppJwt(
   appId: string,
   privateKeyPem: string,
   now = Math.floor(Date.now() / 1000),
@@ -240,15 +240,27 @@ export class LiveGithubClient implements GithubClient {
 
   async installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean> {
     const token = await this.installationToken(installationId);
-    const response = await githubFetch(
-      `https://api.github.com/installation/repositories?per_page=100`,
-      token,
-    );
-    if (!response.ok) {
-      return false;
+    const maxPages = 1000;
+    for (let page = 1; page <= maxPages; page += 1) {
+      const response = await githubFetch(
+        `https://api.github.com/installation/repositories?per_page=100&page=${page}`,
+        token,
+      );
+      if (!response.ok) {
+        return false;
+      }
+      const body = (await response.json()) as { repositories?: Array<{ id: number }> };
+      const repositories = body.repositories ?? [];
+      if (repositories.some((repo) => repo.id === githubRepoId)) {
+        return true;
+      }
+      if (repositories.length < 100) {
+        return false;
+      }
     }
-    const body = (await response.json()) as { repositories: Array<{ id: number }> };
-    return body.repositories.some((repo) => repo.id === githubRepoId);
+    throw new Error(
+      `GitHub installation repositories paging exceeded ${maxPages} pages for installation ${installationId}`,
+    );
   }
 
   async getCommitTreeOid(githubRepoId: number, headSha: string): Promise<string> {
@@ -687,7 +699,10 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return false;
+      if (response.status === 404 || response.status === 422) {
+        return false;
+      }
+      throw new Error(`GitHub merged pull lookup failed: ${response.status}`);
     }
     const pulls = (await response.json()) as Array<{
       merged_at: string | null;
@@ -754,7 +769,13 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return null;
+      if (response.status === 404 || response.status === 422) {
+        return null;
+      }
+      throw new IntentMeansError(
+        'SERVICE_UNAVAILABLE',
+        `GitHub ref resolution failed: ${response.status}`,
+      );
     }
     const body = (await response.json()) as { sha?: string };
     return typeof body.sha === 'string' ? body.sha : null;
@@ -824,7 +845,10 @@ export class LiveGithubClient implements GithubClient {
       token,
     );
     if (!response.ok) {
-      return [];
+      if (response.status === 404 || response.status === 422) {
+        return [];
+      }
+      throw new Error(`GitHub commit parents lookup failed: ${response.status}`);
     }
     const body = (await response.json()) as { parents?: Array<{ sha: string }> };
     return (body.parents ?? []).map((parent) => parent.sha);
