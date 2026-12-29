@@ -1,12 +1,14 @@
 import {
   computeCoChangeWarnings,
-  type IntegrationReport,
   loadRepoManifestFromJson,
-  parseRepoManifest,
-  type RepoManifest,
   summarizeIntegrationReport,
 } from '@intentmeans/kernel';
 import { describe, expect, it } from 'vitest';
+
+type RepoManifest = ReturnType<typeof loadRepoManifestFromJson>;
+const parseManifest = (raw: unknown) => loadRepoManifestFromJson(JSON.stringify(raw));
+
+type IntegrationReport = Parameters<typeof summarizeIntegrationReport>[0];
 
 function minimalManifest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -18,9 +20,9 @@ function minimalManifest(overrides: Record<string, unknown> = {}): Record<string
   };
 }
 
-describe('parseRepoManifest: valid manifests', () => {
+describe('repo manifest: valid manifests', () => {
   it('parses a minimal manifest and omits absent optionals', () => {
-    const manifest = parseRepoManifest(minimalManifest());
+    const manifest = parseManifest(minimalManifest());
     expect(manifest).toEqual({
       schema_version: 1,
       project_id: 'prj_demo',
@@ -34,7 +36,7 @@ describe('parseRepoManifest: valid manifests', () => {
   });
 
   it('parses a full Go manifest', () => {
-    const manifest = parseRepoManifest({
+    const manifest = parseManifest({
       schema_version: 1,
       project_id: 'prj_go_service',
       repo_slug: 'acme/go-service',
@@ -80,7 +82,7 @@ describe('parseRepoManifest: valid manifests', () => {
   });
 
   it('parses a Python manifest with trunk_direct mode', () => {
-    const manifest = parseRepoManifest({
+    const manifest = parseManifest({
       schema_version: 1,
       project_id: 'prj_py_tool',
       repo_slug: 'acme/py-tool',
@@ -108,7 +110,7 @@ describe('parseRepoManifest: valid manifests', () => {
   });
 
   it('parses a TypeScript manifest with a GPU environment tier', () => {
-    const manifest = parseRepoManifest({
+    const manifest = parseManifest({
       schema_version: 1,
       project_id: 'prj_web',
       repo_slug: 'acme/web',
@@ -133,7 +135,7 @@ describe('parseRepoManifest: valid manifests', () => {
   });
 
   it('parses evidence tier, entrypoints and reachability', () => {
-    const manifest = parseRepoManifest(
+    const manifest = parseManifest(
       minimalManifest({
         test: { command: 'pnpm test', evidence_tier: 'integration' },
         entrypoints: ['./src/main.ts', 'src/main.ts', 'src/cli.ts'],
@@ -149,18 +151,18 @@ describe('parseRepoManifest: valid manifests', () => {
   });
 
   it('parses reachability with an empty ignore_paths list and omits absent new fields', () => {
-    const manifest = parseRepoManifest(
+    const manifest = parseManifest(
       minimalManifest({ reachability: { mode: 'warn', ignore_paths: [] } }),
     );
     expect(manifest.reachability).toEqual({ mode: 'warn', ignore_paths: [] });
     expect(Object.hasOwn(manifest, 'entrypoints')).toBe(false);
-    const bare = parseRepoManifest(minimalManifest());
+    const bare = parseManifest(minimalManifest());
     expect(Object.hasOwn(bare, 'reachability')).toBe(false);
     expect(bare.test).toBeUndefined();
   });
 
   it('trims strings, strips ./ from paths and de-duplicates path lists', () => {
-    const manifest = parseRepoManifest(
+    const manifest = parseManifest(
       minimalManifest({
         project_id: '  prj_trim  ',
         watch_paths: ['./src/**', 'src/**', ' docs/ '],
@@ -179,7 +181,7 @@ describe('parseRepoManifest: valid manifests', () => {
   });
 });
 
-describe('parseRepoManifest: invalid manifests', () => {
+describe('repo manifest: invalid manifests', () => {
   const cases: ReadonlyArray<readonly [string, unknown, RegExp]> = [
     ['null', null, /plain object/],
     ['an array', [], /plain object/],
@@ -495,15 +497,15 @@ describe('parseRepoManifest: invalid manifests', () => {
 
   for (const [name, input, pattern] of cases) {
     it(`rejects ${name}`, () => {
-      expect(() => parseRepoManifest(input)).toThrow(pattern);
-      expect(() => parseRepoManifest(input)).toThrow(/Invalid repo manifest:/);
+      expect(() => parseManifest(input)).toThrow(pattern);
+      expect(() => parseManifest(input)).toThrow(/Invalid repo manifest:/);
     });
   }
 
   it('reports multiple problems in one descriptive error', () => {
     let message = '';
     try {
-      parseRepoManifest({ schema_version: 9, workflow_mode: 'nope' });
+      parseManifest({ schema_version: 9, workflow_mode: 'nope' });
     } catch (error) {
       message = error instanceof Error ? error.message : String(error);
     }
