@@ -322,6 +322,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const [inviteRole, setInviteRole] = useState('worker');
   const [inviteConstraintIds, setInviteConstraintIds] = useState('');
   const [inviteSurfaces, setInviteSurfaces] = useState('');
+  const [inviteSubmitting, setInviteSubmitting] = useState(false);
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
   const [issuingToken, setIssuingToken] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -432,8 +433,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
 
   async function onCreateInvite(e: React.FormEvent) {
     e.preventDefault();
+    if (inviteSubmitting) return;
     setError(null);
     if (!closerScopeComplete) return;
+    setInviteSubmitting(true);
     try {
       const body: {
         github_login: string;
@@ -447,12 +450,14 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         };
       }
       await createProjectInvite(projectId, body);
+      await load();
       setInviteLogin('');
       setInviteConstraintIds('');
       setInviteSurfaces('');
-      await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setInviteSubmitting(false);
     }
   }
 
@@ -710,6 +715,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                     onChange={(e) => setInviteLogin(e.target.value)}
                     placeholder="github-username"
                     data-testid="invite-login"
+                    disabled={inviteSubmitting}
                   />
                 </div>
               </div>
@@ -724,6 +730,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value)}
                     data-testid="invite-role"
+                    disabled={inviteSubmitting}
                   >
                     <option value="worker">worker</option>
                     <option value="delegated_closer">delegated_closer</option>
@@ -734,7 +741,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!inviteLogin.trim() || !closerScopeComplete}
+                disabled={inviteSubmitting || !inviteLogin.trim() || !closerScopeComplete}
                 data-testid="invite-submit"
               >
                 CREATE INVITE
@@ -755,6 +762,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         onChange={(e) => setInviteConstraintIds(e.target.value)}
                         placeholder="C-UX-ANTI-SLOP, C-UX-EVIDENCE-SCARCITY"
                         data-testid="invite-closer-constraint-ids"
+                        disabled={inviteSubmitting}
                       />
                     </div>
                   </div>
@@ -770,6 +778,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         onChange={(e) => setInviteSurfaces(e.target.value)}
                         placeholder="owner_review"
                         data-testid="invite-closer-surfaces"
+                        disabled={inviteSubmitting}
                       />
                     </div>
                   </div>
