@@ -299,6 +299,22 @@ describe('extractVocabularies: TypeScript/JavaScript', () => {
     });
   });
 
+  it('extracts vocabularies declared after an initialized destructuring pattern', () => {
+    const content = [
+      "const { x } = load(), A = ['a', 'b'];",
+      "const [y] = load(1, 2), B = ['c', 'd'];",
+      "const { z }: { z: string } = load(), C = ['e', 'f'];",
+      "const BEFORE = ['g'], { w } = load(), AFTER = ['h', 'i'];",
+      '',
+    ].join('\n');
+    const vocabs = extractVocabularies('src/destructuring.ts', content);
+    expect(vocabBySymbol(vocabs, 'A')?.values).toEqual(['a', 'b']);
+    expect(vocabBySymbol(vocabs, 'B')?.values).toEqual(['c', 'd']);
+    expect(vocabBySymbol(vocabs, 'C')?.values).toEqual(['e', 'f']);
+    expect(vocabBySymbol(vocabs, 'BEFORE')?.values).toEqual(['g']);
+    expect(vocabBySymbol(vocabs, 'AFTER')?.values).toEqual(['h', 'i']);
+  });
+
   it('returns nothing for unsupported files', () => {
     expect(extractVocabularies('README.md', 'export const X = ["a"];')).toEqual([]);
     expect(extractVocabularies('src/empty.ts', '')).toEqual([]);
