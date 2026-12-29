@@ -1,8 +1,8 @@
-import { createDb } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE, evaluateScopeGate, filesFingerprintSha256 } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const PROFILE = {
   ...DEFAULT_PROFILE,
@@ -36,7 +36,7 @@ describe('parallel preparation coordination', () => {
   }
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({

@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createDb } from '@intentmeans/db';
 import { describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const MIGRATIONS_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -18,7 +18,7 @@ const MIGRATION_SQL_PATH = path.resolve(
 
 describe('migration 013 cross-project adaptability', () => {
   it('adds workflow_mode, environment_tier and related_project_ids with defaults and checks', async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     const applied = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
     expect(applied.map((row) => row.id)).toContain('013_cross_project_adaptability.sql');
 

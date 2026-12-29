@@ -1,4 +1,3 @@
-import { createDb } from '@intentmeans/db';
 import {
   acceptInvite,
   createInvite,
@@ -15,6 +14,7 @@ import {
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE, hashToken } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 function ownerHeaders(token: string): Headers {
   return new Headers({ authorization: `Bearer ${token}` });
@@ -29,7 +29,7 @@ describe('admin hardening', () => {
   let ownerSession: { githubUserId: number; login: string; oauthToken: string };
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedUser('oauth-worker', { id: 2, login: 'worker' });
