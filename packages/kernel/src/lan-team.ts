@@ -97,6 +97,7 @@ import {
   isTaskDeferred,
   isTaskOpen,
   isTaskSuitableForNode,
+  LAN_TASK_STATUSES,
   normalizeCapabilities,
   rankTasks,
   type TaskMatchContext,
@@ -654,6 +655,7 @@ const MAX_TASK_INTENT_ID_LENGTH = 128;
 const MAX_TASK_SUMMARY_LENGTH = 2000;
 const MAX_TASK_AGENT_LENGTH = 64;
 const MAX_TASK_STATUS_LENGTH = 128;
+const VALID_LAN_TASK_STATUS_SET = new Set<string>(LAN_TASK_STATUSES);
 const MAX_FILES_HINT_ENTRIES = 64;
 const MAX_FILES_HINT_ENTRY_LENGTH = 512;
 const MAX_PRIORITY = 1000;
@@ -6369,6 +6371,12 @@ export class LanTeamServer {
       const requiredCapabilities = this.parseTaskRequiredCapabilities(body);
       const filesHint = this.parseTaskFilesHint(body);
       const status = this.boundedStringField(body, ['status'], 'status', MAX_TASK_STATUS_LENGTH);
+      if (status !== undefined && !VALID_LAN_TASK_STATUS_SET.has(status)) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `status must be one of: ${LAN_TASK_STATUSES.join(', ')}`,
+        });
+      }
       const assignedAgent = this.boundedStringField(
         body,
         ['assignedAgent', 'agentId', 'agent'],
@@ -6551,6 +6559,12 @@ export class LanTeamServer {
       }
       this.expectVersion(ctx, body, task.version, task);
       const status = this.boundedStringField(body, ['status'], 'status', MAX_TASK_STATUS_LENGTH);
+      if (status !== undefined && !VALID_LAN_TASK_STATUS_SET.has(status)) {
+        throw new HttpError(400, {
+          error: 'VALIDATION_ERROR',
+          message: `status must be one of: ${LAN_TASK_STATUSES.join(', ')}`,
+        });
+      }
       if (status !== undefined) {
         // Synchronize lifecycle timestamps server-side from the new
         // status; client-supplied claimedAt/completedAt are ignored.
