@@ -48,6 +48,10 @@ export type ConsoleState = {
     unlocked?: string[];
   };
   locked_constraints: Array<{ id: string; invariant: string }>;
+  // Console profile: each surface names the evidence kinds select_winner accepts.
+  profile?: {
+    surfaces?: Array<{ id: string; accepted_kinds?: string[]; metrics_schema?: string[] }>;
+  };
   bounded_contexts?: BoundedContextView[];
   ubiquitous_language?: GlossaryTermView[];
   personas: Array<{
@@ -83,6 +87,7 @@ export type ConsoleState = {
     id: string;
     version: number;
     status: string;
+    surface?: string;
     question: string;
     proof_attached: boolean;
     settle_unlocked: boolean;

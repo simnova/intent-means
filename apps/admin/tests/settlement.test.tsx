@@ -6,6 +6,27 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const PR_SHA = '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const PROVEN_SHA = '6ffe6eeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SECOND_PROVEN_SHA = '7ffe6eeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+const PROFILE = {
+  surfaces: [
+    {
+      id: 'quest3-webxr-runtime',
+      accepted_kinds: ['screenshot', 'trace', 'benchmark', 'unit_test'],
+      metrics_schema: [],
+    },
+    {
+      id: 'avatar-hair-asset-pipeline',
+      accepted_kinds: ['evidence', 'benchmark', 'screenshot', 'unit_test'],
+      metrics_schema: [],
+    },
+    {
+      id: 'authoring-governance-ci',
+      accepted_kinds: ['ci_check', 'architecture_rule', 'license_audit', 'unit_test'],
+      metrics_schema: [],
+    },
+  ],
+};
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -14,9 +35,9 @@ function json(data: unknown, status = 200) {
   });
 }
 
-function contender(index: number, result: string | null, proven = false) {
+function contender(index: number, result: string | null, proven = false, decisionId = 'D-1') {
   return {
-    id: `D-1:opt-${index}`,
+    id: `${decisionId}:opt-${index}`,
     label: `Build ${index}`,
     proof_attached: proven,
     automated_runs: [],
@@ -31,12 +52,31 @@ function contender(index: number, result: string | null, proven = false) {
   };
 }
 
+function decisionWith(id: string, overrides: Record<string, unknown> = {}) {
+  return {
+    id,
+    version: 4,
+    status: 'awaiting_real_surface',
+    surface: 'quest3-webxr-runtime',
+    question: `Which build for ${id}?`,
+    constraint_ids: ['CON-CLIN-03'],
+    current_head_sha: PR_SHA,
+    proof_attached: false,
+    settle_unlocked: false,
+    settleable_contender_id: null,
+    verified_head_sha: null,
+    contenders: [contender(1, null, false, id), contender(2, null, false, id)],
+    ...overrides,
+  };
+}
+
 function stateWith(decision: Record<string, unknown>) {
   return {
     project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
     viewer: { principal_id: 'own_patrick', role: 'owner' },
     intent: { purpose: 'Practice.', constraints: [] },
     locked_constraints: [],
+    profile: PROFILE,
     personas: [],
     // The first open PR belongs to another contender: its SHA must not be sent.
     pull_requests: [
@@ -54,21 +94,7 @@ function stateWith(decision: Record<string, unknown>) {
         changed_files: [],
       },
     ],
-    decisions: [
-      {
-        id: 'D-1',
-        version: 4,
-        status: 'awaiting_real_surface',
-        question: 'Which build?',
-        constraint_ids: ['CON-CLIN-03'],
-        current_head_sha: PR_SHA,
-        proof_attached: false,
-        settle_unlocked: false,
-        settleable_contender_id: null,
-        verified_head_sha: null,
-        ...decision,
-      },
-    ],
+    decisions: [decisionWith('D-1', decision)],
     receipts: [],
   };
 }
@@ -149,6 +175,7 @@ describe('Cage Match settlement binding', () => {
         expected_version: 4,
         winner_id: 'D-1:opt-2',
         head_sha: PROVEN_SHA,
+        kind: 'trace',
         review_surface: 'headset_worn',
       },
     });
@@ -164,6 +191,138 @@ describe('Cage Match settlement binding', () => {
     expect(failed).toHaveTextContent('verdict 1');
     expect(failed.closest('.card')).not.toHaveClass('green');
     expect(screen.getAllByTestId('struck-verdict-stamp')).toHaveLength(1);
+  });
+
+  it('lets the owner pick a later decision and carries it to the settle page', async () => {
+    const base = stateWith({});
+    consoleState = {
+      ...base,
+      decisions: [
+        decisionWith('D-1', {
+          question: 'Which build?',
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-1:opt-2',
+          verified_head_sha: PROVEN_SHA,
+          contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
+        }),
+        decisionWith('D-2', {
+          version: 7,
+          surface: 'avatar-hair-asset-pipeline',
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-2:opt-1',
+          verified_head_sha: SECOND_PROVEN_SHA,
+          contenders: [contender(1, 'pass', true, 'D-2'), contender(2, 'fail', false, 'D-2')],
+        }),
+      ],
+    };
+    const user = userEvent.setup();
+    renderAt('/owner');
+    const settle = await screen.findByTestId('settle-decision');
+    expect(settle).toHaveTextContent('SETTLE D-1 ON CONTENDER 2');
+
+    await user.selectOptions(screen.getByTestId('owner-decision-picker'), 'D-2');
+    expect(settle).toHaveTextContent('SETTLE D-2 ON CONTENDER 1');
+    expect(screen.getAllByTestId('cage-match-decision')[1]).toHaveAttribute(
+      'data-selected',
+      'true',
+    );
+    await user.click(settle);
+
+    expect(await screen.findByTestId('settle-decision-picker')).toHaveValue('D-2');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-2');
+    const confirm = screen.getByTestId('confirm-record-charter');
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(confirm);
+    await waitFor(() => expect(toolCalls).toHaveLength(1));
+    expect(toolCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: {
+        decision_id: 'D-2',
+        expected_version: 7,
+        winner_id: 'D-2:opt-1',
+        head_sha: SECOND_PROVEN_SHA,
+        // avatar-hair-asset-pipeline does not accept 'trace'.
+        kind: 'evidence',
+        review_surface: 'headset_worn',
+      },
+    });
+    expect(await screen.findByTestId('charter-recorded')).toHaveTextContent('D-2 recorded');
+  });
+
+  it('defaults the settle page to a later unlocked decision and sends an authoring kind', async () => {
+    const base = stateWith({});
+    consoleState = {
+      ...base,
+      decisions: [
+        decisionWith('D-1', {
+          question: 'Which build?',
+          contenders: [contender(1, 'fail'), contender(2, null)],
+        }),
+        decisionWith('D-2', {
+          version: 3,
+          surface: 'authoring-governance-ci',
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-2:opt-2',
+          verified_head_sha: SECOND_PROVEN_SHA,
+          contenders: [contender(1, 'fail', false, 'D-2'), contender(2, 'pass', true, 'D-2')],
+        }),
+      ],
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('D-2');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-2');
+
+    await user.selectOptions(picker, 'D-1');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-1');
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+    expect(toolCalls).toHaveLength(0);
+
+    await user.selectOptions(picker, 'D-2');
+    const confirm = screen.getByTestId('confirm-record-charter');
+    expect(confirm).toBeDisabled();
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    expect(confirm).toBeEnabled();
+    await user.click(confirm);
+    await waitFor(() => expect(toolCalls).toHaveLength(1));
+    expect(toolCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: {
+        decision_id: 'D-2',
+        expected_version: 3,
+        winner_id: 'D-2:opt-2',
+        head_sha: SECOND_PROVEN_SHA,
+        // authoring-governance-ci does not accept 'trace'.
+        kind: 'ci_check',
+        review_surface: 'headset_worn',
+      },
+    });
+  });
+
+  it('locks settlement when the surface has no accepted kind in the profile', async () => {
+    consoleState = stateWith({
+      surface: 'avatar-hair-asset-pipeline',
+      proof_attached: true,
+      settle_unlocked: true,
+      settleable_contender_id: 'D-1:opt-2',
+      verified_head_sha: PROVEN_SHA,
+      contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
+    });
+    // Replace the profile with one that omits this decision's surface.
+    (consoleState as { profile: unknown }).profile = {
+      surfaces: PROFILE.surfaces.filter((surface) => surface.id !== 'avatar-hair-asset-pipeline'),
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+    expect(await screen.findByTestId('settlement-diff')).toHaveTextContent('D-1');
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+    expect(toolCalls).toHaveLength(0);
   });
 
   it.each([

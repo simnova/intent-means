@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
+import {
+  Link,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from 'react-router-dom';
 import { AdminPage, AdminProjectPage } from './admin';
 import {
   type Bootstrap,
@@ -616,6 +624,65 @@ function settlementTarget(decision: ConsoleDecision | undefined) {
   return { contender, number: index + 1, headSha: decision.verified_head_sha };
 }
 
+// Default to the first decision settlement may actually submit, then the
+// first awaiting one. The picker can override either.
+function defaultDecision(decisions: ConsoleDecision[]) {
+  return (
+    decisions.find((item) => settlementTarget(item)) ??
+    decisions.find((item) => item.status === 'awaiting_real_surface') ??
+    decisions[0]
+  );
+}
+
+function selectedDecision(decisions: ConsoleDecision[], selectedId: string | null) {
+  return decisions.find((item) => item.id === selectedId) ?? defaultDecision(decisions);
+}
+
+// select_winner rejects any kind outside the decision surface's
+// accepted_kinds, so never fall back to a hard-coded kind: prefer 'trace'
+// only when the surface accepts it, otherwise its first accepted kind.
+function settlementKind(state: ConsoleState | null, decision: ConsoleDecision | undefined) {
+  const accepted =
+    state?.profile?.surfaces?.find((surface) => surface.id === decision?.surface)?.accepted_kinds ??
+    [];
+  const kinds = accepted.filter((kind) => typeof kind === 'string' && kind.length > 0);
+  return kinds.includes('trace') ? 'trace' : kinds[0];
+}
+
+function DecisionPicker({
+  decisions,
+  value,
+  onChange,
+  testId,
+}: {
+  decisions: ConsoleDecision[];
+  value: string;
+  onChange: (decisionId: string) => void;
+  testId: string;
+}) {
+  if (decisions.length <= 1) {
+    return null;
+  }
+  return (
+    <label style={{ display: 'block', marginTop: 12 }}>
+      Decision to settle
+      <select
+        data-testid={testId}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        style={{ display: 'block', marginTop: 8 }}
+      >
+        {decisions.map((item) => (
+          <option key={item.id} value={item.id}>
+            {item.id} · {item.status}
+            {settlementTarget(item) ? ' · settle unlocked' : ''} — {item.question}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 function OwnerPage({
   state,
   token,
@@ -627,8 +694,8 @@ function OwnerPage({
 }) {
   const navigate = useNavigate();
   const decisions = state?.decisions ?? [];
-  const decision =
-    decisions.find((item) => item.status === 'awaiting_real_surface') ?? decisions[0];
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const decision = selectedDecision(decisions, selectedId);
   const target = settlementTarget(decision);
   return (
     <section>
@@ -638,11 +705,18 @@ function OwnerPage({
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
       </p>
+      <DecisionPicker
+        decisions={decisions}
+        value={decision?.id ?? ''}
+        onChange={setSelectedId}
+        testId="owner-decision-picker"
+      />
       {decisions.map((item) => (
         <div
           key={item.id}
           className="card"
           data-testid="cage-match-decision"
+          data-selected={item.id === decision?.id ? 'true' : undefined}
           style={{ marginTop: 12 }}
         >
           <div className="kicker">
@@ -725,7 +799,13 @@ function OwnerPage({
           REQUEST HUMAN PROOF
         </ThrowSwitch>
         {target ? (
-          <ThrowSwitch testId="settle-decision" tone="go" onClick={() => navigate('/owner/settle')}>
+          <ThrowSwitch
+            testId="settle-decision"
+            tone="go"
+            onClick={() =>
+              navigate(`/owner/settle?decision=${encodeURIComponent(decision?.id ?? '')}`)
+            }
+          >
             SETTLE {decision?.id} ON CONTENDER {target.number}
           </ThrowSwitch>
         ) : (
@@ -755,9 +835,13 @@ function SettlePage({
   token: string;
   onDone: () => Promise<void>;
 }) {
-  const decision =
-    state?.decisions.find((item) => item.status === 'awaiting_real_surface') ?? state?.decisions[0];
+  const [searchParams] = useSearchParams();
+  // OwnerPage names the decision it was settling; the picker can change it.
+  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get('decision'));
+  const decisions = state?.decisions ?? [];
+  const decision = selectedDecision(decisions, selectedId);
   const target = settlementTarget(decision);
+  const kind = settlementKind(state, decision);
   const sealed = decision?.status === 'certified' || target !== null;
   const rationale = target
     ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
@@ -767,6 +851,12 @@ function SettlePage({
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
+
+  function pickDecision(decisionId: string) {
+    setSelectedId(decisionId);
+    setError(null);
+    setReviewSurfaceChoice(null);
+  }
   const selfModel = state?.project.id === 'prj_intentmeans';
 
   async function recordCharter() {
@@ -783,13 +873,18 @@ function SettlePage({
           'Choose the review surface (web-reviewed or headset-worn) before settling.',
         );
       }
+      if (!kind) {
+        throw new Error(
+          `No accepted evidence kind for surface ${decision.surface ?? 'unknown'} in the console profile.`,
+        );
+      }
       await callTool(token, 'select_winner', {
         decision_id: decision.id,
         expected_version: decision.version,
         result: 'pass',
         winner_id: target.contender.id,
         head_sha: target.headSha,
-        kind: 'trace',
+        kind,
         rationale,
         assumptions: [
           reviewSurfaceChoice === 'headset_worn' ? 'worn Quest 3' : 'web-reviewed in browser',
@@ -856,6 +951,12 @@ function SettlePage({
           ))}
         </div>
       ) : null}
+      <DecisionPicker
+        decisions={decisions}
+        value={decision?.id ?? ''}
+        onChange={pickDecision}
+        testId="settle-decision-picker"
+      />
       {decision ? (
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
@@ -871,14 +972,14 @@ function SettlePage({
             <ThrowSwitch
               testId="confirm-record-charter"
               tone="go"
-              disabled={!target || !reviewSurfaceChoice}
+              disabled={!target || !kind || !reviewSurfaceChoice}
               onClick={() => void recordCharter()}
             >
               CONFIRM & RECORD IN CHARTER
             </ThrowSwitch>
-            {recordedId || decision.status === 'certified' ? (
+            {recordedId === decision.id || decision.status === 'certified' ? (
               <p data-testid="charter-recorded" role="status">
-                {recordedId ?? decision.id} recorded in the Living Charter.
+                {decision.id} recorded in the Living Charter.
               </p>
             ) : null}
             {error ? <p role="alert">{error}</p> : null}
