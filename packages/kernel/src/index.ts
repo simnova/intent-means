@@ -73,6 +73,7 @@ export { type PathTreeLookup, pathTreeSha } from './path-tree-sha.js';
 export {
   anyPathMatches,
   filterRepoPrefixes,
+  globMatch,
   normalizePrefix,
   pathCoveredByPrefixes,
   pathGroupFor,

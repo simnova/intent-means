@@ -82,11 +82,16 @@ function globToRegExp(glob: string): RegExp {
   for (let i = 0; i < glob.length; i += 1) {
     const char = glob[i];
     if (char === '*' && glob[i + 1] === '*') {
+      const atSegmentStart = i === 0 || glob[i - 1] === '/';
+      if (atSegmentStart && glob[i + 2] === '/') {
+        // "**/" is a whole segment: match zero or more whole directory
+        // segments, so what follows must start at a segment boundary.
+        pattern += '(?:[^/]+/)*';
+        i += 2;
+        continue;
+      }
       pattern += '.*';
       i += 1;
-      if (glob[i + 1] === '/') {
-        i += 1;
-      }
       continue;
     }
     if (char === '*') {
