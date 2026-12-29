@@ -393,10 +393,19 @@ summary:focus-visible {
 }
 
 /* Admin */
+.table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-block: 4px;
+  scroll-padding: 8px;
+}
 .fi-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
+}
+.table-scroll .fi-table {
+  min-width: 640px;
 }
 .fi-table th,
 .fi-table td {

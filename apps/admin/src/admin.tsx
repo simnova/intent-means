@@ -209,47 +209,49 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
         {!loaded ? null : invites.length === 0 ? (
           <p className="mono">No pending invites.</p>
         ) : (
-          <table className="fi-table">
-            <thead>
-              <tr>
-                <th>Project</th>
-                <th>Role</th>
-                <th>Invited as</th>
-                <th>Expires</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {invites.map((inv) => (
-                <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
-                  <td>{inv.project_name}</td>
-                  <td>
-                    <RoleLabel role={inv.role} />
-                  </td>
-                  <td className="mono">{inv.github_login}</td>
-                  <td className="mono">{inv.expires_at}</td>
-                  <td>
-                    <button
-                      className="switch"
-                      type="button"
-                      onClick={() => void onAccept(inv.id)}
-                      data-testid={`accept-invite-${inv.id}`}
-                    >
-                      ACCEPT
-                    </button>{' '}
-                    <button
-                      className="switch"
-                      type="button"
-                      onClick={() => void onDecline(inv.id)}
-                      data-testid={`decline-invite-${inv.id}`}
-                    >
-                      DECLINE
-                    </button>
-                  </td>
+          <div className="table-scroll">
+            <table className="fi-table">
+              <thead>
+                <tr>
+                  <th>Project</th>
+                  <th>Role</th>
+                  <th>Invited as</th>
+                  <th>Expires</th>
+                  <th>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {invites.map((inv) => (
+                  <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
+                    <td>{inv.project_name}</td>
+                    <td>
+                      <RoleLabel role={inv.role} />
+                    </td>
+                    <td className="mono">{inv.github_login}</td>
+                    <td className="mono">{inv.expires_at}</td>
+                    <td>
+                      <button
+                        className="switch"
+                        type="button"
+                        onClick={() => void onAccept(inv.id)}
+                        data-testid={`accept-invite-${inv.id}`}
+                      >
+                        ACCEPT
+                      </button>{' '}
+                      <button
+                        className="switch"
+                        type="button"
+                        onClick={() => void onDecline(inv.id)}
+                        data-testid={`decline-invite-${inv.id}`}
+                      >
+                        DECLINE
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 
@@ -517,47 +519,49 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
 
       <div className="card" style={{ marginTop: 16 }}>
         <div className="kicker">MEMBERS</div>
-        <table className="fi-table" data-testid="members-table">
-          <thead>
-            <tr>
-              <th>Principal</th>
-              <th>GitHub login</th>
-              <th>GitHub ID</th>
-              <th>Role</th>
-              <th>Status</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {members.map((m) => (
-              <tr key={m.principal_id}>
-                <td className="mono">{m.principal_id}</td>
-                <td className="mono">{m.github_login ?? '—'}</td>
-                <td className="mono">{m.github_user_id ?? '—'}</td>
-                <td>
-                  <RoleLabel role={m.role} />
-                </td>
-                <td>
-                  <StatusLabel status={m.status} />
-                </td>
-                <td>
-                  {isOwner && m.status !== 'revoked' ? (
-                    <button
-                      className="switch"
-                      type="button"
-                      onClick={() => void onRevokeMember(m.principal_id)}
-                      data-testid={`revoke-member-${m.principal_id}`}
-                    >
-                      REVOKE
-                    </button>
-                  ) : (
-                    <span className="mono">—</span>
-                  )}
-                </td>
+        <div className="table-scroll">
+          <table className="fi-table" data-testid="members-table">
+            <thead>
+              <tr>
+                <th>Principal</th>
+                <th>GitHub login</th>
+                <th>GitHub ID</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Action</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {members.map((m) => (
+                <tr key={m.principal_id}>
+                  <td className="mono">{m.principal_id}</td>
+                  <td className="mono">{m.github_login ?? '—'}</td>
+                  <td className="mono">{m.github_user_id ?? '—'}</td>
+                  <td>
+                    <RoleLabel role={m.role} />
+                  </td>
+                  <td>
+                    <StatusLabel status={m.status} />
+                  </td>
+                  <td>
+                    {isOwner && m.status !== 'revoked' ? (
+                      <button
+                        className="switch"
+                        type="button"
+                        onClick={() => void onRevokeMember(m.principal_id)}
+                        data-testid={`revoke-member-${m.principal_id}`}
+                      >
+                        REVOKE
+                      </button>
+                    ) : (
+                      <span className="mono">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       <div className="card" style={{ marginTop: 16 }}>
@@ -628,51 +632,53 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
           </form>
         ) : null}
         {!tokensError ? (
-          <table className="fi-table" data-testid="tokens-table">
-            <thead>
-              <tr>
-                <th>Token</th>
-                <th>Principal</th>
-                <th>Role</th>
-                <th>Issued by</th>
-                <th>Expires</th>
-                <th>Status</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tokens.map((t) => (
-                <tr key={t.id}>
-                  <td className="mono">{t.id}</td>
-                  <td className="mono">
-                    {t.principal_id} {t.github_login ? `(${t.github_login})` : ''}
-                  </td>
-                  <td>
-                    <RoleLabel role={t.principal_role} />
-                  </td>
-                  <td className="mono">{t.issued_by ?? '—'}</td>
-                  <td className="mono">{t.expires_at}</td>
-                  <td>
-                    <StatusLabel status={t.status} />
-                  </td>
-                  <td>
-                    {isOwner && t.status === 'active' ? (
-                      <button
-                        className="switch"
-                        type="button"
-                        onClick={() => void onRevokeToken(t.id)}
-                        data-testid={`revoke-token-${t.id}`}
-                      >
-                        REVOKE
-                      </button>
-                    ) : (
-                      <span className="mono">—</span>
-                    )}
-                  </td>
+          <div className="table-scroll">
+            <table className="fi-table" data-testid="tokens-table">
+              <thead>
+                <tr>
+                  <th>Token</th>
+                  <th>Principal</th>
+                  <th>Role</th>
+                  <th>Issued by</th>
+                  <th>Expires</th>
+                  <th>Status</th>
+                  <th>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {tokens.map((t) => (
+                  <tr key={t.id}>
+                    <td className="mono">{t.id}</td>
+                    <td className="mono">
+                      {t.principal_id} {t.github_login ? `(${t.github_login})` : ''}
+                    </td>
+                    <td>
+                      <RoleLabel role={t.principal_role} />
+                    </td>
+                    <td className="mono">{t.issued_by ?? '—'}</td>
+                    <td className="mono">{t.expires_at}</td>
+                    <td>
+                      <StatusLabel status={t.status} />
+                    </td>
+                    <td>
+                      {isOwner && t.status === 'active' ? (
+                        <button
+                          className="switch"
+                          type="button"
+                          onClick={() => void onRevokeToken(t.id)}
+                          data-testid={`revoke-token-${t.id}`}
+                        >
+                          REVOKE
+                        </button>
+                      ) : (
+                        <span className="mono">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : null}
       </div>
 
@@ -772,51 +778,53 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
           </form>
         ) : null}
         {!invitesError ? (
-          <table className="fi-table" data-testid="invites-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>GitHub login</th>
-                <th>GitHub ID</th>
-                <th>Role</th>
-                <th>Closer scope</th>
-                <th>Status</th>
-                <th>Expires</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {invites.map((inv) => (
-                <tr key={inv.id}>
-                  <td className="mono">{inv.id}</td>
-                  <td className="mono">{inv.github_login}</td>
-                  <td className="mono">{inv.github_user_id}</td>
-                  <td>
-                    <RoleLabel role={inv.role} />
-                  </td>
-                  <td className="mono">{closerScopeText(inv)}</td>
-                  <td>
-                    <StatusLabel status={inv.status} />
-                  </td>
-                  <td className="mono">{inv.expires_at}</td>
-                  <td>
-                    {isOwner && inv.status === 'pending' ? (
-                      <button
-                        className="switch"
-                        type="button"
-                        onClick={() => void onRevokeInvite(inv.id)}
-                        data-testid={`revoke-invite-${inv.id}`}
-                      >
-                        REVOKE
-                      </button>
-                    ) : (
-                      <span className="mono">—</span>
-                    )}
-                  </td>
+          <div className="table-scroll">
+            <table className="fi-table" data-testid="invites-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>GitHub login</th>
+                  <th>GitHub ID</th>
+                  <th>Role</th>
+                  <th>Closer scope</th>
+                  <th>Status</th>
+                  <th>Expires</th>
+                  <th>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {invites.map((inv) => (
+                  <tr key={inv.id}>
+                    <td className="mono">{inv.id}</td>
+                    <td className="mono">{inv.github_login}</td>
+                    <td className="mono">{inv.github_user_id}</td>
+                    <td>
+                      <RoleLabel role={inv.role} />
+                    </td>
+                    <td className="mono">{closerScopeText(inv)}</td>
+                    <td>
+                      <StatusLabel status={inv.status} />
+                    </td>
+                    <td className="mono">{inv.expires_at}</td>
+                    <td>
+                      {isOwner && inv.status === 'pending' ? (
+                        <button
+                          className="switch"
+                          type="button"
+                          onClick={() => void onRevokeInvite(inv.id)}
+                          data-testid={`revoke-invite-${inv.id}`}
+                        >
+                          REVOKE
+                        </button>
+                      ) : (
+                        <span className="mono">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : null}
       </div>
     </section>
