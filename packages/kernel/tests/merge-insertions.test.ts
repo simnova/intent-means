@@ -1610,7 +1610,15 @@ describe('exported variable declarations', () => {
   });
 
   it('fails closed when an ambiguous exported name faces a declared name', () => {
-    expectExportRefused(['export const \\u0062 = 1;'], ['const b = 2;'], ['b']);
+    // The escape spells `b`, so this pair is a real redeclaration.
+    const content = diff3Text({ ours: ['export const \\u0062 = 1;'], theirs: ['const b = 2;'] });
+    const result = combineDiff3Insertions(content, { filePath: 'src/barrel.ts' });
+    expect(result.sections[0]).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames: ['b'],
+    });
+    expectExportRefused(['export const \\u0062 = 1;'], ['const c = 2;'], ['c']);
   });
 
   it('sorts multiple conflicting declared names', () => {
@@ -2699,4 +2707,98 @@ describe('Go independent insertions that must still resolve', () => {
       expect(result.hasConflicts).toBe(false);
     });
   }
+});
+
+describe('declarations read by the parser', () => {
+  const combine = (ours: string[], theirs: string[], filePath = 'x.ts') =>
+    combineDiff3Insertions(diff3Text({ ours, theirs }), { filePath, order: 'ours-first' })
+      .sections[0];
+
+  it.each([
+    {
+      name: 'a generic call in a default value',
+      ours: ['const { a, b = new Map<string, number>() } = x;'],
+      theirs: ['const a = 1;'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'a var hoisted out of a block',
+      ours: ['if (z) { var a = 1 }'],
+      theirs: ['const a = 2;'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'non-ASCII binding names',
+      ours: ['const { é } = x;'],
+      theirs: ['const é = 1;'],
+      conflictingNames: ['é'],
+    },
+    {
+      name: 'using declarations',
+      ours: ['using a = open();'],
+      theirs: ['using a = openOther();'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'case clauses sharing the switch scope',
+      ours: ['case 1:', '  const { a } = x;', '  break;'],
+      theirs: ['case 2:', '  const a = 1;', '  break;'],
+      conflictingNames: ['a'],
+    },
+    {
+      name: 'a fragment with a return',
+      ours: ['const { a } = x;', 'return a;'],
+      theirs: ['const a = 1;'],
+      conflictingNames: ['a'],
+    },
+  ])('clashes on $name', ({ ours, theirs, conflictingNames }) => {
+    expect(combine(ours, theirs)).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+      conflictingNames,
+    });
+  });
+
+  it('leaves declarations that do not parse conflicted', () => {
+    expect(combine(['else const = 1;'], ['const a = 2;'])).toMatchObject({
+      resolved: false,
+      reason: 'duplicate-declaration',
+    });
+  });
+
+  it.each([
+    {
+      name: 'functions destructuring the same prop',
+      ours: ['function alpha(props) {', '  const { x } = props;', '}'],
+      theirs: ['function beta(props) {', '  const { x } = props;', '}'],
+    },
+    {
+      name: 'object methods declaring the same local',
+      ours: ['alpha() {', '  const x = 1;', '},'],
+      theirs: ['beta() {', '  const x = 2;', '},'],
+    },
+    {
+      name: 'a fragment without declarations that does not parse',
+      ours: ['case 1:', '  alpha();'],
+      theirs: ['case 2:', '  beta();'],
+    },
+    {
+      name: 'else branches with their own locals',
+      ours: ['else if (a) { const x = 1; }'],
+      theirs: ['else if (b) { const x = 2; }'],
+    },
+    {
+      name: 'chained calls with their own locals',
+      ours: ['.then(() => { const x = 1; })'],
+      theirs: ['.catch(() => { const x = 2; })'],
+    },
+  ])('combines $name', ({ ours, theirs }) => {
+    expect(combine(ours, theirs)).toMatchObject({ resolved: true });
+  });
+
+  it('combines large insertions', () => {
+    const side = (prefix: string) =>
+      Array.from({ length: 8000 }, (_, index) => `const ${prefix}${index} = ${index};`);
+    expect(combine(side('alpha'), side('beta'))).toMatchObject({ resolved: true });
+  });
 });

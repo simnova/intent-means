@@ -11,6 +11,13 @@
  * combiner, which is all-or-nothing.
  */
 
+import type {
+  BindingPattern,
+  BindingRestElement,
+  Directive,
+  Statement,
+  VariableDeclaration,
+} from 'oxc-parser';
 import {
   type CombinedSectionResult,
   type CombineInsertionsOptions,
@@ -27,6 +34,7 @@ import {
 import {
   extractExportedVariableNames,
   isRegexStart,
+  skipLiteralAt,
   skipRegex,
 } from './merge-insertions-exports.js';
 import {
@@ -134,559 +142,135 @@ function addImportNames(text: string, names: Set<string>): void {
   }
 }
 
-interface BindingPatternResult {
-  next: number;
-  ok: boolean;
+const DECLARATION_WORD = /\b(?:const|let|var|using)\b/;
+
+// An insertion can be a fragment that only parses inside its surroundings.
+const WRAPPERS: ReadonlyArray<readonly [open: string, close: string]> = [
+  ['', ''],
+  ['async function* _() {', '}'],
+  ['switch (_) {', '}'],
+  ['class _ {', '}'],
+  ['({', '})'],
+  ['[', ']'],
+  ['(<>', '</>)'],
+  ['if (_) {}', ''], // an `else` branch
+  ['_', ''], // a continued method chain
+];
+
+// Loaded on first use, and invisible to bundlers: oxc-parser is a native
+// binary that must stay out of applications that only import other parts of
+// the kernel.
+function loadParser(): typeof import('oxc-parser') {
+  const { createRequire } = process.getBuiltinModule('node:module');
+  return createRequire(import.meta.url)('oxc-parser') as typeof import('oxc-parser');
 }
 
-function skipBindingWhitespace(text: string, start: number): number {
-  let index = start;
-  while (index < text.length && /\s/.test(text[index] ?? '')) {
-    index += 1;
+function parserLanguages(filePath: string | undefined): Array<'ts' | 'tsx' | 'jsx'> {
+  if (filePath === undefined) {
+    return ['tsx', 'ts'];
   }
-  return index;
-}
-
-function readBindingIdentifier(text: string, start: number): { name: string; next: number } | null {
-  const match = IDENTIFIER_AT_START.exec(text.slice(start));
-  if (match?.[1] === undefined) {
-    return null;
+  if (/\.[mc]?ts$/i.test(filePath)) {
+    return ['ts'];
   }
-  return { name: match[1], next: start + match[1].length };
+  return /\.tsx$/i.test(filePath) ? ['tsx'] : ['jsx'];
 }
 
-function isBindingNameTerminatorProblem(text: string, index: number): boolean {
-  if (index >= text.length) {
-    return false;
-  }
-  const ch = text[index] ?? '';
-  return ch === '\\' || ch.charCodeAt(0) > 127;
-}
-
-function skipQuotedBindingLiteral(text: string, start: number): number {
-  const quote = text[start] ?? '';
-  let index = start + 1;
-  while (index < text.length) {
-    const ch = text[index] ?? '';
-    if (ch === '\\') {
-      index += 2;
-    } else if (ch === quote || ch === '\n') {
-      return ch === quote ? index + 1 : index;
-    } else {
-      index += 1;
+function addPatternNames(node: unknown, names: Set<string>): void {
+  const pattern = node as BindingPattern | BindingRestElement;
+  if (pattern.type === 'Identifier') {
+    names.add(pattern.name);
+  } else if (pattern.type === 'AssignmentPattern') {
+    addPatternNames(pattern.left, names);
+  } else if (pattern.type === 'RestElement') {
+    addPatternNames(pattern.argument, names);
+  } else if (pattern.type === 'ArrayPattern') {
+    for (const element of pattern.elements) {
+      if (element !== null) {
+        addPatternNames(element, names);
+      }
+    }
+  } else {
+    for (const property of pattern.properties) {
+      addPatternNames(property.type === 'RestElement' ? property : property.value, names);
     }
   }
-  return index;
 }
 
-function skipBindingLiteralAt(text: string, index: number): number | null {
-  const ch = text[index] ?? '';
-  if (ch === "'" || ch === '"') {
-    return skipQuotedBindingLiteral(text, index);
+// `var` is hoisted out of blocks, loops and labels, but not out of functions,
+// classes or namespaces.
+function addHoistedVarNames(node: unknown, names: Set<string>): void {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      addHoistedVarNames(child, names);
+    }
+    return;
   }
-  if (ch === '`') {
-    return skipTemplateBindingLiteral(text, index);
+  if (typeof node !== 'object' || node === null) {
+    return;
   }
-  if (ch === '/' && isRegexStart(text, index)) {
-    return skipRegex(text, index);
+  const { type } = node as { type?: string };
+  if (type !== undefined && /Function|Class|TSModule/.test(type)) {
+    return;
+  }
+  const declaration = node as VariableDeclaration;
+  if (declaration.type === 'VariableDeclaration' && declaration.kind === 'var') {
+    for (const declarator of declaration.declarations) {
+      addPatternNames(declarator.id, names);
+    }
+  }
+  for (const child of Object.values(node)) {
+    addHoistedVarNames(child, names);
+  }
+}
+
+function addScopeNames(statements: ReadonlyArray<Statement | Directive>, names: Set<string>): void {
+  for (const statement of statements) {
+    const node = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+    if (node?.type === 'VariableDeclaration') {
+      for (const declarator of node.declarations) {
+        addPatternNames(declarator.id, names);
+      }
+    }
+  }
+  addHoistedVarNames(statements, names);
+}
+
+/**
+ * Variables one side binds in the scope it is inserted into: its top-level
+ * declarations and hoisted `var`s. `null` when the side declares something but
+ * does not parse, so its names are unknown.
+ */
+function variableNames(lines: string[], filePath: string | undefined): Set<string> | null {
+  const text = lines.join('\n');
+  const names = new Set<string>();
+  if (!DECLARATION_WORD.test(stripCommentsPreservingStrings(text))) {
+    return names;
+  }
+  const { parseSync } = loadParser();
+  for (const [open, close] of WRAPPERS) {
+    for (const lang of parserLanguages(filePath)) {
+      const { program, errors } = parseSync(`side.${lang}`, `${open}\n${text}\n${close}`, {
+        lang,
+        sourceType: 'module',
+      });
+      if (errors.length > 0) {
+        continue;
+      }
+      const [first] = program.body;
+      if (open.startsWith('async') && first?.type === 'FunctionDeclaration') {
+        addScopeNames(first.body?.body ?? [], names);
+      } else if (first?.type === 'SwitchStatement') {
+        // Case clauses share one scope.
+        addScopeNames(
+          first.cases.flatMap((clause) => clause.consequent),
+          names,
+        );
+      }
+      addScopeNames(program.body, names);
+      return names;
+    }
   }
   return null;
-}
-
-function skipTemplateBindingExpression(text: string, start: number): number {
-  let depth = 1;
-  let index = start;
-  while (index < text.length) {
-    const literal = skipBindingLiteralAt(text, index);
-    if (literal !== null) {
-      index = literal;
-      continue;
-    }
-    const ch = text[index] ?? '';
-    if (ch === '{') {
-      depth += 1;
-    } else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return index + 1;
-      }
-    }
-    index += 1;
-  }
-  return index;
-}
-
-function skipTemplateBindingLiteral(text: string, start: number): number {
-  let index = start + 1;
-  while (index < text.length) {
-    const ch = text[index] ?? '';
-    if (ch === '\\') {
-      index += 2;
-    } else if (ch === '`') {
-      return index + 1;
-    } else if (ch === '$' && text[index + 1] === '{') {
-      index = skipTemplateBindingExpression(text, index + 2);
-    } else {
-      index += 1;
-    }
-  }
-  return index;
-}
-
-function skipBalancedBindingBracket(text: string, start: number): BindingPatternResult {
-  let depth = 0;
-  let index = start;
-  while (index < text.length) {
-    const literal = skipBindingLiteralAt(text, index);
-    if (literal !== null) {
-      index = literal;
-      continue;
-    }
-    const ch = text[index] ?? '';
-    if (ch === '(' || ch === '[' || ch === '{') {
-      depth += 1;
-    } else if (ch === ')' || ch === ']' || ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return { next: index + 1, ok: true };
-      }
-      if (depth < 0) {
-        return { next: index, ok: false };
-      }
-    }
-    index += 1;
-  }
-  return { next: index, ok: false };
-}
-
-function skipUntilBindingPatternDelimiter(text: string, start: number): number {
-  let depth = 0;
-  let index = start;
-  while (index < text.length) {
-    const literal = skipBindingLiteralAt(text, index);
-    if (literal !== null) {
-      index = literal;
-      continue;
-    }
-    const ch = text[index] ?? '';
-    if (depth === 0 && (ch === ',' || ch === ')' || ch === ']' || ch === '}')) {
-      return index;
-    }
-    if (ch === '(' || ch === '[' || ch === '{') {
-      depth += 1;
-    } else if (ch === ')' || ch === ']' || ch === '}') {
-      depth = Math.max(0, depth - 1);
-    }
-    index += 1;
-  }
-  return index;
-}
-
-function parseBindingTarget(text: string, start: number, names: Set<string>): BindingPatternResult {
-  const index = skipBindingWhitespace(text, start);
-  if (index >= text.length) {
-    return { next: index, ok: false };
-  }
-  const ch = text[index] ?? '';
-  if (ch === '{') {
-    return parseObjectBindingPattern(text, index, names);
-  }
-  if (ch === '[') {
-    return parseArrayBindingPattern(text, index, names);
-  }
-  const identifier = readBindingIdentifier(text, index);
-  if (identifier === null || isBindingNameTerminatorProblem(text, identifier.next)) {
-    return { next: identifier?.next ?? index, ok: false };
-  }
-  names.add(identifier.name);
-  return { next: identifier.next, ok: true };
-}
-
-function parseObjectBindingElement(
-  text: string,
-  start: number,
-  names: Set<string>,
-): BindingPatternResult {
-  const ch = text[start] ?? '';
-  if (ch === "'" || ch === '"') {
-    const cursor = skipBindingWhitespace(text, skipQuotedBindingLiteral(text, start));
-    if (text[cursor] !== ':') {
-      return { next: cursor, ok: false };
-    }
-    return parseBindingTarget(text, cursor + 1, names);
-  }
-  if (ch === '[') {
-    const balanced = skipBalancedBindingBracket(text, start);
-    if (!balanced.ok) {
-      return balanced;
-    }
-    const cursor = skipBindingWhitespace(text, balanced.next);
-    if (text[cursor] !== ':') {
-      return { next: cursor, ok: false };
-    }
-    return parseBindingTarget(text, cursor + 1, names);
-  }
-  if (/[0-9]/.test(ch)) {
-    const match = /^[0-9][0-9A-Za-z._]*/.exec(text.slice(start));
-    if (match === null) {
-      return { next: start, ok: false };
-    }
-    const cursor = skipBindingWhitespace(text, start + match[0].length);
-    if (text[cursor] !== ':') {
-      return { next: cursor, ok: false };
-    }
-    return parseBindingTarget(text, cursor + 1, names);
-  }
-  const identifier = readBindingIdentifier(text, start);
-  if (identifier === null || isBindingNameTerminatorProblem(text, identifier.next)) {
-    return { next: identifier?.next ?? start, ok: false };
-  }
-  const cursor = skipBindingWhitespace(text, identifier.next);
-  if (text[cursor] === ':') {
-    return parseBindingTarget(text, cursor + 1, names);
-  }
-  names.add(identifier.name);
-  return { next: identifier.next, ok: true };
-}
-
-function parseObjectBindingPattern(
-  text: string,
-  start: number,
-  names: Set<string>,
-): BindingPatternResult {
-  let index = start + 1;
-  while (true) {
-    index = skipBindingWhitespace(text, index);
-    if (index >= text.length) {
-      return { next: index, ok: false };
-    }
-    const ch = text[index] ?? '';
-    if (ch === '}') {
-      return { next: index + 1, ok: true };
-    }
-    if (ch === ',') {
-      index += 1;
-      continue;
-    }
-    const parsed = text.startsWith('...', index)
-      ? parseBindingTarget(text, index + 3, names)
-      : parseObjectBindingElement(text, index, names);
-    if (!parsed.ok) {
-      return parsed;
-    }
-    index = skipBindingWhitespace(text, parsed.next);
-    if (text[index] === '=') {
-      index = skipUntilBindingPatternDelimiter(text, index + 1);
-    }
-    index = skipBindingWhitespace(text, index);
-    if (index >= text.length) {
-      return { next: index, ok: false };
-    }
-    const delimiter = text[index] ?? '';
-    if (delimiter !== ',' && delimiter !== '}') {
-      return { next: index, ok: false };
-    }
-  }
-}
-
-function parseArrayBindingPattern(
-  text: string,
-  start: number,
-  names: Set<string>,
-): BindingPatternResult {
-  let index = start + 1;
-  while (true) {
-    index = skipBindingWhitespace(text, index);
-    if (index >= text.length) {
-      return { next: index, ok: false };
-    }
-    const ch = text[index] ?? '';
-    if (ch === ']') {
-      return { next: index + 1, ok: true };
-    }
-    if (ch === ',') {
-      index += 1;
-      continue;
-    }
-    const parsed = text.startsWith('...', index)
-      ? parseBindingTarget(text, index + 3, names)
-      : parseBindingTarget(text, index, names);
-    if (!parsed.ok) {
-      return parsed;
-    }
-    index = skipBindingWhitespace(text, parsed.next);
-    if (text[index] === '=') {
-      index = skipUntilBindingPatternDelimiter(text, index + 1);
-    }
-    index = skipBindingWhitespace(text, index);
-    if (index >= text.length) {
-      return { next: index, ok: false };
-    }
-    const delimiter = text[index] ?? '';
-    if (delimiter !== ',' && delimiter !== ']') {
-      return { next: index, ok: false };
-    }
-  }
-}
-
-function isBindingFollower(text: string, end: number): boolean {
-  let cursor = end;
-  while (cursor < text.length && ' \t\r'.includes(text[cursor] ?? '')) {
-    cursor += 1;
-  }
-  if (cursor >= text.length) {
-    return true;
-  }
-  const ch = text[cursor] ?? '';
-  if (ch === ':') {
-    return true;
-  }
-  if (ch === '=') {
-    const next = text[cursor + 1] ?? '';
-    return next !== '=' && next !== '>';
-  }
-  if (ch === '\n') {
-    const after = skipBindingWhitespace(text, cursor);
-    if (after >= text.length) {
-      return true;
-    }
-    const afterCh = text[after] ?? '';
-    if (afterCh === ':') {
-      return true;
-    }
-    if (afterCh === '=') {
-      const next = text[after + 1] ?? '';
-      return next !== '=' && next !== '>';
-    }
-    // Automatic semicolon insertion ends this declarator.
-    return true;
-  }
-  return ch === ',' || ch === ';' || ch === '!' || ch === ')' || ch === ']' || ch === '}';
-}
-
-function looksLikeBindingDeclarator(text: string, start: number): boolean {
-  const tentative = new Set<string>();
-  const parsed = parseBindingTarget(text, start, tentative);
-  if (!parsed.ok) {
-    return false;
-  }
-  return isBindingFollower(text, parsed.next);
-}
-
-const DECLARATION_STATEMENT_KEYWORDS = new Set([
-  'abstract',
-  'async',
-  'class',
-  'const',
-  'declare',
-  'enum',
-  'export',
-  'function',
-  'import',
-  'interface',
-  'let',
-  'namespace',
-  'type',
-  'var',
-]);
-
-function isStatementStartAfterNewline(text: string, index: number): boolean {
-  const cursor = skipBindingWhitespace(text, index + 1);
-  const word = readBindingIdentifier(text, cursor);
-  return word !== null && DECLARATION_STATEMENT_KEYWORDS.has(word.name);
-}
-
-interface DeclaratorTailResult {
-  nextDeclarator: boolean;
-  index: number;
-}
-
-function scanDeclaratorTail(text: string, start: number): DeclaratorTailResult {
-  let depth = 0;
-  let angleDepth = 0;
-  let seenInitializer = false;
-  let index = start;
-  while (index < text.length) {
-    const literal = skipBindingLiteralAt(text, index);
-    if (literal !== null) {
-      index = literal;
-      continue;
-    }
-    const ch = text[index] ?? '';
-    const previous = index > 0 ? (text[index - 1] ?? '') : '';
-    if (depth === 0 && angleDepth === 0) {
-      if (ch === ',') {
-        const candidateStart = skipBindingWhitespace(text, index + 1);
-        if (candidateStart < text.length && looksLikeBindingDeclarator(text, candidateStart)) {
-          return { nextDeclarator: true, index };
-        }
-        index += 1;
-        continue;
-      }
-      if (ch === ';') {
-        return { nextDeclarator: false, index };
-      }
-      if (ch === '\n' && isStatementStartAfterNewline(text, index)) {
-        return { nextDeclarator: false, index };
-      }
-      if (ch === '=') {
-        const next = text[index + 1] ?? '';
-        if (next !== '=' && next !== '>' && !'<>!'.includes(previous)) {
-          seenInitializer = true;
-        }
-      }
-    }
-    if (!seenInitializer && depth === 0) {
-      if (ch === '<') {
-        angleDepth += 1;
-      } else if (ch === '>' && angleDepth > 0 && previous !== '=') {
-        angleDepth -= 1;
-      }
-    }
-    if (ch === '(' || ch === '[' || ch === '{') {
-      depth += 1;
-    } else if (ch === ')' || ch === ']' || ch === '}') {
-      if (depth === 0) {
-        return { nextDeclarator: false, index };
-      }
-      depth -= 1;
-    }
-    index += 1;
-  }
-  return { nextDeclarator: false, index };
-}
-
-interface BindingPatternRange {
-  start: number;
-  end: number;
-}
-
-function parseVariableDeclaration(
-  text: string,
-  start: number,
-  kind: string,
-  names: Set<string>,
-  patternRanges?: BindingPatternRange[],
-): number {
-  const firstWord = readBindingIdentifier(text, skipBindingWhitespace(text, start));
-  if (kind === 'const' && firstWord?.name === 'enum') {
-    return start;
-  }
-  let index = start;
-  while (true) {
-    const tentative = new Set<string>();
-    const targetStart = skipBindingWhitespace(text, index);
-    const parsed = parseBindingTarget(text, index, tentative);
-    if (!parsed.ok) {
-      return parsed.next;
-    }
-    const targetCh = text[targetStart] ?? '';
-    if ((targetCh === '{' || targetCh === '[') && patternRanges !== undefined) {
-      patternRanges.push({ start: targetStart, end: parsed.next });
-    }
-    if (!isBindingFollower(text, parsed.next)) {
-      return parsed.next;
-    }
-    for (const name of tentative) {
-      names.add(name);
-    }
-    const tail = scanDeclaratorTail(text, parsed.next);
-    if (!tail.nextDeclarator) {
-      return tail.index;
-    }
-    index = tail.index + 1;
-  }
-}
-
-function isVariableDeclarationStart(text: string, start: number): boolean {
-  const lineStart = text.lastIndexOf('\n', start - 1) + 1;
-  const beforeOnLine = text.slice(lineStart, start);
-  if (/^[ \t\r]*$/.test(beforeOnLine)) {
-    return true;
-  }
-  let cursor = start - 1;
-  while (cursor >= lineStart && ' \t\r'.includes(text[cursor] ?? '')) {
-    cursor -= 1;
-  }
-  if (cursor < lineStart) {
-    return true;
-  }
-  const ch = text[cursor] ?? '';
-  if (ch === ';' || ch === '}') {
-    return true;
-  }
-  if (/[A-Za-z0-9_$]/.test(ch)) {
-    let wordStart = cursor;
-    while (wordStart >= lineStart && /[A-Za-z0-9_$]/.test(text[wordStart] ?? '')) {
-      wordStart -= 1;
-    }
-    const word = text.slice(wordStart + 1, cursor + 1);
-    return word === 'export' || word === 'declare';
-  }
-  return false;
-}
-
-// Only bindings at the top level of the inserted text can clash when both
-// sides are kept: a `const { x } = ...` inside each side's own function body
-// (brace depth above zero here) is scoped to that body. Destructured
-// bindings count by the names they actually bind, and a declarator needs no
-// initializer (`let a: number;`) to redeclare a name. Patterns are parsed at
-// any depth so their ranges can be reported (their continuation lines are
-// binding elements, not member declarations); only top-level names commit.
-function addTopLevelVariableNames(
-  text: string,
-  names: Set<string>,
-  patternRanges: BindingPatternRange[],
-): void {
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let index = 0;
-  while (index < text.length) {
-    const literal = skipBindingLiteralAt(text, index);
-    if (literal !== null) {
-      index = literal;
-      continue;
-    }
-    const ch = text[index] ?? '';
-    if (/[A-Za-z_$]/.test(ch)) {
-      const word = readBindingIdentifier(text, index);
-      if (word === null) {
-        index += 1;
-        continue;
-      }
-      if (
-        (word.name === 'const' || word.name === 'let' || word.name === 'var') &&
-        isVariableDeclarationStart(text, index)
-      ) {
-        const atTopLevel = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0;
-        index = parseVariableDeclaration(
-          text,
-          word.next,
-          word.name,
-          atTopLevel ? names : new Set<string>(),
-          patternRanges,
-        );
-        continue;
-      }
-      index = word.next;
-      continue;
-    }
-    if (ch === '{') {
-      braceDepth += 1;
-    } else if (ch === '}') {
-      braceDepth = Math.max(0, braceDepth - 1);
-    } else if (ch === '(') {
-      parenDepth += 1;
-    } else if (ch === ')') {
-      parenDepth = Math.max(0, parenDepth - 1);
-    } else if (ch === '[') {
-      bracketDepth += 1;
-    } else if (ch === ']') {
-      bracketDepth = Math.max(0, bracketDepth - 1);
-    }
-    index += 1;
-  }
 }
 
 const MEMBER_KEYWORDS = new Set([
@@ -1102,25 +686,14 @@ function extractDeclaredNames(lines: string[]): Set<string> {
     }
   }
 
-  const patternRanges: BindingPatternRange[] = [];
-  addTopLevelVariableNames(declarationText, names, patternRanges);
-
+  // Member names only count at the top level of the inserted text: a method
+  // or statement inside each side's own function or class body is scoped to
+  // that body. Destructuring continuation lines are nested too.
   const lineDepths = braceDepthsAtLineStarts(lines);
-  let lineOffset = 0;
   lines.forEach((line, lineIndex) => {
-    // A continuation line of a destructuring pattern holds binding
-    // elements (`a: b,`), not member declarations, even though it starts
-    // with an identifier followed by a colon. Member names also only count
-    // at the top level of the inserted text: a method or statement inside
-    // each side's own function or class body is scoped to that body.
-    const inPattern = patternRanges.some(
-      (range) => lineOffset > range.start && lineOffset < range.end,
-    );
-    const nested = lineDepths !== null && (lineDepths[lineIndex] ?? 0) > 0;
-    if (!inPattern && !nested) {
+    if ((lineDepths?.[lineIndex] ?? 0) === 0) {
       addMemberNameFromLine(line, names);
     }
-    lineOffset += line.length + 1;
   });
 
   return names;
@@ -1200,7 +773,7 @@ function braceDepthsAtLineStarts(lines: string[]): number[] | null {
   while (index < text.length) {
     depths.push(depth);
     while (index < text.length && text[index] !== '\n') {
-      const literal = skipBindingLiteralAt(text, index);
+      const literal = skipLiteralAt(text, index);
       if (literal !== null) {
         const segment = text.slice(index, literal);
         const newlineCount = segment.split('\n').length - 1;
@@ -1406,6 +979,7 @@ function decideSection(
   unsupported: boolean,
   order: CombineOrder,
   isGo: boolean,
+  filePath: string | undefined,
 ): SectionDecision {
   const unresolved = (reason: CombineReason, conflictingNames: string[] = []): SectionDecision => ({
     resolved: false,
@@ -1457,6 +1031,14 @@ function decideSection(
   } else {
     const oursNames = extractDeclaredNames(section.ours);
     const theirsNames = extractDeclaredNames(section.theirs);
+    const oursVariables = variableNames(section.ours, filePath);
+    const theirsVariables = variableNames(section.theirs, filePath);
+    for (const name of oursVariables ?? []) {
+      oursNames.add(name);
+    }
+    for (const name of theirsVariables ?? []) {
+      theirsNames.add(name);
+    }
     const conflictingNames = [...theirsNames]
       .filter((name) => oursNames.has(name))
       .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
@@ -1506,6 +1088,13 @@ function decideSection(
     if (!isBalancedSide(section.ours) || !isBalancedSide(section.theirs)) {
       return unresolved('unbalanced');
     }
+    // Unknown names could clash with anything the other side declares.
+    if (
+      (oursVariables === null && (theirsVariables === null || theirsNames.size > 0)) ||
+      (theirsVariables === null && oursNames.size > 0)
+    ) {
+      return unresolved('duplicate-declaration');
+    }
   }
 
   let replacement: string[];
@@ -1553,7 +1142,7 @@ export function combineDiff3Insertions(
       }
     }
 
-    const decision = decideSection(section, unsupported, order, isGo);
+    const decision = decideSection(section, unsupported, order, isGo, options.filePath);
     sections.push({
       index: section.index,
       startLine: section.startLine,

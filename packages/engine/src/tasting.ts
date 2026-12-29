@@ -1,6 +1,6 @@
 import { IntentMeansError, publicDecision } from '@intentmeans/kernel';
 import { type AuthPrincipal, requireRole } from './auth.js';
-import { asIso, asJson, asNumber, asString, rowDecision, rowProfile } from './json.js';
+import { asIso, asJson, asNumber, asString, rowDecision, rowIntent, rowProfile } from './json.js';
 import type { Runtime } from './runtime.js';
 
 type Json = Record<string, unknown>;
@@ -70,6 +70,55 @@ export async function getTastingFlight(
     repos.map((repo) => [asNumber(repo.github_repo_id), asString(repo.repo_full_name)]),
   );
 
+  const intentVersion = asNumber(project.intent_version);
+  const intentRows =
+    intentVersion === 0
+      ? []
+      : await runtime.db.query(
+          `SELECT * FROM intent_versions WHERE project_id = $1 AND version = $2`,
+          [principal.projectId, intentVersion],
+        );
+  const constraintSurfaceById = new Map<string, string>();
+  if (intentRows[0]) {
+    for (const constraint of rowIntent(intentRows[0]).constraints) {
+      if (constraint.surface) {
+        constraintSurfaceById.set(constraint.id, constraint.surface);
+      }
+    }
+  }
+  // Match each pending PR to the surfaces declared on the constraints it touches in the
+  // current intent version. A PR with no surface-bound touched constraint falls back to the
+  // surface of an awaiting decision whose contender matches its repo and head branch, and
+  // otherwise to every returned surface so it is not lost.
+  const prSurfaces = pendingPrs.map((row) => {
+    const touched = asJson<string[]>(row.touched_constraints ?? []);
+    const boundSurfaces = new Set<string>();
+    for (const constraintId of touched) {
+      const surface = constraintSurfaceById.get(constraintId);
+      if (surface) {
+        boundSurfaces.add(surface);
+      }
+    }
+    if (boundSurfaces.size > 0) {
+      return boundSurfaces;
+    }
+    const githubRepoId = asNumber(row.github_repo_id);
+    const headBranch = asString(row.head_branch);
+    const contenderSurfaces = new Set(
+      decisions
+        .filter((decision) =>
+          decision.contenders.some(
+            (contender) =>
+              Number(contender.github_repo_id) === githubRepoId && contender.ref === headBranch,
+          ),
+        )
+        .map((decision) => decision.surface),
+    );
+    return contenderSurfaces.size > 0
+      ? contenderSurfaces
+      : new Set(surfaces.map((surface) => surface.id));
+  });
+
   const cap = profile.attention_budget.max_pending_prs_per_surface;
   return {
     surfaces: surfaces.map((surface) => {
@@ -94,21 +143,7 @@ export async function getTastingFlight(
             })),
           };
         });
-      const surfaceConstraintIds = new Set(
-        // pending PRs surface when they touch constraints on this surface; include all pending if unconstrained
-        decisions
-          .filter((decision) => decision.surface === surface.id)
-          .flatMap((decision) => decision.constraint_ids),
-      );
-      const matchingPrs = pendingPrs.filter((row) => {
-        const touched = asJson<string[]>(row.touched_constraints);
-        if (touched.length === 0) {
-          return surfaceConstraintIds.size === 0;
-        }
-        return touched.some(
-          (id) => surfaceConstraintIds.has(id) || surfaceConstraintIds.size === 0,
-        );
-      });
+      const matchingPrs = pendingPrs.filter((_, index) => prSurfaces[index]?.has(surface.id));
       const pending = matchingPrs.slice(0, cap).map((row) => {
         const githubRepoId = asNumber(row.github_repo_id);
         const fullName = repoName.get(githubRepoId) ?? String(githubRepoId);
