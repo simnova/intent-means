@@ -472,6 +472,16 @@ function ConfirmPage({
   // card (and its stamp) turn green only once a receipt exists.
   const hasReceipt = Boolean(receipt || state?.receipts[0]);
 
+  async function simulateStaleHead() {
+    setError(null);
+    try {
+      await fetch('/api/dev/stale-head', { method: 'POST' });
+      await onDone();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load newer head');
+    }
+  }
+
   async function seal() {
     if (!reviewSurfaceChoice) {
       setError('Choose the review surface (web-reviewed or headset-worn) before sealing.');
@@ -542,9 +552,7 @@ function ConfirmPage({
             <ThrowSwitch
               testId="simulate-stale-head"
               tone="primary"
-              onClick={() =>
-                void fetch('/api/dev/stale-head', { method: 'POST' }).then(() => onDone())
-              }
+              onClick={() => void simulateStaleHead()}
             >
               LOAD NEWER HEAD & RE-TEST
             </ThrowSwitch>
@@ -613,6 +621,21 @@ function OwnerPage({
   const decision =
     decisions.find((item) => item.status === 'awaiting_real_surface') ?? decisions[0];
   const unlocked = Boolean(decision?.settle_unlocked);
+  const [error, setError] = useState<string | null>(null);
+
+  async function requestHumanProof() {
+    setError(null);
+    try {
+      await callTool(token, 'record_note', {
+        kind: 'blocker',
+        ref_id: decision?.id ?? 'decision',
+        message: `Request human proof for ${decision?.id ?? 'decision'}`,
+      });
+      await onDone();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Request human proof failed');
+    }
+  }
   return (
     <section>
       <div className="kicker">PROJECT OWNER CONSOLE · CAGE MATCH</div>
@@ -682,13 +705,7 @@ function OwnerPage({
           testId="request-human-proof"
           tone="primary"
           disabled={!decision}
-          onClick={() =>
-            void callTool(token, 'record_note', {
-              kind: 'blocker',
-              ref_id: decision?.id ?? 'decision',
-              message: `Request human proof for ${decision?.id ?? 'decision'}`,
-            }).then(onDone)
-          }
+          onClick={() => void requestHumanProof()}
         >
           REQUEST HUMAN PROOF
         </ThrowSwitch>
@@ -702,6 +719,7 @@ function OwnerPage({
           </ThrowSwitch>
         )}
       </div>
+      {error ? <p role="alert">{error}</p> : null}
       <LockedIntentBar
         constraints={(decision?.constraint_ids ?? state?.locked_constraints ?? []).map((item) =>
           typeof item === 'string' ? item : item.id,
