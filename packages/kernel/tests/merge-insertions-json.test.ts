@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { combineJsonDiff3Insertions, isJsonMergeInsertionsPath } from '@intentmeans/kernel';
+import { combineDiff3Insertions } from '@intentmeans/kernel';
 import { describe, expect, it } from 'vitest';
 
 interface ConflictSpec {
@@ -32,7 +32,7 @@ function textOf(lines: string[]): string {
   return `${lines.join('\n')}\n`;
 }
 
-type CombineResult = ReturnType<typeof combineJsonDiff3Insertions>;
+type CombineResult = ReturnType<typeof combineDiff3Insertions>;
 
 function expectRefused(result: CombineResult, input: string): void {
   expect(result.content).toBe(input);
@@ -69,7 +69,20 @@ function twoSectionText(secondTheirsLine: string): string {
   ]);
 }
 
-describe('isJsonMergeInsertionsPath', () => {
+/** Only the JSON rules add the comma these two insertions need between them. */
+function isJsonMergeInsertionsPath(filePath: string): boolean {
+  const content = diff3Text({
+    before: ['{', '  "a": 1,'],
+    ours: ['  "b": 2'],
+    theirs: ['  "c": 3'],
+    after: ['}'],
+  });
+  return combineDiff3Insertions(content, { filePath, order: 'ours-first' }).content.includes(
+    '"b": 2,',
+  );
+}
+
+describe('paths merged as JSON', () => {
   it('accepts only .json paths, excluding generated lockfiles', () => {
     expect(isJsonMergeInsertionsPath('package.json')).toBe(true);
     expect(isJsonMergeInsertionsPath('src/data.json')).toBe(true);
@@ -99,7 +112,7 @@ describe('pure JSON insertions', () => {
       theirs: ['  "c": 3,'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -118,7 +131,7 @@ describe('pure JSON insertions', () => {
       theirs: ['    "y": 2'],
       after: ['  }', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -135,7 +148,7 @@ describe('pure JSON insertions', () => {
       theirs: ['    "c",'],
       after: ['    "z"', '  ]', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -152,7 +165,7 @@ describe('pure JSON insertions', () => {
       theirs: ['  "c": {', '    "x": 2', '  }'],
       after: ['}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -169,7 +182,7 @@ describe('pure JSON insertions', () => {
       theirs: ['  "c": "{[( )]} >>>>>>> theirs",'],
       after: ['  "z": "}"', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -193,7 +206,7 @@ describe('pure JSON insertions', () => {
       theirs: ['  "b": 2,'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'identical' });
     expect(result.content).toBe(textOf(['{', '  "a": 1,', '  "b": 2,', '  "z": 9', '}']));
     expect(result.hasConflicts).toBe(false);
@@ -209,7 +222,7 @@ describe('JSON append shapes', () => {
       theirs: ['    "test": "old",', '    "lint": "y"'],
       after: ['  }', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'package.json',
       order: 'ours-first',
     });
@@ -235,7 +248,7 @@ describe('JSON append shapes', () => {
       theirs: ['    "a",', '    "c"'],
       after: ['  ]', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -253,7 +266,7 @@ describe('JSON append shapes', () => {
       theirs: ['    "keep": true,', '    "test": "old",', '    "lint": "y"'],
       after: ['  }', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'package.json',
       order: 'ours-first',
     });
@@ -286,7 +299,7 @@ describe('JSON append shapes', () => {
       theirs: ['    "test": "old",', '    "lint": {', '      "cmd": "y"', '    }'],
       after: ['  }', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'package.json',
       order: 'ours-first',
     });
@@ -317,7 +330,7 @@ describe('JSON append shapes', () => {
       theirs: ['    "test": "old",', '    "build": "x"'],
       after: ['  }', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'package.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'package.json' });
     expect(result.sections[0]).toMatchObject({ resolved: true, reason: 'identical' });
     expect(result.content).toBe(
       textOf(['{', '  "scripts": {', '    "test": "old",', '    "build": "x"', '  }', '}']),
@@ -333,7 +346,7 @@ describe('rotated JSON insertions', () => {
       theirs: ['  },', '  "c": {', '    "z": 3'],
       after: ['  }', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -362,7 +375,7 @@ describe('rotated JSON insertions', () => {
       theirs: ['      }', '    },', '    "c": {', '      "w": {', '        "v": 3'],
       after: ['      }', '    }', '  }', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -399,7 +412,7 @@ describe('JSON insertion order', () => {
 
   it('honours ours-first order', () => {
     const content = diff3Text({ before, ours: ['  "b": 2,'], theirs: ['  "c": 3,'], after });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -410,7 +423,7 @@ describe('JSON insertion order', () => {
 
   it('honours theirs-first order', () => {
     const content = diff3Text({ before, ours: ['  "b": 2,'], theirs: ['  "c": 3,'], after });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'theirs-first',
     });
@@ -422,11 +435,11 @@ describe('JSON insertion order', () => {
   it('auto order is symmetric when ours and theirs are swapped', () => {
     const alpha = ['  "alpha": 1,'];
     const beta = ['  "beta": 2,'];
-    const first = combineJsonDiff3Insertions(
-      diff3Text({ before, ours: alpha, theirs: beta, after }),
-      { filePath: 'data.json', order: 'auto' },
-    );
-    const swapped = combineJsonDiff3Insertions(
+    const first = combineDiff3Insertions(diff3Text({ before, ours: alpha, theirs: beta, after }), {
+      filePath: 'data.json',
+      order: 'auto',
+    });
+    const swapped = combineDiff3Insertions(
       diff3Text({ before, ours: beta, theirs: alpha, after }),
       { filePath: 'data.json', order: 'auto' },
     );
@@ -445,7 +458,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "a": 3,', '  "b": 4,'],
       after: ['}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.conflictingNames).toEqual(['a', 'b']);
   });
@@ -457,7 +470,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "a": 3,'],
       after: ['}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('conflicting-names');
     expect(result.sections[0]?.conflictingNames).toEqual(['a']);
@@ -470,7 +483,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "b": 3,'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -486,7 +499,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['    "c",', '    "b",'],
       after: ['  ]', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]).toMatchObject({
       resolved: false,
@@ -502,7 +515,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['    {"y": 2, "x": 1},'],
       after: ['  ]', '}'],
     });
-    const reorderedResult = combineJsonDiff3Insertions(reordered, { filePath: 'data.json' });
+    const reorderedResult = combineDiff3Insertions(reordered, { filePath: 'data.json' });
     expectRefused(reorderedResult, reordered);
     expect(reorderedResult.sections[0]).toMatchObject({
       resolved: false,
@@ -516,7 +529,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['    {"x": {"b": 2, "a": 1}},'],
       after: ['  ]', '}'],
     });
-    const nestedResult = combineJsonDiff3Insertions(nested, { filePath: 'data.json' });
+    const nestedResult = combineDiff3Insertions(nested, { filePath: 'data.json' });
     expectRefused(nestedResult, nested);
     expect(nestedResult.sections[0]).toMatchObject({
       resolved: false,
@@ -532,7 +545,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['    [2, 1],'],
       after: ['    9', '  ]', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -548,7 +561,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "b",'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('unbalanced');
   });
@@ -560,7 +573,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "c": 3,'],
       after: ['}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('unbalanced');
   });
@@ -572,7 +585,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "c": 3,'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('unbalanced');
   });
@@ -584,7 +597,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "c": 3,'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('unbalanced');
   });
@@ -596,7 +609,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "c": 3,'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('unbalanced');
   });
@@ -609,7 +622,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['    "test": "old",', '    "lint": "y"'],
       after: ['  }', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'package.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'package.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('base-non-empty');
   });
@@ -622,7 +635,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       after: ['  "z": 9', '}'],
       hasBase: false,
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('missing-base');
   });
@@ -636,7 +649,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       '=======',
       '  "c": 3,',
     ]);
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('malformed-conflict');
   });
@@ -648,7 +661,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "c": 3,'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'data.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'data.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('empty-side');
   });
@@ -660,7 +673,7 @@ describe('unsafe JSON sections stay unresolved', () => {
       theirs: ['  "c": 3,'],
       after: ['  "z": 9', '}'],
     });
-    const result = combineJsonDiff3Insertions(content, { filePath: 'package-lock.json' });
+    const result = combineDiff3Insertions(content, { filePath: 'package-lock.json' });
     expectRefused(result, content);
     expect(result.sections[0]?.reason).toBe('unsupported-file-type');
   });
@@ -669,7 +682,7 @@ describe('unsafe JSON sections stay unresolved', () => {
 describe('multiple JSON sections', () => {
   it('resolves two sections in one file', () => {
     const content = twoSectionText('    "w": 2');
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -697,7 +710,7 @@ describe('multiple JSON sections', () => {
 
   it('changes nothing when one of two sections is refused', () => {
     const content = twoSectionText('    "y": 2');
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -730,7 +743,7 @@ describe('JSON formatting edge cases', () => {
       '}',
     ];
     const content = `${inputLines.join('\r\n')}\r\n`;
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'package.json',
       order: 'ours-first',
     });
@@ -754,7 +767,7 @@ describe('JSON formatting edge cases', () => {
       theirs: ['  "c": 3,'],
       after: ['  "z": 9', '}'],
     }).slice(0, -1);
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'data.json',
       order: 'ours-first',
     });
@@ -766,7 +779,7 @@ describe('JSON formatting edge cases', () => {
   });
 
   it('returns conflict-free content unchanged, whatever it holds', () => {
-    const valid = combineJsonDiff3Insertions('{\n  "a": 1\n}\n', { filePath: 'data.json' });
+    const valid = combineDiff3Insertions('{\n  "a": 1\n}\n', { filePath: 'data.json' });
     expect(valid).toEqual({
       content: '{\n  "a": 1\n}\n',
       changed: false,
@@ -776,7 +789,7 @@ describe('JSON formatting edge cases', () => {
       sectionsUnresolved: 0,
     });
 
-    const invalid = combineJsonDiff3Insertions('not json\n', { filePath: 'data.json' });
+    const invalid = combineDiff3Insertions('not json\n', { filePath: 'data.json' });
     expect(invalid.content).toBe('not json\n');
     expect(invalid.changed).toBe(false);
     expect(invalid.hasConflicts).toBe(false);
@@ -835,7 +848,7 @@ describe('real git merge-file output', () => {
       },
     };
     const content = gitDiff3(jsonText(base), jsonText(ours), jsonText(theirs));
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'package.json',
       order: 'ours-first',
     });
@@ -883,7 +896,7 @@ describe('real git merge-file output', () => {
       },
     };
     const content = gitDiff3(jsonText(base), jsonText(ours), jsonText(theirs));
-    const result = combineJsonDiff3Insertions(content, {
+    const result = combineDiff3Insertions(content, {
       filePath: 'package.json',
       order: 'ours-first',
     });

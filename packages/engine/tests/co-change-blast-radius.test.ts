@@ -1,4 +1,3 @@
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -9,6 +8,7 @@ import {
 import { FakeGithubClient } from '@intentmeans/github';
 import { hashToken } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const OPEN_CLOUDXR_REPO_ID = 1485145991;
 const OWNER_TOKEN = 'co-change-blast-radius-test-token';
@@ -37,7 +37,7 @@ describe('OpenCloudXR co-change blast radius', () => {
   let runtime: Runtime;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     runtime = createRuntime(db, new FakeGithubClient(), {
       webhookSecret: 'webhook-secret',
       autoReconcile: false,
