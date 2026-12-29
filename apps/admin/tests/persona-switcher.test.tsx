@@ -1,8 +1,7 @@
-import { App } from '@intentmeans/admin';
-import { render, screen, within } from '@testing-library/react';
+import { screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
 const consoleState = {
   project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
@@ -58,11 +57,7 @@ beforeEach(() => {
 });
 
 function renderApp(path = '/') {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <App />
-    </MemoryRouter>,
-  );
+  return openAdmin(path);
 }
 
 function pressedButtons(group: HTMLElement) {
