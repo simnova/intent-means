@@ -2,21 +2,19 @@ import type { LanHeartbeatOptions, RenewTaskInput } from './lan-team.js';
 import type { MachineCapacitySnapshot } from './machine-coordinator.js';
 
 /** Smallest interval a heartbeat loop may use, even if a smaller value is configured. */
-export const MIN_HEARTBEAT_INTERVAL_MS = 1000;
+const MIN_HEARTBEAT_INTERVAL_MS = 1000;
 /** Largest interval a heartbeat loop may use. */
-export const MAX_HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000;
+const MAX_HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000;
 /** Default delay between heartbeat ticks when no interval is configured. */
-export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 /** Default number of consecutive failed heartbeats after which a loop stops itself. */
-export const DEFAULT_HEARTBEAT_MAX_CONSECUTIVE_FAILURES = 5;
+const DEFAULT_HEARTBEAT_MAX_CONSECUTIVE_FAILURES = 5;
 
-export interface HeartbeatOwnedTask {
+interface HeartbeatOwnedTask {
   projectId: string;
   taskId: string;
   leaseMs?: number;
 }
-
-export type HeartbeatTaskRef = HeartbeatOwnedTask;
 
 /**
  * Flexible input shape accepted for owned tasks. Besides the canonical
@@ -24,7 +22,7 @@ export type HeartbeatTaskRef = HeartbeatOwnedTask;
  * task records (`{ projectId, id, ... }`) so callers can pass `listTasks`
  * results straight through.
  */
-export interface HeartbeatOwnedTaskInput {
+interface HeartbeatOwnedTaskInput {
   projectId?: string;
   project?: string;
   taskId?: string;
@@ -33,7 +31,7 @@ export interface HeartbeatOwnedTaskInput {
   [key: string]: unknown;
 }
 
-export interface HeartbeatTickContext {
+interface HeartbeatTickContext {
   /** 1-based tick number within a loop (always 1 for a standalone tick). */
   tick: number;
   signal?: AbortSignal;
@@ -42,9 +40,9 @@ export interface HeartbeatTickContext {
   capabilities?: string[];
 }
 
-export type HeartbeatFunction = (context: HeartbeatTickContext) => Promise<unknown> | unknown;
+type HeartbeatFunction = (context: HeartbeatTickContext) => Promise<unknown> | unknown;
 
-export type RenewTaskLeaseFunction = (
+type RenewTaskLeaseFunction = (
   task: HeartbeatOwnedTask,
   context: HeartbeatTickContext,
 ) => Promise<unknown> | unknown;
@@ -54,13 +52,13 @@ export type RenewTaskLeaseFunction = (
  * instead of bare functions. `renewTask` follows the real client signature
  * `(projectId, taskId, input)`; `renewTaskLease` is the object-style alias.
  */
-export interface HeartbeatClientLike {
+interface HeartbeatClientLike {
   heartbeat: (agents?: unknown, options?: LanHeartbeatOptions) => Promise<unknown>;
   renewTask?: (projectId: string, taskId: string, input?: RenewTaskInput) => Promise<unknown>;
   renewTaskLease?: (task: HeartbeatOwnedTask, context?: HeartbeatTickContext) => Promise<unknown>;
 }
 
-export interface HeartbeatLoopDeps {
+interface HeartbeatLoopDeps {
   /** Object-style heartbeat function, called once per tick with the resolved tick context. */
   heartbeat?: HeartbeatFunction;
   /** LAN client (e.g. `LanTeamClient`) used when `heartbeat` is not supplied directly. */
@@ -116,13 +114,13 @@ export interface HeartbeatLoopDeps {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void> | void;
 }
 
-export interface HeartbeatRenewalFailure {
+interface HeartbeatRenewalFailure {
   projectId: string;
   taskId: string;
   error: string;
 }
 
-export interface HeartbeatTickSummary {
+interface HeartbeatTickSummary {
   tick: number;
   startedAt: string;
   finishedAt: string;
@@ -147,13 +145,13 @@ export interface HeartbeatTickSummary {
   aborted: boolean;
 }
 
-export interface HeartbeatTickOptions {
+interface HeartbeatTickOptions {
   tick?: number;
   consecutiveFailures?: number;
   signal?: AbortSignal;
 }
 
-export interface HeartbeatLoopResult {
+interface HeartbeatLoopResult {
   ticks: number;
   successfulTicks: number;
   failedTicks: number;
@@ -168,7 +166,7 @@ export interface HeartbeatLoopResult {
   summaries: HeartbeatTickSummary[];
 }
 
-export interface HeartbeatLoopHandle extends PromiseLike<HeartbeatLoopResult> {
+interface HeartbeatLoopHandle extends PromiseLike<HeartbeatLoopResult> {
   stop: () => void;
   done: Promise<HeartbeatLoopResult>;
   /** Alias for `done`. */
@@ -184,7 +182,7 @@ export interface HeartbeatLoopHandle extends PromiseLike<HeartbeatLoopResult> {
 }
 
 /** Clamp a configured interval to safe bounds; non-finite input falls back to the default. */
-export function normalizeHeartbeatIntervalMs(value?: number | null): number {
+function normalizeHeartbeatIntervalMs(value?: number | null): number {
   if (value === undefined || value === null || Number.isNaN(value)) {
     return DEFAULT_HEARTBEAT_INTERVAL_MS;
   }
@@ -196,7 +194,7 @@ export function normalizeHeartbeatIntervalMs(value?: number | null): number {
 }
 
 /** Normalize the consecutive-failure limit; `<= 0`/`Infinity` disable it. */
-export function normalizeMaxConsecutiveFailures(value?: number | null): number {
+function normalizeMaxConsecutiveFailures(value?: number | null): number {
   if (value === undefined || value === null || Number.isNaN(value)) {
     return DEFAULT_HEARTBEAT_MAX_CONSECUTIVE_FAILURES;
   }
@@ -214,7 +212,7 @@ function cleanString(value: unknown): string {
  * Normalize arbitrary owned-task inputs to deduped `{ projectId, taskId }`
  * refs (first occurrence wins). Entries without both ids are dropped.
  */
-export function normalizeHeartbeatTasks(
+function normalizeHeartbeatTasks(
   input: readonly HeartbeatOwnedTaskInput[] | null | undefined,
 ): HeartbeatOwnedTask[] {
   if (!Array.isArray(input)) {

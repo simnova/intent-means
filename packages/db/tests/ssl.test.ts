@@ -43,6 +43,23 @@ describe('postgresSslOption on a published host', () => {
   });
 });
 
+describe('postgresSslOption host query parameter', () => {
+  it('requires TLS when ?host= points a local URL at a remote server', () => {
+    expect(postgresSslOption('postgres://u:p@localhost/x?host=db.example.com', true)).toEqual(TLS);
+    expect(
+      postgresSslOption('postgres://u:p@localhost/x?host=localhost&host=db.example.com', true),
+    ).toEqual(TLS);
+  });
+
+  it.each([
+    'postgres://u:p@db.example.com/x?host=localhost',
+    'postgres://u:p@db.example.com/x?host=/var/run/postgresql',
+    'postgres://u:p@localhost/x?host=%2Ftmp',
+  ])('treats %s as local', (url) => {
+    expect(postgresSslOption(url, true)).toBeUndefined();
+  });
+});
+
 describe('postgresSslOption local hosts', () => {
   it.each([
     'postgres://u:p@localhost/x',

@@ -367,20 +367,31 @@ export async function confirmHumanVerdict(
   const body = asObject(bodyUnknown);
   const expectedHead =
     typeof body.expected_head_sha === 'string' ? body.expected_head_sha.trim() : '';
-  const githubRepoId = typeof body.github_repo_id === 'number' ? body.github_repo_id : null;
-  const prNumber = typeof body.pr_number === 'number' ? body.pr_number : null;
-  if (expectedHead && githubRepoId && prNumber) {
-    const rows = await runtime.db.query(
-      `SELECT head_sha FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND pr_number = $3`,
-      [principal.projectId, githubRepoId, prNumber],
+  const githubRepoId = body.github_repo_id;
+  const prNumber = body.pr_number;
+  if (!expectedHead) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'expected_head_sha is required');
+  }
+  if (typeof githubRepoId !== 'number' || !Number.isInteger(githubRepoId) || githubRepoId <= 0) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'github_repo_id must be a positive integer');
+  }
+  if (typeof prNumber !== 'number' || !Number.isInteger(prNumber) || prNumber <= 0) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'pr_number must be a positive integer');
+  }
+  const rows = await runtime.db.query(
+    `SELECT head_sha FROM pr_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND pr_number = $3`,
+    [principal.projectId, githubRepoId, prNumber],
+  );
+  const row = rows[0];
+  if (!row) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown PR in project');
+  }
+  const current = asString(row.head_sha);
+  if (current !== expectedHead) {
+    throw new IntentMeansError(
+      'SHA_MISMATCH',
+      'STALE_HEAD: a newer commit landed mid-review; verdict blocked',
     );
-    const current = rows[0] ? asString(rows[0].head_sha) : null;
-    if (current && current !== expectedHead && !current.startsWith(expectedHead)) {
-      throw new IntentMeansError(
-        'SHA_MISMATCH',
-        'STALE_HEAD: a newer commit landed mid-review; verdict blocked',
-      );
-    }
   }
   return { ok: true, stale: false };
 }
