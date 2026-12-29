@@ -266,6 +266,7 @@ function MapPage({ state }: { state: ConsoleState | null }) {
             >
               <p>
                 <strong>PR #{pr.pr_number}</strong>{' '}
+                <span className="mono">{pr.repo_full_name || pr.github_repo_id}</span>{' '}
                 <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
               </p>
               {(pr.blast_radius?.crossed_bounded_contexts ?? []).map((entry) => (
@@ -1411,7 +1412,7 @@ function SettlePage({
             </ThrowSwitch>
             {recordedId === decision.id || decision.status === 'certified' ? (
               <p data-testid="charter-recorded" role="status">
-                {recordedId ?? decision.id} recorded in the Living Charter.
+                {decision.id} recorded in the Living Charter.
               </p>
             ) : null}
             {error ? <p role="alert">{error}</p> : null}

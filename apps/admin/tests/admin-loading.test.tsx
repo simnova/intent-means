@@ -217,7 +217,7 @@ describe('AdminPage loading states', () => {
     expect(screen.getByTestId('project-switcher')).toBeEnabled();
   });
 
-  it('disables both invite controls while a decision is in flight and sends one POST for repeated or opposite clicks, then refreshes the list on success', async () => {
+  it('disables every invite control while a decision is in flight and sends one POST for repeated or opposite clicks, then refreshes the list on success', async () => {
     const user = userEvent.setup();
     const sessionOrBootstrap = stubSessionAndBootstrap();
     let acceptCalls = 0;
@@ -242,7 +242,10 @@ describe('AdminPage loading states', () => {
         if (url.endsWith('/api/ui/admin/projects')) {
           projectsCalls += 1;
           if (projectsCalls === 1) {
-            return json({ projects: [demoProject], pending_invites: [pendingInvite] });
+            return json({
+              projects: [demoProject],
+              pending_invites: [pendingInvite, { ...pendingInvite, id: 'inv_2' }],
+            });
           }
           return json({ projects: [demoProject], pending_invites: [] });
         }
@@ -259,6 +262,9 @@ describe('AdminPage loading states', () => {
 
     expect(accept).toBeDisabled();
     expect(decline).toBeDisabled();
+    // Only one decision runs at a time, so the other invite waits too.
+    expect(screen.getByTestId('accept-invite-inv_2')).toBeDisabled();
+    expect(screen.getByTestId('decline-invite-inv_2')).toBeDisabled();
 
     fireEvent.click(accept);
     fireEvent.click(decline);

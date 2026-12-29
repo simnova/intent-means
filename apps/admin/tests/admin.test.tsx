@@ -180,4 +180,96 @@ describe('admin pages', () => {
     );
     expect(screen.getByTestId('issued-token-panel')).toHaveTextContent('shown only once');
   });
+
+  it('surfaces failed sign-out and allows retry without duplicate requests', async () => {
+    const user = userEvent.setup();
+    const calls: Array<{ url: string; method: string }> = [];
+    let deleteCount = 0;
+    let resolveSecondDelete: ((value: Response) => void) | undefined;
+
+    const originalLocation = window.location;
+    const assign = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'http://localhost/admin',
+        origin: 'http://localhost',
+        protocol: 'http:',
+        host: 'localhost',
+        hostname: 'localhost',
+        port: '',
+        pathname: '/admin',
+        search: '',
+        hash: '',
+        assign,
+        replace: vi.fn(),
+        reload: vi.fn(),
+        toString: () => 'http://localhost/admin',
+      },
+    });
+
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = (init?.method ?? 'GET').toUpperCase();
+          calls.push({ url, method });
+
+          if (url.includes('/api/ui/session') && method === 'GET') {
+            return json({
+              authenticated: true,
+              dogfood: false,
+              oauth_configured: true,
+              user: { login: 'owner', github_user_id: 1 },
+            });
+          }
+          if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+          if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+            return json({ projects: [], pending_invites: [] });
+          }
+          if (url.includes('/api/ui/session') && method === 'DELETE') {
+            deleteCount += 1;
+            if (deleteCount === 1) {
+              return json({ message: 'Sign-out failed' }, 500);
+            }
+            return await new Promise<Response>((resolve) => {
+              resolveSecondDelete = resolve;
+            });
+          }
+          return json({}, 404);
+        }),
+      );
+
+      openAdmin('/admin');
+
+      const signOutButton = await screen.findByTestId('admin-sign-out');
+      await user.click(signOutButton);
+
+      const alert = await screen.findByTestId('admin-sign-out-error');
+      expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert).toHaveTextContent('Sign-out failed');
+      expect(signOutButton).toBeEnabled();
+      expect(assign).not.toHaveBeenCalled();
+      expect(screen.getByTestId('admin-sign-out')).toHaveTextContent('SIGN OUT');
+      expect(screen.queryByTestId('admin-retry')).not.toBeInTheDocument();
+
+      await user.click(signOutButton);
+
+      // Second DELETE is in flight (delayed). No duplicate request should be issued.
+      expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(2);
+      expect(signOutButton).toBeDisabled();
+      await user.click(signOutButton);
+      expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(2);
+
+      resolveSecondDelete?.(json({}, 200));
+
+      await waitFor(() => {
+        expect(assign).toHaveBeenCalledWith('/admin');
+      });
+      expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(2);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+    }
+  });
 });
