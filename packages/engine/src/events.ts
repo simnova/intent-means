@@ -1,4 +1,5 @@
 import type { SqlClient } from '@intentmeans/db';
+import { asNumber } from './json.js';
 
 export async function recordEvent(
   db: SqlClient,
@@ -9,10 +10,11 @@ export async function recordEvent(
     principalId?: string | null;
     payload?: Record<string, unknown>;
   },
-): Promise<void> {
-  await db.query(
+): Promise<number> {
+  const rows = await db.query(
     `INSERT INTO events (project_id, kind, ref_id, principal_id, payload)
-     VALUES ($1, $2, $3, $4, $5::jsonb)`,
+     VALUES ($1, $2, $3, $4, $5::jsonb)
+     RETURNING id`,
     [
       args.projectId,
       args.kind,
@@ -21,6 +23,7 @@ export async function recordEvent(
       JSON.stringify(args.payload ?? {}),
     ],
   );
+  return asNumber(rows[0]?.id);
 }
 
 export async function enqueueProjectPrs(db: SqlClient, projectId: string): Promise<void> {
