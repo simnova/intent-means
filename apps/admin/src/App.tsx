@@ -254,6 +254,12 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           <p>{state.intent.purpose}</p>
         </div>
       ) : null}
+      {state?.intent.end_state ? (
+        <div className="card" data-testid="state-map-end-state" style={{ marginBottom: 12 }}>
+          <div className="kicker">DURABLE INTENT · END STATE</div>
+          <p>{state.intent.end_state}</p>
+        </div>
+      ) : null}
       {(state?.intent.outcomes?.length ?? 0) > 0 ? (
         <div className="card" data-testid="state-map-outcomes" style={{ marginBottom: 12 }}>
           <div className="kicker">DURABLE INTENT · OUTCOMES</div>
@@ -261,6 +267,30 @@ function MapPage({ state }: { state: ConsoleState | null }) {
             {(state?.intent.outcomes ?? []).map((outcome) => (
               <li key={outcome.id} data-testid="state-map-outcome">
                 <strong>{outcome.id}</strong> {outcome.observable}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {(state?.intent.forbidden?.length ?? 0) > 0 ? (
+        <div className="card" data-testid="state-map-forbidden" style={{ marginBottom: 12 }}>
+          <div className="kicker">DURABLE INTENT · FORBIDDEN</div>
+          <ul>
+            {(state?.intent.forbidden ?? []).map((item) => (
+              <li key={item} data-testid="state-map-forbidden-item">
+                {item}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {(state?.intent.unlocked?.length ?? 0) > 0 ? (
+        <div className="card" data-testid="state-map-unlocked" style={{ marginBottom: 12 }}>
+          <div className="kicker">DURABLE INTENT · UNLOCKED</div>
+          <ul>
+            {(state?.intent.unlocked ?? []).map((item) => (
+              <li key={item} data-testid="state-map-unlocked-item">
+                {item}
               </li>
             ))}
           </ul>
