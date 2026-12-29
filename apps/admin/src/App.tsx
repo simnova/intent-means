@@ -1411,7 +1411,7 @@ function SettlePage({
             </ThrowSwitch>
             {recordedId === decision.id || decision.status === 'certified' ? (
               <p data-testid="charter-recorded" role="status">
-                {recordedId ?? decision.id} recorded in the Living Charter.
+                {decision.id} recorded in the Living Charter.
               </p>
             ) : null}
             {error ? <p role="alert">{error}</p> : null}
