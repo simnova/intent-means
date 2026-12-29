@@ -1,4 +1,3 @@
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -9,13 +8,14 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 describe('admin personas and console', () => {
   let runtime: Runtime;
   let github: FakeGithubClient;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     runtime = createRuntime(db, github, {
       webhookSecret: 'webhook-secret',

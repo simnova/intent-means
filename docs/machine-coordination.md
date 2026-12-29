@@ -318,12 +318,13 @@ nothing.
     `.safetensors`, `.ckpt`, `.gguf`, `.mp4`, `.mov`, `.exr`, `.hdr`,
     `.sqlite`, `.db`; extendable via kernel `preserveExtensions`).
 
-Files under regenerable directories (`node_modules`, `.next`, `dist`,
-`build`, `.turbo`, `coverage`, `target`, `__pycache__`, `.venv`, `.cache`,
-`.parcel-cache`) are **never backed up**, and the match is by directory name
-alone. When such a directory holds untracked files that git does not
-ignore, the dry run names it in the reasons, so check for source code there
-before using `--apply`.
+Ignored files under regenerable directories (`node_modules`, `.next`,
+`dist`, `build`, `.turbo`, `coverage`, `target`, `__pycache__`, `.venv`,
+`.cache`, `.parcel-cache`) are **never backed up**, and the match is by
+directory name alone. Untracked files that git does not ignore are backed up,
+except under dependency and cache directories (`node_modules`, `.venv`,
+`__pycache__`, `.next`, `.turbo`, `.cache`, `.parcel-cache`); the dry run
+names those in the reasons.
 
 Removal is opt-in: cleanup is a dry run unless `--apply` is passed (kernel
 `dryRun: false`). `removable-after-backup` entries are removed only after
@@ -347,7 +348,9 @@ then inspects the live worktree again: every file that needs backing up must
 be in the manifest with a matching hash. If a file is missing or changed
 during the backup, the entry becomes `skip-backup-failed` and the worktree is
 left untouched. Removal uses `git worktree remove`, then `--force`, then a
-plain recursive delete plus `git worktree prune`.
+plain recursive delete plus `git worktree prune`. The same live-worktree check
+runs again before each of those steps, so a later write stops the removal and
+the entry becomes `skip-uncertain`.
 
 ## Integration snippets (Claude, Antigravity, Codex, OpenCode)
 

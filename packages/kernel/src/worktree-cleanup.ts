@@ -34,7 +34,7 @@ const DU_BIN =
     existsSync(candidate),
   ) ?? '/usr/bin/du';
 
-export const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
+const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
   'node_modules',
   '.next',
   'dist',
@@ -48,9 +48,19 @@ export const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
   '.parcel-cache',
 ];
 
-export const REGENERABLE_DIR_NAMES: readonly string[] = [...REGENERABLE_DIRECTORY_NAMES];
+// Untracked files git does not ignore are exempt from backup only here. Names
+// such as `build` or `dist` can hold source nobody has committed yet.
+const DEPENDENCY_CACHE_DIRECTORY_NAMES: ReadonlySet<string> = new Set([
+  'node_modules',
+  '.venv',
+  '__pycache__',
+  '.next',
+  '.turbo',
+  '.cache',
+  '.parcel-cache',
+]);
 
-export const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
+const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
   '.glb',
   '.gltf',
   '.blend',
@@ -71,9 +81,7 @@ export const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
   '.db',
 ];
 
-export const DEFAULT_PRESERVE_EXTENSIONS: readonly string[] = [...NON_REGENERABLE_EXTENSIONS];
-
-export type WorktreeCleanupClassification =
+type WorktreeCleanupClassification =
   | 'removable-clean'
   | 'removable-after-backup'
   | 'skip-active'
@@ -85,7 +93,7 @@ export type WorktreeCleanupClassification =
   | 'skip-outside'
   | 'skip-backup-failed';
 
-export interface WorktreeCleanupEntry {
+interface WorktreeCleanupEntry {
   path: string;
   worktreePath: string;
   managedRoot: string;
@@ -131,11 +139,7 @@ export interface WorktreeCleanupEntry {
   error?: string;
 }
 
-export type ManagedWorktreeEntry = WorktreeCleanupEntry;
-export type WorktreeScanEntry = WorktreeCleanupEntry;
-export type WorktreeCleanupCandidate = WorktreeCleanupEntry;
-
-export interface WorktreeBackupManifestFile {
+interface WorktreeBackupManifestFile {
   path: string;
   sha256: string;
   bytes: number;
@@ -145,12 +149,12 @@ export interface WorktreeBackupManifestFile {
   mode?: string;
 }
 
-export interface WorktreeBackupManifestSymlink {
+interface WorktreeBackupManifestSymlink {
   path: string;
   target: string;
 }
 
-export interface WorktreeBackupManifest {
+interface WorktreeBackupManifest {
   version: 1;
   worktree: string;
   createdAt: string;
@@ -162,7 +166,7 @@ export interface WorktreeBackupManifest {
   symlinks: WorktreeBackupManifestSymlink[];
 }
 
-export interface WorktreeBackupInfo {
+interface WorktreeBackupInfo {
   backupPath: string;
   backupDir: string;
   manifestPath: string;
@@ -171,7 +175,7 @@ export interface WorktreeBackupInfo {
   worktreePath: string;
 }
 
-export interface LiveProcessInfo {
+interface LiveProcessInfo {
   pid: number;
   cwd?: string;
   exe?: string;
@@ -180,16 +184,16 @@ export interface LiveProcessInfo {
   command?: string;
 }
 
-export interface LiveProcessProbeResultObject {
+interface LiveProcessProbeResultObject {
   ok: boolean;
   error?: string;
   processes?: LiveProcessInfo[];
   excludePids?: number[];
 }
 
-export type LiveProcessProbeResult = LiveProcessProbeResultObject | LiveProcessInfo[];
+type LiveProcessProbeResult = LiveProcessProbeResultObject | LiveProcessInfo[];
 
-export interface LiveProcessMatch {
+interface LiveProcessMatch {
   pid: number;
   candidate: string;
   candidatePath?: string;
@@ -200,7 +204,7 @@ export interface LiveProcessMatch {
   reason: string;
 }
 
-export interface DetectLiveProcessWorktreeUsageOptions {
+interface DetectLiveProcessWorktreeUsageOptions {
   candidatePath?: string;
   candidatePaths?: string[];
   candidate?: string;
@@ -216,11 +220,9 @@ export interface DetectLiveProcessWorktreeUsageOptions {
   psPath?: string;
 }
 
-export type LiveProcessProbe = (
-  options?: DetectLiveProcessWorktreeUsageOptions,
-) => LiveProcessProbeResult;
+type LiveProcessProbe = (options?: DetectLiveProcessWorktreeUsageOptions) => LiveProcessProbeResult;
 
-export interface LiveProcessUsageResult {
+interface LiveProcessUsageResult {
   ok: boolean;
   error?: string;
   processes: LiveProcessInfo[];
@@ -228,7 +230,7 @@ export interface LiveProcessUsageResult {
   excludePids: number[];
 }
 
-export interface PersistentProtectedPathsOptions {
+interface PersistentProtectedPathsOptions {
   protectedPathsFile?: string;
   protectedFile?: string;
   protectedWorktreesFile?: string;
@@ -238,13 +240,13 @@ export interface PersistentProtectedPathsOptions {
   homeDir?: string;
 }
 
-export interface PersistentProtectedPathsResult {
+interface PersistentProtectedPathsResult {
   file: string;
   exists: boolean;
   paths: string[];
 }
 
-export interface ScanManagedWorktreesOptions {
+interface ScanManagedWorktreesOptions {
   managedRoots: string[];
   protectedPaths?: string[];
   protectedPathsFile?: string;
@@ -280,13 +282,13 @@ export interface ScanManagedWorktreesOptions {
   gitPath?: string;
 }
 
-export interface CleanupManagedWorktreesOptions extends ScanManagedWorktreesOptions {
+interface CleanupManagedWorktreesOptions extends ScanManagedWorktreesOptions {
   dryRun?: boolean;
   onBackupCreated?: (info: WorktreeBackupInfo) => void | Promise<void>;
   verifyBackup?: (info: WorktreeBackupInfo) => boolean | Promise<boolean>;
 }
 
-export interface WorktreeCleanupReport {
+interface WorktreeCleanupReport {
   dryRun: boolean;
   scannedAt: string;
   managedRoots: string[];
@@ -387,16 +389,12 @@ function canonicalPath(input: string): string {
   }
 }
 
-export function isPathInsideDirectory(child: string, parent: string): boolean {
+function isPathInsideDirectory(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
   return (
     relative === '' ||
     (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
   );
-}
-
-export function isPathWithinDirectory(child: string, parent: string): boolean {
-  return isPathInsideDirectory(child, parent);
 }
 
 function pathsOverlap(a: string, b: string): boolean {
@@ -431,9 +429,7 @@ function expandHomePath(input: string, home: string): string {
   return input;
 }
 
-export function resolveProtectedWorktreesFile(
-  options?: PersistentProtectedPathsOptions | string,
-): string {
+function resolveProtectedWorktreesFile(options?: PersistentProtectedPathsOptions | string): string {
   const home = homeDirForOptions(options);
   if (typeof options === 'string') {
     const trimmed = options.trim();
@@ -939,7 +935,7 @@ function findLiveMatchesForCandidate(
   return matches;
 }
 
-export function detectLiveProcessWorktreeUsage(
+function detectLiveProcessWorktreeUsage(
   options: DetectLiveProcessWorktreeUsageOptions = {},
 ): LiveProcessUsageResult {
   const exclude = new Set<number>([process.pid, ...(options.excludePids ?? [])]);
@@ -1334,7 +1330,10 @@ function describeLock(reason?: string): string {
  * or null. Only directory components count: a file named `build` is not
  * regenerable. Git marks directories with a trailing slash.
  */
-function regenerableDirOf(gitRelativePath: string, regenerableDirs: Set<string>): string | null {
+function regenerableDirOf(
+  gitRelativePath: string,
+  regenerableDirs: ReadonlySet<string>,
+): string | null {
   const directories = gitRelativePath.split('/').slice(0, -1);
   const index = directories.findIndex((segment) => regenerableDirs.has(segment.toLowerCase()));
   return index < 0 ? null : directories.slice(0, index + 1).join('/');
@@ -1345,7 +1344,11 @@ function regenerableDirOf(gitRelativePath: string, regenerableDirs: Set<string>)
  * wholly ignored directories and embedded repositories as one `dir/` entry.
  * Read errors propagate so the caller can treat the worktree as uncertain.
  */
-function expandGitPath(root: string, gitRelativePath: string, regenerable: Set<string>): string[] {
+function expandGitPath(
+  root: string,
+  gitRelativePath: string,
+  regenerable: ReadonlySet<string>,
+): string[] {
   if (!gitRelativePath.endsWith('/')) {
     return [gitRelativePath];
   }
@@ -1555,17 +1558,19 @@ function collectStatusRecords(
 ): void {
   const regenerableUntracked = new Set<string>();
   for (const record of records) {
-    const regenerableDir = regenerableDirOf(record.path, ctx.regenerableDirs);
+    const skippedDirs =
+      record.code === '??' ? DEPENDENCY_CACHE_DIRECTORY_NAMES : ctx.regenerableDirs;
+    const regenerableDir = regenerableDirOf(record.path, skippedDirs);
     if (record.code === '!!') {
       base.ignoredPaths.push(record.path);
       if (regenerableDir === null) {
-        base.ignoredFiles.push(...expandGitPath(candidateReal, record.path, ctx.regenerableDirs));
+        base.ignoredFiles.push(...expandGitPath(candidateReal, record.path, skippedDirs));
       }
     } else if (record.code === '??') {
       base.dirty = true;
       if (regenerableDir === null) {
         base.uncommittedChanges.push(record.path);
-        base.untrackedFiles.push(...expandGitPath(candidateReal, record.path, ctx.regenerableDirs));
+        base.untrackedFiles.push(...expandGitPath(candidateReal, record.path, skippedDirs));
       } else if (!regenerableUntracked.has(regenerableDir)) {
         // Report the directory once rather than, say, all of node_modules.
         regenerableUntracked.add(regenerableDir);
@@ -2067,11 +2072,6 @@ function buildReport(
   };
 }
 
-export function scanManagedWorktrees(options: ScanManagedWorktreesOptions): WorktreeCleanupReport {
-  const { ctx, entries } = inspectAllCandidates(options);
-  return buildReport(true, ctx, entries);
-}
-
 function sha256File(filePath: string): string {
   // Hash in chunks: readFileSync cannot load files over 2 GiB.
   const hash = createHash('sha256');
@@ -2347,7 +2347,7 @@ async function verifyBackupOnDisk(
  * step's own file list also catches omissions and edits made during the backup.
  */
 function findUnbackedWork(
-  info: WorktreeBackupInfo,
+  info: Pick<WorktreeBackupInfo, 'entry' | 'worktreePath'>,
   manifest: WorktreeBackupManifest,
   ctx: ResolvedCleanupContext,
 ): string | null {
@@ -2442,6 +2442,7 @@ interface RemovalResult {
 function removeWorktreeEntry(
   entry: WorktreeCleanupEntry,
   ctx: ResolvedCleanupContext,
+  backupManifest?: WorktreeBackupManifest,
 ): RemovalResult {
   const targetPath = entry.path;
   if (!existsSync(targetPath)) {
@@ -2454,8 +2455,14 @@ function removeWorktreeEntry(
     if (lock.locked) {
       return { removed: false, skip: 'skip-locked', error: describeLock(lock.reason) };
     }
-    const change =
-      entry.classification === 'removable-clean' ? findChangeSinceInspection(entry, ctx) : null;
+    let change: string | null;
+    try {
+      change = backupManifest
+        ? findUnbackedWork({ entry, worktreePath: targetPath }, backupManifest, ctx)
+        : findChangeSinceInspection(entry, ctx);
+    } catch (error) {
+      change = error instanceof Error ? error.message : String(error);
+    }
     return change ? { removed: false, skip: 'skip-uncertain', error: change } : null;
   };
   const refusedBeforeRemoval = refuse();
@@ -2505,8 +2512,12 @@ function removeWorktreeEntry(
   };
 }
 
-function applyRemoval(entry: WorktreeCleanupEntry, ctx: ResolvedCleanupContext): void {
-  const removal = removeWorktreeEntry(entry, ctx);
+function applyRemoval(
+  entry: WorktreeCleanupEntry,
+  ctx: ResolvedCleanupContext,
+  backupManifest?: WorktreeBackupManifest,
+): void {
+  const removal = removeWorktreeEntry(entry, ctx, backupManifest);
   entry.removed = removal.removed;
   if (removal.removed) {
     return;
@@ -2547,7 +2558,7 @@ export async function cleanupManagedWorktrees(
           continue;
         }
         entry.backupVerified = true;
-        applyRemoval(entry, ctx);
+        applyRemoval(entry, ctx, backup.manifest);
       }
     }
   }
