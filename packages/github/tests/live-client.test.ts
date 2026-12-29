@@ -363,7 +363,7 @@ describe('LiveGithubClient installation-scoped lookups', () => {
 
     stubFetch(() => jsonResponse({}, 500));
     await expect(client.createIssueComment(5, 'acme/widgets', 12, 'hello')).rejects.toThrow('500');
-    await expect(client.getCommitParents(5, 'acme/widgets', 'abc1234')).resolves.toEqual([]);
+    await expect(client.getCommitParents(5, 'acme/widgets', 'abc1234')).rejects.toThrow('500');
 
     stubFetch(() => jsonResponse({}));
     await expect(client.getCommitParents(5, 'acme/widgets', 'abc1234')).resolves.toEqual([]);

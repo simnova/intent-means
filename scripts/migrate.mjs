@@ -25,22 +25,20 @@ if (url.includes('\0') || /%00/i.test(url)) {
   process.exit(1);
 }
 
+// TLS is decided by the shared postgresSslOption: parsed hostname plus the
+// sslmode query parameter only (isPublishedHost covers CURSOR_APP_ID and
+// VERCEL=1). Imported dynamically after the unset-skip above so local builds
+// without a DATABASE_URL never need the built @intentmeans/db dist; the root
+// build runs `turbo run build` before this script, so dist exists here.
+const { isPublishedHost, postgresSslOption } = await import('@intentmeans/db');
+
 const migrationsDir = join(root, 'packages/db/migrations');
 const files = (await readdir(migrationsDir))
   .filter((file) => file.endsWith('.sql'))
   .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
-const local = /localhost|127\.0\.0\.1/.test(url);
 const client = new pg.Client({
   connectionString: url,
-  ssl:
-    url.includes('sslmode=disable') || local
-      ? undefined
-      : url.includes('sslmode=require') ||
-          url.includes('sslmode=verify-ca') ||
-          url.includes('sslmode=verify-full') ||
-          process.env.CURSOR_APP_ID
-        ? { rejectUnauthorized: true }
-        : undefined,
+  ssl: postgresSslOption(url, isPublishedHost()),
 });
 await client.connect();
 try {
