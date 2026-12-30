@@ -26,6 +26,7 @@ import {
   editVerdict,
   evidenceKind,
   isProjectWide,
+  isStaleHeadFixtureTarget,
   MIN_NOTES,
   meetsRequiredSurface,
   pinReviewedHead,
@@ -1141,9 +1142,19 @@ function ConfirmPage(
   }
 
   async function simulateStaleHead() {
+    // The fixture updates one demo PR; never send the request for a missing
+    // selection, another repo with the same PR number, or another PR.
+    if (!isStaleHeadFixtureTarget(dogfood, pr)) return;
+    const target = pr;
     setError(null);
     try {
-      await fetch('/api/dev/stale-head', { method: 'POST' });
+      const response = await fetch('/api/dev/stale-head', { method: 'POST' });
+      if (!response.ok) {
+        setError(
+          `Newer head did not load (HTTP ${response.status}). ${pullRequestRepoLabel(target)} PR #${target.pr_number} was not changed and the console was not refreshed. Retry, or check the local dev API.`,
+        );
+        return;
+      }
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load newer head');
@@ -1284,7 +1295,7 @@ function ConfirmPage(
               <p>If a newer commit lands mid-review, borrowed legitimacy is blocked.</p>
             </div>
           )}
-          {dogfood ? (
+          {isStaleHeadFixtureTarget(dogfood, pr) ? (
             <ThrowSwitch
               testId="simulate-stale-head"
               tone="primary"
