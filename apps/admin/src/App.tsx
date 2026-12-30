@@ -334,7 +334,30 @@ function MapPage({ state }: { state: ConsoleState | null }) {
         </div>
       ) : (
         <>
-          <div className="card">
+          {(state?.project.intent_version ?? 0) > 0 &&
+          (state?.locked_constraints?.length ?? 0) > 0 ? (
+            <div
+              className="card"
+              data-testid="state-map-locked-constraints"
+              style={{ marginTop: 12 }}
+            >
+              <div className="kicker">LOCKED CONSTRAINTS</div>
+              {(state?.locked_constraints ?? []).map((constraint) => (
+                <p key={constraint.id} data-testid="state-map-locked-constraint">
+                  <strong>{constraint.id}</strong> {constraint.invariant}
+                </p>
+              ))}
+            </div>
+          ) : null}
+          <div
+            className="card"
+            style={
+              (state?.project.intent_version ?? 0) > 0 &&
+              (state?.locked_constraints?.length ?? 0) > 0
+                ? { marginTop: 12 }
+                : undefined
+            }
+          >
             <div className="kicker">FLOW 01 · ORG ENGINEER</div>
             <p>Scope gate → amber triage → pinned handoff → green cleared.</p>
           </div>
@@ -1213,62 +1236,76 @@ function OwnerPage({
           </div>
           <p>{item.question}</p>
           <div className="grid-2">
-            {item.contenders.map((contender, index) => (
-              <div key={contender.id} className={`card ${contender.proof_attached ? 'green' : ''}`}>
-                <div className="kicker">CONTENDER 0{index + 1}</div>
-                <h2>{contender.label}</h2>
-                {contender.proof_attached ? (
-                  <>
-                    <StruckVerdictStamp
-                      title={
-                        contender.human_verdict?.review_surface === 'web_reviewed'
-                          ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
-                          : 'SEALED · HUMAN VERDICT'
-                      }
-                      quote={
-                        contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'
-                      }
-                      meta={contender.id}
-                    />
-                    <ReviewSurfaceBadge
-                      reviewSurface={
-                        contender.human_verdict?.review_surface as
-                          | 'web_reviewed'
-                          | 'headset_worn'
-                          | 'automated'
-                          | null
-                          | undefined
-                      }
-                      environmentTier={contender.human_verdict?.environment_tier}
-                    />
-                  </>
-                ) : contender.human_verdict ? (
-                  <div data-testid="unproven-human-verdict">
-                    <p>
-                      <strong>
-                        HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
-                        {contender.human_verdict.result === 'pass'
-                          ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
-                          : ''}
-                      </strong>
-                    </p>
-                    <p className="serif">{contender.human_verdict.summary}</p>
-                    <p className="mono">
-                      SHA {contender.human_verdict.head_sha?.slice(0, 7) ?? 'not recorded'}
-                    </p>
-                  </div>
-                ) : (
-                  <UnsealedSocket>
-                    AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
-                  </UnsealedSocket>
-                )}
-                {contender.automated_runs.map((run) => (
-                  <UnsealedSocket key={run.summary ?? contender.id}>
-                    AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'} · {run.summary}
-                  </UnsealedSocket>
-                ))}
-              </div>
-            ))}
+            {item.contenders.map((contender, index) => {
+              const verdictSha = contender.human_verdict?.head_sha?.trim() ?? '';
+              const hasPinnedVerdictSha = verdictSha.length > 0;
+              const sealed = contender.proof_attached && hasPinnedVerdictSha;
+              return (
+                <div key={contender.id} className={`card ${sealed ? 'green' : ''}`}>
+                  <div className="kicker">CONTENDER 0{index + 1}</div>
+                  <h2>{contender.label}</h2>
+                  {sealed ? (
+                    <>
+                      <StruckVerdictStamp
+                        title={
+                          contender.human_verdict?.review_surface === 'web_reviewed'
+                            ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+                            : 'SEALED · HUMAN VERDICT'
+                        }
+                        quote={
+                          contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'
+                        }
+                        meta={`${contender.id} · SHA ${verdictSha.slice(0, 7)}`}
+                      />
+                      <ReviewSurfaceBadge
+                        reviewSurface={
+                          contender.human_verdict?.review_surface as
+                            | 'web_reviewed'
+                            | 'headset_worn'
+                            | 'automated'
+                            | null
+                            | undefined
+                        }
+                        environmentTier={contender.human_verdict?.environment_tier}
+                      />
+                    </>
+                  ) : contender.human_verdict ? (
+                    hasPinnedVerdictSha ? (
+                      <div data-testid="unproven-human-verdict">
+                        <p>
+                          <strong>
+                            HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
+                            {contender.human_verdict.result === 'pass'
+                              ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
+                              : ''}
+                          </strong>
+                        </p>
+                        <p className="serif">{contender.human_verdict.summary}</p>
+                        <p className="mono">SHA {verdictSha.slice(0, 7)}</p>
+                      </div>
+                    ) : (
+                      <div data-testid="verdict-sha-unavailable">
+                        <p>
+                          <strong>HUMAN VERDICT · SHA UNAVAILABLE</strong>
+                        </p>
+                        <p className="mono">
+                          Reviewed SHA unavailable; verdict cannot be pinned to a head.
+                        </p>
+                      </div>
+                    )
+                  ) : (
+                    <UnsealedSocket>
+                      AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
+                    </UnsealedSocket>
+                  )}
+                  {contender.automated_runs.map((run) => (
+                    <UnsealedSocket key={run.summary ?? contender.id}>
+                      AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'} · {run.summary}
+                    </UnsealedSocket>
+                  ))}
+                </div>
+              );
+            })}
           </div>
         </div>
       ))}
@@ -1309,6 +1346,19 @@ function OwnerPage({
       </ProvenanceDrawer>
     </section>
   );
+}
+
+function settlementProvenance(state: ConsoleState | null): string {
+  const parts: string[] = [];
+  const projectId = state?.project.id;
+  const intentVersion = state?.project.intent_version;
+  if (projectId) {
+    parts.push(`project ${projectId}`);
+  }
+  if (intentVersion != null) {
+    parts.push(`intent v${intentVersion}`);
+  }
+  return parts.join(' · ');
 }
 
 function SettlePage({
@@ -1423,9 +1473,7 @@ function SettlePage({
         </div>
         <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
         <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-        <ProvenanceDrawer>
-          project {state?.project.id} · seed intentmeans-self-model
-        </ProvenanceDrawer>
+        <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
       </section>
     );
   }
@@ -1517,7 +1565,7 @@ function SettlePage({
       ) : null}
       <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-      <ProvenanceDrawer>project {state?.project.id} · seed openclinxr-model-v4</ProvenanceDrawer>
+      <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
     </section>
   );
 }
@@ -1532,8 +1580,14 @@ export function App() {
   const location = useLocation();
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [persona, setPersona] = useState<PersonaKey>(() => {
-    const stored = sessionStorage.getItem('im-persona');
-    return stored === 'closer' || stored === 'owner' || stored === 'engineer' ? stored : 'engineer';
+    try {
+      const stored = sessionStorage.getItem('im-persona');
+      return stored === 'closer' || stored === 'owner' || stored === 'engineer'
+        ? stored
+        : 'engineer';
+    } catch {
+      return 'engineer';
+    }
   });
   const [consoleState, setConsoleState] = useState<ConsoleState | null>(null);
   const [sessionNote, setSessionNote] = useState('Loading session');
@@ -1542,8 +1596,12 @@ export function App() {
   const [draft, setDraft] = useState<CloserDraft | null>(null);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [dogfoodProject, setDogfoodProject] = useState<DogfoodProject>(() => {
-    const stored = sessionStorage.getItem('im-project');
-    return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
+    try {
+      const stored = sessionStorage.getItem('im-project');
+      return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
+    } catch {
+      return 'openclinxr';
+    }
   });
 
   const consoleRequestRef = useRef(0);
@@ -1604,13 +1662,23 @@ export function App() {
         setBootstrap(boot);
         if (boot) {
           setSessionNote('Local dogfood mode');
-          const stored = sessionStorage.getItem('im-persona');
+          let stored: string | null = null;
+          try {
+            stored = sessionStorage.getItem('im-persona');
+          } catch {
+            // Best effort: denied storage must not block dogfood boot.
+          }
           const initial =
             stored === 'closer' || stored === 'owner' || stored === 'engineer'
               ? stored
               : 'engineer';
           setPersona(initial);
-          const storedProject = sessionStorage.getItem('im-project');
+          let storedProject: string | null = null;
+          try {
+            storedProject = sessionStorage.getItem('im-project');
+          } catch {
+            // Best effort: denied storage must not block dogfood boot.
+          }
           const initialProject = storedProject === 'intentmeans' ? 'intentmeans' : 'openclinxr';
           const initialToken =
             initialProject === 'intentmeans' && boot.self_model
@@ -1735,14 +1803,22 @@ export function App() {
       sessionNote={sessionNote}
       persona={persona}
       setPersona={(next) => {
-        sessionStorage.setItem('im-persona', next);
+        try {
+          sessionStorage.setItem('im-persona', next);
+        } catch {
+          // Best effort: selection must still apply in memory.
+        }
         setPersona(next);
         void reloadForSwitch(next);
       }}
       dogfood={dogfood}
       dogfoodProject={dogfoodProject}
       setDogfoodProject={(next) => {
-        sessionStorage.setItem('im-project', next);
+        try {
+          sessionStorage.setItem('im-project', next);
+        } catch {
+          // Best effort: selection must still apply in memory.
+        }
         setDogfoodProject(next);
         void reloadForSwitch(persona, bootstrap, next);
       }}

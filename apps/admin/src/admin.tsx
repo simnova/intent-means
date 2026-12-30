@@ -195,11 +195,16 @@ export function AdminPage({
         <div className="kicker">SIGNED IN</div>
         <p>
           <span className="mono" data-testid="admin-user-login">
-            {session.user?.login}
-          </span>{' '}
-          <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
-            (github_user_id {session.user?.github_user_id})
+            {session.user?.login ?? 'GitHub user'}
           </span>
+          {session.user?.github_user_id != null ? (
+            <>
+              {' '}
+              <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
+                (github_user_id {session.user.github_user_id})
+              </span>
+            </>
+          ) : null}
         </p>
         <button
           className="switch"
@@ -273,6 +278,7 @@ export function AdminPage({
                         onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
                         disabled={inviteActionId !== null}
                         data-testid={`accept-invite-${inv.id}`}
+                        aria-label={`ACCEPT ${inv.project_name} (${inv.role}, ${inv.id})`}
                       >
                         ACCEPT
                       </button>{' '}
@@ -282,6 +288,7 @@ export function AdminPage({
                         onClick={() => void decideInvite(inv.id, declineAdminInvite)}
                         disabled={inviteActionId !== null}
                         data-testid={`decline-invite-${inv.id}`}
+                        aria-label={`DECLINE ${inv.project_name} (${inv.role}, ${inv.id})`}
                       >
                         DECLINE
                       </button>
@@ -334,7 +341,7 @@ export function AdminPage({
               <option value="">Select a project…</option>
               {projects.map((p) => (
                 <option key={p.project_id} value={p.project_id}>
-                  {p.name} ({p.role})
+                  {p.name} ({p.role}) — {p.project_id}
                 </option>
               ))}
             </select>
@@ -423,6 +430,15 @@ export function AdminProjectPage({
     void load();
   }, [load]);
 
+  const eligibleMembers = members.filter((m) => m.status !== 'revoked');
+  const selectedMemberEligible = eligibleMembers.some((m) => m.principal_id === issuePrincipalId);
+
+  useEffect(() => {
+    if (issuePrincipalId && !selectedMemberEligible) {
+      setIssuePrincipalId('');
+    }
+  }, [issuePrincipalId, selectedMemberEligible]);
+
   if (sessionError) {
     return (
       <section>
@@ -480,11 +496,13 @@ export function AdminProjectPage({
   async function onIssueToken(e: React.FormEvent) {
     e.preventDefault();
     if (issuingToken) return;
+    const selectedMember = eligibleMembers.find((m) => m.principal_id === issuePrincipalId);
+    if (!selectedMember) return;
     setError(null);
     setIssuedToken(null);
     setIssuingToken(true);
     try {
-      const result = await issueProjectToken(projectId, issuePrincipalId);
+      const result = await issueProjectToken(projectId, selectedMember.principal_id);
       setIssuedToken({ token: result.token, warning: result.warning });
       setIssuePrincipalId('');
       await load();
@@ -599,7 +617,7 @@ export function AdminProjectPage({
             <option value="">Select a project…</option>
             {projects.map((p) => (
               <option key={p.project_id} value={p.project_id}>
-                {p.name} ({p.role})
+                {p.name} ({p.role}) — {p.project_id}
               </option>
             ))}
           </select>
@@ -721,18 +739,16 @@ export function AdminProjectPage({
                 data-testid="issue-token-principal"
               >
                 <option value="">Select member…</option>
-                {members
-                  .filter((m) => m.status !== 'revoked')
-                  .map((m) => (
-                    <option key={m.principal_id} value={m.principal_id}>
-                      {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
-                    </option>
-                  ))}
+                {eligibleMembers.map((m) => (
+                  <option key={m.principal_id} value={m.principal_id}>
+                    {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
+                  </option>
+                ))}
               </select>
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!issuePrincipalId || issuingToken}
+                disabled={!selectedMemberEligible || issuingToken}
                 data-testid="issue-token-submit"
               >
                 ISSUE TOKEN
@@ -863,6 +879,10 @@ export function AdminProjectPage({
                         placeholder="C-UX-ANTI-SLOP, C-UX-EVIDENCE-SCARCITY"
                         data-testid="invite-closer-constraint-ids"
                         disabled={inviteSubmitting}
+                        required
+                        aria-describedby={
+                          !closerScopeComplete ? 'invite-closer-scope-hint' : undefined
+                        }
                       />
                     </div>
                   </div>
@@ -879,12 +899,20 @@ export function AdminProjectPage({
                         placeholder="owner_review"
                         data-testid="invite-closer-surfaces"
                         disabled={inviteSubmitting}
+                        required
+                        aria-describedby={
+                          !closerScopeComplete ? 'invite-closer-scope-hint' : undefined
+                        }
                       />
                     </div>
                   </div>
                 </div>
                 {!closerScopeComplete ? (
-                  <p className="mono" data-testid="invite-closer-scope-hint">
+                  <p
+                    className="mono"
+                    id="invite-closer-scope-hint"
+                    data-testid="invite-closer-scope-hint"
+                  >
                     Both constraint IDs and surfaces are required for a Delegated Closer.
                   </p>
                 ) : null}
