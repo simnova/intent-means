@@ -376,6 +376,7 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
 
   it('leaves row and scope unchanged when generation or lease changed meanwhile', async () => {
     await claimScope('feat-stale');
+    await insertPr({ prNumber: 14, headBranch: 'sibling', needsEval: false });
     await insertPr({ prNumber: 6, headBranch: 'feat-stale', publishPending: true });
     github.seedPr('simnova/demo', 6, {
       head_sha: HEAD_SHA,
@@ -397,6 +398,7 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
 
     await reconcileOnce(runtime, 'stale-lease');
 
+    expect((await loadPr(14)).eval_generation).toBe(1);
     const row = await loadPr(6);
     expect(row.pr_state).toBe('open');
     expect(row.needs_eval).toBe(true);

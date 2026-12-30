@@ -238,7 +238,7 @@ async function evaluateLeasedPr(
         gateChanged,
       ],
     );
-    if (updated.length === 0 || liveState === 'open') {
+    if (updated.length === 0) {
       return;
     }
     await enqueueSiblingPrs(
@@ -247,8 +247,9 @@ async function evaluateLeasedPr(
       live.head_sha,
       prNumber,
       asString(repo.default_branch),
+      asString(row.head_sha),
     );
-    if (asNumberOrNull(row.head_repo_id) !== githubRepoId) {
+    if (liveState === 'open' || asNumberOrNull(row.head_repo_id) !== githubRepoId) {
       return;
     }
     const headBranch = asString(row.head_branch);

@@ -255,6 +255,54 @@ describe('group1 security hardening', () => {
     expect(github.checkRuns.length).toBeGreaterThanOrEqual(3);
   });
 
+  it.each(['webhook push', 'live push', 'live retarget'])(
+    'clears the shared failure on the old commit after a %s',
+    async (change) => {
+      await enforce();
+      await ok();
+      await claim('feat');
+      for (const n of [1, 2])
+        github.files.set(`simnova/demo#${n}`, [
+          { filename: 'packages/auth/a.ts', status: 'modified' },
+        ]);
+      await pr(1, 'opened', { branch: 'unclaimed' });
+      await pr(2, 'opened');
+      await reconcileOnce(runtime, 'initial');
+      const required = () => github.latestCheckRuns.get(`${SHA}:IntentMeans / Scope Gate`);
+      expect((await row(2)).details).toMatchObject({ conclusion: 'success' });
+      expect(required()?.conclusion).toBe('failure');
+
+      const at = '2026-12-25T00:00:00Z';
+      if (change === 'webhook push') {
+        await pr(1, 'synchronize', { branch: 'unclaimed', sha: SHA2, at });
+      } else {
+        github.seedPr('simnova/demo', 1, {
+          head_branch: 'unclaimed',
+          head_sha: change === 'live push' ? SHA2 : SHA,
+          base_branch: change === 'live push' ? 'main' : 'dev',
+          state: 'open',
+          updated_at: at,
+        });
+        await runtime.db.query(
+          'UPDATE pr_evaluations SET needs_eval=true, next_run_at=now() WHERE pr_number=1',
+        );
+        await reconcileOnce(runtime, 'sync');
+      }
+      expect((await row(2)).needs_eval).toBe(true);
+      await reconcileOnce(runtime, 'remaining');
+      expect(required()?.conclusion).toBe('success');
+    },
+  );
+
+  it('does not requeue siblings when a stale head change is rejected', async () => {
+    await pr(1, 'opened');
+    await pr(2, 'opened', { branch: 'other' });
+    const before = await row(2);
+    await pr(1, 'synchronize', { sha: SHA2, at: '2026-12-23T00:00:00Z', live: false });
+    expect((await row(1)).head_sha).toBe(SHA);
+    expect((await row(2)).eval_generation).toBe(before.eval_generation);
+  });
+
   it('H1: after default-branch change required and advisory checks do not share a run', async () => {
     await enforce();
     await ok();
