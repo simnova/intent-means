@@ -719,6 +719,189 @@ describe('admin pages', () => {
     expect(posts[0]?.body).toEqual({ principal_id: 'mem_b' });
   });
 
+  function installRevokeFlowFetch(
+    options: { failFirstDelete?: boolean; failRefreshAfterDelete?: boolean } = {},
+  ) {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    let memberARevoked = false;
+    let revokeAttempts = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url, method, body });
+
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'owner', github_user_id: 1 },
+          });
+        }
+        if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+        if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+          return json({
+            projects: [
+              {
+                project_id: 'prj_demo',
+                name: 'Demo',
+                role: 'owner',
+                principal_id: 'own_1',
+                github_login: 'owner',
+              },
+            ],
+            pending_invites: [],
+          });
+        }
+        if (url.endsWith('/members/mem_a') && method === 'DELETE') {
+          revokeAttempts += 1;
+          if (options.failFirstDelete && revokeAttempts === 1) {
+            return json({ message: 'Revoke failed' }, 500);
+          }
+          memberARevoked = true;
+          return json({ ok: true });
+        }
+        if (url.endsWith('/members') && method === 'GET') {
+          if (options.failRefreshAfterDelete && memberARevoked) {
+            return json({ message: 'Members refresh failed' }, 500);
+          }
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            members: [
+              {
+                principal_id: 'mem_a',
+                project_id: 'prj_demo',
+                role: 'worker',
+                github_user_id: 10,
+                github_login: 'alice',
+                frozen_at: null,
+                revoked_at: memberARevoked ? '2026-12-29T00:00:00Z' : null,
+                status: memberARevoked ? 'revoked' : 'active',
+              },
+              {
+                principal_id: 'mem_b',
+                project_id: 'prj_demo',
+                role: 'worker',
+                github_user_id: 11,
+                github_login: 'bob',
+                frozen_at: null,
+                revoked_at: null,
+                status: 'active',
+              },
+            ],
+          });
+        }
+        if (url.endsWith('/tokens') && method === 'GET') {
+          return json({ project_id: 'prj_demo', viewer_role: 'owner', tokens: [] });
+        }
+        if (url.endsWith('/tokens') && method === 'POST') {
+          return json({
+            token: 'TOKEN_FOR_B',
+            token_record: {
+              id: 'tok_b',
+              project_id: 'prj_demo',
+              principal_id: 'mem_b',
+              principal_role: 'worker',
+              github_login: 'bob',
+              github_user_id: 11,
+              expires_at: '2027-01-01T00:00:00Z',
+              revoked_at: null,
+              status: 'active',
+            },
+            warning: 'This token is shown only once. Copy it now.',
+          });
+        }
+        if (url.endsWith('/invites')) return json({ project_id: 'prj_demo', invites: [] });
+        return json({}, 404);
+      }),
+    );
+
+    return {
+      calls,
+      get revokeAttempts() {
+        return revokeAttempts;
+      },
+    };
+  }
+
+  it('owner flow: keeps a member revoked, clears selection, and blocks token POST when refresh after revoke fails', async () => {
+    const user = userEvent.setup();
+    const { calls } = installRevokeFlowFetch({ failRefreshAfterDelete: true });
+
+    openAdmin('/admin/projects/prj_demo');
+
+    const picker = await screen.findByTestId('issue-token-principal');
+    await user.selectOptions(picker, 'mem_a');
+    expect(picker).toHaveValue('mem_a');
+
+    await user.click(screen.getByTestId('revoke-member-mem_a'));
+
+    // Refresh error is shown, but the confirmed revocation is kept locally.
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
+      'Members refresh failed',
+    );
+    await waitFor(() => {
+      expect(picker).toHaveValue('');
+    });
+    expect(screen.queryByTestId('revoke-member-mem_a')).toBeNull();
+    expect(screen.queryByRole('option', { name: /mem_a/ })).toBeNull();
+
+    // No token can be submitted for the revoked member.
+    const submit = screen.getByTestId('issue-token-submit');
+    expect(submit).toBeDisabled();
+    fireEvent.submit(submit.closest('form') as HTMLFormElement);
+    expect(calls.filter((c) => c.url.endsWith('/tokens') && c.method === 'POST')).toHaveLength(0);
+
+    // Other eligible members are preserved and can still be issued for.
+    expect(screen.getByRole('option', { name: /mem_b/ })).toBeInTheDocument();
+    expect(screen.getByTestId('revoke-member-mem_b')).toBeInTheDocument();
+    await user.selectOptions(picker, 'mem_b');
+    await user.click(submit);
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('TOKEN_FOR_B');
+    const posts = calls.filter((c) => c.url.endsWith('/tokens') && c.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.body).toEqual({ principal_id: 'mem_b' });
+  });
+
+  it('keeps a member active and retryable when the revoke DELETE itself fails', async () => {
+    const user = userEvent.setup();
+    const flow = installRevokeFlowFetch({ failFirstDelete: true });
+
+    openAdmin('/admin/projects/prj_demo');
+
+    const picker = await screen.findByTestId('issue-token-principal');
+    await user.selectOptions(picker, 'mem_a');
+    expect(picker).toHaveValue('mem_a');
+
+    await user.click(screen.getByTestId('revoke-member-mem_a'));
+
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent('Revoke failed');
+    // Nothing was confirmed revoked: selection, option, and retry button remain.
+    expect(picker).toHaveValue('mem_a');
+    expect(screen.getByRole('option', { name: /mem_a/ })).toBeInTheDocument();
+    const retry = screen.getByTestId('revoke-member-mem_a');
+    expect(retry).not.toBeDisabled();
+    expect(screen.getByTestId('issue-token-submit')).not.toBeDisabled();
+
+    // Retry succeeds and then applies the revocation.
+    await user.click(retry);
+    await waitFor(() => {
+      expect(flow.revokeAttempts).toBe(2);
+      expect(picker).toHaveValue('');
+    });
+    expect(screen.queryByTestId('revoke-member-mem_a')).toBeNull();
+    expect(screen.queryByRole('option', { name: /mem_a/ })).toBeNull();
+    expect(screen.getByRole('option', { name: /mem_b/ })).toBeInTheDocument();
+    expect(flow.calls.filter((c) => c.url.endsWith('/tokens') && c.method === 'POST')).toHaveLength(
+      0,
+    );
+  });
+
   function stubRevokeInventory() {
     const scenario = {
       calls: [] as Array<{ url: string; method: string }>,
