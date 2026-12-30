@@ -411,6 +411,8 @@ async function registerRepo(
            SET ci_health_status = 'unknown',
                ci_last_green_sha = NULL,
                ci_last_checked_sha = NULL,
+               ci_last_checked_commit_at = NULL,
+               default_branch_tip_sha = NULL,
                ci_health_updated_at = NULL,
                ci_consecutive_red_count = 0,
                ci_failing_checks = '[]'::jsonb
@@ -470,6 +472,8 @@ async function registerRepo(
            ci_health_status = 'unknown',
            ci_last_green_sha = NULL,
            ci_last_checked_sha = NULL,
+           ci_last_checked_commit_at = NULL,
+           default_branch_tip_sha = NULL,
            ci_health_updated_at = NULL,
            ci_consecutive_red_count = 0,
            ci_failing_checks = '[]'::jsonb

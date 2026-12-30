@@ -138,12 +138,18 @@ function removeFailingCheck(checks: FailingCheck[], name: string): FailingCheck[
   return checks.filter((check) => check.name !== name);
 }
 
+function timeOrNull(value: string | null): number | null {
+  const time = value === null ? Number.NaN : Date.parse(value);
+  return Number.isNaN(time) ? null : time;
+}
+
 export async function applyDefaultBranchCiEvent(
   db: SqlClient,
   repo: Record<string, unknown>,
   event: {
     headBranch: string | null;
     headSha: string | null;
+    headCommittedAt: string | null;
     conclusion: string | null;
     checkName: string;
     checkUrl?: string;
@@ -173,6 +179,19 @@ export async function applyDefaultBranchCiEvent(
     }
 
     const sameSha = current.default_branch_ci.last_checked_sha === event.headSha;
+    const storedCommitTime = timeOrNull(asIsoOrNull(freshRepo.ci_last_checked_commit_at));
+    const eventCommitTime = timeOrNull(event.headCommittedAt);
+    if (
+      !sameSha &&
+      storedCommitTime !== null &&
+      eventCommitTime !== null &&
+      eventCommitTime < storedCommitTime &&
+      event.headSha !== asStringOrNull(freshRepo.default_branch_tip_sha)
+    ) {
+      // A late result for an older commit says nothing about the newer one.
+      return { alert: null, health: current };
+    }
+    const commitTime = eventCommitTime ?? (sameSha ? storedCommitTime : null);
     let failing = sameSha ? [...current.default_branch_ci.failing_checks] : [];
     if (observed === 'red') {
       failing = upsertFailingCheck(failing, {
@@ -204,6 +223,7 @@ export async function applyDefaultBranchCiEvent(
            ci_last_checked_sha = $4,
            ci_consecutive_red_count = $5,
            ci_failing_checks = $6::jsonb,
+           ci_last_checked_commit_at = $7,
            ci_health_updated_at = now()
        WHERE id = $1`,
       [
@@ -213,6 +233,7 @@ export async function applyDefaultBranchCiEvent(
         event.headSha,
         consecutive,
         JSON.stringify(failing),
+        commitTime === null ? null : new Date(commitTime).toISOString(),
       ],
     );
 
