@@ -9,24 +9,31 @@ export function BoundedContextMap({ contexts }: { contexts: BoundedContextView[]
         <p>No Bounded Contexts recorded for this project.</p>
       ) : (
         <div className="grid-2">
-          {contexts.map((context) => (
-            <article
-              key={context.context_key}
-              className="card titanium"
-              data-testid="bounded-context"
-            >
-              <div className="kicker">{context.context_key}</div>
-              <h2>{context.name}</h2>
-              <p>{context.purpose}</p>
-              <p className="mono">{context.watch_paths.join(' · ') || 'no watch paths'}</p>
-              <p className="mono">Status: {context.status}</p>
-              <p>
-                Owns {context.owned_concepts.join(', ') || 'no named concepts'}. Upstream{' '}
-                {context.upstream_contexts.join(', ') || 'none'}. Downstream{' '}
-                {context.downstream_contexts.join(', ') || 'none'}.
-              </p>
-            </article>
-          ))}
+          {contexts.map((context) => {
+            const keyId = `bounded-context-${context.context_key}-key`;
+            const nameId = `bounded-context-${context.context_key}-name`;
+            return (
+              <article
+                key={context.context_key}
+                className="card titanium"
+                data-testid="bounded-context"
+                aria-labelledby={`${keyId} ${nameId}`}
+              >
+                <div className="kicker" id={keyId}>
+                  {context.context_key}
+                </div>
+                <h2 id={nameId}>{context.name}</h2>
+                <p>{context.purpose}</p>
+                <p className="mono">{context.watch_paths.join(' · ') || 'no watch paths'}</p>
+                <p className="mono">Status: {context.status}</p>
+                <p>
+                  Owns {context.owned_concepts.join(', ') || 'no named concepts'}. Upstream{' '}
+                  {context.upstream_contexts.join(', ') || 'none'}. Downstream{' '}
+                  {context.downstream_contexts.join(', ') || 'none'}.
+                </p>
+              </article>
+            );
+          })}
         </div>
       )}
     </section>
