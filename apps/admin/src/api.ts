@@ -242,14 +242,30 @@ export async function fetchSession(): Promise<{
   return value;
 }
 
+function isConsoleState(value: unknown): value is ConsoleState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const project = record.project;
+  if (!project || typeof project !== 'object' || Array.isArray(project)) return false;
+  const id = (project as Record<string, unknown>).id;
+  if (typeof id !== 'string' || id.trim() === '') return false;
+  const intent = record.intent;
+  if (!intent || typeof intent !== 'object' || Array.isArray(intent)) return false;
+  return true;
+}
+
 export async function fetchConsole(token: string): Promise<ConsoleState> {
-  return (await parse(
+  const value = await parse(
     await fetch('/v1/get_console_state', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: '{}',
     }),
-  )) as ConsoleState;
+  );
+  if (!isConsoleState(value)) {
+    throw new Error('Invalid console response');
+  }
+  return value;
 }
 
 export async function callTool(token: string, name: string, body: unknown): Promise<unknown> {
