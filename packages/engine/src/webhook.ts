@@ -177,6 +177,7 @@ async function enqueuePullRequest(
     headSha,
     prNumber,
     asString(repo.default_branch),
+    existingHead,
   );
 
   if ((action === 'closed' || state !== 'open') && headRepoId === githubRepoId) {
