@@ -512,7 +512,11 @@ function MapPage({ state }: { state: ConsoleState | null }) {
             }
           >
             <div className="kicker">FLOW 01 · ORG ENGINEER</div>
-            <p>Scope gate → amber triage → pinned handoff → green cleared.</p>
+            <p>
+              Scope gate → amber triage → pinned handoff → gate cleared. A cleared gate alone
+              carries no seal: Signal Green requires a SHA-pinned human verdict attached to that
+              SHA.
+            </p>
           </div>
           <div className="card" style={{ marginTop: 12 }}>
             <div className="kicker">FLOW 02 · DELEGATED CLOSER</div>
@@ -520,7 +524,10 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           </div>
           <div className="card" style={{ marginTop: 12 }}>
             <div className="kicker">FLOW 03 · PROJECT OWNER</div>
-            <p>Cage match gating → proof attached → 5-row settlement diff → certified charter.</p>
+            <p>
+              Cage match gating → proof attached → settlement diff preview → confirm &amp; record in
+              the Living Charter.
+            </p>
           </div>
         </>
       )}
