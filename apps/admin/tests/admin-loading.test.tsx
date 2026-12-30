@@ -217,6 +217,47 @@ describe('AdminPage loading states', () => {
     expect(screen.getByTestId('project-switcher')).toBeEnabled();
   });
 
+  it('keeps the second invite locked when the first decision finishes', async () => {
+    const user = userEvent.setup();
+    const session = stubSessionAndBootstrap();
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const decisions: string[] = [];
+    const invite2 = { ...pendingInvite, id: 'inv_2' };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST') {
+        decisions.push(new URL(url, window.location.href).pathname);
+        return url.includes('/inv_1/') ? first.promise : second.promise;
+      }
+      if (url.endsWith('/api/ui/admin/projects')) {
+        return json({
+          projects: [demoProject],
+          pending_invites: decisions.length ? [invite2] : [pendingInvite, invite2],
+        });
+      }
+      return session(url) ?? json({}, 404);
+    });
+
+    renderAdminPage();
+    await user.click(await screen.findByTestId('accept-invite-inv_1'));
+    await user.click(screen.getByTestId('decline-invite-inv_2'));
+    expect(screen.getByTestId('accept-invite-inv_1')).toBeDisabled();
+    first.resolve(json({}));
+    await waitFor(() => expect(screen.queryByTestId('pending-invite-inv_1')).toBeNull());
+    for (const action of ['accept', 'decline']) {
+      const button = screen.getByTestId(`${action}-invite-inv_2`);
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    expect(decisions).toEqual([
+      '/api/ui/admin/invites/inv_1/accept',
+      '/api/ui/admin/invites/inv_2/decline',
+    ]);
+    second.resolve(json({ message: 'try again' }, 500));
+    await waitFor(() => expect(screen.getByTestId('decline-invite-inv_2')).toBeEnabled());
+  });
+
   it.each(['accept', 'decline'] as const)(
     'guards %s by invite id: delayed response blocks repeated/opposite clicks, rejection re-enables retry, success refreshes',
     async (action) => {
