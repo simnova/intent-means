@@ -377,6 +377,15 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     void load();
   }, [load]);
 
+  const eligibleMembers = members.filter((m) => m.status !== 'revoked');
+  const selectedMemberEligible = eligibleMembers.some((m) => m.principal_id === issuePrincipalId);
+
+  useEffect(() => {
+    if (issuePrincipalId && !selectedMemberEligible) {
+      setIssuePrincipalId('');
+    }
+  }, [issuePrincipalId, selectedMemberEligible]);
+
   if (!session?.authenticated) {
     return (
       <section>
@@ -420,11 +429,13 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   async function onIssueToken(e: React.FormEvent) {
     e.preventDefault();
     if (issuingToken) return;
+    const selectedMember = eligibleMembers.find((m) => m.principal_id === issuePrincipalId);
+    if (!selectedMember) return;
     setError(null);
     setIssuedToken(null);
     setIssuingToken(true);
     try {
-      const result = await issueProjectToken(projectId, issuePrincipalId);
+      const result = await issueProjectToken(projectId, selectedMember.principal_id);
       setIssuedToken({ token: result.token, warning: result.warning });
       setIssuePrincipalId('');
       await load();
@@ -661,18 +672,16 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                 data-testid="issue-token-principal"
               >
                 <option value="">Select member…</option>
-                {members
-                  .filter((m) => m.status !== 'revoked')
-                  .map((m) => (
-                    <option key={m.principal_id} value={m.principal_id}>
-                      {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
-                    </option>
-                  ))}
+                {eligibleMembers.map((m) => (
+                  <option key={m.principal_id} value={m.principal_id}>
+                    {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
+                  </option>
+                ))}
               </select>
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!issuePrincipalId || issuingToken}
+                disabled={!selectedMemberEligible || issuingToken}
                 data-testid="issue-token-submit"
               >
                 ISSUE TOKEN
