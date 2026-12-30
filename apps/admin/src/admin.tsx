@@ -556,6 +556,9 @@ export function AdminProjectPage({
   }
 
   const isOwner = viewerRole === 'owner';
+  // Outside a confirmed invite create (which offers its own RETRY REFRESH),
+  // a failed inventory refresh offers a read-only retry from the error card.
+  const showLoadRetry = inventoryRefreshFailed && inviteConfirmation?.projectId !== projectId;
   const inviteConstraintIdList = parseScopeInput(inviteConstraintIds);
   const inviteSurfaceList = parseScopeInput(inviteSurfaces);
   const closerScopeComplete =
@@ -789,7 +792,21 @@ export function AdminProjectPage({
       ) : null}
       {error ? (
         <div className="card amber" data-testid="admin-project-error">
-          {error}
+          <span>{error}</span>{' '}
+          {showLoadRetry ? (
+            <>
+              RETRY re-reads the members, tokens, invites, and project list.{' '}
+              <button
+                className="switch"
+                type="button"
+                onClick={() => void load()}
+                disabled={busy}
+                data-testid="admin-project-retry"
+              >
+                RETRY
+              </button>
+            </>
+          ) : null}
         </div>
       ) : null}
       {busy ? <p className="mono">Loading…</p> : null}
