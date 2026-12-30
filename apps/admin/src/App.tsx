@@ -2259,6 +2259,19 @@ export function App() {
 
   const body = useMemo(() => {
     if (!bootstrap && oauthConfigured && !location.pathname.startsWith('/admin')) {
+      // A signed-in visitor already holds the GitHub identity the OAuth start
+      // link asks for; point them at their working surface instead.
+      if (sessionInfo?.authenticated) {
+        return (
+          <p>
+            You are signed in as {sessionInfo.user?.login ?? 'GitHub user'}.{' '}
+            <Link to="/admin" data-testid="admin-projects-link">
+              Open Admin
+            </Link>{' '}
+            for your projects.
+          </p>
+        );
+      }
       return (
         <p>
           <a href="/api/auth/github">Sign in with GitHub</a> for org-scoped read-only visibility.
