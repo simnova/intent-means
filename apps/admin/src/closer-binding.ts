@@ -87,20 +87,60 @@ function pinStorageKey(projectId: string, pr: PullRequestView): string {
   return `im-reviewed-sha:${projectId}:${pr.github_repo_id}:${pr.pr_number}`;
 }
 
-// Only a well-formed commit SHA is stored or trusted from browser storage.
-export function reviewedHead(
-  projectId: string,
-  pr: PullRequestView,
-): { pinned: string; current: string; stale: boolean } {
-  const current = SHA_PATTERN.test(pr.head_sha) ? pr.head_sha : '';
-  const stored = sessionStorage.getItem(pinStorageKey(projectId, pr)) ?? '';
-  const pinned = SHA_PATTERN.test(stored) ? stored : current;
-  return { pinned, current, stale: pinned !== current };
+export type ReviewedHead = {
+  pinned: string;
+  current: string;
+  stale: boolean;
+  // Non-null when browser storage could not be read for this PR's pin.
+  // The pin is unknown in that case, so nothing is recorded until storage works.
+  storageError: string | null;
+  // True when the pinned SHA was read back from storage (already confirmed).
+  persisted: boolean;
+};
+
+function storageErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  return 'browser storage is unavailable';
 }
 
-export function pinReviewedHead(projectId: string, pr: PullRequestView, sha: string): void {
-  if (SHA_PATTERN.test(sha)) {
+// Only a well-formed commit SHA is stored or trusted from browser storage.
+// If the stored pin cannot be read, the review is blocked rather than silently
+// falling back to the current head (which could advance a stale pin).
+export function reviewedHead(projectId: string, pr: PullRequestView): ReviewedHead {
+  const current = SHA_PATTERN.test(pr.head_sha) ? pr.head_sha : '';
+  let stored = '';
+  try {
+    stored = sessionStorage.getItem(pinStorageKey(projectId, pr)) ?? '';
+  } catch (err) {
+    return {
+      pinned: '',
+      current,
+      stale: false,
+      storageError: `Could not read the reviewed-commit pin: ${storageErrorMessage(err)}.`,
+      persisted: false,
+    };
+  }
+  if (SHA_PATTERN.test(stored)) {
+    return {
+      pinned: stored,
+      current,
+      stale: stored !== current,
+      storageError: null,
+      persisted: true,
+    };
+  }
+  return { pinned: current, current, stale: false, storageError: null, persisted: false };
+}
+
+// Persists the reviewed SHA. Returns true only when a valid SHA was confirmed in
+// storage; false when storage rejected the write or the SHA was invalid.
+export function pinReviewedHead(projectId: string, pr: PullRequestView, sha: string): boolean {
+  if (!SHA_PATTERN.test(sha)) return false;
+  try {
     sessionStorage.setItem(pinStorageKey(projectId, pr), sha);
+    return true;
+  } catch {
+    return false;
   }
 }
 
