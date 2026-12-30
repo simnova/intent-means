@@ -1,5 +1,9 @@
 import type { BoundedContextView, GlossaryTermView } from './api';
 
+function displayStatus(status: string): string {
+  return status.trim() === '' ? 'Not recorded' : status;
+}
+
 export function BoundedContextMap({ contexts }: { contexts: BoundedContextView[] }) {
   return (
     <section className="card" data-testid="bounded-contexts" style={{ marginTop: 16 }}>
@@ -19,7 +23,7 @@ export function BoundedContextMap({ contexts }: { contexts: BoundedContextView[]
               <h2>{context.name}</h2>
               <p>{context.purpose}</p>
               <p className="mono">{context.watch_paths.join(' · ') || 'no watch paths'}</p>
-              <p className="mono">Status: {context.status}</p>
+              <p className="mono">Status: {displayStatus(context.status)}</p>
               <p>
                 Owns {context.owned_concepts.join(', ') || 'no named concepts'}. Upstream{' '}
                 {context.upstream_contexts.join(', ') || 'none'}. Downstream{' '}
@@ -48,7 +52,7 @@ export function UbiquitousLanguageList({ terms }: { terms: GlossaryTermView[] })
               {term.bounded_context_key ? ` · ${term.bounded_context_key}` : ' · SHARED KERNEL'}
             </div>
             <p>{term.definition}</p>
-            <p className="mono">Status: {term.status}</p>
+            <p className="mono">Status: {displayStatus(term.status)}</p>
             {term.examples.length > 0 ? (
               <div>
                 <p>Examples</p>

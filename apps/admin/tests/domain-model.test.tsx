@@ -172,6 +172,47 @@ describe('BoundedContextMap', () => {
     expect(populated).toHaveTextContent('apps/orders/** · packages/order-rules/**');
     expect(populated).toHaveTextContent('Owns Order, Fulfilment.');
   });
+
+  it('shows "Not recorded" only for blank or whitespace-only context status', async () => {
+    await openDomainModel({
+      contexts: [
+        context({
+          context_key: 'ctx-empty',
+          name: 'Empty Status',
+          purpose: 'Context with an empty status.',
+          status: '',
+        }),
+        context({
+          context_key: 'ctx-whitespace',
+          name: 'Whitespace Status',
+          purpose: 'Context with a whitespace-only status.',
+          status: '   ',
+        }),
+        context({
+          context_key: 'ctx-draft',
+          name: 'Draft Context',
+          purpose: 'Context with an explicit draft status.',
+          status: 'draft',
+        }),
+      ],
+    });
+
+    const articles = screen.getAllByTestId('bounded-context');
+    expect(articles).toHaveLength(3);
+
+    const empty = articleContaining(articles, 'Context with an empty status.');
+    expect(empty).toHaveTextContent('Status: Not recorded');
+    expect(empty).not.toHaveTextContent('Status: active');
+
+    const whitespace = articleContaining(articles, 'Context with a whitespace-only status.');
+    expect(whitespace).toHaveTextContent('Status: Not recorded');
+    expect(whitespace).not.toHaveTextContent('Status: active');
+
+    const draft = articleContaining(articles, 'Context with an explicit draft status.');
+    expect(draft).toHaveTextContent('Status: draft');
+    expect(draft).not.toHaveTextContent('Not recorded');
+    expect(draft).not.toHaveTextContent('Status: active');
+  });
 });
 
 describe('UbiquitousLanguageList', () => {
@@ -353,6 +394,14 @@ describe('UbiquitousLanguageList', () => {
           forbidden_aliases: [],
           status: '',
         }),
+        term({
+          term_key: 'shipment',
+          canonical_term: 'Shipment',
+          definition: 'A dispatch of goods to a customer.',
+          bounded_context_key: 'ctx-fulfilment',
+          forbidden_aliases: [],
+          status: '   ',
+        }),
       ],
     });
 
@@ -360,6 +409,7 @@ describe('UbiquitousLanguageList', () => {
     const draft = articleContaining(articles, 'The durable human-owned purpose recorded');
     const deprecated = articleContaining(articles, 'A customer commitment to buy');
     const blank = articleContaining(articles, 'An item offered for sale');
+    const whitespace = articleContaining(articles, 'A dispatch of goods to a customer.');
 
     expect(draft).toHaveTextContent('Status: draft');
     expect(deprecated).toHaveTextContent('Status: deprecated');
@@ -368,10 +418,16 @@ describe('UbiquitousLanguageList', () => {
     expect(draft.textContent).not.toContain('deprecated');
     expect(deprecated.textContent).not.toContain('draft');
 
-    // Blank input renders as recorded (empty), never inferred as active.
-    expect(blank).toHaveTextContent('Status:');
+    // Blank or whitespace-only input renders as "Not recorded", never inferred as active.
+    expect(blank).toHaveTextContent('Status: Not recorded');
+    expect(whitespace).toHaveTextContent('Status: Not recorded');
     expect(blank.textContent).not.toMatch(/\bactive\b/i);
+    expect(whitespace.textContent).not.toMatch(/\bactive\b/i);
     expect(draft.textContent).not.toMatch(/\bactive\b/i);
     expect(deprecated.textContent).not.toMatch(/\bactive\b/i);
+
+    // Fallback appears only on affected articles.
+    expect(draft.textContent).not.toContain('Not recorded');
+    expect(deprecated.textContent).not.toContain('Not recorded');
   });
 });
