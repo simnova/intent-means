@@ -497,6 +497,17 @@ export function AdminProjectPage({
     setError(null);
     try {
       await revokeProjectMember(projectId, principalId);
+      setMembers((current) =>
+        current.map((m) =>
+          m.principal_id === principalId
+            ? {
+                ...m,
+                status: 'revoked' as const,
+                revoked_at: m.revoked_at ?? new Date().toISOString(),
+              }
+            : m,
+        ),
+      );
       await load();
     } catch (e) {
       setError(errorMessage(e));

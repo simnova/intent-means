@@ -719,6 +719,135 @@ describe('admin pages', () => {
     expect(posts[0]?.body).toEqual({ principal_id: 'mem_b' });
   });
 
+  function stubMemberRevokeInventory() {
+    const scenario = {
+      calls: [] as Array<{ url: string; method: string }>,
+      failMembersRefresh: false,
+      memberDeleteFailures: 0,
+      revokedMemberIds: new Set<string>(),
+    };
+    const member = (principal_id: string, github_login: string, github_user_id: number) => ({
+      principal_id,
+      project_id: 'prj_demo',
+      role: 'member',
+      github_user_id,
+      github_login,
+      frozen_at: null,
+      revoked_at: scenario.revokedMemberIds.has(principal_id) ? '2026-12-29T00:00:00Z' : null,
+      status: scenario.revokedMemberIds.has(principal_id) ? 'revoked' : 'active',
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        scenario.calls.push({ url, method });
+
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'owner', github_user_id: 1 },
+          });
+        }
+        if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+        if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+          return json({
+            projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
+            pending_invites: [],
+          });
+        }
+        if (url.includes('/members/') && method === 'DELETE') {
+          if (scenario.memberDeleteFailures > 0) {
+            scenario.memberDeleteFailures -= 1;
+            return json({ message: 'Member revoke failed' }, 500);
+          }
+          scenario.revokedMemberIds.add(decodeURIComponent(url.split('/members/')[1] ?? ''));
+          return json({ ok: true });
+        }
+        if (url.endsWith('/members') && method === 'GET') {
+          if (scenario.failMembersRefresh) {
+            return json({ message: 'Members refresh failed' }, 500);
+          }
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            members: [member('mem_a', 'alice', 10), member('mem_b', 'bob', 11)],
+          });
+        }
+        if (url.endsWith('/tokens') && method === 'GET') {
+          return json({ project_id: 'prj_demo', viewer_role: 'owner', tokens: [] });
+        }
+        if (url.endsWith('/invites') && method === 'GET') {
+          return json({ project_id: 'prj_demo', invites: [] });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    return scenario;
+  }
+
+  it('keeps a revoked member non-actionable when the post-revoke refresh fails', async () => {
+    const user = userEvent.setup();
+    const scenario = stubMemberRevokeInventory();
+
+    openAdmin('/admin/projects/prj_demo');
+
+    await screen.findByTestId('revoke-member-mem_a');
+    await screen.findByTestId('revoke-member-mem_b');
+
+    // The DELETE below succeeds, but the refresh it triggers fails on members.
+    scenario.failMembersRefresh = true;
+
+    await user.click(screen.getByTestId('revoke-member-mem_a'));
+
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
+      'Members refresh failed',
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('revoke-member-mem_a')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('mem_a')).toBeInTheDocument();
+    expect(screen.getByText('revoked')).toBeInTheDocument();
+    expect(screen.getByTestId('revoke-member-mem_b')).toBeEnabled();
+    expect(screen.queryByRole('option', { name: /mem_a/ })).toBeNull();
+    expect(
+      scenario.calls.filter((c) => c.method === 'DELETE' && c.url.endsWith('/members/mem_a')),
+    ).toHaveLength(1);
+  });
+
+  it('keeps a member actionable after a rejected DELETE so it can be retried', async () => {
+    const user = userEvent.setup();
+    const scenario = stubMemberRevokeInventory();
+    scenario.memberDeleteFailures = 1;
+
+    openAdmin('/admin/projects/prj_demo');
+
+    await screen.findByTestId('revoke-member-mem_a');
+    await screen.findByTestId('revoke-member-mem_b');
+
+    await user.click(screen.getByTestId('revoke-member-mem_a'));
+
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
+      'Member revoke failed',
+    );
+    expect(screen.getByTestId('revoke-member-mem_a')).toBeEnabled();
+    expect(screen.getByTestId('revoke-member-mem_b')).toBeEnabled();
+
+    // Retrying the confirmed-failed DELETE succeeds and removes the action.
+    await user.click(screen.getByTestId('revoke-member-mem_a'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('revoke-member-mem_a')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('revoke-member-mem_b')).toBeEnabled();
+    expect(
+      scenario.calls.filter((c) => c.method === 'DELETE' && c.url.endsWith('/members/mem_a')),
+    ).toHaveLength(2);
+  });
+
   async function issueToken(reply: string, status = 200) {
     const user = userEvent.setup();
     let posts = 0;
