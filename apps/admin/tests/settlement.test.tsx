@@ -563,6 +563,105 @@ describe('Cage Match settlement binding', () => {
     });
   });
 
+  it('treats a stale decision link as unavailable and requires explicit recovery', async () => {
+    consoleState = provenSecond; // D-1 unlocked, only 1 decision
+    const user = userEvent.setup();
+    renderAt('/owner/settle?decision=D-STALE');
+
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('D-STALE');
+    expect(screen.getByTestId('settle-decision-unavailable')).toHaveTextContent('unavailable');
+    expect(screen.queryByTestId('settlement-diff')).toBeNull();
+    expect(screen.queryByTestId('confirm-record-charter')).toBeNull();
+    expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(0);
+
+    // Even with one alternative, the owner must choose it explicitly.
+    await user.selectOptions(picker, 'D-1');
+    expect(screen.queryByTestId('settle-decision-unavailable')).toBeNull();
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-1');
+    const confirm = screen.getByTestId('confirm-record-charter');
+    expect(confirm).toBeDisabled();
+    expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(0);
+
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    expect(confirm).toBeEnabled();
+    await user.click(confirm);
+    await waitFor(() =>
+      expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
+    );
+    expect(toolCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: {
+        decision_id: 'D-1',
+        expected_version: 4,
+        winner_id: 'D-1:opt-2',
+        head_sha: PROVEN_SHA,
+        kind: 'trace',
+        review_surface: 'headset_worn',
+      },
+    });
+  });
+
+  it('treats blank or repeated decision params as unavailable without falling back', async () => {
+    const base = stateWith({});
+    consoleState = {
+      ...base,
+      decisions: [
+        decisionWith('D-1', {
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-1:opt-2',
+          verified_head_sha: PROVEN_SHA,
+          contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
+        }),
+        decisionWith('D-2', {
+          version: 5,
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-2:opt-2',
+          verified_head_sha: SECOND_PROVEN_SHA,
+          contenders: [contender(1, 'fail', false, 'D-2'), contender(2, 'pass', true, 'D-2')],
+        }),
+      ],
+    };
+    const user = userEvent.setup();
+
+    renderAt('/owner/settle?decision=');
+    const blankPicker = await screen.findByTestId('settle-decision-picker');
+    expect(blankPicker).toHaveValue('');
+    expect(screen.getByTestId('settle-decision-unavailable')).toBeInTheDocument();
+    expect(screen.queryByTestId('settlement-diff')).toBeNull();
+    expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(0);
+
+    renderAt('/owner/settle?decision=D-1&decision=D-2');
+    const repeatedPicker = await screen.findByTestId('settle-decision-picker');
+    expect(repeatedPicker).toHaveValue('');
+    expect(screen.getByTestId('settle-decision-unavailable')).toBeInTheDocument();
+    expect(screen.queryByTestId('settlement-diff')).toBeNull();
+    expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(0);
+
+    // Explicit recovery after an ambiguous link: pick, choose surface, submit.
+    await user.selectOptions(repeatedPicker, 'D-2');
+    expect(screen.queryByTestId('settle-decision-unavailable')).toBeNull();
+    await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    const confirm = screen.getByTestId('confirm-record-charter');
+    await user.click(confirm);
+    await waitFor(() =>
+      expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
+    );
+    expect(toolCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: {
+        decision_id: 'D-2',
+        expected_version: 5,
+        winner_id: 'D-2:opt-2',
+        head_sha: SECOND_PROVEN_SHA,
+        kind: 'trace',
+        review_surface: 'web_reviewed',
+      },
+    });
+  });
+
   it('keeps a successful decision from being resubmitted when reload fails', async () => {
     consoleState = provenSecond;
     const settleGate = deferred<Response>();
