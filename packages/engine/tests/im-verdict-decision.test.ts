@@ -52,6 +52,7 @@ type EvidenceRow = {
   target_id: string;
   result: string;
   head_sha: string | null;
+  summary: string | null;
 };
 
 describe('/im verdict pass on a cage-match Decision certifies only the PR contender', () => {
@@ -173,7 +174,7 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
       verdict: { winner_id: `${decisionId}:opt-2`, head_sha: OPT2_SHA },
     });
     expect(await loadDecisionEvidence()).toEqual([
-      { target_id: decisionId, result: 'pass', head_sha: OPT2_SHA },
+      { target_id: decisionId, result: 'pass', head_sha: OPT2_SHA, summary: 'opt-2 reviewed' },
     ]);
   });
 
@@ -192,7 +193,7 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
       verdict: { winner_id: `${decisionId}:opt-1`, head_sha: OPT1_SHA },
     });
     expect(await loadDecisionEvidence()).toEqual([
-      { target_id: decisionId, result: 'pass', head_sha: OPT1_SHA },
+      { target_id: decisionId, result: 'pass', head_sha: OPT1_SHA, summary: 'opt-1 reviewed' },
     ]);
   });
 
@@ -307,8 +308,69 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
       verdict: { winner_id: `${decisionId}:opt-2`, result: 'fail' },
     });
     expect(await loadDecisionEvidence()).toEqual([
-      { target_id: decisionId, result: 'fail', head_sha: OPT1_SHA },
+      { target_id: decisionId, result: 'fail', head_sha: OPT1_SHA, summary: 'opt-2 failed' },
     ]);
+  });
+
+  it('keeps the tweak note in list_evidence and the console receipt', async () => {
+    const decisionId = await openAwaitingDecision(['opt-1', 'opt-2']);
+    await deliverPr({ number: 8, sha: OPT1_SHA, branch: 'opt-1' });
+
+    await deliverComment(
+      `/im verdict ${decisionId} tweak sha:${OPT1_SHA} 'make the button larger'`,
+      8,
+    );
+
+    expect(github.comments).toHaveLength(0);
+    expect(await loadDecision(decisionId)).toMatchObject({
+      status: 'open',
+      verdict: null,
+    });
+    const budgetRows = await runtime.db.query(
+      `SELECT budget FROM decisions WHERE project_id = $1 AND id = $2`,
+      [projectId, decisionId],
+    );
+    const budgetRaw = budgetRows[0]?.budget;
+    const budget = typeof budgetRaw === 'string' ? JSON.parse(budgetRaw) : budgetRaw;
+    expect(budget).toEqual({ max_rounds: 5 });
+
+    const listed = await handleHttpTool(
+      runtime,
+      'list_evidence',
+      { target_type: 'decision', target_id: decisionId },
+      auth(ownerToken),
+    );
+    expect(listed.status).toBe(200);
+    const listedBody = listed.body as {
+      evidence: Array<{ target_id: string; result: string; summary: string | null }>;
+      total: number;
+    };
+    expect(listedBody.total).toBe(1);
+    expect(listedBody.evidence).toHaveLength(1);
+    expect(listedBody.evidence[0]).toMatchObject({
+      target_id: decisionId,
+      result: 'partial',
+      summary: 'make the button larger',
+    });
+
+    const consoleState = await handleHttpTool(runtime, 'get_console_state', {}, auth(ownerToken));
+    expect(consoleState.status).toBe(200);
+    const receipts = (
+      consoleState.body as {
+        receipts: Array<{
+          target_type: string;
+          target_id: string;
+          result: string;
+          summary: string | null;
+        }>;
+      }
+    ).receipts;
+    const receipt = receipts.find(
+      (row) => row.target_type === 'decision' && row.target_id === decisionId,
+    );
+    expect(receipt).toBeDefined();
+    expect(receipt?.result).toBe('partial');
+    expect(receipt?.summary).toBe('make the button larger');
   });
 
   async function openAwaitingDecision(refs: string[]): Promise<string> {
@@ -448,7 +510,7 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
 
   async function loadDecisionEvidence(): Promise<EvidenceRow[]> {
     const rows = await runtime.db.query(
-      `SELECT target_id, result, head_sha FROM evidence WHERE target_type = 'decision' ORDER BY seq ASC`,
+      `SELECT target_id, result, head_sha, summary FROM evidence WHERE target_type = 'decision' ORDER BY seq ASC`,
     );
     return rows as unknown as EvidenceRow[];
   }

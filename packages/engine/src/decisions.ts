@@ -749,6 +749,7 @@ export async function selectWinner(
       kind,
       uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
       result: 'pass',
+      summary: rationale,
       reviewSurface,
       environmentTier,
     };
@@ -767,6 +768,7 @@ export async function selectWinner(
       kind,
       uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
       result: 'partial',
+      summary: rationale,
       reviewSurface,
       environmentTier,
     };
@@ -797,6 +799,7 @@ export async function selectWinner(
       kind,
       uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
       result: 'fail',
+      summary: rationale,
       reviewSurface,
       environmentTier,
     };
@@ -820,6 +823,7 @@ type DecisionEvidenceArgs = {
   kind: string;
   uri: string;
   result: string;
+  summary: string;
   reviewSurface?: string | null;
   environmentTier?: string | null;
 };
@@ -831,8 +835,8 @@ async function insertDecisionEvidence(
 ): Promise<string> {
   const evidenceId = randomId('ev');
   await db.query(
-    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, metrics, result, actor_id, review_surface, environment_tier)
-     VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,'real_surface_verdict',$8,$9,'{}'::jsonb,$10,$11,$12,$13)`,
+    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, metrics, result, actor_id, summary, review_surface, environment_tier)
+     VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,'real_surface_verdict',$8,$9,'{}'::jsonb,$10,$11,$12,$13,$14)`,
     [
       principal.projectId,
       evidenceId,
@@ -845,6 +849,7 @@ async function insertDecisionEvidence(
       args.uri,
       args.result,
       principal.principalId,
+      args.summary,
       args.reviewSurface ?? null,
       args.environmentTier ?? null,
     ],
