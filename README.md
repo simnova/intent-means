@@ -75,7 +75,7 @@ When an agent is detected, output is compacted automatically; humans and CI keep
 | Rolldown   | `--silent` (errors still printed)                                                             |
 | pnpm audit | `--json` summarized to one line of severity counts plus any high/critical advisories          |
 
-Git hooks live in `.githooks/`. `pnpm install` runs `prepare`, which sets `git config core.hooksPath .githooks` (or run `pnpm hooks:install`). `.githooks/pre-commit` runs every gate, fast-failing in this order: Biome lint, Knip, e18e, `pnpm audit --audit-level=high`, typecheck, tests (including ArchUnit), and build (Rolldown packages, Next.js, migrations). Turborepo caching keeps repeat runs fast. The hook uses the same scripts, so agent commits get agent-mode output.
+Git hooks live in `.githooks/`. `pnpm install` runs `prepare`, which sets `git config core.hooksPath .githooks` (or run `pnpm hooks:install`). `.githooks/pre-commit` runs every gate, fast-failing in this order: Biome lint, Knip, e18e, `pnpm audit --audit-level=high`, typecheck, tests (including ArchUnit), and build (Rolldown packages, Next.js, migrations). Turborepo caching keeps repeat runs fast. The hook uses the same scripts, so agent commits get agent-mode output. Under mise the hook runs the gates through the `packageManager`-pinned pnpm (`corepack pnpm`) and puts a temporary `pnpm` shim first on `PATH`, so nested bare `pnpm` calls — turbo package scripts, `pnpm --filter` in the build script, `pnpm audit` through `scripts/agent-run.mjs` — resolve to the pinned version instead of whatever pnpm the ambient `PATH` serves.
 
 ## Quickstart (PGLite, no external database)
 
