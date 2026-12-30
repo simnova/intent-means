@@ -193,6 +193,134 @@ function AdminProjectRoute({
   return <AdminProjectPage key={projectId ?? ''} session={session} sessionError={sessionError} />;
 }
 
+// Console watch paths arrive as repo-qualified prefix entries; a console may
+// also send plain path strings. Only what the console actually sent is shown —
+// never a repaired, defaulted, or inferred path.
+function watchPathLabel(entry: unknown, repoNames: ReadonlyMap<number, string>): string | null {
+  if (typeof entry === 'string') {
+    const path = entry.trim();
+    return path.length > 0 ? path : null;
+  }
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    return null;
+  }
+  const row = entry as Record<string, unknown>;
+  const prefix = typeof row.prefix === 'string' ? row.prefix.trim() : '';
+  if (prefix.length === 0) {
+    return null;
+  }
+  const repoId = row.github_repo_id;
+  if (typeof repoId === 'number' && Number.isFinite(repoId)) {
+    return `${repoNames.get(repoId) ?? `GitHub repository ${repoId}`} · ${prefix}`;
+  }
+  return prefix;
+}
+
+// One constraint exactly as the console reported it for a PR: the id, the full
+// definition digest, and the watched paths. No verdict styling lives here —
+// provenance is plain text, never a seal, green, or pass/fail claim.
+function BrandConstraintProvenance({
+  constraint,
+  repoNames,
+}: {
+  constraint: TriggeredConstraint;
+  repoNames: ReadonlyMap<number, string>;
+}) {
+  const watchPaths = constraint.watch_paths
+    .map((entry) => watchPathLabel(entry, repoNames))
+    .filter((label): label is string => label !== null);
+  return (
+    <div data-testid="brand-provenance-constraint">
+      <p>{constraint.id}</p>
+      <p>
+        {constraint.definition_sha256
+          ? `definition_sha256 ${constraint.definition_sha256}`
+          : 'definition_sha256 missing from this console response'}
+      </p>
+      {watchPaths.length > 0 ? (
+        // Duplicate labels carry no extra provenance; the set keeps one row per
+        // distinct path so each row can be keyed by its own text.
+        [...new Set(watchPaths)].map((label) => <p key={label}>watch path {label}</p>)
+      ) : (
+        <p>
+          {isProjectWide(constraint)
+            ? 'watch path none — project-wide, not tied to a watched path'
+            : 'watch paths present but unreadable in this console response'}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// The current console's triggered constraints, grouped repo → PR (number +
+// head SHA) → constraint. PRs without triggered constraints contribute
+// nothing, and the fully-empty case says so instead of placeholder rows.
+function brandProvenanceGroups(state: ConsoleState) {
+  const repoNames = new Map<number, string>();
+  const byRepo = new Map<number, Array<ConsoleState['pull_requests'][number]>>();
+  for (const pr of state.pull_requests) {
+    const name = pr.repo_full_name?.trim();
+    if (name && !repoNames.has(pr.github_repo_id)) {
+      repoNames.set(pr.github_repo_id, name);
+    }
+    if (pr.triggered_constraints.length > 0) {
+      const list = byRepo.get(pr.github_repo_id) ?? [];
+      list.push(pr);
+      byRepo.set(pr.github_repo_id, list);
+    }
+  }
+  if (byRepo.size === 0) {
+    const open = state.pull_requests.length;
+    return (
+      <p>
+        {open === 0
+          ? `Project ${state.project.name} has no open pull request, so there are no triggered constraints to show.`
+          : `Project ${state.project.name} has ${open} open pull request${open === 1 ? '' : 's'}; none reports triggered constraints.`}
+      </p>
+    );
+  }
+  return [...byRepo.entries()].map(([repoId, prs]) => {
+    const repo = prs[0];
+    return (
+      <div key={repoId} data-testid="brand-provenance-repo">
+        <p>{repo ? pullRequestRepoLabel(repo) : `GitHub repository ${repoId}`}</p>
+        {prs.map((pr) => (
+          <div key={`${repoId}:${pr.pr_number}:${pr.head_sha}`} data-testid="brand-provenance-pr">
+            <p>
+              PR #{pr.pr_number} · head {pr.head_sha}
+            </p>
+            {pr.triggered_constraints.map((constraint) => (
+              <BrandConstraintProvenance
+                key={constraint.id}
+                constraint={constraint}
+                repoNames={repoNames}
+              />
+            ))}
+          </div>
+        ))}
+      </div>
+    );
+  });
+}
+
+// The Brand drawer's technical provenance: real console data only. Absent
+// state and no triggered constraints are stated plainly, never filled in.
+function BrandProvenance({ state }: { state: ConsoleState | null }) {
+  return (
+    <div data-testid="brand-provenance">
+      <p>
+        SHA-256 digests, watch-path maps, and constraint definition hashes stay collapsed here.
+        {state ? ` Project ${state.project.name}.` : ''}
+      </p>
+      {state ? (
+        brandProvenanceGroups(state)
+      ) : (
+        <p>Console state has not loaded; no constraint provenance to show yet.</p>
+      )}
+    </div>
+  );
+}
+
 function BrandPage({ state }: { state: ConsoleState | null }) {
   return (
     <section>
@@ -250,8 +378,7 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
           </div>
         ))}
       <ProvenanceDrawer>
-        SHA-256 digests, watch-path maps, and constraint definition hashes stay collapsed here.
-        {state ? ` Project ${state.project.name}.` : ''}
+        <BrandProvenance state={state} />
       </ProvenanceDrawer>
     </section>
   );
