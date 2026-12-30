@@ -662,22 +662,26 @@ function CloserPage(props: CloserPageProps) {
       <fieldset data-testid="closer-pr-picker">
         <legend className="kicker">OPEN PULL REQUESTS</legend>
         <div className="grid-3">
-          {(state?.pull_requests ?? []).map((item) => (
-            <button
-              key={`${item.github_repo_id}:${item.pr_number}`}
-              type="button"
-              className="choice"
-              data-testid={`closer-pr-${item.github_repo_id}-${item.pr_number}`}
-              aria-pressed={item === pr}
-              onClick={() => navigate(`/closer${pullRequestSearch(item)}`)}
-            >
-              {item.repo_full_name} · PR #{item.pr_number}
-              <br />
-              <span className="mono">
-                {item.head_branch} · {item.head_sha.slice(0, 7)}
-              </span>
-            </button>
-          ))}
+          {(state?.pull_requests ?? []).map((item) => {
+            const repoLabel =
+              item.repo_full_name?.trim() || `GitHub repository ${item.github_repo_id}`;
+            return (
+              <button
+                key={`${item.github_repo_id}:${item.pr_number}`}
+                type="button"
+                className="choice"
+                data-testid={`closer-pr-${item.github_repo_id}-${item.pr_number}`}
+                aria-pressed={item === pr}
+                onClick={() => navigate(`/closer${pullRequestSearch(item)}`)}
+              >
+                {repoLabel} · PR #{item.pr_number}
+                <br />
+                <span className="mono">
+                  {item.head_branch} · {item.head_sha.slice(0, 7)}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </fieldset>
       <CloserEmptyState state={state} review={review} />
