@@ -587,7 +587,8 @@ async function evaluateLeasedPr(
          outcome_id = $7,
          touched_constraints = $8::jsonb,
          details = $9::jsonb,
-         needs_eval = false,
+         needs_eval = $11,
+         next_run_at = CASE WHEN $11 THEN head_pushed_at + interval '60 seconds' ELSE next_run_at END,
          publish_pending = true,
          lease_owner = $10,
          leased_until = now() + interval '2 minutes',
@@ -611,6 +612,7 @@ async function evaluateLeasedPr(
         blast_radius: blastRadius,
       }),
       leaseOwner,
+      result.provenancePending,
     ],
   );
   if (cas.length === 0) {

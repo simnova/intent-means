@@ -103,6 +103,7 @@ type ScopeGateResult = {
   outcomeId: string | null;
   touchedConstraints: string[];
   freezePrincipalId: string | null;
+  provenancePending: boolean;
   unattributedFault: boolean;
   matchedDecisionIds: string[];
 };
@@ -462,7 +463,9 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
   const standing = exceptions.filter((exception) => exception.scope_type !== 'pr_override');
 
   const graceElapsed = input.now.getTime() - input.headPushedAt.getTime() >= 60_000;
-  const missingProvenance = !ownerExempt && !bot && input.scope === null && !isFork && graceElapsed;
+  const requiresScope = !ownerExempt && !bot && input.scope === null && !isFork;
+  const provenancePending =
+    requiresScope && !graceElapsed && input.enforcementStatus !== 'notify_only';
 
   const authorizedActors = new Set<number>([
     ...ownerIds,
@@ -525,13 +528,16 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     }
   }
 
-  if (identityMismatch && !ownerExempt) {
+  if (identityMismatch && !provenancePending) {
     scopeStatus = 'fault';
     workerFault = true;
     diagnosis.push('FAULT SCOPE_IDENTITY_MISMATCH');
   }
 
-  if (missingProvenance) {
+  if (provenancePending) {
+    scopeStatus = 'fault';
+    diagnosis.push('provenance pending (60s webhook grace)');
+  } else if (requiresScope && graceElapsed) {
     scopeStatus = 'fault';
     workerFault = true;
     diagnosis.push('FAULT missing provenance');
@@ -723,6 +729,7 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     outcomeId,
     touchedConstraints: touched.map((constraint) => constraint.id),
     freezePrincipalId,
+    provenancePending,
     unattributedFault,
     matchedDecisionIds: decisionGate.matched.map((decision) => decision.id),
   };
