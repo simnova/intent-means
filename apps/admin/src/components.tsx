@@ -141,24 +141,31 @@ export function LockedIntentBar({
   intentVersion?: number | null;
 }) {
   // State only what the loaded project proves: no version or locked badge
-  // before console state arrives, no charter at version 0, and no
-  // immutability claim for a charter with no locked constraints.
+  // before console state arrives, no charter at version 0, no immutability
+  // claim for a charter with no locked constraints, and no recorded-charter
+  // claims for fractional or unsafe version values.
   let heading: string;
   let detail: string;
   let showBadge = false;
-  if (typeof intentVersion !== 'number' || !Number.isFinite(intentVersion)) {
-    heading = 'DURABLE INTENT';
-    detail = constraints.length > 0 ? constraints.join(' · ') : 'Console state has not loaded yet.';
-  } else if (intentVersion <= 0) {
+  const isRecordedCharterVersion =
+    typeof intentVersion === 'number' && Number.isSafeInteger(intentVersion) && intentVersion > 0;
+  const isKnownNoCharter =
+    typeof intentVersion === 'number' && Number.isSafeInteger(intentVersion) && intentVersion <= 0;
+  if (isRecordedCharterVersion) {
+    if (constraints.length === 0) {
+      heading = `DURABLE INTENT · CHARTER V${intentVersion}`;
+      detail = 'No locked constraints are recorded for this charter.';
+    } else {
+      heading = `LOCKED DURABLE INTENT · CHARTER V${intentVersion} · IMMUTABLE WITHOUT FORMAL AMENDMENT`;
+      detail = constraints.join(' · ');
+      showBadge = true;
+    }
+  } else if (isKnownNoCharter) {
     heading = 'DURABLE INTENT';
     detail = 'No charter is recorded for this project.';
-  } else if (constraints.length === 0) {
-    heading = `DURABLE INTENT · CHARTER V${intentVersion}`;
-    detail = 'No locked constraints are recorded for this charter.';
   } else {
-    heading = `LOCKED DURABLE INTENT · CHARTER V${intentVersion} · IMMUTABLE WITHOUT FORMAL AMENDMENT`;
-    detail = constraints.join(' · ');
-    showBadge = true;
+    heading = 'DURABLE INTENT';
+    detail = constraints.length > 0 ? constraints.join(' · ') : 'Console state has not loaded yet.';
   }
   return (
     <section className="locked" data-testid="locked-intent-bar" aria-label={heading}>

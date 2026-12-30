@@ -1,5 +1,6 @@
-import { act, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { LockedIntentBar } from '../src/components.js';
 import { openAdmin } from './helpers/open-admin.js';
 
 function json(data: unknown, status = 200) {
@@ -119,5 +120,42 @@ describe('LockedIntentBar on the state-map page', () => {
     expect(bar).toHaveTextContent(/no locked constraints/i);
     expect(bar.textContent?.toLowerCase()).not.toContain('immutable');
     expect(bar.textContent).not.toContain('CHARTER LOCKED');
+  });
+});
+
+describe('LockedIntentBar direct component cases', () => {
+  it('treats a fractional positive version as unrecorded but retains constraint IDs', () => {
+    const view = render(
+      <LockedIntentBar intentVersion={1.5} constraints={['C-UX-ANTI-SLOP', 'C-UX-OTHER']} />,
+    );
+
+    const bar = view.container.querySelector('[data-testid="locked-intent-bar"]');
+    expect(bar).not.toBeNull();
+    const element = bar as HTMLElement;
+    expect(element).toHaveTextContent('C-UX-ANTI-SLOP · C-UX-OTHER');
+    expect(element.textContent).not.toMatch(/CHARTER V/);
+    expect(element.textContent).not.toContain('CHARTER LOCKED');
+    expect(element.textContent?.toLowerCase()).not.toContain('immutable');
+    expect(element).toHaveAttribute('aria-label', 'DURABLE INTENT');
+    view.unmount();
+  });
+
+  it('treats an unsafe positive version as unrecorded but retains constraint IDs', () => {
+    const view = render(
+      <LockedIntentBar
+        intentVersion={Number.MAX_SAFE_INTEGER + 1}
+        constraints={['C-UX-ANTI-SLOP', 'C-UX-OTHER']}
+      />,
+    );
+
+    const bar = view.container.querySelector('[data-testid="locked-intent-bar"]');
+    expect(bar).not.toBeNull();
+    const element = bar as HTMLElement;
+    expect(element).toHaveTextContent('C-UX-ANTI-SLOP · C-UX-OTHER');
+    expect(element.textContent).not.toMatch(/CHARTER V/);
+    expect(element.textContent).not.toContain('CHARTER LOCKED');
+    expect(element.textContent?.toLowerCase()).not.toContain('immutable');
+    expect(element).toHaveAttribute('aria-label', 'DURABLE INTENT');
+    view.unmount();
   });
 });
