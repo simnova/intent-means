@@ -46,3 +46,9 @@ describe('scripts/lan-team.test.mjs', () => {
     runScriptSuite('scripts/lan-team.test.mjs');
   }, 300_000);
 });
+
+describe('scripts/lan-team-messages.test.mjs', () => {
+  it('passes', () => {
+    runScriptSuite('scripts/lan-team-messages.test.mjs');
+  }, 120_000);
+});
