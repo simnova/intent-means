@@ -1459,13 +1459,30 @@ function OwnerPage({
   const [error, setError] = useState<{ decisionId: string; message: string } | null>(null);
   const activeError = error && error.decisionId === decision?.id ? error.message : null;
   const proofBlockedReason = proofRequestBlockedReason(decision);
+  // A saved proof request is confirmed only against the project and Decision it
+  // was recorded for; any other selection, project, or settled Decision shows
+  // nothing, so the note can never be misattributed.
+  const [confirmedRequest, setConfirmedRequest] = useState<{
+    projectId: string;
+    decisionId: string;
+  } | null>(null);
+  const activeConfirmation =
+    confirmedRequest &&
+    confirmedRequest.projectId === state?.project.id &&
+    confirmedRequest.decisionId === decision?.id &&
+    proofBlockedReason === null
+      ? confirmedRequest
+      : null;
 
   async function requestHumanProof() {
     const decisionId = decision?.id;
-    if (!decisionId || pendingDecisionId || proofBlockedReason !== null) {
+    const projectId = state?.project.id;
+    if (!decisionId || !projectId || pendingDecisionId || proofBlockedReason !== null) {
       return;
     }
     setError((current) => (current?.decisionId === decisionId ? null : current));
+    // A retry supersedes the earlier confirmation until both operations succeed again.
+    setConfirmedRequest((current) => (current?.decisionId === decisionId ? null : current));
     if (!token) {
       setError({
         decisionId,
@@ -1483,6 +1500,8 @@ function OwnerPage({
       });
       recorded = true;
       await onDone();
+      // Both the write and the refresh succeeded, so the request is worth confirming.
+      setConfirmedRequest({ projectId, decisionId });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Request human proof failed';
       setError({
@@ -1623,6 +1642,12 @@ function OwnerPage({
           </ThrowSwitch>
         )}
       </div>
+      {activeConfirmation ? (
+        <p role="status" data-testid="proof-request-confirmation">
+          Human proof requested for {activeConfirmation.decisionId}. The request note is saved; the
+          Decision stays unsealed until a human verdict is pinned, so ask again any time.
+        </p>
+      ) : null}
       {activeError ? <p role="alert">{activeError}</p> : null}
       <LockedIntentBar
         intentVersion={state?.project.intent_version}

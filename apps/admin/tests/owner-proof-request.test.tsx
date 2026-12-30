@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
@@ -54,6 +54,17 @@ const consoleState = {
   receipts: [],
 };
 
+// The IntentMeans self-model project reuses the same Decision ids under its own
+// project id, so a confirmation scoped to one project cannot leak to the other.
+const selfModelConsoleState = {
+  ...consoleState,
+  project: { id: 'prj_intentmeans', name: 'IntentMeans', intent_version: 2 },
+  decisions: consoleState.decisions.map((item) => ({
+    ...item,
+    question: `${item.question} (self-model)`,
+  })),
+};
+
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -77,6 +88,7 @@ function stubFetch(options?: {
   recordNote?: DeferredResponse[];
   getConsoleState?: DeferredResponse[];
   state?: typeof consoleState;
+  selfModel?: boolean;
 }) {
   const recordNoteBodies: unknown[] = [];
   const recordNoteQueue = [...(options?.recordNote ?? [])];
@@ -85,6 +97,7 @@ function stubFetch(options?: {
   let consoleStateCalls = 0;
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    const auth = new Headers(init?.headers).get('authorization');
     if (url.includes('/api/ui/session')) {
       return json({ authenticated: false, dogfood: true, oauth_configured: false });
     }
@@ -97,9 +110,28 @@ function stubFetch(options?: {
           closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
           owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
         },
+        ...(options?.selfModel
+          ? {
+              self_model: {
+                project_id: 'prj_intentmeans',
+                repo_full_name: 'simnova/intent-means',
+                seed_key: 'intentmeans-self-model',
+                owner: { role: 'owner', display_name: 'IntentMeans Owner', token: 'own-im' },
+                engineer: {
+                  role: 'worker',
+                  display_name: 'IntentMeans Engineer',
+                  token: 'eng-im',
+                },
+              },
+            }
+          : {}),
       });
     }
     if (url.includes('/v1/get_console_state')) {
+      // The self-model project answers with its own console, routed by token.
+      if (options?.selfModel && (auth === 'Bearer own-im' || auth === 'Bearer eng-im')) {
+        return json(selfModelConsoleState);
+      }
       consoleStateCalls += 1;
       // The refresh after a record_note is the one we may want to gate.
       if (consoleStateCalls > 1 && recordNoteBodies.length > 0) {
@@ -278,6 +310,166 @@ describe('Owner request human proof', () => {
     expect(
       recordNoteBodies.filter((body) => (body as { ref_id?: string }).ref_id === 'D-2'),
     ).toHaveLength(1);
+  });
+});
+
+describe('Owner proof request confirmation', () => {
+  it('confirms the saved request for the requested Decision after an unchanged reload', async () => {
+    const note = deferred<Response>();
+    const refresh = deferred<Response>();
+    const { recordNoteBodies } = stubFetch({ recordNote: [note], getConsoleState: [refresh] });
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    const button = await screen.findByTestId('request-human-proof');
+    await waitFor(() => expect(button).toBeEnabled());
+
+    await user.click(button);
+    expect(recordNoteBodies).toHaveLength(1);
+    expect(recordNoteBodies[0]).toMatchObject({ ref_id: 'D-1' });
+
+    // The write succeeds; the confirmation still waits for the reload to land.
+    await act(async () => {
+      note.resolve(json({ ok: true }));
+    });
+    expect(screen.queryByTestId('proof-request-confirmation')).toBeNull();
+
+    // The reload returns the same Decision data unchanged.
+    await act(async () => {
+      refresh.resolve(json(consoleState));
+    });
+
+    const status = await screen.findByTestId('proof-request-confirmation');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveTextContent('Human proof requested for D-1');
+    // Neutral wording: the note is saved, and no proof is received or sealed by it.
+    expect(status).toHaveTextContent(/stays unsealed until a human verdict is pinned/);
+    expect(status).not.toHaveTextContent(/received/i);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // The confirmation keeps intentional repeat requests available.
+    await waitFor(() => expect(button).toBeEnabled());
+  });
+
+  it('shows the confirmation only on the Decision the request was recorded for', async () => {
+    const note = deferred<Response>();
+    const refresh = deferred<Response>();
+    stubFetch({ recordNote: [note], getConsoleState: [refresh] });
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    const button = await screen.findByTestId('request-human-proof');
+    await waitFor(() => expect(button).toBeEnabled());
+
+    // Request proof for D-1, then switch to D-2 while the write is still pending.
+    await user.click(button);
+    await user.selectOptions(screen.getByTestId('owner-decision-picker'), 'D-2');
+
+    await act(async () => {
+      note.resolve(json({ ok: true }));
+    });
+    await act(async () => {
+      refresh.resolve(json(consoleState));
+    });
+    await waitFor(() => expect(button).toBeEnabled());
+
+    // The saved request is confirmed only on D-1, never on the Decision selected mid-request.
+    expect(screen.queryByTestId('proof-request-confirmation')).toBeNull();
+
+    await user.selectOptions(screen.getByTestId('owner-decision-picker'), 'D-1');
+    expect(await screen.findByTestId('proof-request-confirmation')).toHaveTextContent(
+      'Human proof requested for D-1',
+    );
+
+    // Switching away again hides it: it names the requested Decision only.
+    await user.selectOptions(screen.getByTestId('owner-decision-picker'), 'D-2');
+    expect(screen.queryByTestId('proof-request-confirmation')).toBeNull();
+  });
+
+  it('keeps the confirmation on the project it was recorded against', async () => {
+    const { recordNoteBodies } = stubFetch({ selfModel: true });
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    const button = await screen.findByTestId('request-human-proof');
+    await waitFor(() => expect(button).toBeEnabled());
+
+    // Both operations succeed for the OpenClinXR Decision.
+    await user.click(button);
+    await waitFor(() => expect(recordNoteBodies).toHaveLength(1));
+    expect(await screen.findByTestId('proof-request-confirmation')).toHaveTextContent(
+      'Human proof requested for D-1',
+    );
+
+    // Switch to the IntentMeans self-model: same Decision ids, different project.
+    const projectGroup = screen.getByRole('group', { name: 'Dogfood project' });
+    await user.click(within(projectGroup).getByRole('button', { name: 'IntentMeans self-model' }));
+    await screen.findByText('Which live lip-sync tier? (self-model)');
+
+    // The other project shows its own D-1 without the OpenClinXR confirmation.
+    expect(screen.queryByTestId('proof-request-confirmation')).toBeNull();
+    expect(screen.getByTestId('owner-decision-picker')).toHaveValue('D-1');
+  });
+
+  it('clears the confirmation on retry and shows the write error when the retry fails', async () => {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const { recordNoteBodies } = stubFetch({ recordNote: [first, second] });
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    const button = await screen.findByTestId('request-human-proof');
+    await waitFor(() => expect(button).toBeEnabled());
+
+    // The first request is saved and confirmed.
+    await user.click(button);
+    await act(async () => {
+      first.resolve(json({ ok: true }));
+    });
+    expect(await screen.findByTestId('proof-request-confirmation')).toHaveTextContent(
+      'Human proof requested for D-1',
+    );
+
+    // An intentional repeat stays available and clears the confirmation while it runs.
+    await waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
+    expect(screen.queryByTestId('proof-request-confirmation')).toBeNull();
+    await waitFor(() => expect(recordNoteBodies).toHaveLength(2));
+    expect(recordNoteBodies[1]).toMatchObject({ ref_id: 'D-1' });
+
+    // The retry's write fails: the error returns and no confirmation remains.
+    await act(async () => {
+      second.reject(new Error('write failed'));
+    });
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('write failed');
+    expect(alert).not.toHaveTextContent('recorded');
+    expect(screen.queryByTestId('proof-request-confirmation')).toBeNull();
+  });
+
+  it('shows no confirmation when the request is saved but only the refresh fails', async () => {
+    const note = deferred<Response>();
+    const refresh = deferred<Response>();
+    stubFetch({ recordNote: [note], getConsoleState: [refresh] });
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    const button = await screen.findByTestId('request-human-proof');
+    await waitFor(() => expect(button).toBeEnabled());
+
+    await user.click(button);
+    await act(async () => {
+      note.resolve(json({ ok: true }));
+    });
+    await act(async () => {
+      refresh.reject(new Error('refresh failed'));
+    });
+
+    // The saved-but-refresh-failed alert stays, and no success confirmation appears.
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('was recorded');
+    expect(alert).toHaveTextContent('only the refresh failed');
+    expect(screen.queryByTestId('proof-request-confirmation')).toBeNull();
   });
 });
 
