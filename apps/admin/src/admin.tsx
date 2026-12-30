@@ -235,7 +235,7 @@ export function AdminPage({
           <p className="mono">No pending invites.</p>
         ) : (
           <div className="table-scroll">
-            <table className="fi-table">
+            <table className="fi-table" aria-label="Personal pending invites">
               <thead>
                 <tr>
                   <th>Project</th>
@@ -359,6 +359,11 @@ export function AdminProjectPage({
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
   const [issuingToken, setIssuingToken] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pendingRevokes, setPendingRevokes] = useState<Partial<Record<string, true>>>({});
+
+  function isRevokePending(kind: 'member' | 'token' | 'invite', id: string): boolean {
+    return pendingRevokes[`${kind}:${id}`] === true;
+  }
 
   const load = useCallback(async () => {
     if (!session?.authenticated || !projectId) return;
@@ -453,12 +458,22 @@ export function AdminProjectPage({
     (inviteConstraintIdList.length > 0 && inviteSurfaceList.length > 0);
 
   async function onRevokeMember(principalId: string) {
+    const key = `member:${principalId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectMember(projectId, principalId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
@@ -481,18 +496,30 @@ export function AdminProjectPage({
   }
 
   async function onRevokeToken(tokenId: string) {
+    const key = `token:${tokenId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectToken(projectId, tokenId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
   async function onCreateInvite(e: React.FormEvent) {
     e.preventDefault();
     if (inviteSubmitting) return;
+    const githubLogin = inviteLogin.trim();
+    if (!githubLogin) return;
     setError(null);
     if (!closerScopeComplete) return;
     setInviteSubmitting(true);
@@ -501,7 +528,7 @@ export function AdminProjectPage({
         github_login: string;
         role: string;
         closer_scope?: { constraint_ids: string[]; surfaces: string[] };
-      } = { github_login: inviteLogin, role: inviteRole };
+      } = { github_login: githubLogin, role: inviteRole };
       if (inviteRole === 'delegated_closer') {
         body.closer_scope = {
           constraint_ids: inviteConstraintIdList,
@@ -521,12 +548,22 @@ export function AdminProjectPage({
   }
 
   async function onRevokeInvite(inviteId: string) {
+    const key = `invite:${inviteId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectInvite(projectId, inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
@@ -589,7 +626,7 @@ export function AdminProjectPage({
       <div className="card" style={{ marginTop: 16 }}>
         <div className="kicker">MEMBERS</div>
         <div className="table-scroll">
-          <table className="fi-table" data-testid="members-table">
+          <table className="fi-table" data-testid="members-table" aria-label="Project members">
             <thead>
               <tr>
                 <th>Principal</th>
@@ -619,6 +656,7 @@ export function AdminProjectPage({
                         type="button"
                         aria-label={`REVOKE member ${m.principal_id}`}
                         onClick={() => void onRevokeMember(m.principal_id)}
+                        disabled={isRevokePending('member', m.principal_id)}
                         data-testid={`revoke-member-${m.principal_id}`}
                       >
                         REVOKE
@@ -704,7 +742,7 @@ export function AdminProjectPage({
         ) : null}
         {!tokensError ? (
           <div className="table-scroll">
-            <table className="fi-table" data-testid="tokens-table">
+            <table className="fi-table" data-testid="tokens-table" aria-label="Project tokens">
               <thead>
                 <tr>
                   <th>Token</th>
@@ -738,6 +776,7 @@ export function AdminProjectPage({
                           type="button"
                           aria-label={`REVOKE token ${t.id}`}
                           onClick={() => void onRevokeToken(t.id)}
+                          disabled={isRevokePending('token', t.id)}
                           data-testid={`revoke-token-${t.id}`}
                         >
                           REVOKE
@@ -855,7 +894,7 @@ export function AdminProjectPage({
         ) : null}
         {!invitesError ? (
           <div className="table-scroll">
-            <table className="fi-table" data-testid="invites-table">
+            <table className="fi-table" data-testid="invites-table" aria-label="Project invites">
               <thead>
                 <tr>
                   <th>ID</th>
@@ -889,6 +928,7 @@ export function AdminProjectPage({
                           type="button"
                           aria-label={`REVOKE invite ${inv.id} (${inv.github_login})`}
                           onClick={() => void onRevokeInvite(inv.id)}
+                          disabled={isRevokePending('invite', inv.id)}
                           data-testid={`revoke-invite-${inv.id}`}
                         >
                           REVOKE
