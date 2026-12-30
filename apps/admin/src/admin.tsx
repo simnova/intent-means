@@ -51,8 +51,14 @@ function parseScopeInput(value: string): string[] {
 
 function closerScopeText(invite: AdminInvite): string {
   if (invite.role !== 'delegated_closer') return '—';
-  const constraintIds = invite.closer_scope?.constraint_ids.filter(Boolean) ?? [];
-  const surfaces = invite.closer_scope?.surfaces.filter(Boolean) ?? [];
+  const rawConstraintIds = invite.closer_scope?.constraint_ids;
+  const rawSurfaces = invite.closer_scope?.surfaces;
+  const constraintIds = Array.isArray(rawConstraintIds)
+    ? rawConstraintIds.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)
+    : [];
+  const surfaces = Array.isArray(rawSurfaces)
+    ? rawSurfaces.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)
+    : [];
   if (constraintIds.length === 0 && surfaces.length === 0) return 'No scope';
   const parts: string[] = [];
   if (constraintIds.length > 0) parts.push(`Constraints: ${constraintIds.join(', ')}`);
