@@ -365,11 +365,38 @@ describe('evaluateScopeGate identity and freezing', () => {
     }
   });
 
-  it('waits out the provenance grace period', () => {
-    const result = evaluateScopeGate(
-      gate({ scope: null, headPushedAt: new Date(NOW.getTime() - 59_999) }),
-    );
-    expect(result.diagnosis).not.toContain('FAULT missing provenance');
+  it('blocks without attributing missing provenance until exactly 60 seconds', () => {
+    const recent = gate({ scope: null, headPushedAt: new Date(NOW.getTime() - 59_999) });
+    for (const principals of [recent.principals, []]) {
+      const result = evaluateScopeGate({ ...recent, principals });
+      expect(result).toMatchObject({
+        provenancePending: true,
+        scopeStatus: 'fault',
+        conclusion: 'failure',
+        freezePrincipalId: null,
+        unattributedFault: false,
+      });
+      expect(result.diagnosis.join(' ')).toContain('provenance pending');
+      expect(result.diagnosis).not.toContain('FAULT SCOPE_IDENTITY_MISMATCH');
+    }
+    const expired = evaluateScopeGate({ ...recent, now: new Date(NOW.getTime() + 1) });
+    expect(expired).toMatchObject({ provenancePending: false, freezePrincipalId: 'wrk' });
+    expect(expired.diagnosis).toContain('FAULT missing provenance');
+  });
+
+  it('still freezes for independent faults and scoped identity mismatches during grace', () => {
+    const recent = gate({ scope: null, headPushedAt: NOW });
+    for (const patch of [
+      { changedFiles: [{ path: 'src/keep.ts', status: 'removed' as const }] },
+      { changedFiles: modified('a', 'b', 'c', 'd', 'e') },
+      { principals: [principal('wrk', 'worker', WORKER_GH, { frozen_at: NOW.toISOString() })] },
+      { scope: gate().scope, prAuthorGhId: 99 },
+    ]) {
+      expect(evaluateScopeGate({ ...recent, ...patch })).toMatchObject({
+        scopeStatus: 'fault',
+        freezePrincipalId: 'wrk',
+      });
+    }
   });
 
   it('faults a frozen worker but never a frozen owner', () => {
