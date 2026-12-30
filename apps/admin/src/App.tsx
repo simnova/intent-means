@@ -159,11 +159,13 @@ function Shell({
 
 function AdminProjectRoute({
   session,
+  sessionError,
 }: {
   session: Parameters<typeof AdminProjectPage>[0]['session'];
+  sessionError: string | null;
 }) {
   const { projectId } = useParams();
-  return <AdminProjectPage key={projectId ?? ''} session={session} />;
+  return <AdminProjectPage key={projectId ?? ''} session={session} sessionError={sessionError} />;
 }
 
 function BrandPage({ state }: { state: ConsoleState | null }) {
@@ -1592,6 +1594,12 @@ function SettlePage({
   );
 }
 
+type SessionInfo = {
+  authenticated: boolean;
+  oauth_configured: boolean;
+  user?: { login: string; github_user_id: number };
+};
+
 export function App() {
   const location = useLocation();
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
@@ -1607,11 +1615,8 @@ export function App() {
   });
   const [consoleState, setConsoleState] = useState<ConsoleState | null>(null);
   const [sessionNote, setSessionNote] = useState('Loading session');
-  const [sessionInfo, setSessionInfo] = useState<{
-    authenticated: boolean;
-    oauth_configured: boolean;
-    user?: { login: string; github_user_id: number };
-  } | null>(null);
+  const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [draft, setDraft] = useState<CloserDraft | null>(null);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [dogfoodProject, setDogfoodProject] = useState<DogfoodProject>(() => {
@@ -1665,10 +1670,18 @@ export function App() {
 
   useEffect(() => {
     void (async () => {
+      let session: SessionInfo;
       try {
-        const session = await fetchSession();
-        setSessionInfo(session as typeof sessionInfo);
-        setOauthConfigured(session.oauth_configured);
+        session = await fetchSession();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to load session';
+        setSessionError(message);
+        setSessionNote(message);
+        return;
+      }
+      setSessionInfo(session);
+      setOauthConfigured(session.oauth_configured);
+      try {
         const boot = await fetchBootstrap();
         setBootstrap(boot);
         if (boot) {
@@ -1719,6 +1732,7 @@ export function App() {
           setSessionNote('Configure GitHub OAuth or local dogfood mode');
         }
       } catch (error) {
+        // Session lookup already succeeded; this is a later bootstrap/console error.
         setSessionNote(error instanceof Error ? error.message : 'Failed to load');
       }
     })();
@@ -1765,10 +1779,13 @@ export function App() {
             />
           }
         />
-        <Route path="/admin" element={<AdminPage session={sessionInfo} />} />
+        <Route
+          path="/admin"
+          element={<AdminPage session={sessionInfo} sessionError={sessionError} />}
+        />
         <Route
           path="/admin/projects/:projectId"
-          element={<AdminProjectRoute session={sessionInfo} />}
+          element={<AdminProjectRoute session={sessionInfo} sessionError={sessionError} />}
         />
         <Route
           path="/owner"
@@ -1800,6 +1817,7 @@ export function App() {
     draft,
     oauthConfigured,
     reload,
+    sessionError,
     sessionInfo,
     token,
   ]);
