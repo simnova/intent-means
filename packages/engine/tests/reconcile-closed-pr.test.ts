@@ -31,6 +31,7 @@ type PrRow = {
   leased_until: unknown;
   eval_generation: number;
   scope_status: string | null;
+  proof_status: string | null;
 };
 
 type ScopeRow = {
@@ -156,12 +157,15 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
     baseBranch?: string;
     needsEval?: boolean;
     publishPending?: boolean;
+    scopeStatus?: string;
+    proofStatus?: string;
   }): Promise<void> {
     await runtime.db.query(
       `INSERT INTO pr_evaluations (
          github_repo_id, pr_number, project_id, head_repo_id, head_sha, head_branch, base_branch,
-         pr_author_gh_id, last_sender_gh_id, pr_state, needs_eval, publish_pending, eval_generation
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,42,42,'open',$8,$9,1)`,
+         pr_author_gh_id, last_sender_gh_id, pr_state, needs_eval, publish_pending, eval_generation,
+         scope_status, proof_status
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,42,42,'open',$8,$9,1,$10,$11)`,
       [
         REPO_ID,
         input.prNumber,
@@ -172,18 +176,42 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
         input.baseBranch ?? 'main',
         input.needsEval ?? true,
         input.publishPending ?? false,
+        input.scopeStatus ?? null,
+        input.proofStatus ?? null,
       ],
     );
   }
 
   async function loadPr(prNumber: number): Promise<PrRow> {
     const rows = await runtime.db.query(
-      `SELECT pr_state, head_sha, base_branch, needs_eval, publish_pending, lease_owner, leased_until, eval_generation, scope_status
+      `SELECT pr_state, head_sha, base_branch, needs_eval, publish_pending, lease_owner, leased_until, eval_generation, scope_status, proof_status
        FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
       [REPO_ID, prNumber],
     );
     expect(rows[0]).toBeDefined();
     return rows[0] as PrRow;
+  }
+
+  async function consolePullRequest(prNumber: number): Promise<
+    | {
+        pr_number: number;
+        cleared: boolean;
+        scope_status: string | null;
+        proof_status: string | null;
+      }
+    | undefined
+  > {
+    const state = await handleHttpTool(runtime, 'get_console_state', {}, auth(ownerToken));
+    expect(state.status).toBe(200);
+    const body = state.body as {
+      pull_requests: Array<{
+        pr_number: number;
+        cleared: boolean;
+        scope_status: string | null;
+        proof_status: string | null;
+      }>;
+    };
+    return body.pull_requests.find((pr) => pr.pr_number === prNumber);
   }
 
   async function loadScope(branch: string): Promise<ScopeRow> {
@@ -205,7 +233,13 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
 
   it('marks a PR closed at the same head and base, clears flags/lease, closes scope, and publishes nothing', async () => {
     await claimScope('feat-auth');
-    await insertPr({ prNumber: 1, headBranch: 'feat-auth', publishPending: true });
+    await insertPr({
+      prNumber: 1,
+      headBranch: 'feat-auth',
+      publishPending: true,
+      scopeStatus: 'ok',
+      proofStatus: 'verified',
+    });
     github.seedPr('simnova/demo', 1, {
       head_sha: HEAD_SHA,
       head_branch: 'feat-auth',
@@ -221,6 +255,9 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
     expect(row.publish_pending).toBe(false);
     expect(row.lease_owner).toBeNull();
     expect(row.leased_until).toBeNull();
+    // Neither head nor base changed, so the stored gate result is kept.
+    expect(row.scope_status).toBe('ok');
+    expect(row.proof_status).toBe('verified');
     expect(github.checkRuns).toHaveLength(0);
     expect(await prEvaluatedEvents(1)).toBe(0);
 
@@ -398,9 +435,14 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
     expect(scope.closed_at).toBeNull();
   });
 
-  it('preserves head and base change behaviour for open PRs', async () => {
+  it('clears the stored gate result when reconcile finds a new PR head', async () => {
     await claimScope('feat-head-change');
-    await insertPr({ prNumber: 8, headBranch: 'feat-head-change' });
+    await insertPr({
+      prNumber: 8,
+      headBranch: 'feat-head-change',
+      scopeStatus: 'ok',
+      proofStatus: 'verified',
+    });
     github.seedPr('simnova/demo', 8, {
       head_sha: OTHER_SHA,
       head_branch: 'feat-head-change',
@@ -410,24 +452,35 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
 
     await reconcileOnce(runtime, 'lease-head-change');
 
-    let row = await loadPr(8);
+    const row = await loadPr(8);
     expect(row.head_sha).toBe(OTHER_SHA);
     expect(row.pr_state).toBe('open');
     expect(row.needs_eval).toBe(true);
     expect(row.lease_owner).toBeNull();
+    // The old commit's gate result must not be shown for the new head.
+    expect(row.scope_status).toBeNull();
+    expect(row.proof_status).toBeNull();
     expect(github.checkRuns).toHaveLength(0);
     expect(await prEvaluatedEvents(8)).toBe(0);
-    let scope = await loadScope('feat-head-change');
+    const scope = await loadScope('feat-head-change');
     expect(scope.closed_at).toBeNull();
     expect(scope.closed_by_pr).toBeNull();
 
-    // Base change on an open PR likewise syncs and re-queues without closing scope.
-    await runtime.db.query(
-      `UPDATE pr_evaluations SET needs_eval = false WHERE github_repo_id = $1 AND pr_number = $2`,
-      [REPO_ID, 8],
-    );
+    const pr = await consolePullRequest(8);
+    expect(pr).toBeDefined();
+    expect(pr?.cleared).toBe(false);
+    expect(pr?.scope_status).toBeNull();
+    expect(pr?.proof_status).toBeNull();
+  });
+
+  it('clears the stored gate result when reconcile finds a new PR base', async () => {
     await claimScope('feat-base-change');
-    await insertPr({ prNumber: 9, headBranch: 'feat-base-change' });
+    await insertPr({
+      prNumber: 9,
+      headBranch: 'feat-base-change',
+      scopeStatus: 'ok',
+      proofStatus: 'verified',
+    });
     github.seedPr('simnova/demo', 9, {
       head_sha: HEAD_SHA,
       head_branch: 'feat-base-change',
@@ -437,13 +490,69 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
 
     await reconcileOnce(runtime, 'lease-base-change');
 
-    row = await loadPr(9);
+    const row = await loadPr(9);
+    expect(row.head_sha).toBe(HEAD_SHA);
     expect(row.base_branch).toBe('develop');
     expect(row.pr_state).toBe('open');
     expect(row.needs_eval).toBe(true);
     expect(row.lease_owner).toBeNull();
-    scope = await loadScope('feat-base-change');
+    // An unchanged head must not inherit the old base's gate result either.
+    expect(row.scope_status).toBeNull();
+    expect(row.proof_status).toBeNull();
+    expect(github.checkRuns).toHaveLength(0);
+    expect(await prEvaluatedEvents(9)).toBe(0);
+    const scope = await loadScope('feat-base-change');
     expect(scope.closed_at).toBeNull();
     expect(scope.closed_by_pr).toBeNull();
+
+    const pr = await consolePullRequest(9);
+    expect(pr).toBeDefined();
+    expect(pr?.cleared).toBe(false);
+    expect(pr?.scope_status).toBeNull();
+    expect(pr?.proof_status).toBeNull();
+  });
+
+  it('evaluates the new head on the following pass and stores fresh statuses', async () => {
+    await claimScope('feat-head-reeval');
+    await insertPr({
+      prNumber: 12,
+      headBranch: 'feat-head-reeval',
+      scopeStatus: 'ok',
+      proofStatus: 'verified',
+    });
+    github.seedPr('simnova/demo', 12, {
+      head_sha: OTHER_SHA,
+      head_branch: 'feat-head-reeval',
+      base_branch: 'main',
+      state: 'open',
+    });
+    github.files.set('simnova/demo#12', [
+      { filename: 'packages/auth/login.ts', status: 'modified' },
+    ]);
+    github.trees.set(`11:${OTHER_SHA}`, 'treeoidtreeoidtreeoidtreeoidtreeoidtreeo');
+    github.objects.set(`11:${OTHER_SHA}:packages/auth`, {
+      oid: 'authoidauthoidauthoidauthoidauthoidauthoid',
+      typename: 'Tree',
+    });
+
+    await reconcileOnce(runtime, 'lease-head-sync');
+
+    let row = await loadPr(12);
+    expect(row.head_sha).toBe(OTHER_SHA);
+    expect(row.scope_status).toBeNull();
+    expect(row.proof_status).toBeNull();
+    expect(row.needs_eval).toBe(true);
+
+    await reconcileOnce(runtime, 'lease-head-eval');
+
+    row = await loadPr(12);
+    expect(row.head_sha).toBe(OTHER_SHA);
+    // The new head gets its own fresh gate result: the pusher is unknown after a
+    // missed synchronize webhook, so the gate fails closed with a fault.
+    expect(row.scope_status).toBe('fault');
+    expect(row.proof_status).toBe('pending');
+    expect(row.needs_eval).toBe(false);
+    expect(await prEvaluatedEvents(12)).toBe(1);
+    expect(github.checkRuns.length).toBeGreaterThan(0);
   });
 });
