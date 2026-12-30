@@ -325,11 +325,44 @@ async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
   )) as T;
 }
 
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isAdminProject(value: unknown): value is AdminProject {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return isNonBlankString(record.project_id);
+}
+
+function isPendingInvite(value: unknown): value is PendingInvite {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return isNonBlankString(record.id) && isNonBlankString(record.project_id);
+}
+
+function isAdminProjectsResponse(
+  value: unknown,
+): value is { projects: AdminProject[]; pending_invites: PendingInvite[] } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    Array.isArray(record.projects) &&
+    record.projects.every(isAdminProject) &&
+    Array.isArray(record.pending_invites) &&
+    record.pending_invites.every(isPendingInvite)
+  );
+}
+
 export async function fetchAdminProjects(): Promise<{
   projects: AdminProject[];
   pending_invites: PendingInvite[];
 }> {
-  return adminRequest('/api/ui/admin/projects');
+  const value = await adminRequest<unknown>('/api/ui/admin/projects');
+  if (!isAdminProjectsResponse(value)) {
+    throw new Error('Invalid admin projects response');
+  }
+  return value;
 }
 
 export async function fetchProjectMembers(projectId: string): Promise<{
