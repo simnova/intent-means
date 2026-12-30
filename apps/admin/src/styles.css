@@ -111,7 +111,7 @@ a {
 }
 .vernier {
   height: 10px;
-  background: repeating-linear-gradient(90deg, var(--fi-channel) 0 1px, transparent 1px 8px);
+  background: var(--fi-titanium);
   border-bottom: 1px solid var(--fi-channel);
 }
 .status-pill {
@@ -132,6 +132,11 @@ a {
   font-size: 11px;
   color: var(--fi-orange-ink);
   letter-spacing: 0.08em;
+}
+/* A heading for screen readers that looks like any other kicker. */
+h3.kicker {
+  margin: 0;
+  font-weight: inherit;
 }
 h1 {
   font-size: 34px;
@@ -309,7 +314,10 @@ p {
 .switch:focus-visible,
 a:focus-visible,
 button:focus-visible,
-summary:focus-visible {
+summary:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
   outline: 2px solid var(--fi-orange);
   outline-offset: 2px;
 }

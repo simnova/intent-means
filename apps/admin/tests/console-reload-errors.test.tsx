@@ -79,7 +79,11 @@ type DeferredResponse = ReturnType<typeof deferred<Response>>;
  * test resolves (with a failure) when it chooses. StrictMode may run the
  * initial load twice, so only loads after that point are counted.
  */
-function stubFetchWithDeferredReload(reload: DeferredResponse, staleHead?: DeferredResponse) {
+function stubFetchWithDeferredReload(
+  reload: DeferredResponse,
+  staleHead?: DeferredResponse,
+  initial: unknown = consoleState,
+) {
   let holding = false;
   let reloads = 0;
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
@@ -106,7 +110,7 @@ function stubFetchWithDeferredReload(reload: DeferredResponse, staleHead?: Defer
       return staleHead ? staleHead.promise : Promise.resolve(json({ ok: true }));
     }
     if (url.includes('/v1/get_console_state')) {
-      if (!holding) return Promise.resolve(json(consoleState));
+      if (!holding) return Promise.resolve(json(initial));
       reloads += 1;
       return reload.promise;
     }
@@ -216,4 +220,19 @@ describe('onDone reload failures at page call sites', () => {
       unhandled.stop();
     }
   });
+});
+
+it.each([
+  { project: { id: ' ' }, intent: {} },
+  { project: { id: 'demo' }, intent: [] },
+  { project: null, intent: {} },
+])('hides malformed console state %j', async (state) => {
+  stubFetchWithDeferredReload(deferred<Response>(), undefined, {
+    ...consoleState,
+    ...state,
+    project: state.project && { ...state.project, name: 'PRIVATE' },
+  });
+  openAdmin('/owner');
+  expect(await screen.findByText('Invalid console response')).toBeInTheDocument();
+  expect(document.body.textContent).not.toContain('PRIVATE');
 });
