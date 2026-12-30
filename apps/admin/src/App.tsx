@@ -535,9 +535,66 @@ function MapPage({ state }: { state: ConsoleState | null }) {
   );
 }
 
+// Copy feedback stays pinned to the project, PR, and head SHA the copy was
+// started for, so a confirmation can never certify a different head than the
+// one on screen.
+type HandoffCopyFeedback = {
+  projectId: string;
+  prNumber: number;
+  headSha: string;
+  status: 'pending' | 'copied' | 'failed';
+};
+
 function EngineerPage({ state }: { state: ConsoleState | null }) {
   const pr = state?.pull_requests[0];
-  const [copied, setCopied] = useState(false);
+  // The copy control reports only what the clipboard proved about the head on
+  // screen. Feedback is keyed to the project, PR, and head SHA it was started
+  // for: any of those changing hides it, a completion landing after a newer
+  // attempt is dropped, and absent PR data never earns copy feedback (that
+  // empty state is handled separately).
+  const [copyFeedback, setCopyFeedback] = useState<HandoffCopyFeedback | null>(null);
+  const copyAttemptRef = useRef(0);
+  const activeFeedback =
+    pr?.head_sha &&
+    copyFeedback &&
+    copyFeedback.projectId === state?.project.id &&
+    copyFeedback.prNumber === pr.pr_number &&
+    copyFeedback.headSha === pr.head_sha
+      ? copyFeedback
+      : null;
+
+  async function copyPinnedHandoff() {
+    if (activeFeedback?.status === 'pending') return;
+    const feedback: HandoffCopyFeedback = {
+      projectId: state?.project.id ?? '',
+      prNumber: pr?.pr_number ?? 0,
+      headSha: pr?.head_sha ?? '',
+      status: 'pending',
+    };
+    // A retry supersedes the attempt before it; a late completion from that
+    // earlier attempt must not overwrite this one's outcome.
+    const attempt = ++copyAttemptRef.current;
+    setCopyFeedback(feedback);
+    try {
+      const clipboard = navigator.clipboard;
+      if (!clipboard) {
+        // The Clipboard API can be missing entirely (insecure or hardened
+        // browsers): that is a failed copy, not a silent success.
+        throw new Error('Clipboard unavailable');
+      }
+      // Announce success only once the full head SHA has actually reached the
+      // clipboard: permission prompts and denials settle here, not at click.
+      await clipboard.writeText(feedback.headSha);
+      if (attempt === copyAttemptRef.current) {
+        setCopyFeedback({ ...feedback, status: 'copied' });
+      }
+    } catch {
+      if (attempt === copyAttemptRef.current) {
+        setCopyFeedback({ ...feedback, status: 'failed' });
+      }
+    }
+  }
+
   return (
     <section>
       <div className="kicker">ADVISORY GATE · DOES NOT BLOCK MERGE</div>
@@ -576,15 +633,45 @@ function EngineerPage({ state }: { state: ConsoleState | null }) {
           <ThrowSwitch
             testId="copy-pinned-handoff"
             tone="primary"
-            onClick={() => {
-              void navigator.clipboard?.writeText(pr?.head_sha ?? '');
-              setCopied(true);
-            }}
+            disabled={activeFeedback?.status === 'pending'}
+            onClick={() => void copyPinnedHandoff()}
           >
-            {copied
-              ? 'COPIED PINNED HANDOFF'
-              : `COPY PINNED HANDOFF (${pr?.head_sha_short ?? '2a5c992'})`}
+            {activeFeedback?.status === 'pending'
+              ? `COPYING PINNED HANDOFF (${pr?.head_sha_short ?? '2a5c992'})…`
+              : activeFeedback?.status === 'copied'
+                ? 'COPIED PINNED HANDOFF'
+                : `COPY PINNED HANDOFF (${pr?.head_sha_short ?? '2a5c992'})`}
           </ThrowSwitch>
+          {activeFeedback?.status === 'copied' ? (
+            <p role="status" data-testid="handoff-copy-confirmation">
+              Full head SHA <span className="mono">{activeFeedback.headSha}</span> for PR #
+              {activeFeedback.prNumber} is on the clipboard. Paste it to the owner as the pinned
+              handoff.
+            </p>
+          ) : null}
+          {activeFeedback?.status === 'failed' ? (
+            <div role="alert" data-testid="handoff-copy-failure">
+              <p style={{ marginTop: 12 }}>
+                Clipboard access was missing or denied, so nothing was copied. Copy the full head
+                SHA below by hand before handing off.
+              </p>
+              <label htmlFor="handoff-manual-sha">
+                Full head SHA for PR #{activeFeedback.prNumber}
+              </label>
+              <div>
+                <input
+                  id="handoff-manual-sha"
+                  data-testid="handoff-manual-sha"
+                  className="fi-input mono"
+                  readOnly
+                  spellCheck={false}
+                  value={activeFeedback.headSha}
+                  onFocus={(event) => event.currentTarget.select()}
+                  style={{ width: '100%' }}
+                />
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
       <UnsealedSocket>
