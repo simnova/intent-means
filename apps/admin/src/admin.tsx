@@ -155,11 +155,16 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
         <div className="kicker">SIGNED IN</div>
         <p>
           <span className="mono" data-testid="admin-user-login">
-            {session.user?.login}
-          </span>{' '}
-          <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
-            (github_user_id {session.user?.github_user_id})
+            {session.user?.login ?? 'GitHub user'}
           </span>
+          {session.user?.github_user_id != null ? (
+            <>
+              {' '}
+              <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
+                (github_user_id {session.user.github_user_id})
+              </span>
+            </>
+          ) : null}
         </p>
         <button
           className="switch"
