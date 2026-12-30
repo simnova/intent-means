@@ -380,7 +380,11 @@ export function AdminProjectPage({
   const [error, setError] = useState<string | null>(null);
   const [invitesError, setInvitesError] = useState<string | null>(null);
   const [tokensError, setTokensError] = useState<string | null>(null);
-  const [issuedToken, setIssuedToken] = useState<{ token: string; warning: string } | null>(null);
+  const [issuedToken, setIssuedToken] = useState<{
+    token: string;
+    warning: string;
+    principalId: string;
+  } | null>(null);
   const [inviteLogin, setInviteLogin] = useState('');
   const [inviteRole, setInviteRole] = useState('worker');
   const [inviteConstraintIds, setInviteConstraintIds] = useState('');
@@ -515,12 +519,17 @@ export function AdminProjectPage({
     if (issuingToken) return;
     const selectedMember = eligibleMembers.find((m) => m.principal_id === issuePrincipalId);
     if (!selectedMember) return;
+    const recipientPrincipalId = selectedMember.principal_id;
     setError(null);
     setIssuedToken(null);
     setIssuingToken(true);
     try {
-      const result = await issueProjectToken(projectId, selectedMember.principal_id);
-      setIssuedToken({ token: result.token, warning: result.warning });
+      const result = await issueProjectToken(projectId, recipientPrincipalId);
+      setIssuedToken({
+        token: result.token,
+        warning: result.warning,
+        principalId: recipientPrincipalId,
+      });
       setIssuePrincipalId('');
       await load();
     } catch (e) {
@@ -730,6 +739,9 @@ export function AdminProjectPage({
         {issuedToken ? (
           <div className="card amber" data-testid="issued-token-panel" style={{ marginBottom: 12 }}>
             <div className="kicker">TOKEN ISSUED (SHOWN ONCE)</div>
+            <p className="mono" data-testid="issued-token-recipient">
+              For principal {issuedToken.principalId}
+            </p>
             <p className="mono" data-testid="issued-token-value" style={{ wordBreak: 'break-all' }}>
               {issuedToken.token}
             </p>
