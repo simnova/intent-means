@@ -47,6 +47,7 @@ export const DEFAULT_SUPERVISOR_OPTIONS = Object.freeze({
   engineeringWorkers: 0,
   lowWaterMark: 4,
   maxOpenTasks: 8,
+  maxOpenPrs: 10,
   scoutCooldownMs: 300_000,
   pollMs: 15_000,
   heartbeatMs: 30_000,
@@ -249,7 +250,9 @@ export function countClaimableTasks(tasks, tier) {
 
 /**
  * Determine whether the intent-to-task scout should run for a project and how
- * many tasks it may create (capped to avoid flooding the queue).
+ * many tasks it may create (capped to avoid flooding the queue). It also waits
+ * while `openPrCount` is at `maxOpenPrs`, so building cannot outrun review. An
+ * unknown count (null) does not block.
  */
 export function shouldScoutReplenish({
   tasks,
@@ -258,6 +261,8 @@ export function shouldScoutReplenish({
   lastScoutAtMs = 0,
   nowMs = Date.now(),
   scoutCooldownMs = DEFAULT_SUPERVISOR_OPTIONS.scoutCooldownMs,
+  openPrCount = null,
+  maxOpenPrs = DEFAULT_SUPERVISOR_OPTIONS.maxOpenPrs,
 }) {
   const claimableCount = countClaimableTasks(tasks);
   if (claimableCount >= lowWaterMark) {
@@ -270,6 +275,9 @@ export function shouldScoutReplenish({
   const budget = Math.min(4, headroom);
   if (budget <= 0) {
     return { shouldRun: false, claimableCount, budget: 0, reason: 'at_max_open_cap' };
+  }
+  if (openPrCount !== null && openPrCount >= maxOpenPrs) {
+    return { shouldRun: false, claimableCount, budget: 0, reason: 'pr_backlog' };
   }
   return { shouldRun: true, claimableCount, budget, reason: 'below_low_water_mark' };
 }
@@ -556,6 +564,7 @@ export function buildScoutPrompt({
   deferredTasks = [],
   recentCommits = '',
   openPrs = '',
+  rejectedPrs = '',
   budget = 3,
   configPath,
   clientScriptPath,
@@ -583,7 +592,7 @@ export function buildScoutPrompt({
     `You are an autonomous Engineering Manager & Intent-to-Task Scout (${scoutAgent}) for project "${project}" in IntentMeans.`,
     'Your job is to inspect the project Intent hierarchy, recent git commits, open PRs, and existing tasks,',
     `then create up to ${budget} concrete, non-overlapping, measurable, intent-linked tasks and route each task to the right tier:`,
-    '- **Delegated Small Tasks (tier:small -> OpenCode Go):** single-file fixes, narrow unit tests, doc/config/cache tweaks, lint/type hygiene, small CLI ergonomics.',
+    '- **Delegated Small Tasks (tier:small -> OpenCode Go):** single-file fixes, doc/config/cache tweaks, lint/type hygiene, small CLI ergonomics.',
     `- **Core Engineering / Large Tasks (tier:engineering -> ${engPreferred} / non-Go subscription lead):** multi-package refactors, architecture changes, subtle concurrency/Metal/kernel bugs, complex cross-module design.`,
     '',
     '## Hard Rules',
@@ -593,7 +602,11 @@ export function buildScoutPrompt({
     '- Never create hardware-gated tasks (e.g. Quest 3 headset tests) as open claimable tasks.',
     '- Each task should be completable in a single focused PR with clear acceptance criteria and test verification.',
     '- Prefer tasks that touch non-overlapping files/modules so parallel builder workers do not conflict.',
-    '- Create mostly tier:small delegated tasks so the OpenCode Go pool stays productive, and create at most 1 tier:engineering task per pass when genuine core engineering work is needed.',
+    '- Creating no tasks is a good result. Never create a task just to keep workers busy.',
+    '- Every task must fix a problem that can happen in the running product or add something the Intent asks for. Name the file and line, and how a user or caller reaches it. If you cannot, do not create the task.',
+    '- Never create a task that only adds tests, unless it covers a bug that has already happened; name that bug.',
+    '- Never repeat work from an open PR or from a PR that was closed without merging. Those were rejected.',
+    '- Create at most 1 tier:engineering task per pass, only for genuine core engineering work.',
     '',
     '## How to Create Each Task',
     '### For a small task delegated to OpenCode Go:',
@@ -622,7 +635,10 @@ ${repoRoot}`
     '## Currently Open PRs',
     openPrs || '(none)',
     '',
-    `Create between 2 and ${budget} high-value, non-overlapping, tier-classified tasks now, then print a short summary of the task IDs and tiers you created.`,
+    '## PRs Closed Without Merging (rejected: do NOT recreate)',
+    rejectedPrs || '(none)',
+    '',
+    `Create between 0 and ${budget} high-value, non-overlapping, tier-classified tasks now, then print a short summary of the task IDs and tiers you created, or say that nothing was worth creating.`,
   ]
     .filter((line) => line !== undefined)
     .join('\n');
@@ -673,6 +689,8 @@ export function buildWorkerPrompt({
     '1. Inspect the relevant code and tests inside your worktree.',
     '2. Implement the smallest, cleanest fix/feature that fully satisfies the task and its parent Intent.',
     '3. Add or update unit/integration tests and run targeted tests, typecheck, and lint until green.',
+    '   Never add an entry to a list of exceptions to a check, or write code that hides from a check. Test through the public interface instead.',
+    '   If the problem cannot happen in the running product, or main already fixes it, do not open a PR: run task-complete with a --summary that says so and why.',
     '4. Commit your changes on your branch, push to origin, and open a GitHub PR with gh pr create.',
     '5. Record progress and link the PR in IntentMeans:',
     `   node ${coordScriptPath} progress --config ${configPath} --project ${project} --task ${task.id} --stage pr_opened --machine ${machine} --agent ${agentKind} --summary "Opened PR <URL>"`,
@@ -767,6 +785,17 @@ function writeStatusAtomic(statusPath, payload) {
   renameSync(tmp, statusPath);
 }
 
+/** Open PRs in the repo, or null when gh cannot tell. Counts up to `limit`. */
+function countOpenPrs(repoRoot, limit) {
+  if (!repoRoot) return null;
+  const out = safeExec(
+    'gh',
+    ['pr', 'list', '--limit', String(limit), '--json', 'number', '--jq', 'length'],
+    repoRoot,
+  );
+  return /^\d+$/.test(out) ? Number(out) : null;
+}
+
 async function runOneScout({
   client,
   project,
@@ -818,7 +847,25 @@ async function runOneScout({
     ? safeExec('git', ['-C', repoRoot, 'log', '-n', '10', '--oneline', 'origin/main'], repoRoot)
     : '';
   const openPrs = repoRoot
-    ? safeExec('gh', ['pr', 'list', '--limit', '10', '--json', 'number,title,url'], repoRoot)
+    ? safeExec('gh', ['pr', 'list', '--limit', '60', '--json', 'number,title'], repoRoot)
+    : '';
+  const rejectedPrs = repoRoot
+    ? safeExec(
+        'gh',
+        [
+          'pr',
+          'list',
+          '--state',
+          'closed',
+          '--search',
+          'is:unmerged sort:updated-desc',
+          '--limit',
+          '40',
+          '--json',
+          'number,title',
+        ],
+        repoRoot,
+      )
     : '';
 
   const prompt = buildScoutPrompt({
@@ -828,6 +875,7 @@ async function runOneScout({
     deferredTasks,
     recentCommits,
     openPrs,
+    rejectedPrs,
     budget,
     configPath,
     clientScriptPath,
@@ -938,6 +986,11 @@ async function runSupervisor(parsed) {
     values['max-open-tasks'],
     'max-open-tasks',
     DEFAULT_SUPERVISOR_OPTIONS.maxOpenTasks,
+  );
+  const maxOpenPrs = parseIntFlag(
+    values['max-open-prs'],
+    'max-open-prs',
+    DEFAULT_SUPERVISOR_OPTIONS.maxOpenPrs,
   );
   const scoutCooldownMs = parseIntFlag(
     values['scout-cooldown-ms'],
@@ -1319,14 +1372,27 @@ async function runSupervisor(parsed) {
       totalEngineeringClaimable += countClaimableTasks(tasks, 'engineering');
 
       if (scoutEnabled && !activeScout && scoutProjects.includes(project)) {
-        const decision = shouldScoutReplenish({
+        const scoutInputs = {
           tasks,
           lowWaterMark,
           maxOpenTasks,
           lastScoutAtMs: lastScoutByProject.get(project) || 0,
           nowMs,
           scoutCooldownMs,
-        });
+          maxOpenPrs,
+        };
+        let decision = shouldScoutReplenish(scoutInputs);
+        // Ask GitHub only when a scout would otherwise start.
+        if (decision.shouldRun) {
+          decision = shouldScoutReplenish({
+            ...scoutInputs,
+            openPrCount: countOpenPrs(repos[project], maxOpenPrs),
+          });
+          if (decision.reason === 'pr_backlog') {
+            lastScoutByProject.set(project, nowMs);
+            log(`scout[${project}]: waiting, ${maxOpenPrs} or more PRs are open`);
+          }
+        }
         if (decision.shouldRun) {
           lastScoutByProject.set(project, nowMs);
           activeScout = {
@@ -1460,6 +1526,7 @@ async function main(argv) {
         '  --scout-projects <p1,p2>     Projects this node scouts (default: --projects)',
         '  --scout-agent <agent>        Manager/scout agent (default: --engineering-agent or --agent)',
         '  --scout-model <model>        Manager/scout model',
+        '  --max-open-prs <n>           Stop scouting while this many PRs are open (default: 10)',
         '  --cap <c1,c2>                Explicit capability filter (e.g. tier:small,tier:engineering)',
         '  --direnv-dir <path>          Optional direnv directory for opencode',
         '  --base-dir <path>            Worktrees, prompts, logs, and status directory',
