@@ -419,6 +419,79 @@ describe('Cage Match settlement binding', () => {
     expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1);
   });
 
+  it('resets review surface choice between unlocked decisions and only settles B after a fresh choice', async () => {
+    const base = stateWith({});
+    consoleState = {
+      ...base,
+      decisions: [
+        decisionWith('D-1', {
+          version: 4,
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-1:opt-2',
+          verified_head_sha: PROVEN_SHA,
+          contenders: [contender(1, 'fail', false, 'D-1'), contender(2, 'pass', true, 'D-1')],
+        }),
+        decisionWith('D-2', {
+          version: 7,
+          surface: 'avatar-hair-asset-pipeline',
+          proof_attached: true,
+          settle_unlocked: true,
+          settleable_contender_id: 'D-2:opt-1',
+          verified_head_sha: SECOND_PROVEN_SHA,
+          contenders: [contender(1, 'pass', true, 'D-2'), contender(2, 'fail', false, 'D-2')],
+        }),
+      ],
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+
+    expect(await screen.findByTestId('settle-decision-picker')).toHaveValue('D-1');
+
+    // Choose a surface for A, then switch to B before submitting.
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    expect(screen.getByTestId('settle-review-surface-choice-headset-worn')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await user.selectOptions(screen.getByTestId('settle-decision-picker'), 'D-2');
+
+    // Both surface buttons reset; confirmation stays disabled; no write.
+    expect(screen.getByTestId('settle-review-surface-choice-web-reviewed')).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(screen.getByTestId('settle-review-surface-choice-headset-worn')).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+    expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(0);
+
+    // Choose web review for B and settle.
+    await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    const confirm = screen.getByTestId('confirm-record-charter');
+    expect(confirm).toBeEnabled();
+    await user.click(confirm);
+
+    await waitFor(() =>
+      expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1),
+    );
+    const selectWinnerCalls = toolCalls.filter((c) => c.name === 'select_winner');
+    expect(selectWinnerCalls).toHaveLength(1);
+    expect(selectWinnerCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: {
+        decision_id: 'D-2',
+        expected_version: 7,
+        winner_id: 'D-2:opt-1',
+        head_sha: SECOND_PROVEN_SHA,
+        kind: 'evidence',
+        review_surface: 'web_reviewed',
+      },
+    });
+  });
+
   it('locks settlement when the surface has no accepted kind in the profile', async () => {
     consoleState = stateWith({
       surface: 'avatar-hair-asset-pipeline',
