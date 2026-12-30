@@ -1346,6 +1346,19 @@ function OwnerPage({
   );
 }
 
+function settlementProvenance(state: ConsoleState | null): string {
+  const parts: string[] = [];
+  const projectId = state?.project.id;
+  const intentVersion = state?.project.intent_version;
+  if (projectId) {
+    parts.push(`project ${projectId}`);
+  }
+  if (intentVersion != null) {
+    parts.push(`intent v${intentVersion}`);
+  }
+  return parts.join(' · ');
+}
+
 function SettlePage({
   state,
   token,
@@ -1458,9 +1471,7 @@ function SettlePage({
         </div>
         <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
         <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-        <ProvenanceDrawer>
-          project {state?.project.id} · seed intentmeans-self-model
-        </ProvenanceDrawer>
+        <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
       </section>
     );
   }
@@ -1552,7 +1563,7 @@ function SettlePage({
       ) : null}
       <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-      <ProvenanceDrawer>project {state?.project.id} · seed openclinxr-model-v4</ProvenanceDrawer>
+      <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
     </section>
   );
 }
