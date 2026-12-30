@@ -28,6 +28,15 @@ import {
 import { cpus, homedir, loadavg } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  buildMessagingSection,
+  buildWakePrompt,
+  mayStillRun,
+  newestUnreadSeq,
+  newTeamSessionId,
+  registerTeamAgent,
+  TeamAgentRecords,
+} from './lan-team-messages.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,6 +66,8 @@ export const DEFAULT_SUPERVISOR_OPTIONS = Object.freeze({
   scoutTimeoutMs: 600_000,
   maxLoadPerCpu: 0.85,
   scaleUpCooldownMs: 90_000,
+  messagePollMs: 60_000,
+  maxWakes: 5,
 });
 
 export function defaultModelForAgent(agentKind) {
@@ -388,6 +399,8 @@ export function buildAgentCommand({
   cwd,
   direnvDir = '',
   homeDir = homedir(),
+  sessionId = null,
+  resume = false,
 }) {
   const kind = String(agentKind || 'opencode').toLowerCase();
   const envOverrides = {
@@ -409,6 +422,9 @@ export function buildAgentCommand({
       '--settings',
       '{"autoMemoryEnabled": false}',
     ];
+    if (sessionId) {
+      args.push(resume ? '--resume' : '--session-id', sessionId);
+    }
     if (model) {
       args.push('--model', model);
     }
@@ -462,27 +478,27 @@ export function buildAgentCommand({
 
   const opencodeBin = path.join(homeDir, '.opencode', 'bin', 'opencode');
   const resolvedModel = model || DEFAULT_SUPERVISOR_OPTIONS.opencodeModel;
+  // OpenCode creates the session when the id is new and resumes it otherwise.
+  const opencodeArgs = [
+    '--standalone',
+    'run',
+    '--auto',
+    '--model',
+    resolvedModel,
+    ...(sessionId ? ['--session', sessionId] : []),
+    prompt,
+  ];
   if (direnvDir) {
     return {
       bin: 'direnv',
-      args: [
-        'exec',
-        direnvDir,
-        opencodeBin,
-        '--standalone',
-        'run',
-        '--auto',
-        '--model',
-        resolvedModel,
-        prompt,
-      ],
+      args: ['exec', direnvDir, opencodeBin, ...opencodeArgs],
       envOverrides,
       deleteEnv,
     };
   }
   return {
     bin: opencodeBin,
-    args: ['--standalone', 'run', '--auto', '--model', resolvedModel, prompt],
+    args: opencodeArgs,
     envOverrides,
     deleteEnv,
   };
@@ -660,6 +676,8 @@ export function buildWorkerPrompt({
   configPath,
   clientScriptPath,
   coordScriptPath,
+  dmScriptPath,
+  agentId = null,
 }) {
   return [
     `You are autonomous builder worker ${workerId} (${agentKind}, tier=${tier} on ${machine}) executing an IntentMeans task.`,
@@ -685,6 +703,7 @@ export function buildWorkerPrompt({
     '4. NEVER run mise trust, pnpm hooks:install, git clean, git reset --hard, or git commit --no-verify.',
     '5. Never print secrets or tokens.',
     '',
+    agentId ? `${buildMessagingSection({ dmScriptPath, configPath, project, agentId })}\n` : '',
     '## Execution Steps',
     '1. Inspect the relevant code and tests inside your worktree.',
     '2. Implement the smallest, cleanest fix/feature that fully satisfies the task and its parent Intent.',
@@ -750,14 +769,33 @@ function safeExec(cmd, args, cwd) {
   }
 }
 
-function spawnCliAgent({ agentKind, model, prompt, cwd, logPath, direnvDir }) {
+function spawnCliAgent({
+  agentKind,
+  model,
+  prompt,
+  cwd,
+  logPath,
+  direnvDir,
+  sessionId = null,
+  resume = false,
+  extraEnv = {},
+}) {
   mkdirSync(path.dirname(logPath), { recursive: true });
   const logFd = openSync(logPath, 'a');
-  const cmd = buildAgentCommand({ agentKind, model, prompt, cwd, direnvDir });
+  const cmd = buildAgentCommand({
+    agentKind,
+    model,
+    prompt,
+    cwd,
+    direnvDir,
+    sessionId,
+    resume,
+  });
   const env = {
     ...process.env,
     PATH: `${homedir()}/.local/bin:${homedir()}/.opencode/bin:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`,
     ...cmd.envOverrides,
+    ...extraEnv,
   };
   for (const key of cmd.deleteEnv) {
     delete env[key];
@@ -1014,6 +1052,16 @@ async function runSupervisor(parsed) {
     'scout-timeout-ms',
     DEFAULT_SUPERVISOR_OPTIONS.scoutTimeoutMs,
   );
+  const messagePollMs = parseIntFlag(
+    values['message-poll-ms'],
+    'message-poll-ms',
+    DEFAULT_SUPERVISOR_OPTIONS.messagePollMs,
+  );
+  const maxWakes = parseIntFlag(
+    values['max-wakes'],
+    'max-wakes',
+    DEFAULT_SUPERVISOR_OPTIONS.maxWakes,
+  );
   const maxLoadPerCpu = parseFloatFlag(
     values['max-load-per-cpu'],
     'max-load-per-cpu',
@@ -1033,6 +1081,14 @@ async function runSupervisor(parsed) {
   const statusPath = path.join(baseDir, 'supervisor-status.json');
   const clientScriptPath = path.join(REPO_ROOT, 'scripts', 'lan-client.mjs');
   const coordScriptPath = path.join(REPO_ROOT, 'scripts', 'lan-coord.mjs');
+  const dmScriptPath = path.join(REPO_ROOT, 'scripts', 'lan-dm.mjs');
+  const dmConfig = {
+    configPath,
+    configDir: path.dirname(configPath),
+    nodeId: nodeConfig.nodeId ?? null,
+  };
+  const agentRecords = new TeamAgentRecords(path.join(baseDir, 'agents.json'));
+  let lastMessagePollAtMs = 0;
 
   const log = (msg) => {
     const line = `[${new Date().toISOString()}] [${machine}] ${msg}`;
@@ -1135,6 +1191,23 @@ async function runSupervisor(parsed) {
     }
   };
 
+  const agentEnv = (project, taskId, agentId, sessionId) => ({
+    INTENTMEANS_CONFIG: configPath,
+    INTENTMEANS_PROJECT: project,
+    INTENTMEANS_TASK: taskId,
+    ...(agentId ? { INTENTMEANS_AGENT_ID: agentId } : {}),
+    ...(sessionId ? { INTENTMEANS_SESSION_ID: sessionId } : {}),
+  });
+
+  const removeCleanWorktree = (repoRoot, worktreePath, workerId) => {
+    const dirty = safeExec('git', ['-C', worktreePath, 'status', '--porcelain'], worktreePath);
+    if (dirty === '') {
+      safeExec('git', ['-C', repoRoot, 'worktree', 'remove', worktreePath], repoRoot);
+    } else {
+      log(`worker ${workerId} left dirty worktree at ${worktreePath} for inspection`);
+    }
+  };
+
   const launchWorker = async (project, task, { tier, workerAgentKind, workerModel }) => {
     const repoRoot = repos[project];
     if (!repoRoot || !existsSync(repoRoot)) {
@@ -1180,6 +1253,21 @@ async function runSupervisor(parsed) {
       taskContextJson = '';
     }
 
+    const sessionId = newTeamSessionId(workerAgentKind);
+    let agentId = null;
+    try {
+      agentId = await registerTeamAgent(client, dmConfig, {
+        project,
+        taskId: task.id,
+        title: task.title,
+        agentKind: workerAgentKind,
+        machine,
+        sessionId,
+      });
+    } catch (err) {
+      log(`worker ${workerId} runs without messaging: ${err?.message || err}`);
+    }
+
     const prompt = buildWorkerPrompt({
       project,
       task,
@@ -1193,6 +1281,8 @@ async function runSupervisor(parsed) {
       configPath,
       clientScriptPath,
       coordScriptPath,
+      dmScriptPath,
+      agentId,
     });
     const promptPath = path.join(baseDir, 'prompts', `${workerId}-${project}-${shortId}.md`);
     writeFileSync(promptPath, prompt, 'utf8');
@@ -1205,6 +1295,8 @@ async function runSupervisor(parsed) {
       cwd: worktreePath,
       logPath,
       direnvDir,
+      sessionId,
+      extraEnv: agentEnv(project, task.id, agentId, sessionId),
     });
 
     const renewTimer = setInterval(() => {
@@ -1231,8 +1323,28 @@ async function runSupervisor(parsed) {
       branchName,
       logPath,
       startedAt: new Date().toISOString(),
+      agentId,
     };
     activeWorkers.set(workerId, entry);
+    if (agentId && sessionId) {
+      agentRecords.put({
+        agentId,
+        sessionId,
+        project,
+        taskId: task.id,
+        title: task.title,
+        tier,
+        agentKind: workerAgentKind,
+        model: workerModel || '',
+        worktreePath,
+        branchName,
+        pid: child.pid,
+        lastRunAtMs: Date.now(),
+        finished: false,
+        wakes: 0,
+        wokenForSeq: 0,
+      });
+    }
     saveStatus();
     log(
       `started ${workerId} (tier=${tier}, agent=${workerAgentKind}) pid=${child.pid} ${project}/${task.id} branch=${branchName} log=${logPath}`,
@@ -1297,17 +1409,95 @@ async function runSupervisor(parsed) {
           }
         }
       } finally {
-        const dirty = safeExec('git', ['-C', worktreePath, 'status', '--porcelain'], worktreePath);
-        if (dirty === '') {
-          safeExec('git', ['-C', repoRoot, 'worktree', 'remove', worktreePath], repoRoot);
-        } else {
-          log(`worker ${workerId} left dirty worktree at ${worktreePath} for inspection`);
-        }
+        removeCleanWorktree(repoRoot, worktreePath, workerId);
+        agentRecords.update(agentId, { finished: true });
         recentOutcomes.push({ atMs: nowMs, ok, conflict });
         pruneOutcomes(nowMs);
         saveStatus();
       }
     });
+  };
+
+  /** Put the finished worker's branch back at its old path; its session belongs to that path. */
+  const restoreWorktree = ({ project, worktreePath, branchName }) => {
+    const repoRoot = repos[project];
+    if (!existsSync(worktreePath)) {
+      execFileSync(GIT_BIN, ['-C', repoRoot, 'worktree', 'add', '-q', worktreePath, branchName], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000,
+      });
+    }
+    // Others may have pushed to the PR branch. Stays as it is when it cannot fast-forward.
+    safeExec('git', ['-C', worktreePath, 'fetch', '-q', 'origin', branchName], worktreePath);
+    safeExec('git', ['-C', worktreePath, 'merge', '-q', '--ff-only', 'FETCH_HEAD'], worktreePath);
+  };
+
+  const wakeAgent = (record, seq) => {
+    const { agentId, sessionId, project, taskId, agentKind: kind, worktreePath } = record;
+    // Counted before the restart, so a failing restart cannot repeat forever.
+    agentRecords.update(agentId, { wokenForSeq: seq, wakes: record.wakes + 1 });
+    restoreWorktree(record);
+    workerSeq += 1;
+    const workerId = `${machine}-msg${workerSeq}`;
+    const logPath = path.join(baseDir, 'logs', `${workerId}-${agentId}.log`);
+    const child = spawnCliAgent({
+      agentKind: kind,
+      model: record.model,
+      prompt: buildWakePrompt({ ...record, dmScriptPath, configPath }),
+      cwd: worktreePath,
+      logPath,
+      direnvDir,
+      sessionId,
+      resume: true,
+      extraEnv: agentEnv(project, taskId, agentId, sessionId),
+    });
+    const timeoutTimer = setTimeout(() => {
+      log(`worker ${workerId} timed out answering messages; terminating pid=${child.pid}`);
+      child.kill('SIGTERM');
+    }, agentTimeoutMs);
+    activeWorkers.set(workerId, {
+      ...record,
+      workerId,
+      pid: child.pid,
+      logPath,
+      startedAt: new Date().toISOString(),
+    });
+    agentRecords.update(agentId, { pid: child.pid, lastRunAtMs: Date.now(), finished: false });
+    log(`restarted ${agentId} as ${workerId} pid=${child.pid} for message ${seq} log=${logPath}`);
+    child.once('close', (code) => {
+      clearTimeout(timeoutTimer);
+      activeWorkers.delete(workerId);
+      removeCleanWorktree(repos[project], worktreePath, workerId);
+      agentRecords.update(agentId, { finished: true });
+      log(
+        `worker ${workerId} finished answering messages (exit=${code}, restart ${record.wakes} of ${maxWakes})`,
+      );
+      saveStatus();
+    });
+  };
+
+  /** Restart finished agents that have unread messages, within the same worker limits as tasks. */
+  const wakeAgentsWithMessages = async () => {
+    const nowMs = Date.now();
+    if (nowMs - lastMessagePollAtMs < messagePollMs) return;
+    lastMessagePollAtMs = nowMs;
+    const limits = {
+      small: allowSmallPool ? currentTarget : 0,
+      engineering: allowEngineeringPool ? engineeringWorkers : 0,
+    };
+    for (const record of agentRecords.reachable(nowMs)) {
+      if (stopping) return;
+      if (!repos[record.project] || record.wakes >= maxWakes) continue;
+      if (countActiveByTier(record.tier) >= limits[record.tier]) continue;
+      if ([...activeWorkers.values()].some((w) => w.agentId === record.agentId)) continue;
+      if (mayStillRun(record, nowMs, 2 * agentTimeoutMs)) continue;
+      try {
+        const seq = await newestUnreadSeq(client, dmConfig, record);
+        if (seq !== null) wakeAgent(record, seq);
+      } catch (err) {
+        log(`messages for ${record.agentId}: ${err?.message || err}`);
+      }
+    }
   };
 
   const claimAndLaunchTier = async ({
@@ -1457,6 +1647,8 @@ async function runSupervisor(parsed) {
     }
     lastScaleReason = decision.reason;
 
+    await wakeAgentsWithMessages();
+
     if (allowEngineeringPool) {
       await claimAndLaunchTier({
         tasksByProject,
@@ -1533,6 +1725,8 @@ async function main(argv) {
         '  --min-workers <n>            Minimum small-task concurrency (default: 1)',
         '  --initial-workers <n>        Initial small-task concurrency',
         '  --max-workers <n>            Maximum small-task concurrency (default: 3)',
+        '  --message-poll-ms <ms>       How often to look for messages to finished agents (default: 60000)',
+        '  --max-wakes <n>              Restarts per finished agent; 0 turns restarts off (default: 5)',
       ].join('\n'),
     );
     return;
