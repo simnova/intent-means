@@ -59,6 +59,13 @@ export function pullRequestSearch(pr: PullRequestView): string {
   return `?${new URLSearchParams({ repo: String(pr.github_repo_id), pr: String(pr.pr_number) })}`;
 }
 
+export function pullRequestRepoLabel(
+  pr: Pick<PullRequestView, 'repo_full_name' | 'github_repo_id'>,
+): string {
+  const name = pr.repo_full_name?.trim();
+  return name ? name : `GitHub repository ${pr.github_repo_id}`;
+}
+
 // An explicit selection never falls back to another PR. Without one, only a sole open PR
 // is unambiguous enough to select.
 export function selectPullRequest(

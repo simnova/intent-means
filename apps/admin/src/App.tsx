@@ -29,6 +29,7 @@ import {
   MIN_NOTES,
   meetsRequiredSurface,
   pinReviewedHead,
+  pullRequestRepoLabel,
   pullRequestSearch,
   type ReceiptView,
   reviewedHead,
@@ -335,7 +336,7 @@ function MapPage({ state }: { state: ConsoleState | null }) {
             >
               <p>
                 <strong>PR #{pr.pr_number}</strong>{' '}
-                <span className="mono">{pr.repo_full_name || pr.github_repo_id}</span>{' '}
+                <span className="mono">{pullRequestRepoLabel(pr)}</span>{' '}
                 <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
               </p>
               {(pr.blast_radius?.crossed_bounded_contexts ?? []).map((entry) => (
@@ -676,7 +677,7 @@ function SelectedPullRequest({ review }: { review: CloserReview }) {
   return (
     <div className="card titanium" data-testid="selected-pr">
       <strong>
-        {pr.repo_full_name} · PR #{pr.pr_number}
+        {pullRequestRepoLabel(pr)} · PR #{pr.pr_number}
       </strong>
       <p className="mono">{pr.head_branch}</p>
       <p className="mono">Head SHA {pr.head_sha}</p>
@@ -760,8 +761,7 @@ function CloserPage(props: CloserPageProps) {
         <legend className="kicker">OPEN PULL REQUESTS</legend>
         <div className="grid-3">
           {(state?.pull_requests ?? []).map((item) => {
-            const repoLabel =
-              item.repo_full_name?.trim() || `GitHub repository ${item.github_repo_id}`;
+            const repoLabel = pullRequestRepoLabel(item);
             return (
               <button
                 key={`${item.github_repo_id}:${item.pr_number}`}

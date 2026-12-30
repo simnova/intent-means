@@ -159,6 +159,19 @@ async function toConfirm(surface: 'web-reviewed' | 'headset-worn' = 'web-reviewe
 }
 
 describe('closer review binds to the selected PR', () => {
+  it('labels an unnamed repo by GitHub repository ID in the selected PR header', async () => {
+    pullRequests = [
+      {
+        ...pullRequest(1, 7, SHA_A, [constraint('C-ONE')]),
+        repo_full_name: '   ',
+      },
+    ];
+    const user = renderAt('/closer');
+    await user.click(await screen.findByTestId('closer-pr-1-7'));
+    expect(screen.getByTestId('selected-pr')).toHaveTextContent('GitHub repository 1 · PR #7');
+    expect(screen.getByTestId('selected-pr')).not.toHaveTextContent('acme/');
+  });
+
   it('preselects nothing among several PRs and shows the picked PR, SHA and constraints', async () => {
     const user = renderAt('/closer');
     const other = await screen.findByTestId('closer-pr-1-7');
