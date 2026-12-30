@@ -1662,28 +1662,16 @@ export function App() {
     async (nextPersona = persona, boot = bootstrap, nextProject = dogfoodProject) => {
       consoleRequestRef.current += 1;
       const requestId = consoleRequestRef.current;
-      if (nextProject === 'intentmeans') {
-        const nextToken = intentMeansToken(boot, nextPersona);
-        if (!nextToken) {
-          if (requestId !== consoleRequestRef.current) return;
-          setConsoleState(null);
-          if (boot) setSessionNote(INTENTMEANS_SELF_MODEL_UNAVAILABLE);
-          return;
-        }
-        let state: ConsoleState;
-        try {
-          state = await fetchConsole(nextToken);
-        } catch (error) {
-          if (requestId !== consoleRequestRef.current) return;
-          throw error;
-        }
-        if (requestId !== consoleRequestRef.current) return;
-        setConsoleState(state);
-        setSessionNote('Local dogfood mode');
+      const nextToken =
+        nextProject === 'intentmeans'
+          ? intentMeansToken(boot, nextPersona)
+          : boot?.personas[nextPersona]?.token;
+      if (!nextToken) {
+        setConsoleState(null);
+        if (boot && nextProject === 'intentmeans')
+          setSessionNote(INTENTMEANS_SELF_MODEL_UNAVAILABLE);
         return;
       }
-      const nextToken = boot?.personas[nextPersona]?.token;
-      if (!nextToken) return;
       let state: ConsoleState;
       try {
         state = await fetchConsole(nextToken);
@@ -1747,40 +1735,26 @@ export function App() {
             // Best effort: denied storage must not block dogfood boot.
           }
           const initialProject = storedProject === 'intentmeans' ? 'intentmeans' : 'openclinxr';
-          if (initialProject === 'intentmeans') {
-            const initialToken = intentMeansToken(boot, initial);
-            if (!initialToken) {
-              setConsoleState(null);
+          const initialToken =
+            initialProject === 'intentmeans'
+              ? intentMeansToken(boot, initial)
+              : boot.personas[initial]?.token;
+          if (!initialToken) {
+            setConsoleState(null);
+            if (initialProject === 'intentmeans')
               setSessionNote(INTENTMEANS_SELF_MODEL_UNAVAILABLE);
-            } else {
-              consoleRequestRef.current += 1;
-              const requestId = consoleRequestRef.current;
-              try {
-                const initialState = await fetchConsole(initialToken);
-                if (requestId === consoleRequestRef.current) {
-                  setConsoleState(initialState);
-                }
-              } catch (error) {
-                if (requestId === consoleRequestRef.current) {
-                  setSessionNote(error instanceof Error ? error.message : 'Failed to load');
-                }
-              }
+            return;
+          }
+          consoleRequestRef.current += 1;
+          const requestId = consoleRequestRef.current;
+          try {
+            const initialState = await fetchConsole(initialToken);
+            if (requestId === consoleRequestRef.current) {
+              setConsoleState(initialState);
             }
-          } else {
-            const initialToken = boot.personas[initial]?.token;
-            if (initialToken) {
-              consoleRequestRef.current += 1;
-              const requestId = consoleRequestRef.current;
-              try {
-                const initialState = await fetchConsole(initialToken);
-                if (requestId === consoleRequestRef.current) {
-                  setConsoleState(initialState);
-                }
-              } catch (error) {
-                if (requestId === consoleRequestRef.current) {
-                  setSessionNote(error instanceof Error ? error.message : 'Failed to load');
-                }
-              }
+          } catch (error) {
+            if (requestId === consoleRequestRef.current) {
+              setSessionNote(error instanceof Error ? error.message : 'Failed to load');
             }
           }
         } else if (session.authenticated) {
@@ -1804,7 +1778,7 @@ export function App() {
       : (bootstrap?.personas[persona]?.token ?? '');
   const ownerToken =
     dogfoodProject === 'intentmeans'
-      ? (bootstrap?.self_model?.owner.token ?? '')
+      ? (intentMeansToken(bootstrap, 'owner') ?? '')
       : (bootstrap?.personas.owner.token ?? '');
   const dogfood = Boolean(bootstrap);
 

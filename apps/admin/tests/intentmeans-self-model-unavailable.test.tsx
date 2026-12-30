@@ -56,6 +56,38 @@ describe('IntentMeans self-model unavailable', () => {
     sessionStorage.clear();
   });
 
+  it('reports a failed console load using the IntentMeans engineer credential', async () => {
+    sessionStorage.setItem('im-project', 'intentmeans');
+    sessionStorage.setItem('im-persona', 'engineer');
+    const boot = bootstrapWithoutSelfModel();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/ui/session')) {
+        return json({ authenticated: false, dogfood: true, oauth_configured: false });
+      }
+      if (url.includes('/api/dev/bootstrap')) {
+        return json({
+          ...boot,
+          self_model: {
+            project_id: 'prj_intentmeans',
+            repo_full_name: 'simnova/intent-means',
+            seed_key: 'intentmeans-self-model',
+            engineer: { ...boot.personas.engineer, token: 'eng-im' },
+            owner: { ...boot.personas.owner, token: 'own-im' },
+          },
+        });
+      }
+      if (url.includes('/v1/get_console_state')) throw new Error('Console offline');
+      return json({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    openAdmin('/');
+    await waitFor(() =>
+      expect(screen.getByTestId('session-status')).toHaveTextContent('Console offline'),
+    );
+    expect(new Set(consoleRequestAuths(fetchMock))).toEqual(new Set(['Bearer eng-im']));
+  });
+
   it('persisted IntentMeans selection shows unavailable message with zero console fallback', async () => {
     sessionStorage.setItem('im-project', 'intentmeans');
     sessionStorage.setItem('im-persona', 'engineer');
