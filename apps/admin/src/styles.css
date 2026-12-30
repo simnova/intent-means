@@ -107,6 +107,11 @@ a {
   color: var(--fi-orange-ink);
   letter-spacing: 0.08em;
 }
+/* A heading for screen readers that looks like any other kicker. */
+h3.kicker {
+  margin: 0;
+  font-weight: inherit;
+}
 h1 {
   font-size: 34px;
   line-height: 1.1;

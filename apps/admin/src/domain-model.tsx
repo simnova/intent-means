@@ -50,10 +50,10 @@ export function UbiquitousLanguageList({ terms }: { terms: GlossaryTermView[] })
       ) : (
         terms.map((term) => (
           <article key={term.term_key} className="card" data-testid="glossary-term">
-            <div className="kicker">
+            <h3 className="kicker">
               {term.canonical_term}
               {term.bounded_context_key ? ` · ${term.bounded_context_key}` : ' · SHARED KERNEL'}
-            </div>
+            </h3>
             <p>{term.definition}</p>
             <p className="mono">Status: {term.status}</p>
             {term.examples.length > 0 ? (
