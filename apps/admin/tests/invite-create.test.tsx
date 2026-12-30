@@ -228,4 +228,39 @@ describe('project invite creation', () => {
     });
     expect(screen.queryByTestId('admin-project-error')).not.toBeInTheDocument();
   });
+
+  it('rejects direct whitespace submission and trims the login before posting', async () => {
+    const calls = installFetch();
+    const user = userEvent.setup();
+    await renderProjectPage();
+
+    const submit = screen.getByTestId('invite-submit');
+    const form = submit.closest('form');
+    expect(form).not.toBeNull();
+
+    // Whitespace-only: bypass the disabled button via direct form submission.
+    await user.type(screen.getByTestId('invite-login'), '   ');
+    fireEvent.submit(form as HTMLFormElement);
+
+    expect(invitePosts(calls)).toHaveLength(0);
+    expect(screen.getByTestId('invite-login')).toHaveValue('   ');
+    expect(screen.getByTestId('invite-login')).not.toBeDisabled();
+    expect(screen.getByTestId('invite-submit')).toBeDisabled();
+
+    // Padded real username: handler trims before POST and preserves case.
+    await user.clear(screen.getByTestId('invite-login'));
+    await user.type(screen.getByTestId('invite-login'), '  Alice-Smith  ');
+    fireEvent.submit(form as HTMLFormElement);
+
+    await waitFor(() => {
+      expect(invitePosts(calls)).toHaveLength(1);
+    });
+    expect(invitePosts(calls)[0]?.body).toMatchObject({
+      github_login: 'Alice-Smith',
+      role: 'worker',
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('invite-login')).toHaveValue('');
+    });
+  });
 });
