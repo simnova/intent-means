@@ -7,7 +7,7 @@ function makeState({
   outcomes,
 }: {
   purpose?: string;
-  outcomes?: Array<{ id: string; observable: string }>;
+  outcomes?: Array<{ id: string; observable: string; proof?: string }>;
 }) {
   return {
     project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
@@ -142,5 +142,69 @@ describe('state map outcomes', () => {
     );
     await screen.findByTestId('state-map-purpose');
     expect(screen.queryByTestId('state-map-outcomes')).toBeNull();
+  });
+
+  it('shows nonblank proof as required proof under its own outcome and omits absent or blank proof', async () => {
+    renderMap(
+      makeState({
+        purpose: 'OpenClinXR gives medical students repeatable, formative practice.',
+        outcomes: [
+          {
+            id: 'O-EXAM-REPEATABLE',
+            observable: 'A learner can repeat the same exam flow without staff setup.',
+            proof:
+              'OpenPencil plus multi-model design passes, then Org Engineer, Delegated Closer, and Project Owner browser flows on the real Admin UI before merge.',
+          },
+          {
+            id: 'O-EVIDENCE-VISIBLE',
+            observable: 'An instructor can see what happened after the session.',
+            proof: '   ',
+          },
+          {
+            id: 'O-REPORTS-TRUSTED',
+            observable: 'A program lead can trust the weekly report without audit help.',
+          },
+        ],
+      }),
+    );
+
+    const card = await screen.findByTestId('state-map-outcomes');
+    const items = within(card).getAllByTestId('state-map-outcome');
+    expect(items).toHaveLength(3);
+
+    // Mixed outcomes keep ID and observable in server order, with or without proof.
+    const [withProof, blankProof, noProof] = items as [HTMLElement, HTMLElement, HTMLElement];
+    expect(withProof).toHaveTextContent('O-EXAM-REPEATABLE');
+    expect(withProof).toHaveTextContent(
+      'A learner can repeat the same exam flow without staff setup.',
+    );
+    expect(blankProof).toHaveTextContent('O-EVIDENCE-VISIBLE');
+    expect(blankProof).toHaveTextContent('An instructor can see what happened after the session.');
+    expect(noProof).toHaveTextContent('O-REPORTS-TRUSTED');
+    expect(noProof).toHaveTextContent(
+      'A program lead can trust the weekly report without audit help.',
+    );
+
+    // Nonblank proof renders once, labeled as required, under its own outcome.
+    expect(screen.getAllByTestId('state-map-outcome-proof')).toHaveLength(1);
+    const proof = within(withProof).getByTestId('state-map-outcome-proof');
+    expect(proof).toHaveTextContent('REQUIRED PROOF');
+    expect(proof).toHaveTextContent(
+      'Project Owner browser flows on the real Admin UI before merge.',
+    );
+    expect(within(blankProof).queryByTestId('state-map-outcome-proof')).toBeNull();
+    expect(within(noProof).queryByTestId('state-map-outcome-proof')).toBeNull();
+
+    // The requirement sits beneath its outcome's ID and observable, not beside another outcome.
+    const text = withProof.textContent ?? '';
+    expect(text.indexOf('O-EXAM-REPEATABLE')).toBeLessThan(text.indexOf('REQUIRED PROOF'));
+    expect(text.indexOf('without staff setup.')).toBeLessThan(text.indexOf('REQUIRED PROOF'));
+
+    // A requirement is never styled as completed evidence: no green card, no
+    // struck stamp, no sealed or unsealed evidence chrome on the proof itself.
+    expect(card.className).not.toContain('green');
+    expect(within(card).queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(proof.className).not.toMatch(/green|stamp|unsealed|sealed/);
+    expect(within(proof).queryByTestId('unsealed-socket')).toBeNull();
   });
 });

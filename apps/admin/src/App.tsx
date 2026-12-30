@@ -419,11 +419,23 @@ function MapPage({ state }: { state: ConsoleState | null }) {
         <div className="card" data-testid="state-map-outcomes" style={{ marginBottom: 12 }}>
           <div className="kicker">DURABLE INTENT · OUTCOMES</div>
           <ul>
-            {(state?.intent.outcomes ?? []).map((outcome) => (
-              <li key={outcome.id} data-testid="state-map-outcome">
-                <strong>{outcome.id}</strong> {outcome.observable}
-              </li>
-            ))}
+            {(state?.intent.outcomes ?? []).map((outcome) => {
+              // The proof field states what evidence must show for this
+              // outcome. It is a requirement, never completed evidence: plain
+              // text under its own outcome, no green, stamp, or seal styling.
+              const proof = typeof outcome.proof === 'string' ? outcome.proof.trim() : '';
+              return (
+                <li key={outcome.id} data-testid="state-map-outcome">
+                  <strong>{outcome.id}</strong> {outcome.observable}
+                  {proof ? (
+                    <div data-testid="state-map-outcome-proof">
+                      <div className="kicker">REQUIRED PROOF</div>
+                      <p>{proof}</p>
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
           </ul>
         </div>
       ) : null}

@@ -47,7 +47,7 @@ export type ConsoleState = {
     purpose: string;
     end_state?: string;
     constraints: Array<{ id: string; invariant: string; blocks_merge?: boolean }>;
-    outcomes?: Array<{ id: string; observable: string }>;
+    outcomes?: Array<{ id: string; observable: string; proof?: string }>;
     forbidden?: string[];
     unlocked?: string[];
   };
