@@ -155,11 +155,16 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
         <div className="kicker">SIGNED IN</div>
         <p>
           <span className="mono" data-testid="admin-user-login">
-            {session.user?.login}
-          </span>{' '}
-          <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
-            (github_user_id {session.user?.github_user_id})
+            {session.user?.login ?? 'GitHub user'}
           </span>
+          {session.user?.github_user_id != null ? (
+            <>
+              {' '}
+              <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
+                (github_user_id {session.user.github_user_id})
+              </span>
+            </>
+          ) : null}
         </p>
         <button
           className="switch"
@@ -207,7 +212,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
           <p className="mono">No pending invites.</p>
         ) : (
           <div className="table-scroll">
-            <table className="fi-table">
+            <table className="fi-table" aria-label="Personal pending invites">
               <thead>
                 <tr>
                   <th>Project</th>
@@ -233,6 +238,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                         onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
                         disabled={inviteActionId !== null}
                         data-testid={`accept-invite-${inv.id}`}
+                        aria-label={`ACCEPT ${inv.project_name} (${inv.role}, ${inv.id})`}
                       >
                         ACCEPT
                       </button>{' '}
@@ -242,6 +248,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                         onClick={() => void decideInvite(inv.id, declineAdminInvite)}
                         disabled={inviteActionId !== null}
                         data-testid={`decline-invite-${inv.id}`}
+                        aria-label={`DECLINE ${inv.project_name} (${inv.role}, ${inv.id})`}
                       >
                         DECLINE
                       </button>
@@ -294,7 +301,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
               <option value="">Select a project…</option>
               {projects.map((p) => (
                 <option key={p.project_id} value={p.project_id}>
-                  {p.name} ({p.role})
+                  {p.name} ({p.role}) — {p.project_id}
                 </option>
               ))}
             </select>
@@ -325,6 +332,11 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
   const [issuingToken, setIssuingToken] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pendingRevokes, setPendingRevokes] = useState<Partial<Record<string, true>>>({});
+
+  function isRevokePending(kind: 'member' | 'token' | 'invite', id: string): boolean {
+    return pendingRevokes[`${kind}:${id}`] === true;
+  }
 
   const load = useCallback(async () => {
     if (!session?.authenticated || !projectId) return;
@@ -372,6 +384,15 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     void load();
   }, [load]);
 
+  const eligibleMembers = members.filter((m) => m.status !== 'revoked');
+  const selectedMemberEligible = eligibleMembers.some((m) => m.principal_id === issuePrincipalId);
+
+  useEffect(() => {
+    if (issuePrincipalId && !selectedMemberEligible) {
+      setIssuePrincipalId('');
+    }
+  }, [issuePrincipalId, selectedMemberEligible]);
+
   if (!session?.authenticated) {
     return (
       <section>
@@ -393,23 +414,35 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     (inviteConstraintIdList.length > 0 && inviteSurfaceList.length > 0);
 
   async function onRevokeMember(principalId: string) {
+    const key = `member:${principalId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectMember(projectId, principalId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
   async function onIssueToken(e: React.FormEvent) {
     e.preventDefault();
     if (issuingToken) return;
+    const selectedMember = eligibleMembers.find((m) => m.principal_id === issuePrincipalId);
+    if (!selectedMember) return;
     setError(null);
     setIssuedToken(null);
     setIssuingToken(true);
     try {
-      const result = await issueProjectToken(projectId, issuePrincipalId);
+      const result = await issueProjectToken(projectId, selectedMember.principal_id);
       setIssuedToken({ token: result.token, warning: result.warning });
       setIssuePrincipalId('');
       await load();
@@ -421,18 +454,30 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function onRevokeToken(tokenId: string) {
+    const key = `token:${tokenId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectToken(projectId, tokenId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
   async function onCreateInvite(e: React.FormEvent) {
     e.preventDefault();
     if (inviteSubmitting) return;
+    const githubLogin = inviteLogin.trim();
+    if (!githubLogin) return;
     setError(null);
     if (!closerScopeComplete) return;
     setInviteSubmitting(true);
@@ -441,7 +486,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         github_login: string;
         role: string;
         closer_scope?: { constraint_ids: string[]; surfaces: string[] };
-      } = { github_login: inviteLogin, role: inviteRole };
+      } = { github_login: githubLogin, role: inviteRole };
       if (inviteRole === 'delegated_closer') {
         body.closer_scope = {
           constraint_ids: inviteConstraintIdList,
@@ -461,12 +506,22 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function onRevokeInvite(inviteId: string) {
+    const key = `invite:${inviteId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectInvite(projectId, inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
@@ -502,7 +557,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
             <option value="">Select a project…</option>
             {projects.map((p) => (
               <option key={p.project_id} value={p.project_id}>
-                {p.name} ({p.role})
+                {p.name} ({p.role}) — {p.project_id}
               </option>
             ))}
           </select>
@@ -529,7 +584,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
       <div className="card" style={{ marginTop: 16 }}>
         <div className="kicker">MEMBERS</div>
         <div className="table-scroll">
-          <table className="fi-table" data-testid="members-table">
+          <table className="fi-table" data-testid="members-table" aria-label="Project members">
             <thead>
               <tr>
                 <th>Principal</th>
@@ -559,6 +614,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         type="button"
                         aria-label={`REVOKE member ${m.principal_id}`}
                         onClick={() => void onRevokeMember(m.principal_id)}
+                        disabled={isRevokePending('member', m.principal_id)}
                         data-testid={`revoke-member-${m.principal_id}`}
                       >
                         REVOKE
@@ -623,18 +679,16 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                 data-testid="issue-token-principal"
               >
                 <option value="">Select member…</option>
-                {members
-                  .filter((m) => m.status !== 'revoked')
-                  .map((m) => (
-                    <option key={m.principal_id} value={m.principal_id}>
-                      {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
-                    </option>
-                  ))}
+                {eligibleMembers.map((m) => (
+                  <option key={m.principal_id} value={m.principal_id}>
+                    {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
+                  </option>
+                ))}
               </select>
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!issuePrincipalId || issuingToken}
+                disabled={!selectedMemberEligible || issuingToken}
                 data-testid="issue-token-submit"
               >
                 ISSUE TOKEN
@@ -644,7 +698,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         ) : null}
         {!tokensError ? (
           <div className="table-scroll">
-            <table className="fi-table" data-testid="tokens-table">
+            <table className="fi-table" data-testid="tokens-table" aria-label="Project tokens">
               <thead>
                 <tr>
                   <th>Token</th>
@@ -678,6 +732,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                           type="button"
                           aria-label={`REVOKE token ${t.id}`}
                           onClick={() => void onRevokeToken(t.id)}
+                          disabled={isRevokePending('token', t.id)}
                           data-testid={`revoke-token-${t.id}`}
                         >
                           REVOKE
@@ -764,6 +819,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         placeholder="C-UX-ANTI-SLOP, C-UX-EVIDENCE-SCARCITY"
                         data-testid="invite-closer-constraint-ids"
                         disabled={inviteSubmitting}
+                        required
+                        aria-describedby={
+                          !closerScopeComplete ? 'invite-closer-scope-hint' : undefined
+                        }
                       />
                     </div>
                   </div>
@@ -780,12 +839,20 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         placeholder="owner_review"
                         data-testid="invite-closer-surfaces"
                         disabled={inviteSubmitting}
+                        required
+                        aria-describedby={
+                          !closerScopeComplete ? 'invite-closer-scope-hint' : undefined
+                        }
                       />
                     </div>
                   </div>
                 </div>
                 {!closerScopeComplete ? (
-                  <p className="mono" data-testid="invite-closer-scope-hint">
+                  <p
+                    className="mono"
+                    id="invite-closer-scope-hint"
+                    data-testid="invite-closer-scope-hint"
+                  >
                     Both constraint IDs and surfaces are required for a Delegated Closer.
                   </p>
                 ) : null}
@@ -795,7 +862,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         ) : null}
         {!invitesError ? (
           <div className="table-scroll">
-            <table className="fi-table" data-testid="invites-table">
+            <table className="fi-table" data-testid="invites-table" aria-label="Project invites">
               <thead>
                 <tr>
                   <th>ID</th>
@@ -829,6 +896,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                           type="button"
                           aria-label={`REVOKE invite ${inv.id} (${inv.github_login})`}
                           onClick={() => void onRevokeInvite(inv.id)}
+                          disabled={isRevokePending('invite', inv.id)}
                           data-testid={`revoke-invite-${inv.id}`}
                         >
                           REVOKE
