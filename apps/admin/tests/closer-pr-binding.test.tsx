@@ -310,7 +310,7 @@ describe('stale head and per-PR pins', () => {
     const user = renderAt('/closer?repo=1&pr=7');
     await screen.findByTestId('selected-pr');
     expect(screen.queryByTestId('stale-head-guard')).toBeNull();
-    expect(sessionStorage.getItem('im-reviewed-sha:prj_demo:1:7')).toBe(SHA_A);
+    await waitFor(() => expect(sessionStorage.getItem('im-reviewed-sha:prj_demo:1:7')).toBe(SHA_A));
 
     await fillVerdict(user);
     expect(screen.getByTestId('stale-head-guard')).toBeInTheDocument();
