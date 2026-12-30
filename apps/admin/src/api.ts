@@ -358,6 +358,8 @@ export async function fetchProjectInvites(projectId: string): Promise<{
 const UNUSABLE_TOKEN_ISSUANCE_MESSAGE =
   'Token issuance returned an unusable response. Check token inventory before issuing again.';
 
+const TOKEN_SHOWN_ONCE_WARNING_MESSAGE = 'This token is shown once. Save it securely now.';
+
 export async function issueProjectToken(
   projectId: string,
   principalId: string,
@@ -376,7 +378,20 @@ export async function issueProjectToken(
   if (typeof token !== 'string' || token.trim().length === 0) {
     throw new Error(UNUSABLE_TOKEN_ISSUANCE_MESSAGE);
   }
-  return body as { token: string; token_record: AdminToken; warning: string };
+  const warning =
+    body && typeof body === 'object' && 'warning' in body
+      ? (body as { warning?: unknown }).warning
+      : undefined;
+  const normalizedWarning =
+    typeof warning === 'string' && warning.trim().length > 0
+      ? warning
+      : TOKEN_SHOWN_ONCE_WARNING_MESSAGE;
+  return {
+    ...(body as Record<string, unknown>),
+    token,
+    token_record: (body as { token_record: AdminToken }).token_record,
+    warning: normalizedWarning,
+  } as { token: string; token_record: AdminToken; warning: string };
 }
 
 export async function revokeProjectToken(projectId: string, tokenId: string): Promise<unknown> {
