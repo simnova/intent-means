@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { LanTeamClient, startLanTeamServer } from '../packages/kernel/dist/index.js';
+import { LanTeamClient } from '../packages/kernel/dist/index.js';
 import { buildBootstrapPrompt, buildLaunchSpec } from './lan-coord.mjs';
 import {
+  cursorScopeKey,
   cursorStatePath,
   deliverAndAdvanceCursor,
   getSavedCursor,
   readCursorState,
 } from './lan-state.mjs';
+import { startLanTeamServer } from './lan-test-server.mjs';
 
 describe('bothy followups', () => {
   let tmpDir;
@@ -368,6 +370,104 @@ describe('bothy followups', () => {
     });
     assert.equal(getSavedCursor(readCursorState(filteredPath)), 99);
     assert.equal(getSavedCursor(readCursorState(unfilteredPath)), null);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('lossy agent ids get distinct cursor files; simple names and determinism are unchanged', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'im-agent-cursor-'));
+    // 'bot:a' and 'bot@a' are both valid agent ids but sanitize identically.
+    const colonPath = cursorStatePath(dir, 'node1', 'bot:a', 'intent-means');
+    const atPath = cursorStatePath(dir, 'node1', 'bot@a', 'intent-means');
+    assert.notEqual(colonPath, atPath);
+    assert.match(path.basename(colonPath), /^node1__bot_a-[0-9a-f]{12,}/);
+    assert.match(path.basename(atPath), /^node1__bot_a-[0-9a-f]{12,}/);
+    // Names needing no sanitizing change keep today's exact file name.
+    assert.equal(
+      path.basename(cursorStatePath(dir, 'node1', 'agent1', 'intent-means')),
+      'node1__agent1__intent-means.json',
+    );
+    assert.equal(
+      path.basename(cursorStatePath(dir, 'node.1', 'agent_1', 'my-proj.1')),
+      'node.1__agent_1__my-proj.1.json',
+    );
+    // Deterministic: hash suffixes are stable across calls.
+    assert.equal(cursorStatePath(dir, 'node1', 'bot:a', 'intent-means'), colonPath);
+    assert.equal(cursorStatePath(dir, 'node1', 'bot@a', 'intent-means'), atPath);
+    // Advancing one agent's cursor does not hide the other's unread DMs.
+    await deliverAndAdvanceCursor({
+      statePath: colonPath,
+      state: {},
+      nextSinceSeq: 7,
+      deliver: async () => {},
+    });
+    assert.equal(getSavedCursor(readCursorState(colonPath)), 7);
+    assert.equal(getSavedCursor(readCursorState(atPath)), null);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('long filtered scopes differing only past the old cut get distinct cursor files within 255 bytes', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'im-long-scope-'));
+    const project = 'intent-means';
+    const taskIds = ['a', 'b', 'c', 'd', 'e'].map((c) => `task_${c.repeat(24)}`);
+    const scopeFor = (extra) => cursorScopeKey(project, { command: 'poll', taskIds, ...extra });
+    const baseScope = scopeFor({});
+    assert.ok(baseScope.length > 120);
+    // Differing only in the fifth task id.
+    const fifthChanged = scopeFor({
+      taskIds: [...taskIds.slice(0, 4), `task_${'z'.repeat(24)}`],
+    });
+    // Same tasks, differing only in kinds / excludeSelf (past the old cut).
+    const kindChanged = scopeFor({ kinds: ['directive'] });
+    const kindExcluded = scopeFor({ kinds: ['directive'], excludeSelf: true });
+    const pathFor = (scope) => cursorStatePath(dir, 'node1', 'agent1', scope);
+    assert.notEqual(pathFor(baseScope), pathFor(fifthChanged));
+    assert.notEqual(pathFor(baseScope), pathFor(kindChanged));
+    assert.notEqual(pathFor(kindChanged), pathFor(kindExcluded));
+    // Deterministic for the long scopes too.
+    assert.equal(pathFor(fifthChanged), pathFor(fifthChanged));
+    // File names stay within 255 bytes including the .tmp-<pid>-<ms> suffix,
+    // even with long node, agent, and scope values.
+    const longPath = cursorStatePath(dir, 'n'.repeat(300), 'a'.repeat(300), baseScope);
+    const worstTmpSuffix = '.tmp-9999999-9999999999999';
+    assert.ok(Buffer.byteLength(path.basename(longPath), 'utf8') + worstTmpSuffix.length <= 255);
+    assert.notEqual(longPath, cursorStatePath(dir, 'n'.repeat(300), 'a'.repeat(300), fifthChanged));
+    // Writing through the temp-suffix path succeeds (no ENAMETOOLONG).
+    await deliverAndAdvanceCursor({
+      statePath: longPath,
+      state: {},
+      nextSinceSeq: 3,
+      deliver: async () => {},
+    });
+    assert.equal(getSavedCursor(readCursorState(longPath)), 3);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('seeds a new cursor file from the old name only when the old name is unambiguous', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'im-legacy-cursor-'));
+    const cursors = path.join(dir, 'state', 'cursors');
+    mkdirSync(cursors, { recursive: true });
+    const scope = cursorScopeKey('intent-means', { command: 'dm-inbox' });
+    const oldScope = scope.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const seed = (agent, sinceSeq) =>
+      writeFileSync(
+        path.join(cursors, `node1__${agent}__${oldScope}.json`),
+        JSON.stringify({ sinceSeq }),
+      );
+
+    seed('agent1', 41);
+    const seeded = cursorStatePath(dir, 'node1', 'agent1', scope);
+    assert.equal(getSavedCursor(readCursorState(seeded)), 41);
+    // Only seeds a missing file: a later change to the old one is ignored.
+    seed('agent1', 2);
+    cursorStatePath(dir, 'node1', 'agent1', scope);
+    assert.equal(getSavedCursor(readCursorState(seeded)), 41);
+
+    // 'bot:a' and 'bot@a' both wrote bot_a under the old naming.
+    seed('bot_a', 9);
+    for (const agent of ['bot:a', 'bot@a']) {
+      const ambiguous = cursorStatePath(dir, 'node1', agent, scope);
+      assert.equal(readCursorState(ambiguous), null);
+    }
     rmSync(dir, { recursive: true, force: true });
   });
 

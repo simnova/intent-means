@@ -5,6 +5,9 @@ export const runtime = 'nodejs';
 
 function mcpResponse(result: { status: number; body: unknown; headers?: Record<string, string> }) {
   const headers = new Headers(result.headers);
+  if (result.body === '' || result.body === null || result.body === undefined) {
+    return new Response(null, { status: result.status, headers });
+  }
   if (typeof result.body === 'string') {
     if (!headers.has('content-type')) {
       headers.set('content-type', 'text/plain; charset=utf-8');

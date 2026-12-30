@@ -1,13 +1,61 @@
-import {
-  BoundedContextMap,
-  type BoundedContextView,
-  type GlossaryTermView,
-  UbiquitousLanguageList,
-} from '@intentmeans/admin';
-import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { screen, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { openAdmin } from './helpers/open-admin.js';
 
-function context(overrides: Partial<BoundedContextView> = {}): BoundedContextView {
+type BoundedContextView = ReturnType<typeof context>;
+type GlossaryTermView = ReturnType<typeof term>;
+
+const PURPOSE = 'Practice project for the domain-model page.';
+
+/** Opens the owner's settle page with this domain model, and waits until its data is shown. */
+async function openDomainModel(model: {
+  contexts?: BoundedContextView[];
+  terms?: GlossaryTermView[];
+}): Promise<void> {
+  const intent = { purpose: PURPOSE, constraints: [] };
+  const persona = (role: string) => ({ role, display_name: role, token: role });
+  const answers: Array<[string, unknown]> = [
+    ['/api/ui/session', { authenticated: false, dogfood: true, oauth_configured: false }],
+    [
+      '/api/dev/bootstrap',
+      {
+        enabled: true,
+        project_id: 'prj_shop',
+        personas: {
+          engineer: persona('worker'),
+          closer: persona('delegated_closer'),
+          owner: persona('owner'),
+        },
+      },
+    ],
+    [
+      '/v1/get_console_state',
+      {
+        project: { id: 'prj_shop', name: 'Shop' },
+        viewer: { principal_id: 'own', role: 'owner' },
+        intent,
+        locked_constraints: [],
+        bounded_contexts: model.contexts ?? [],
+        ubiquitous_language: model.terms ?? [],
+        personas: [],
+        pull_requests: [],
+        decisions: [],
+        receipts: [],
+      },
+    ],
+  ];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      const answer = answers.find(([route]) => String(input).includes(route));
+      return new Response(JSON.stringify(answer?.[1] ?? {}), { status: answer ? 200 : 404 });
+    }),
+  );
+  openAdmin('/owner/settle');
+  await screen.findAllByText(PURPOSE, { exact: false });
+}
+
+function context(overrides: Record<string, unknown> = {}) {
   return {
     context_key: 'ctx-ordering',
     name: 'Ordering',
@@ -21,7 +69,7 @@ function context(overrides: Partial<BoundedContextView> = {}): BoundedContextVie
   };
 }
 
-function term(overrides: Partial<GlossaryTermView> = {}): GlossaryTermView {
+function term(overrides: Record<string, unknown> = {}) {
   return {
     term_key: 'order',
     canonical_term: 'Order',
@@ -44,8 +92,8 @@ function articleContaining(articles: HTMLElement[], marker: string): HTMLElement
 }
 
 describe('BoundedContextMap', () => {
-  it('renders its empty state with no context articles', () => {
-    render(<BoundedContextMap contexts={[]} />);
+  it('renders its empty state with no context articles', async () => {
+    await openDomainModel({ contexts: [] });
 
     expect(screen.getByTestId('bounded-contexts')).toHaveTextContent(
       'No Bounded Contexts recorded for this project.',
@@ -53,23 +101,21 @@ describe('BoundedContextMap', () => {
     expect(screen.queryAllByTestId('bounded-context')).toHaveLength(0);
   });
 
-  it('shows ownership and upstream/downstream direction per context without swapping or leaking', () => {
-    render(
-      <BoundedContextMap
-        contexts={[
-          context(),
-          context({
-            context_key: 'ctx-catalog',
-            name: 'Catalog',
-            purpose: 'Owns the product catalogue.',
-            watch_paths: ['apps/catalog/**'],
-            owned_concepts: ['Product'],
-            upstream_contexts: [],
-            downstream_contexts: ['ctx-ordering'],
-          }),
-        ]}
-      />,
-    );
+  it('shows ownership and upstream/downstream direction per context without swapping or leaking', async () => {
+    await openDomainModel({
+      contexts: [
+        context(),
+        context({
+          context_key: 'ctx-catalog',
+          name: 'Catalog',
+          purpose: 'Owns the product catalogue.',
+          watch_paths: ['apps/catalog/**'],
+          owned_concepts: ['Product'],
+          upstream_contexts: [],
+          downstream_contexts: ['ctx-ordering'],
+        }),
+      ],
+    });
 
     const articles = screen.getAllByTestId('bounded-context');
     expect(articles).toHaveLength(2);
@@ -98,24 +144,22 @@ describe('BoundedContextMap', () => {
     expect(catalog.textContent).not.toContain('apps/orders/**');
   });
 
-  it('falls back for missing watch paths and owned concepts without affecting populated contexts', () => {
-    render(
-      <BoundedContextMap
-        contexts={[
-          context(),
-          context({
-            context_key: 'ctx-legacy',
-            name: 'Legacy Import',
-            purpose: 'Placeholder awaiting recorded paths and concepts.',
-            watch_paths: [],
-            owned_concepts: [],
-            upstream_contexts: [],
-            downstream_contexts: [],
-            status: 'draft',
-          }),
-        ]}
-      />,
-    );
+  it('falls back for missing watch paths and owned concepts without affecting populated contexts', async () => {
+    await openDomainModel({
+      contexts: [
+        context(),
+        context({
+          context_key: 'ctx-legacy',
+          name: 'Legacy Import',
+          purpose: 'Placeholder awaiting recorded paths and concepts.',
+          watch_paths: [],
+          owned_concepts: [],
+          upstream_contexts: [],
+          downstream_contexts: [],
+          status: 'draft',
+        }),
+      ],
+    });
 
     const articles = screen.getAllByTestId('bounded-context');
     const sparse = articleContaining(articles, 'Placeholder awaiting recorded paths and concepts.');
@@ -128,11 +172,44 @@ describe('BoundedContextMap', () => {
     expect(populated).toHaveTextContent('apps/orders/** · packages/order-rules/**');
     expect(populated).toHaveTextContent('Owns Order, Fulfilment.');
   });
+
+  it('gives each context article a unique accessible name when display names collide', async () => {
+    await openDomainModel({
+      contexts: [
+        context({
+          context_key: 'ctx-billing-us',
+          name: 'Billing',
+          purpose: 'Handles US billing and invoicing.',
+          watch_paths: ['apps/billing-us/**'],
+        }),
+        context({
+          context_key: 'ctx-billing-eu',
+          name: 'Billing',
+          purpose: 'Handles EU billing and VAT rules.',
+          watch_paths: ['apps/billing-eu/**'],
+        }),
+      ],
+    });
+
+    const us = screen.getByRole('article', { name: 'ctx-billing-us Billing' });
+    expect(us).toHaveTextContent('Handles US billing and invoicing.');
+    expect(us).toHaveTextContent('apps/billing-us/**');
+    expect(us).not.toHaveTextContent('Handles EU billing and VAT rules.');
+    expect(us).not.toHaveTextContent('apps/billing-eu/**');
+
+    const eu = screen.getByRole('article', { name: 'ctx-billing-eu Billing' });
+    expect(eu).toHaveTextContent('Handles EU billing and VAT rules.');
+    expect(eu).toHaveTextContent('apps/billing-eu/**');
+    expect(eu).not.toHaveTextContent('Handles US billing and invoicing.');
+    expect(eu).not.toHaveTextContent('apps/billing-us/**');
+
+    expect(us).not.toBe(eu);
+  });
 });
 
 describe('UbiquitousLanguageList', () => {
-  it('renders its empty state with no glossary articles', () => {
-    render(<UbiquitousLanguageList terms={[]} />);
+  it('renders its empty state with no glossary articles', async () => {
+    await openDomainModel({ terms: [] });
 
     expect(screen.getByTestId('ubiquitous-language')).toHaveTextContent(
       'No glossary terms recorded for this project.',
@@ -140,28 +217,26 @@ describe('UbiquitousLanguageList', () => {
     expect(screen.queryAllByTestId('glossary-term')).toHaveLength(0);
   });
 
-  it('distinguishes shared-kernel terms from context-specific terms article by article', () => {
-    render(
-      <UbiquitousLanguageList
-        terms={[
-          term({
-            term_key: 'intent',
-            canonical_term: 'Intent',
-            definition: 'The durable human-owned purpose recorded for a project.',
-            bounded_context_key: null,
-            forbidden_aliases: ['wish'],
-          }),
-          term(),
-          term({
-            term_key: 'product',
-            canonical_term: 'Product',
-            definition: 'An item offered for sale in the catalogue.',
-            bounded_context_key: 'ctx-catalog',
-            forbidden_aliases: [],
-          }),
-        ]}
-      />,
-    );
+  it('distinguishes shared-kernel terms from context-specific terms article by article', async () => {
+    await openDomainModel({
+      terms: [
+        term({
+          term_key: 'intent',
+          canonical_term: 'Intent',
+          definition: 'The durable human-owned purpose recorded for a project.',
+          bounded_context_key: null,
+          forbidden_aliases: ['wish'],
+        }),
+        term(),
+        term({
+          term_key: 'product',
+          canonical_term: 'Product',
+          definition: 'An item offered for sale in the catalogue.',
+          bounded_context_key: 'ctx-catalog',
+          forbidden_aliases: [],
+        }),
+      ],
+    });
 
     const articles = screen.getAllByTestId('glossary-term');
     expect(articles).toHaveLength(3);
@@ -182,28 +257,26 @@ describe('UbiquitousLanguageList', () => {
     expect(catalog.textContent).not.toContain('ctx-ordering');
   });
 
-  it("shows each term's forbidden aliases only on its own article, and omits the line when there are none", () => {
-    render(
-      <UbiquitousLanguageList
-        terms={[
-          term({
-            term_key: 'intent',
-            canonical_term: 'Intent',
-            definition: 'The durable human-owned purpose recorded for a project.',
-            bounded_context_key: null,
-            forbidden_aliases: ['wish', 'backlog item'],
-          }),
-          term({ forbidden_aliases: ['purchase request', 'checkout basket'] }),
-          term({
-            term_key: 'product',
-            canonical_term: 'Product',
-            definition: 'An item offered for sale in the catalogue.',
-            bounded_context_key: 'ctx-catalog',
-            forbidden_aliases: [],
-          }),
-        ]}
-      />,
-    );
+  it("shows each term's forbidden aliases only on its own article, and omits the line when there are none", async () => {
+    await openDomainModel({
+      terms: [
+        term({
+          term_key: 'intent',
+          canonical_term: 'Intent',
+          definition: 'The durable human-owned purpose recorded for a project.',
+          bounded_context_key: null,
+          forbidden_aliases: ['wish', 'backlog item'],
+        }),
+        term({ forbidden_aliases: ['purchase request', 'checkout basket'] }),
+        term({
+          term_key: 'product',
+          canonical_term: 'Product',
+          definition: 'An item offered for sale in the catalogue.',
+          bounded_context_key: 'ctx-catalog',
+          forbidden_aliases: [],
+        }),
+      ],
+    });
 
     const articles = screen.getAllByTestId('glossary-term');
     const shared = articleContaining(articles, 'The durable human-owned purpose recorded');
@@ -232,5 +305,106 @@ describe('UbiquitousLanguageList', () => {
     expect(articles.filter((article) => article.textContent?.includes('purchase request'))).toEqual(
       [ordering],
     );
+  });
+
+  it('renders examples as a labeled list in supplied order on the owning term only', async () => {
+    await openDomainModel({
+      terms: [
+        term({
+          term_key: 'intent',
+          canonical_term: 'Intent',
+          definition: 'The durable human-owned purpose recorded for a project.',
+          bounded_context_key: null,
+          forbidden_aliases: ['wish'],
+          examples: ['Record the project purpose before coding.', 'Pin the decision to a SHA.'],
+        }),
+        term({
+          forbidden_aliases: ['purchase request'],
+          examples: [],
+        }),
+      ],
+    });
+
+    const articles = screen.getAllByTestId('glossary-term');
+    expect(articles).toHaveLength(2);
+
+    const withExamples = articleContaining(articles, 'The durable human-owned purpose recorded');
+    const withoutExamples = articleContaining(articles, 'A customer commitment to buy');
+
+    // Placement: definition, then examples label/list, then forbidden aliases.
+    const text = withExamples.textContent ?? '';
+    expect(text.indexOf('The durable human-owned purpose recorded for a project.')).toBeLessThan(
+      text.indexOf('Examples'),
+    );
+    expect(text.indexOf('Examples')).toBeLessThan(
+      text.indexOf('Record the project purpose before coding.'),
+    );
+    expect(text.indexOf('Record the project purpose before coding.')).toBeLessThan(
+      text.indexOf('Pin the decision to a SHA.'),
+    );
+    expect(text.indexOf('Pin the decision to a SHA.')).toBeLessThan(
+      text.indexOf('Do not conflate with: wish'),
+    );
+
+    expect(within(withExamples).getByText('Examples')).toBeInTheDocument();
+    expect(
+      within(withExamples)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent),
+    ).toEqual(['Record the project purpose before coding.', 'Pin the decision to a SHA.']);
+    // No leakage into the adjacent term.
+    expect(within(withExamples).queryByText('purchase request')).toBeNull();
+
+    // Zero examples: omit label and list entirely, keep other content.
+    expect(within(withoutExamples).queryByText('Examples')).toBeNull();
+    expect(within(withoutExamples).queryByRole('list')).toBeNull();
+    expect(withoutExamples).toHaveTextContent('Do not conflate with: purchase request');
+    expect(
+      within(withoutExamples).queryByText('Record the project purpose before coding.'),
+    ).toBeNull();
+    expect(within(withoutExamples).queryByText('Pin the decision to a SHA.')).toBeNull();
+  });
+
+  it('shows each recorded status on its own article and does not infer active for blank input', async () => {
+    await openDomainModel({
+      terms: [
+        term({
+          term_key: 'intent',
+          canonical_term: 'Intent',
+          definition: 'The durable human-owned purpose recorded for a project.',
+          bounded_context_key: null,
+          status: 'draft',
+        }),
+        term({
+          status: 'deprecated',
+        }),
+        term({
+          term_key: 'product',
+          canonical_term: 'Product',
+          definition: 'An item offered for sale in the catalogue.',
+          bounded_context_key: 'ctx-catalog',
+          forbidden_aliases: [],
+          status: '',
+        }),
+      ],
+    });
+
+    const articles = screen.getAllByTestId('glossary-term');
+    const draft = articleContaining(articles, 'The durable human-owned purpose recorded');
+    const deprecated = articleContaining(articles, 'A customer commitment to buy');
+    const blank = articleContaining(articles, 'An item offered for sale');
+
+    expect(draft).toHaveTextContent('Status: draft');
+    expect(deprecated).toHaveTextContent('Status: deprecated');
+
+    // Each status stays with its own term.
+    expect(draft.textContent).not.toContain('deprecated');
+    expect(deprecated.textContent).not.toContain('draft');
+
+    // Blank input renders as recorded (empty), never inferred as active.
+    expect(blank).toHaveTextContent('Status:');
+    expect(blank.textContent).not.toMatch(/\bactive\b/i);
+    expect(draft.textContent).not.toMatch(/\bactive\b/i);
+    expect(deprecated.textContent).not.toMatch(/\bactive\b/i);
   });
 });

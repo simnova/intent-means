@@ -278,7 +278,7 @@ export function skipRegex(text: string, start: number): number {
   return start + 1;
 }
 
-function skipLiteralAt(text: string, index: number): number | null {
+export function skipLiteralAt(text: string, index: number): number | null {
   const ch = text[index] ?? '';
   if (ch === "'" || ch === '"') {
     return skipString(text, index);

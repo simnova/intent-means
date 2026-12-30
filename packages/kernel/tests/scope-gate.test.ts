@@ -180,10 +180,22 @@ function decision(patch: Partial<DecisionRecord> = {}): DecisionRecord {
   };
 }
 
-function certifiedOn(prefixes: string[]): DecisionRecord {
-  const base = decision();
+function certifiedOn(
+  prefixes: string[],
+  from: 'constraints' | 'scope' = 'constraints',
+  patch: Partial<DecisionRecord> = {},
+): DecisionRecord {
+  const base = decision(patch);
   return base.verdict
-    ? { ...base, verdict: { ...base.verdict, certified_prefixes: prefixes } }
+    ? {
+        ...base,
+        verdict: {
+          ...base.verdict,
+          github_repo_id: REPO,
+          certified_prefixes: prefixes,
+          certified_prefixes_from: from,
+        },
+      }
     : base;
 }
 
@@ -448,6 +460,36 @@ describe('evaluateScopeGate decisions and proof', () => {
     expect(result).toMatchObject({ conclusion: 'success', matchedDecisionIds: ['D-1'] });
   });
 
+  it.each<[string, DecisionRecord, boolean]>([
+    ['the same paths in another order', certifiedOn(['lib/', 'src/']), true],
+    ['a path since added', certifiedOn(['src/']), false],
+    ['a path since removed', certifiedOn(['src/', 'lib/', 'app/']), false],
+    ['a path since swapped', certifiedOn(['src/', 'app/']), false],
+    [
+      'a scope, with no watched paths since',
+      certifiedOn(['src/'], 'scope', { constraint_ids: [] }),
+      true,
+    ],
+    ['a scope, with paths watched since', certifiedOn(['src/', 'lib/'], 'scope'), false],
+  ])('checks a decision certified on %s against the watched paths now', (_label, record, ok) => {
+    const result = evaluateScopeGate(
+      gate({
+        constraints: [
+          {
+            ...constraint,
+            watch_paths: ['src/', 'lib/'].map((prefix) => ({ github_repo_id: REPO, prefix })),
+          },
+        ],
+        decisions: [record],
+        decisionTreeShaById: { 'D-1': 'dtree' },
+      }),
+    );
+    const line = 'PROOF pending CERTIFIED_PATHS_CHANGED D-1';
+    expect(result.matchedDecisionIds).toEqual(['D-1']);
+    expect(result.diagnosis.includes(line)).toBe(!ok);
+    expect(result.proofStatus).toBe(ok ? 'verified' : 'pending');
+  });
+
   it('waives missing proof only through a waiving override', () => {
     const files = modified('src/a.ts');
     const pending = evaluateScopeGate(gate({ evidence: [], exceptions: [override(files)] }));
@@ -564,6 +606,41 @@ describe('evaluateMergeGroupGate', () => {
     expect(
       evaluateMergeGroupGate(group({ ...patch, enforcementStatus: 'notify_only' })).conclusion,
     ).toBe('success');
+  });
+
+  it('treats every blocking constraint in the repo, and its decisions, as touched on a range gap', () => {
+    const watch = (id: string, patch: Partial<typeof constraint> = {}) => ({
+      ...constraint,
+      id,
+      watch_paths: [{ github_repo_id: REPO, prefix: 'docs/' }],
+      ...patch,
+    });
+    const input = group({
+      changedFiles: modified('other/a.ts'),
+      constraints: [
+        watch('C-block', { blocks_merge: true }),
+        watch('C-advisory', { blocks_merge: false }),
+        watch('C-retired', { blocks_merge: true, status: 'retired' }),
+        watch('C-elsewhere', {
+          blocks_merge: true,
+          watch_paths: [{ github_repo_id: REPO + 1, prefix: 'docs/' }],
+        }),
+      ],
+      decisions: [decision({ status: 'open', constraint_ids: ['C-block'] })],
+    });
+    expect(evaluateMergeGroupGate(input)).toMatchObject({
+      conclusion: 'success',
+      touchedConstraints: [],
+      matchedDecisionIds: [],
+    });
+    const gap = evaluateMergeGroupGate({ ...input, rangeGap: 'base unknown' });
+    expect(gap).toMatchObject({
+      conclusion: 'failure',
+      touchedConstraints: ['C-block'],
+      matchedDecisionIds: ['D-1'],
+    });
+    expect(gap.summary).toContain('RANGE incomplete: base unknown');
+    expect(gap.diagnosis).toContain('PROOF pending C-block');
   });
 
   it('skips retired, orphaned, and non-overlapping decisions', () => {

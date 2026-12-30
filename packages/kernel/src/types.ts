@@ -15,7 +15,7 @@ export const ENVIRONMENT_TIERS = [
   'local_gpu',
   'headset_live',
 ] as const satisfies readonly EnvironmentTier[];
-export type EvidenceEnvironmentCounts = {
+type EvidenceEnvironmentCounts = {
   pass: number;
   fail: number;
   partial: number;
@@ -105,6 +105,8 @@ export type DecisionVerdict = {
   certified_tree_sha?: string;
   /** Exact prefixes hashed into certified_tree_sha, in github_repo_id. Absent on older verdicts. */
   certified_prefixes?: string[];
+  /** Where certified_prefixes came from. Set whenever they are. */
+  certified_prefixes_from?: 'constraints' | 'scope';
   result: SelectWinnerResult;
   rationale: string;
   assumptions: string[];

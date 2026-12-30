@@ -23,7 +23,15 @@ import {
   requireRole,
 } from './auth.js';
 import { enqueueProjectPrs, recordEvent } from './events.js';
-import { asJson, asNumber, asString, rowDecision, rowIntent, rowProfile } from './json.js';
+import {
+  asJson,
+  asNumber,
+  asNumberOrNull,
+  asString,
+  rowDecision,
+  rowIntent,
+  rowProfile,
+} from './json.js';
 import { isLegacyNullReviewSurface, reviewSurfaceLegacyCutoffMs } from './review-surface.js';
 import { pathLookupFor, type Runtime } from './runtime.js';
 
@@ -261,7 +269,7 @@ export async function mutateDecision(
         contenders: decision.contenders.map((contender) => ({ ...contender, ref_verified: true })),
       },
     );
-    await afterDecisionChange(runtime, principal, updated);
+    await afterDecisionChange(runtime.db, principal, updated);
     return { decision: publicDecision(updated) };
   }
 
@@ -285,7 +293,7 @@ export async function mutateDecision(
         provisional_contender_id: contenderId,
       },
     );
-    await afterDecisionChange(runtime, principal, updated);
+    await afterDecisionChange(runtime.db, principal, updated);
     return { decision: publicDecision(updated) };
   }
 
@@ -302,7 +310,7 @@ export async function mutateDecision(
         status: 'open',
       },
     );
-    await afterDecisionChange(runtime, principal, updated);
+    await afterDecisionChange(runtime.db, principal, updated);
     return { decision: publicDecision(updated) };
   }
 
@@ -320,7 +328,7 @@ export async function mutateDecision(
         status: 'revisit_flagged',
       },
     );
-    await afterDecisionChange(runtime, principal, updated);
+    await afterDecisionChange(runtime.db, principal, updated);
     return { decision: publicDecision(updated) };
   }
 
@@ -335,7 +343,7 @@ export async function mutateDecision(
         status: 'retired',
       },
     );
-    await afterDecisionChange(runtime, principal, updated);
+    await afterDecisionChange(runtime.db, principal, updated);
     return { decision: publicDecision(updated) };
   }
 
@@ -480,18 +488,18 @@ async function openDecision(
 }
 
 async function afterDecisionChange(
-  runtime: Runtime,
+  db: SqlClient,
   principal: AuthPrincipal,
   decision: DecisionRecord,
 ): Promise<void> {
-  await recordEvent(runtime.db, {
+  await recordEvent(db, {
     projectId: principal.projectId,
     kind: 'decision_changed',
     refId: decision.id,
     principalId: principal.principalId,
     payload: { status: decision.status, version: decision.version },
   });
-  await enqueueProjectPrs(runtime.db, principal.projectId);
+  await enqueueProjectPrs(db, principal.projectId);
 }
 
 export async function selectWinner(
@@ -544,6 +552,9 @@ export async function selectWinner(
   }
   const environmentTier: string | null = requestedEnvironmentTier ?? null;
   const decision = await loadDecision(runtime.db, principal.projectId, decisionId);
+  if (decision.version !== expectedVersion) {
+    throw new IntentMeansError('VERSION_CONFLICT', 'expected_version does not match');
+  }
   if (decision.status !== 'awaiting_real_surface') {
     throw new IntentMeansError('VALIDATION_ERROR', 'select_winner requires awaiting_real_surface');
   }
@@ -607,6 +618,14 @@ export async function selectWinner(
     }
   }
 
+  let patch: {
+    status?: string;
+    provisional_contender_id?: string | null;
+    verdict?: unknown;
+    budget?: unknown;
+  };
+  let evidenceArgs: DecisionEvidenceArgs;
+
   if (result === 'pass') {
     const headSha = requireString(body, 'head_sha');
     const repos = await runtime.db.query(
@@ -657,7 +676,7 @@ export async function selectWinner(
             target_id: asString(item.target_id),
             definition_sha256:
               typeof item.definition_sha256 === 'string' ? item.definition_sha256 : null,
-            github_repo_id: typeof item.github_repo_id === 'number' ? item.github_repo_id : null,
+            github_repo_id: asNumberOrNull(item.github_repo_id),
             head_sha: typeof item.head_sha === 'string' ? item.head_sha : null,
             watch_tree_sha: typeof item.watch_tree_sha === 'string' ? item.watch_tree_sha : null,
             tier: asString(item.tier),
@@ -703,6 +722,11 @@ export async function selectWinner(
       head_sha: resolved,
       certified_tree_sha: tree.sha,
       certified_prefixes: prefixes.map((entry) => entry.prefix),
+      certified_prefixes_from:
+        decisionCertifiedPrefixes(decision, intent.constraints, winner.github_repo_id, null)
+          .length > 0
+          ? ('constraints' as const)
+          : ('scope' as const),
       result: 'pass' as const,
       rationale,
       assumptions,
@@ -714,7 +738,8 @@ export async function selectWinner(
         : {}),
       ...(environmentTier ? { environment_tier: environmentTier as EnvironmentTier } : {}),
     };
-    const evidenceId = await insertDecisionEvidence(runtime, principal, {
+    patch = { status: 'certified', provisional_contender_id: null, verdict };
+    evidenceArgs = {
       decision,
       targetType: 'decision',
       targetId: decision.id,
@@ -726,95 +751,86 @@ export async function selectWinner(
       result: 'pass',
       reviewSurface,
       environmentTier,
-    });
-    const updated = await casDecision(
-      runtime.db,
-      principal.projectId,
-      decisionId,
-      expectedVersion,
-      {
-        status: 'certified',
-        provisional_contender_id: null,
-        verdict,
-      },
-    );
-    await afterDecisionChange(runtime, principal, updated);
-    return { decision: publicDecision(updated), evidence_id: evidenceId };
-  }
-
-  const evidenceResult = result === 'tweak' ? 'partial' : 'fail';
-  const evidenceId = await insertDecisionEvidence(runtime, principal, {
-    decision,
-    targetType: 'decision',
-    targetId: decision.id,
-    githubRepoId: winner.github_repo_id,
-    headSha: optionalString(body, 'head_sha') ?? null,
-    watchTreeSha: null,
-    kind,
-    uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
-    result: evidenceResult,
-    reviewSurface,
-    environmentTier,
-  });
-
-  if (result === 'tweak') {
+    };
+  } else if (result === 'tweak') {
     const budget = decision.budget
       ? { max_rounds: decision.budget.max_rounds + 2 }
       : decision.budget;
-    const updated = await casDecision(
-      runtime.db,
-      principal.projectId,
-      decisionId,
-      expectedVersion,
-      {
-        status: 'open',
-        verdict: null,
-        budget,
+    patch = { status: 'open', verdict: null, budget };
+    evidenceArgs = {
+      decision,
+      targetType: 'decision',
+      targetId: decision.id,
+      githubRepoId: winner.github_repo_id,
+      headSha: optionalString(body, 'head_sha') ?? null,
+      watchTreeSha: null,
+      kind,
+      uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
+      result: 'partial',
+      reviewSurface,
+      environmentTier,
+    };
+  } else {
+    patch = {
+      status: 'retired',
+      verdict: {
+        winner_id: winnerId,
+        result: 'fail',
+        rationale,
+        assumptions,
+        tier: 'real_surface_verdict',
+        actor_id: principal.principalId,
+        at: new Date().toISOString(),
+        ...(reviewSurface
+          ? { review_surface: reviewSurface as 'web_reviewed' | 'headset_worn' }
+          : {}),
+        ...(environmentTier ? { environment_tier: environmentTier as EnvironmentTier } : {}),
       },
-    );
-    await afterDecisionChange(runtime, principal, updated);
-    return { decision: publicDecision(updated), evidence_id: evidenceId };
+    };
+    evidenceArgs = {
+      decision,
+      targetType: 'decision',
+      targetId: decision.id,
+      githubRepoId: winner.github_repo_id,
+      headSha: optionalString(body, 'head_sha') ?? null,
+      watchTreeSha: null,
+      kind,
+      uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
+      result: 'fail',
+      reviewSurface,
+      environmentTier,
+    };
   }
 
-  const updated = await casDecision(runtime.db, principal.projectId, decisionId, expectedVersion, {
-    status: 'retired',
-    verdict: {
-      winner_id: winnerId,
-      result: 'fail',
-      rationale,
-      assumptions,
-      tier: 'real_surface_verdict',
-      actor_id: principal.principalId,
-      at: new Date().toISOString(),
-      ...(reviewSurface
-        ? { review_surface: reviewSurface as 'web_reviewed' | 'headset_worn' }
-        : {}),
-      ...(environmentTier ? { environment_tier: environmentTier as EnvironmentTier } : {}),
-    },
+  return runtime.db.transaction(async (tx) => {
+    const updated = await casDecision(tx, principal.projectId, decisionId, expectedVersion, patch);
+    const evidenceId = await insertDecisionEvidence(tx, principal, evidenceArgs);
+    await afterDecisionChange(tx, principal, updated);
+    return { decision: publicDecision(updated), evidence_id: evidenceId };
   });
-  await afterDecisionChange(runtime, principal, updated);
-  return { decision: publicDecision(updated), evidence_id: evidenceId };
 }
 
+type DecisionEvidenceArgs = {
+  decision: DecisionRecord;
+  targetType: 'decision' | 'contender';
+  targetId: string;
+  githubRepoId: number | null;
+  headSha: string | null;
+  watchTreeSha: string | null;
+  kind: string;
+  uri: string;
+  result: string;
+  reviewSurface?: string | null;
+  environmentTier?: string | null;
+};
+
 async function insertDecisionEvidence(
-  runtime: Runtime,
+  db: SqlClient,
   principal: AuthPrincipal,
-  args: {
-    decision: DecisionRecord;
-    targetType: 'decision' | 'contender';
-    targetId: string;
-    githubRepoId: number | null;
-    headSha: string | null;
-    watchTreeSha: string | null;
-    kind: string;
-    uri: string;
-    result: string;
-    reviewSurface?: string | null;
-    environmentTier?: string | null;
-  },
+  args: DecisionEvidenceArgs,
 ): Promise<string> {
   const evidenceId = randomId('ev');
-  await runtime.db.query(
+  await db.query(
     `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, metrics, result, actor_id, review_surface, environment_tier)
      VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,'real_surface_verdict',$8,$9,'{}'::jsonb,$10,$11,$12,$13)`,
     [

@@ -36,6 +36,26 @@ function headersWithCookie(cookie: string): Headers {
   return new Headers({ cookie });
 }
 
+async function createSessionWithStoredRow(db: FakeDb, oauthToken: string) {
+  const { sessionId } = await createUiSession(db.asClient(), {
+    githubUserId: 7,
+    login: 'octo',
+    oauthToken,
+  });
+  const insert = db.calls[1];
+  const stored = insert?.params?.[3] as string;
+  db.selectRows = [
+    {
+      id: insert?.params?.[0],
+      github_user_id: 7,
+      login: 'octo',
+      oauth_token: stored,
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    },
+  ];
+  return { sessionId, stored };
+}
+
 afterEach(() => {
   vi.unstubAllEnvs();
 });
@@ -67,6 +87,53 @@ describe('safeInternalRedirect', () => {
     expect(safeInternalRedirect('/ok\nSet-Cookie: forged')).toBe('/');
     expect(safeInternalRedirect('/ok%0aSet-Cookie:%20forged')).toBe('/');
     expect(safeInternalRedirect('/%E0%A4%A')).toBe('/');
+  });
+
+  it('rejects inputs that normalize into protocol-relative URLs', () => {
+    const cases = [
+      '/..//evil.example',
+      '/.//evil.example',
+      '/a/..//evil.example',
+      '/%2e%2e//evil.example',
+    ];
+    for (const input of cases) {
+      expect(safeInternalRedirect(input)).toBe('/');
+    }
+  });
+
+  it('keeps normalized internal paths with query and hash intact', () => {
+    expect(safeInternalRedirect('/a/../b')).toBe('/b');
+    expect(safeInternalRedirect('/closer/review?task=t1#top')).toBe('/closer/review?task=t1#top');
+  });
+
+  it('is idempotent for normalized-unsafe inputs and valid cases', () => {
+    const cases = [
+      '/..//evil.example',
+      '/.//evil.example',
+      '/a/..//evil.example',
+      '/%2e%2e//evil.example',
+      null,
+      undefined,
+      '',
+      '   ',
+      '/dashboard',
+      '/closer/review?task=t1#top',
+      '  /padded  ',
+      '/a/../b',
+      '//evil.example/phish',
+      '/\\evil.example',
+      '/path\\with-backslash',
+      'https://evil.example/phish',
+      'javascript:alert(1)',
+      'relative/path',
+      '/ok\nSet-Cookie: forged',
+      '/ok%0aSet-Cookie:%20forged',
+      '/%E0%A4%A',
+    ];
+    for (const input of cases) {
+      const once = safeInternalRedirect(input);
+      expect(safeInternalRedirect(once)).toBe(once);
+    }
   });
 });
 
@@ -174,6 +241,81 @@ describe('ui session persistence', () => {
     expect(session.oauthToken).toBe('secret-token');
     expect(session.githubUserId).toBe(7);
     expect(session.login).toBe('octo');
+  });
+
+  it('falls back to GITHUB_CLIENT_SECRET when INTENTMEANS_SESSION_SECRET is empty', async () => {
+    vi.stubEnv('INTENTMEANS_SESSION_SECRET', '');
+    vi.stubEnv('GITHUB_CLIENT_SECRET', 'github-client-secret');
+    const db = new FakeDb();
+    const { sessionId, stored } = await createSessionWithStoredRow(db, 'fallback-token');
+    expect(stored).toMatch(/^enc:v1:/);
+    expect(stored).not.toContain('fallback-token');
+    const session = await readUiSession(db.asClient(), sessionId);
+    expect(session.oauthToken).toBe('fallback-token');
+  });
+
+  it('falls back to GITHUB_CLIENT_SECRET when INTENTMEANS_SESSION_SECRET is whitespace-only', async () => {
+    vi.stubEnv('INTENTMEANS_SESSION_SECRET', '  \t ');
+    vi.stubEnv('GITHUB_CLIENT_SECRET', 'github-client-secret');
+    const db = new FakeDb();
+    const { sessionId, stored } = await createSessionWithStoredRow(db, 'whitespace-token');
+    expect(stored).toMatch(/^enc:v1:/);
+    expect(stored).not.toContain('whitespace-token');
+    // Reading under a blank session secret must still decrypt via the fallback,
+    // proving the token was not encrypted with the whitespace value itself.
+    vi.stubEnv('INTENTMEANS_SESSION_SECRET', '');
+    const session = await readUiSession(db.asClient(), sessionId);
+    expect(session.oauthToken).toBe('whitespace-token');
+  });
+
+  it('uses a nonblank INTENTMEANS_SESSION_SECRET exactly (untrimmed) over the fallback', async () => {
+    vi.stubEnv('INTENTMEANS_SESSION_SECRET', '  padded-secret  ');
+    vi.stubEnv('GITHUB_CLIENT_SECRET', 'github-client-secret');
+    const db = new FakeDb();
+    const { sessionId, stored } = await createSessionWithStoredRow(db, 'padded-token');
+    expect(stored).toMatch(/^enc:v1:/);
+
+    vi.stubEnv('INTENTMEANS_SESSION_SECRET', 'padded-secret');
+    await expect(readUiSession(db.asClient(), sessionId)).rejects.toThrow('Invalid UI session');
+
+    vi.stubEnv('INTENTMEANS_SESSION_SECRET', '');
+    await expect(readUiSession(db.asClient(), sessionId)).rejects.toThrow('Invalid UI session');
+
+    vi.stubEnv('INTENTMEANS_SESSION_SECRET', '  padded-secret  ');
+    const session = await readUiSession(db.asClient(), sessionId);
+    expect(session.oauthToken).toBe('padded-token');
+  });
+
+  it('treats a blank GITHUB_CLIENT_SECRET as unset and keeps plaintext local behavior', async () => {
+    for (const [sessionSecret, githubSecret] of [
+      ['', ''],
+      ['   ', '   '],
+    ] as const) {
+      vi.stubEnv('INTENTMEANS_SESSION_SECRET', sessionSecret);
+      vi.stubEnv('GITHUB_CLIENT_SECRET', githubSecret);
+      const db = new FakeDb();
+      const { sessionId, stored } = await createSessionWithStoredRow(db, 'plain-token');
+      expect(stored).toBe('plain-token');
+      const session = await readUiSession(db.asClient(), sessionId);
+      expect(session.oauthToken).toBe('plain-token');
+    }
+  });
+
+  it('still reads legacy plaintext rows when both secrets are blank', async () => {
+    vi.stubEnv('INTENTMEANS_SESSION_SECRET', '   ');
+    vi.stubEnv('GITHUB_CLIENT_SECRET', '');
+    const db = new FakeDb();
+    db.selectRows = [
+      {
+        id: 'hashed',
+        github_user_id: 7,
+        login: 'octo',
+        oauth_token: 'legacy-plain-token',
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ];
+    const session = await readUiSession(db.asClient(), 'im_legacy');
+    expect(session.oauthToken).toBe('legacy-plain-token');
   });
 
   it('rejects missing, unknown, and expired sessions', async () => {

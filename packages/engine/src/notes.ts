@@ -112,21 +112,17 @@ export async function recordNote(
     if (expiresAt !== undefined) {
       payload.expires_at = expiresAt;
     }
-    const eventId = randomId('note');
-    await recordEvent(runtime.db, {
+    const noteId = randomId('note');
+    const eventId = await recordEvent(runtime.db, {
       projectId: principal.projectId,
       kind: 'note',
-      refId: eventId,
+      refId: noteId,
       principalId: principal.principalId,
-      payload: { ...payload, note_id: eventId, event_id: eventId },
+      payload: { ...payload, note_id: noteId, event_id: noteId },
     });
-    const rows = await runtime.db.query(
-      `SELECT id FROM events WHERE project_id = $1 AND kind = 'note' ORDER BY id DESC LIMIT 1`,
-      [principal.projectId],
-    );
     return {
-      note_id: eventId,
-      event_id: rows[0]?.id ?? eventId,
+      note_id: noteId,
+      event_id: eventId,
       kind: 'means',
       means_key: meansKey,
     };
@@ -138,19 +134,15 @@ export async function recordNote(
   if (typeof message !== 'string' || message.length === 0) {
     throw new IntentMeansError('VALIDATION_ERROR', 'message is required');
   }
-  const eventId = randomId('note');
-  await recordEvent(runtime.db, {
+  const noteId = randomId('note');
+  const eventId = await recordEvent(runtime.db, {
     projectId: principal.projectId,
     kind: 'note',
-    refId: typeof body.ref_id === 'string' ? body.ref_id : eventId,
+    refId: typeof body.ref_id === 'string' ? body.ref_id : noteId,
     principalId: principal.principalId,
-    payload: { kind, message, note_id: eventId, event_id: eventId },
+    payload: { kind, message, note_id: noteId, event_id: noteId },
   });
-  const rows = await runtime.db.query(
-    `SELECT id FROM events WHERE project_id = $1 AND kind = 'note' ORDER BY id DESC LIMIT 1`,
-    [principal.projectId],
-  );
-  return { note_id: eventId, event_id: rows[0]?.id ?? eventId };
+  return { note_id: noteId, event_id: eventId };
 }
 
 /** Latest active, unexpired operating-means entry per means_key. */

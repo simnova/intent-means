@@ -1,6 +1,7 @@
 import { verifyGithubSignature } from '@intentmeans/github';
 import { IntentMeansError } from '@intentmeans/kernel';
 import { handleIssueComment } from './commands.js';
+import { enqueueSiblingPrs } from './events.js';
 import { asNumber, asString } from './json.js';
 
 import { applyDefaultBranchCiEvent } from './repo-health.js';
@@ -71,11 +72,13 @@ async function enqueuePullRequest(
   const base = asRecord(pull.base);
   const user = asRecord(pull.user);
   const headRepo = asRecord(head?.repo);
+  // GitHub sends head.repo: null after a fork is deleted. An omitted key is
+  // not that signal (older fixtures omit it), so only explicit null counts.
+  const headRepoExplicitlyNull = head !== null && 'repo' in head && head.repo === null;
   const merged = pull.merged === true;
   const state = pull.state === 'closed' ? (merged ? 'merged' : 'closed') : 'open';
   const githubRepoId = asNumber(repo.github_repo_id);
   const projectId = asString(repo.project_id);
-  const headRepoId = typeof headRepo?.id === 'number' ? headRepo.id : githubRepoId;
   const headSha = typeof head?.sha === 'string' ? head.sha : '';
   const headBranch = typeof head?.ref === 'string' ? head.ref : '';
   const baseBranch = typeof base?.ref === 'string' ? base.ref : asString(repo.default_branch);
@@ -83,9 +86,19 @@ async function enqueuePullRequest(
   const updatedAt = typeof pull.updated_at === 'string' ? pull.updated_at : null;
   const isPush = action === 'opened' || action === 'synchronize';
   const existing = await runtime.db.query(
-    `SELECT head_sha, pr_updated_at FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
+    `SELECT head_sha, head_repo_id, pr_updated_at FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
     [githubRepoId, prNumber],
   );
+  const existingHeadRepoId = existing[0] ? asNumber(existing[0].head_repo_id) : null;
+  // A deleted-fork PR (explicit null) must never become an in-repo PR: keep
+  // the fork repo id already stored, or use sentinel 0 (never a real repo id)
+  // when this PR is first seen with a deleted fork.
+  const headRepoId =
+    typeof headRepo?.id === 'number'
+      ? headRepo.id
+      : headRepoExplicitlyNull
+        ? (existingHeadRepoId ?? 0)
+        : githubRepoId;
   const existingHead = existing[0] ? asString(existing[0].head_sha) : null;
   const headChanged = !existing[0] || existingHead !== headSha;
   if (!headChanged && existing[0] && updatedAt && existing[0].pr_updated_at) {
@@ -158,13 +171,12 @@ async function enqueuePullRequest(
     return;
   }
 
-  // Re-queue siblings on the same SHA (default base) so they re-evaluate.
-  await runtime.db.query(
-    `UPDATE pr_evaluations
-     SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
-     WHERE github_repo_id = $1 AND head_sha = $2 AND pr_number <> $3
-       AND pr_state = 'open' AND base_branch = $4`,
-    [githubRepoId, headSha, prNumber, asString(repo.default_branch)],
+  await enqueueSiblingPrs(
+    runtime.db,
+    githubRepoId,
+    headSha,
+    prNumber,
+    asString(repo.default_branch),
   );
 
   if ((action === 'closed' || state !== 'open') && headRepoId === githubRepoId) {
@@ -246,7 +258,15 @@ async function handlePush(
       asString(repo.repo_full_name),
       after,
     );
-    for (const parent of parents) {
+    // The first parent is the previous branch tip, so its PR says nothing about this commit.
+    // Likewise, a parent equal to `payload.before` (the previous branch tip) says nothing:
+    // a local `git pull` merge puts the unreviewed local commit first and that tip second.
+    // Only the other merged-in parents of a merge commit can associate it with a PR.
+    const before = typeof payload.before === 'string' ? payload.before : '';
+    for (const parent of parents.slice(1)) {
+      if (before && parent === before) {
+        continue;
+      }
       if (
         await runtime.github.findMergedPullBySha(
           asNumber(repo.installation_id),
@@ -260,19 +280,34 @@ async function handlePush(
     return false;
   };
 
-  let associated = await classify();
-  if (!associated) {
-    const retryMs = runtime.config.directPushRetryMs ?? 10_000;
-    if (retryMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, retryMs));
-    }
+  const recordPush = (kind: 'direct_push_fault' | 'direct_push_unverified') =>
+    runtime.db.query(
+      `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, $2, $3, $4::jsonb)`,
+      [
+        asString(repo.project_id),
+        kind,
+        after,
+        JSON.stringify({ github_repo_id: githubRepoId, after }),
+      ],
+    );
+
+  let associated: boolean;
+  try {
     associated = await classify();
+    if (!associated) {
+      const retryMs = runtime.config.directPushRetryMs ?? 10_000;
+      if (retryMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryMs));
+      }
+      associated = await classify();
+    }
+  } catch (error) {
+    // Leave a trace of the unclassified push; the delivery still fails.
+    await recordPush('direct_push_unverified');
+    throw error;
   }
   if (!associated) {
-    await runtime.db.query(
-      `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'direct_push_fault', $2, $3::jsonb)`,
-      [asString(repo.project_id), after, JSON.stringify({ github_repo_id: githubRepoId, after })],
-    );
+    await recordPush('direct_push_fault');
   }
 }
 
@@ -333,10 +368,30 @@ async function handleRepoMetadata(
       : asString(repoRow.default_branch);
   if (event === 'repository') {
     await runtime.db.transaction(async (tx) => {
-      await tx.query(
-        `UPDATE project_repos SET repo_full_name = $2, default_branch = $3 WHERE id = $1`,
-        [asString(repoRow.id), fullName, defaultBranch],
-      );
+      if (defaultBranch !== oldDefaultBranch) {
+        // The new default branch has no CI/protection evidence yet: reset the
+        // old branch's recorded health instead of inheriting it.
+        await tx.query(
+          `UPDATE project_repos
+           SET repo_full_name = $2,
+               default_branch = $3,
+               ci_health_status = 'unknown',
+               ci_last_green_sha = NULL,
+               ci_last_checked_sha = NULL,
+               ci_health_updated_at = NULL,
+               ci_consecutive_red_count = 0,
+               ci_failing_checks = '[]'::jsonb,
+               default_branch_protection = 'unknown',
+               default_branch_protection_checked_at = NULL
+           WHERE id = $1`,
+          [asString(repoRow.id), fullName, defaultBranch],
+        );
+      } else {
+        await tx.query(
+          `UPDATE project_repos SET repo_full_name = $2, default_branch = $3 WHERE id = $1`,
+          [asString(repoRow.id), fullName, defaultBranch],
+        );
+      }
       if (defaultBranch !== oldDefaultBranch) {
         await tx.query(
           `UPDATE pr_evaluations
@@ -438,17 +493,22 @@ export async function handleWebhook(
         typeof mergeGroup?.base_ref === 'string'
           ? mergeGroup.base_ref.replace('refs/heads/', '')
           : asString(repo.default_branch);
+      const baseSha =
+        typeof mergeGroup?.base_sha === 'string' && mergeGroup.base_sha !== ''
+          ? mergeGroup.base_sha
+          : null;
       if (headSha) {
         await runtime.db.query(
-          `INSERT INTO merge_group_evaluations (github_repo_id, head_sha, project_id, base_branch, needs_eval, eval_generation, next_run_at)
-         VALUES ($1,$2,$3,$4,true,1,now())
+          `INSERT INTO merge_group_evaluations (github_repo_id, head_sha, project_id, base_branch, base_sha, needs_eval, eval_generation, next_run_at)
+         VALUES ($1,$2,$3,$4,$5,true,1,now())
          ON CONFLICT (github_repo_id, head_sha) DO UPDATE SET
             project_id = EXCLUDED.project_id,
             base_branch = EXCLUDED.base_branch,
+            base_sha = COALESCE(EXCLUDED.base_sha, merge_group_evaluations.base_sha),
            needs_eval = true,
            eval_generation = merge_group_evaluations.eval_generation + 1,
            next_run_at = now()`,
-          [asNumber(repo.github_repo_id), headSha, asString(repo.project_id), baseBranch],
+          [asNumber(repo.github_repo_id), headSha, asString(repo.project_id), baseBranch, baseSha],
         );
       }
     }

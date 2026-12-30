@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { LanTeamClient, startLanTeamServer } from '@intentmeans/kernel';
+import { LanTeamClient } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
+import { startLanTeamServer } from './helpers/lan-server.js';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -291,6 +292,38 @@ describe('LanTeamServer agent DM (kernel-native)', () => {
     );
     expect(timeout.status).toBe(200);
     expect(timeout.data.messages).toEqual([]);
+
+    // excludeSelf leaves out what the agent sent, moves the cursor past it, and
+    // does not end the agent's own wait when it sends another message
+    const aliceInbox = (query: string) =>
+      getJson(`${server.url}/api/lan/projects/intent-means/dm/inbox?${query}`, workerToken, {
+        'x-intentmeans-agent': 'agent-alice',
+        'x-intentmeans-agent-secret': aliceSecret,
+      });
+    expect((await aliceInbox('since=0')).data.messages).toHaveLength(2);
+    expect((await aliceInbox('since=0&limit=1')).data).toMatchObject({
+      nextSince: 1,
+      hasMore: true,
+    });
+    const withoutOwn = await aliceInbox('since=0&excludeSelf=1');
+    expect(withoutOwn.data).toMatchObject({ messages: [], nextSince: 2, hasMore: false });
+    const answerWait = aliceInbox('since=2&waitMs=5000&excludeSelf=1');
+    await sleep(100);
+    for (const [fromAgentId, agentSecret, to] of [
+      ['agent-alice', aliceSecret, 'agent-bob'],
+      ['agent-bob', bobSecret, 'agent-alice'],
+    ]) {
+      await postJson(`${server.url}/api/lan/projects/intent-means/dm`, workerToken, {
+        fromAgentId,
+        agentSecret,
+        toAgentIds: [to],
+        body: `from ${fromAgentId}`,
+      });
+    }
+    const answer = await answerWait;
+    expect((answer.data.messages as Array<{ body: string }>).map((m) => m.body)).toEqual([
+      'from agent-bob',
+    ]);
 
     // thread reads restricted to participants
     const threadId = dm.data.message.threadId;

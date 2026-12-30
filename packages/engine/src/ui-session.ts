@@ -7,8 +7,19 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const ENC_PREFIX = 'enc:v1:';
 
 function sessionSecret(): string | null {
-  const secret = process.env.INTENTMEANS_SESSION_SECRET ?? process.env.GITHUB_CLIENT_SECRET ?? '';
-  return secret.length > 0 ? secret : null;
+  // A blank (empty or whitespace-only) value counts as unset, so fall through
+  // to the next candidate. A nonblank value is used exactly as configured
+  // (never trimmed) so sessions encrypted with e.g. surrounding whitespace
+  // still decrypt.
+  for (const candidate of [
+    process.env.INTENTMEANS_SESSION_SECRET,
+    process.env.GITHUB_CLIENT_SECRET,
+  ]) {
+    if (candidate !== undefined && candidate.trim().length > 0) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 function sessionKey(secret: string): Buffer {
@@ -168,15 +179,23 @@ function hasControlOrLineSeparator(value: string): boolean {
   return false;
 }
 
+function isUnsafeRedirectTarget(value: string): boolean {
+  return (
+    !value.startsWith('/') ||
+    value.startsWith('//') ||
+    value.startsWith('/\\') ||
+    value.includes('\\') ||
+    hasControlOrLineSeparator(value) ||
+    /^\/[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)
+  );
+}
+
 export function safeInternalRedirect(raw: string | null | undefined): string {
   if (typeof raw !== 'string') {
     return '/';
   }
   const value = raw.trim();
-  if (!value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) {
-    return '/';
-  }
-  if (value.includes('\\') || hasControlOrLineSeparator(value)) {
+  if (isUnsafeRedirectTarget(value)) {
     return '/';
   }
   let decoded = value;
@@ -185,13 +204,7 @@ export function safeInternalRedirect(raw: string | null | undefined): string {
   } catch {
     return '/';
   }
-  if (
-    hasControlOrLineSeparator(decoded) ||
-    decoded.startsWith('//') ||
-    decoded.startsWith('/\\') ||
-    decoded.includes('\\') ||
-    /^\/[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded)
-  ) {
+  if (isUnsafeRedirectTarget(decoded)) {
     return '/';
   }
   try {
@@ -201,7 +214,13 @@ export function safeInternalRedirect(raw: string | null | undefined): string {
     if (url.origin !== base) {
       return '/';
     }
-    return `${url.pathname}${url.search}${url.hash}` || '/';
+    const result = `${url.pathname}${url.search}${url.hash}` || '/';
+    // Path normalization can turn "/..//evil.example" into "//evil.example".
+    // Validate the final normalized result, not only the input.
+    if (isUnsafeRedirectTarget(result)) {
+      return '/';
+    }
+    return result;
   } catch {
     return '/';
   }

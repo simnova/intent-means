@@ -104,68 +104,16 @@ import {
 } from './lan-task-queue.js';
 import type { MachineCapacitySnapshot } from './machine-coordinator.js';
 
-export type {
-  LanModelActor,
-  LanModelApprovalStatus,
-  LanModelBoundedContext,
-  LanModelConstraint,
-  LanModelContenderInput,
-  LanModelDecision,
-  LanModelDecisionCreateInput,
-  LanModelDecisionStatus,
-  LanModelDecisionUpdateInput,
-  LanModelEvidence,
-  LanModelEvidenceCreateInput,
-  LanModelEvidenceTargetType,
-  LanModelIntent,
-  LanModelMap,
-  LanModelMapEntry,
-  LanModelOutcome,
-  LanModelOutcomeDetail,
-  LanModelProjectSummary,
-  LanModelProvenance,
-  LanModelRepo,
-  LanModelStoreLike,
-  LanModelWatchPath,
-  LanTaskLinks,
-  LanTaskLinksInput,
-} from './lan-model.js';
 export {
   computeLanModelProvenance,
   countLanModelTables,
   createPgliteLanModelStore,
   DEFAULT_LAN_MODEL_MAP,
   extractGithubPullRequestUrls,
-  LanModelConflictError,
-  LanModelForbiddenError,
-  LanModelNotFoundError,
-  LanModelUnavailableError,
-  LanModelValidationError,
   normalizeGithubPullRequestUrl,
-  PgliteLanModelStore,
   parseLanModelMap,
   parseLanModelMapFlag,
 } from './lan-model.js';
-
-export type {
-  LanTaskStatus,
-  RankableTask,
-  RankTasksOptions,
-  TaskMatchContext,
-  TaskQueueTask,
-  TaskStatus,
-} from './lan-task-queue.js';
-export {
-  compareTasksByRank,
-  deriveNodeAgents,
-  deriveNodeCapabilities,
-  isTaskDeferred,
-  isTaskOpen,
-  isTaskSuitableForNode,
-  LAN_TASK_STATUSES,
-  normalizeCapabilities,
-  rankTasks,
-} from './lan-task-queue.js';
 
 // Resolve openssl by absolute path so a caller-supplied PATH cannot
 // shadow it when generating the LAN TLS certificate.
@@ -174,9 +122,9 @@ const OPENSSL_BIN =
     existsSync(candidate),
   ) ?? '/usr/bin/openssl';
 
-export type LanRole = 'owner' | 'agent-worker';
+type LanRole = 'owner' | 'agent-worker';
 
-export interface LanProject {
+interface LanProject {
   id: string;
   projectId: string;
   name: string;
@@ -186,7 +134,7 @@ export interface LanProject {
   latestSeq: number;
 }
 
-export interface LanIntentRecord {
+interface LanIntentRecord {
   id: string;
   projectId: string;
   version: number;
@@ -199,7 +147,7 @@ export interface LanIntentRecord {
   [key: string]: unknown;
 }
 
-export interface LanIntentProposal {
+interface LanIntentProposal {
   id: string;
   projectId: string;
   status: 'pending_human_approval';
@@ -217,7 +165,7 @@ export interface LanIntentProposal {
   [key: string]: unknown;
 }
 
-export interface LanClaimRecord {
+interface LanClaimRecord {
   id: string;
   claimId: string;
   projectId: string;
@@ -235,7 +183,7 @@ export interface LanClaimRecord {
   releasedAt?: string;
 }
 
-export interface LanClaimConflict {
+interface LanClaimConflict {
   claimId: string;
   id: string;
   nodeId: string;
@@ -248,7 +196,7 @@ export interface LanClaimConflict {
   claimedFile: string;
 }
 
-export interface LanTaskRecord {
+interface LanTaskRecord {
   id: string;
   taskId: string;
   projectId: string;
@@ -284,7 +232,7 @@ export interface LanTaskRecord {
   [key: string]: unknown;
 }
 
-export interface LanEvent {
+interface LanEvent {
   id: string;
   seq: number;
   projectId: string;
@@ -299,9 +247,7 @@ export interface LanEvent {
   createdAt: string;
 }
 
-export type LanUpdate = LanEvent;
-
-export interface TeamNode {
+interface TeamNode {
   nodeId: string;
   id: string;
   nodeName: string;
@@ -318,9 +264,7 @@ export interface TeamNode {
   capacity?: MachineCapacitySnapshot;
 }
 
-export type LanTeamNode = TeamNode;
-
-export interface LanHeartbeatInput {
+interface LanHeartbeatInput {
   agents?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
   report?: AgentDiscoveryReport | DiscoveredAgent[] | unknown;
   capacity?: MachineCapacitySnapshot;
@@ -335,7 +279,7 @@ export interface LanHeartbeatOptions {
   cap?: string[] | string;
 }
 
-export interface LanHeartbeatResult {
+interface LanHeartbeatResult {
   ok: true;
   serverTime: string;
   latestSeqByProject: Record<string, number>;
@@ -346,9 +290,9 @@ export interface LanHeartbeatResult {
  * A node is stale in the team overview when its last heartbeat/join was
  * more than this long ago (matching the default file-claim TTL window).
  */
-export const LAN_NODE_STALE_MS = 15 * 60 * 1000;
+const LAN_NODE_STALE_MS = 15 * 60 * 1000;
 
-export interface LanTeamOverviewCapacitySummary {
+interface LanTeamOverviewCapacitySummary {
   updatedAt: string;
   hostname: string;
   cpuCount: number;
@@ -362,7 +306,7 @@ export interface LanTeamOverviewCapacitySummary {
   pools: Array<{ pool: string; size: number; active: number; waiting: number }>;
 }
 
-export interface LanTeamOverviewNode {
+interface LanTeamOverviewNode {
   nodeId: string;
   id: string;
   label: string;
@@ -378,7 +322,7 @@ export interface LanTeamOverviewNode {
   capacity?: LanTeamOverviewCapacitySummary;
 }
 
-export interface LanTeamOverviewProject {
+interface LanTeamOverviewProject {
   projectId: string;
   id: string;
   name: string;
@@ -411,7 +355,7 @@ export interface LanTeamOverviewProject {
   };
 }
 
-export interface LanTeamOverviewTotals {
+interface LanTeamOverviewTotals {
   open: number;
   deferred: number;
   claimed: number;
@@ -423,7 +367,7 @@ export interface LanTeamOverviewTotals {
   openProposals: number;
 }
 
-export interface LanTeamOverview {
+interface LanTeamOverview {
   generatedAt: string;
   nodes: {
     total: number;
@@ -437,9 +381,7 @@ export interface LanTeamOverview {
   totals: LanTeamOverviewTotals;
 }
 
-export type TeamOverview = LanTeamOverview;
-
-export interface LanPollEventsResult {
+interface LanPollEventsResult {
   projectId: string;
   events: LanEvent[];
   updates: LanEvent[];
@@ -452,14 +394,14 @@ export interface LanPollEventsResult {
   waitedMs?: number;
 }
 
-export interface LanPairCreateResult {
+interface LanPairCreateResult {
   pairingId: string;
   code: string;
   expiresAt: string;
   role: 'agent-worker';
 }
 
-export interface LanJoinCredentials {
+interface LanJoinCredentials {
   nodeId: string;
   token: string;
   role: LanRole;
@@ -467,15 +409,15 @@ export interface LanJoinCredentials {
   tlsCertPem?: string;
 }
 
-export interface LanPairExchangeResult extends LanJoinCredentials {
+interface LanPairExchangeResult extends LanJoinCredentials {
   projects: LanProject[];
   credentials: LanJoinCredentials;
   node: TeamNode;
 }
 
-export type LanTimeSource = string | Date | number | (() => string | Date | number);
+type LanTimeSource = string | Date | number | (() => string | Date | number);
 
-export interface LanTeamServerOptions {
+interface LanTeamServerOptions {
   dataDir?: string;
   dataDirectory?: string;
   dir?: string;
@@ -517,7 +459,7 @@ export interface LanTeamServerOptions {
   modelStore?: LanModelStoreLike | null;
 }
 
-export interface ClaimInput {
+interface ClaimInput {
   agentId?: string;
   agent?: string;
   worktree?: string;
@@ -528,11 +470,11 @@ export interface ClaimInput {
   [key: string]: unknown;
 }
 
-export interface UpdateClaimInput extends ClaimInput {
+interface UpdateClaimInput extends ClaimInput {
   expectedVersion: number;
 }
 
-export interface TaskInput {
+interface TaskInput {
   title?: string;
   name?: string;
   summary?: string;
@@ -551,7 +493,7 @@ export interface TaskInput {
   [key: string]: unknown;
 }
 
-export interface UpdateTaskInput {
+interface UpdateTaskInput {
   status?: string;
   title?: string;
   description?: string;
@@ -569,7 +511,7 @@ export interface UpdateTaskInput {
   [key: string]: unknown;
 }
 
-export interface ClaimNextTaskInput {
+interface ClaimNextTaskInput {
   agentId?: string;
   agent?: string;
   agents?: string[] | string;
@@ -585,7 +527,7 @@ export interface RenewTaskInput {
   [key: string]: unknown;
 }
 
-export interface ReclaimTaskInput {
+interface ReclaimTaskInput {
   agentId?: string;
   agent?: string;
   leaseMs?: number;
@@ -594,18 +536,18 @@ export interface ReclaimTaskInput {
   [key: string]: unknown;
 }
 
-export interface ClaimTaskInput extends ClaimNextTaskInput {
+interface ClaimTaskInput extends ClaimNextTaskInput {
   expectedVersion?: number;
 }
 
-export interface ClaimNextTaskResult {
+interface ClaimNextTaskResult {
   claimed: boolean;
   task: LanTaskRecord | null;
   projectId: string;
   [key: string]: unknown;
 }
 
-export interface CompleteTaskInput {
+interface CompleteTaskInput {
   summary?: string;
   resultSummary?: string;
   status?: 'completed' | 'failed';
@@ -613,13 +555,13 @@ export interface CompleteTaskInput {
   [key: string]: unknown;
 }
 
-export interface ReleaseTaskInput {
+interface ReleaseTaskInput {
   reason?: string;
   expectedVersion?: number;
   [key: string]: unknown;
 }
 
-export interface ListRankedTasksOptions {
+interface ListRankedTasksOptions {
   status?: string | readonly string[];
   intentId?: string | null;
   ranked?: boolean;
@@ -633,9 +575,7 @@ export interface ListRankedTasksOptions {
   [key: string]: unknown;
 }
 
-export type ListTasksOptions = ListRankedTasksOptions;
-
-export interface PublishUpdateInput {
+interface PublishUpdateInput {
   kind?: string;
   type?: string;
   summary?: string;
@@ -668,9 +608,9 @@ const CAPABILITY_TOKEN_PATTERN = /^[a-z0-9._:-]+$/;
 const DEFAULT_BODY_LIMIT_BYTES = 256 * 1024;
 const DEFAULT_CLAIM_TTL_MS = 15 * 60 * 1000;
 const MAX_CLAIM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-export const DEFAULT_TASK_LEASE_MS = 1800000;
-export const MIN_TASK_LEASE_MS = 1000;
-export const MAX_TASK_LEASE_MS = 86400000;
+const DEFAULT_TASK_LEASE_MS = 1800000;
+const MIN_TASK_LEASE_MS = 1000;
+const MAX_TASK_LEASE_MS = 86400000;
 const DEFAULT_PAIRING_TTL_SECONDS = 300;
 const MIN_PAIRING_TTL_SECONDS = 30;
 const MAX_PAIRING_TTL_SECONDS = 900;
@@ -701,7 +641,7 @@ const MACHINE_CAPACITY_SNAPSHOT_KEYS: ReadonlySet<string> = new Set([
   'pools',
 ]);
 
-export function isLoopbackHost(host: string): boolean {
+function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
 }
@@ -725,7 +665,7 @@ function parseIpv4(host: string): number[] | null {
   return octets;
 }
 
-export function isPrivateLanHost(host: string): boolean {
+function isPrivateLanHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
   if (normalized === '') {
     return false;
@@ -796,7 +736,7 @@ export function isPrivateLanHost(host: string): boolean {
   return false;
 }
 
-export interface LanTlsCertificate {
+interface LanTlsCertificate {
   keyPath: string;
   certPath: string;
   key: string;
@@ -805,7 +745,7 @@ export interface LanTlsCertificate {
   tlsFingerprint: string;
 }
 
-export interface PinnedHttpsResponse {
+interface PinnedHttpsResponse {
   status: number;
   statusCode: number;
   headers: Record<string, string | string[] | undefined>;
@@ -860,41 +800,17 @@ export function computeCertFingerprintSha256(pemOrDer: string | Buffer | Uint8Ar
   return `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
 }
 
-const HOSTNAME_SAN_PATTERN =
-  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
-
-function sanitizeSanHosts(sanHosts: readonly string[] | undefined): string[] {
-  const parts: string[] = ['IP:127.0.0.1', 'DNS:localhost'];
-  const seen = new Set(parts);
-  const add = (raw: string): void => {
-    const host = raw.trim();
-    if (host === '') {
-      return;
-    }
-    const ipv4 = parseIpv4(host);
-    let part: string | null = null;
-    if (ipv4 !== null) {
-      part = `IP:${ipv4.join('.')}`;
-    } else if (host.length <= 253 && HOSTNAME_SAN_PATTERN.test(host)) {
-      part = `DNS:${host.toLowerCase()}`;
-    }
-    if (part !== null && !seen.has(part)) {
-      seen.add(part);
-      parts.push(part);
-    }
-  };
-  for (const host of sanHosts ?? []) {
-    add(host);
-  }
+/** Loopback plus this machine's private addresses. */
+function certificateHosts(): string[] {
+  const hosts = new Set(['IP:127.0.0.1', 'DNS:localhost']);
   for (const entries of Object.values(networkInterfaces())) {
     for (const entry of entries ?? []) {
-      const isV4 = entry.family === 'IPv4';
-      if (isV4 && !entry.internal && isPrivateLanHost(entry.address)) {
-        add(entry.address);
+      if (entry.family === 'IPv4' && !entry.internal && isPrivateLanHost(entry.address)) {
+        hosts.add(`IP:${entry.address}`);
       }
     }
   }
-  return parts;
+  return [...hosts];
 }
 
 function chmodQuietFile(target: string, mode: number): void {
@@ -914,16 +830,13 @@ function chmodQuietFile(target: string, mode: number): void {
  * strictly valid IPv4 addresses / hostnames first. Existing files are
  * tightened to 0o600 even when reused.
  */
-export function ensureLanTlsCertificate(
-  dataDir: string,
-  sanHosts?: readonly string[],
-): LanTlsCertificate {
+function ensureLanTlsCertificate(dataDir: string): LanTlsCertificate {
   const resolvedDir = path.resolve(dataDir);
   mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
   const keyPath = path.join(resolvedDir, 'lan-tls.key');
   const certPath = path.join(resolvedDir, 'lan-tls.crt');
   if (!existsSync(keyPath) || !existsSync(certPath)) {
-    const san = sanitizeSanHosts(sanHosts).join(',');
+    const san = certificateHosts().join(',');
     try {
       execFileSync(
         OPENSSL_BIN,
@@ -993,7 +906,7 @@ function isFingerprintMismatchError(error: unknown): boolean {
   );
 }
 
-export type PinnedTlsCertificateInput = string | Buffer | Uint8Array;
+type PinnedTlsCertificateInput = string | Buffer | Uint8Array;
 
 interface ResolvedPinnedCert {
   pem: string;
@@ -1216,7 +1129,7 @@ function mapPinnedTlsError(error: Error, resolved: ResolvedPinnedCert): Error {
  * a single byte of HTTP headers or body (which may carry a bearer token or
  * pairing code) until the server's certificate is verified.
  */
-export function createPinnedHttpsAgent(
+function createPinnedHttpsAgent(
   certPemOrDerBase64Url: PinnedTlsCertificateInput,
   expectedFingerprint?: string,
 ): HttpsAgent {
@@ -1307,8 +1220,7 @@ export function createPinnedHttpsAgent(
   });
 }
 
-export interface PinnedHttpsRequestOptions
-  extends Omit<HttpsRequestOptions, 'body' | 'createConnection'> {
+interface PinnedHttpsRequestOptions extends Omit<HttpsRequestOptions, 'body' | 'createConnection'> {
   body?: string | Buffer | Uint8Array;
 }
 
@@ -1319,7 +1231,7 @@ export interface PinnedHttpsRequestOptions
  * opened. No HTTP bytes are sent unless the TLS handshake verifies under
  * `rejectUnauthorized: true` with the pinned certificate as `ca`.
  */
-export function pinnedHttpsRequest(
+function pinnedHttpsRequest(
   url: string | URL,
   options: PinnedHttpsRequestOptions,
   certPemOrDerBase64Url: PinnedTlsCertificateInput,
@@ -1564,7 +1476,7 @@ export async function pinnedFetch(
  * certificate's SHA-256 fingerprint must match it eagerly, before any
  * socket is opened.
  */
-export function createPinnedFetch(
+function createPinnedFetch(
   certPemOrDerBase64Url: PinnedTlsCertificateInput,
   expectedFingerprint?: string,
 ): FetchFn {
@@ -1584,7 +1496,7 @@ class HttpError extends Error {
   }
 }
 
-export class LanTeamError extends Error {
+class LanTeamError extends Error {
   readonly status: number;
   readonly body: unknown;
   readonly code: string | undefined;
@@ -2054,7 +1966,7 @@ interface RequestContext {
   method: string;
 }
 
-export class LanTeamServer {
+class LanTeamServer {
   readonly server: Server;
   readonly dataDir: string;
   readonly host: string;
@@ -5247,7 +5159,12 @@ export class LanTeamServer {
           projectId,
           agentId,
           secret,
-          { since, limit, waitMs },
+          {
+            since,
+            limit,
+            waitMs,
+            excludeSelf: ctx.url.searchParams.get('excludeSelf') === '1',
+          },
           ctx.req,
           ctx.res,
         );
@@ -7937,31 +7854,13 @@ export class LanTeamServer {
   }
 }
 
-export type LanTeamServerHandle = LanTeamServer;
-
 export function createLanTeamServer(options: LanTeamServerOptions = {}): LanTeamServer {
   return new LanTeamServer(options);
 }
 
-export async function startLanTeamServer(
-  options: LanTeamServerOptions = {},
-): Promise<LanTeamServer> {
-  const server = new LanTeamServer(options);
-  await server.listen();
-  return server;
-}
+type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
-export function createLanServer(options: LanTeamServerOptions = {}): LanTeamServer {
-  return createLanTeamServer(options);
-}
-
-export function startLanServer(options: LanTeamServerOptions = {}): Promise<LanTeamServer> {
-  return startLanTeamServer(options);
-}
-
-export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
-
-export interface LanTeamClientOptions {
+interface LanTeamClientOptions {
   serverUrl?: string;
   baseUrl?: string;
   url?: string;
@@ -7981,7 +7880,7 @@ export interface LanTeamClientOptions {
   random?: () => number;
 }
 
-export interface LanJoinOptions {
+interface LanJoinOptions {
   serverUrl?: string;
   baseUrl?: string;
   url?: string;
@@ -8008,13 +7907,13 @@ export interface LanJoinOptions {
   random?: () => number;
 }
 
-export interface LanTeamClientJoinResult extends LanJoinCredentials {
+interface LanTeamClientJoinResult extends LanJoinCredentials {
   credentials: LanJoinCredentials;
   client: LanTeamClient;
   projects: LanProject[];
 }
 
-export interface LanRequestInit {
+interface LanRequestInit {
   method?: string;
   body?: unknown;
   headers?: Record<string, string> | Headers | Array<[string, string]>;
@@ -9196,12 +9095,4 @@ export class LanTeamClient {
     });
     return this.unwrap<TeamNode>(result, 'node');
   }
-}
-
-export function createLanTeamClient(
-  options: LanTeamClientOptions | string,
-  token?: string,
-  maybeOptions?: LanTeamClientOptions,
-): LanTeamClient {
-  return new LanTeamClient(options as LanTeamClientOptions, token, maybeOptions);
 }

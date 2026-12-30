@@ -580,4 +580,11 @@ ALTER TABLE tokens ADD COLUMN IF NOT EXISTS issued_by TEXT;
 ALTER TABLE project_invites ADD COLUMN IF NOT EXISTS closer_scope JSONB;
 `,
   },
+  {
+    id: '017_merge_group_base_sha.sql',
+    sql: `-- Merge-group gate evaluates the full base..head range. Additive only.
+-- NULL means the base is unknown, which the gate treats as an incomplete range (fail closed).
+ALTER TABLE merge_group_evaluations ADD COLUMN IF NOT EXISTS base_sha TEXT;
+`,
+  },
 ];

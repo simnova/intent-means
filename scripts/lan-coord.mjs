@@ -28,7 +28,9 @@ import path from 'node:path';
 import {
   defaultLaunchAgentId,
   dmAuthHeaders,
+  fetchUnreadMessages,
   loadLocalSecret,
+  markMessagesRead,
   registerOrResumeAgent,
   sanitizeAgentId,
 } from './lan-dm-shared.mjs';
@@ -842,6 +844,7 @@ async function pollDmInboxOnce(cfg, kernel, { project, agentId, since, waitMs, l
   }
   const params = new URLSearchParams();
   params.set('since', String(since));
+  params.set('excludeSelf', '1');
   if (waitMs !== undefined) params.set('waitMs', String(waitMs));
   if (limit !== undefined) params.set('limit', String(limit));
   const data = await lanFetch(
@@ -1057,6 +1060,26 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       agent: opts.agent,
       renewLeaseMs: optionalInt(opts, 'renew-lease-ms'),
     });
+    // Bring new messages along, so a working agent needs no extra turn to look for them.
+    const agentId = resolveDmAgent(opts);
+    if (agentId) {
+      const dmCfg = { ...cfg, configDir: resolveConfigDir(cfg.configPath) };
+      try {
+        const unread = await fetchUnreadMessages(
+          (urlPath, init) => lanFetch(cfg, kernel, urlPath, init),
+          dmCfg,
+          { project, agentId },
+        );
+        if (unread.messages.length > 0) {
+          io.out(JSON.stringify({ ...result, messages: unread.messages }, null, 2));
+          markMessagesRead(dmCfg, { project, agentId, nextSince: unread.nextSince });
+          return 0;
+        }
+      } catch (err) {
+        // The progress is already saved; a message problem must not make it look failed.
+        result = { ...result, messagesError: err instanceof Error ? err.message : String(err) };
+      }
+    }
   } else if (command === 'direct') {
     const project = requireOpt(opts, 'project');
     const task = requireOpt(opts, 'task');

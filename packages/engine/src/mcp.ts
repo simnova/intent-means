@@ -74,6 +74,13 @@ export async function handleMcp(
   const id = request.id ?? null;
   const sessionId = headers.get('mcp-session-id') ?? randomId('mcp');
   try {
+    if (
+      (request.id === undefined || request.id === null) &&
+      typeof request.method === 'string' &&
+      request.method.startsWith('notifications/')
+    ) {
+      return { status: 202, headers: { 'mcp-session-id': sessionId }, body: '' };
+    }
     if (request.method === 'initialize') {
       const persona = personaFromUnknown(request.params ?? {});
       sessions.set(sessionId, { persona });
@@ -87,7 +94,7 @@ export async function handleMcp(
         }),
       };
     }
-    if (request.method === 'notifications/initialized' || request.method === 'ping') {
+    if (request.method === 'ping') {
       return { status: 200, headers: { 'mcp-session-id': sessionId }, body: rpcResult(id, {}) };
     }
     if (request.method === 'tools/list') {
@@ -118,11 +125,26 @@ export async function handleMcp(
       const args = {
         ...((request.params?.arguments as Record<string, unknown> | undefined) ?? {}),
       };
-      const sessionPersona = sessions.get(headers.get('mcp-session-id') ?? '')?.persona;
-      if (!args.agent_persona && sessionPersona) {
-        args.agent_persona = sessionPersona;
+      const sessionKey = headers.get('mcp-session-id') ?? '';
+      const hasExplicitPersona =
+        args.agent_persona !== undefined ||
+        args.intentmeans !== undefined ||
+        typeof args.agent_id === 'string';
+      if (!hasExplicitPersona) {
+        const sessionPersona = sessions.get(sessionKey)?.persona;
+        if (sessionPersona) {
+          args.agent_persona = sessionPersona;
+        }
       }
       const result = await dispatchTool(runtime, name, args, headers);
+      // An explicit persona on this call supersedes the initialize persona;
+      // remember it so later calls in this session do not resurrect the old one.
+      if (hasExplicitPersona && sessionKey) {
+        const persona = personaFromUnknown(args);
+        if (persona) {
+          sessions.set(sessionKey, { persona });
+        }
+      }
       return {
         status: 200,
         headers: { 'mcp-session-id': sessionId },

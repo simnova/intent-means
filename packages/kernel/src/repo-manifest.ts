@@ -417,6 +417,31 @@ function parseIntegrationSection(
   return integration;
 }
 
+/**
+ * Whether two plain (non-glob) patterns cover a common path: they are
+ * equal, or one is a segment-aligned parent of the other. Plain manifest
+ * patterns match everything beneath them (with or without a trailing
+ * slash, already stripped by normalizePathPattern), so `src` covers
+ * `src/a.ts` while `src/foo` does not cover `src/foobar`.
+ * Overlap involving glob patterns (`*` or `?`) is out of scope and stays
+ * accepted.
+ */
+function plainPatternsOverlap(leftPattern: string, rightPattern: string): boolean {
+  if (
+    leftPattern.includes('*') ||
+    leftPattern.includes('?') ||
+    rightPattern.includes('*') ||
+    rightPattern.includes('?')
+  ) {
+    return false;
+  }
+  return (
+    leftPattern === rightPattern ||
+    rightPattern.startsWith(`${leftPattern}/`) ||
+    leftPattern.startsWith(`${rightPattern}/`)
+  );
+}
+
 function parseCoChangePairs(
   value: unknown,
   errors: string[],
@@ -456,6 +481,17 @@ function parseCoChangePairs(
       required: true,
       nonEmpty: true,
     });
+    if (leftPaths !== undefined && rightPaths !== undefined) {
+      for (const leftPath of leftPaths) {
+        for (const rightPath of rightPaths) {
+          if (plainPatternsOverlap(leftPath, rightPath)) {
+            errors.push(
+              `${field}.left_paths and ${field}.right_paths must not overlap: "${leftPath}" overlaps "${rightPath}"`,
+            );
+          }
+        }
+      }
+    }
     let parityTestPaths: string[] | undefined;
     if (raw.parity_test_paths !== undefined) {
       parityTestPaths = parsePathList(raw.parity_test_paths, `${field}.parity_test_paths`, errors, {

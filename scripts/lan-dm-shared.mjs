@@ -8,6 +8,13 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import path from 'node:path';
+import {
+  cursorScopeKey,
+  cursorStatePath,
+  getSavedCursor,
+  readCursorState,
+  writeCursorState,
+} from './lan-state.mjs';
 
 function defaultConfigPath() {
   return path.join(homedir(), '.intentmeans', 'lan-node.json');
@@ -133,4 +140,37 @@ export function dmAuthHeaders(cfg, project, agentId) {
       'X-IntentMeans-Agent-Secret': secret,
     },
   };
+}
+
+function inboxStatePath(cfg, project, agentId) {
+  const scope = cursorScopeKey(project, { command: 'dm-inbox' });
+  return cursorStatePath(cfg.configDir, cfg.nodeId ?? 'node', agentId, scope);
+}
+
+/**
+ * Unread messages from other agents, in the short form agents read. Shares the
+ * cursor of `lan-dm.mjs inbox` but does not move it: call markMessagesRead after
+ * delivery. `after` skips messages up to that sequence number as well.
+ */
+export async function fetchUnreadMessages(request, cfg, { project, agentId, after = 0 }) {
+  const auth = dmAuthHeaders(cfg, project, agentId);
+  if (!auth) throw new Error(`No local agent secret found for ${agentId}. Register first.`);
+  const saved = getSavedCursor(readCursorState(inboxStatePath(cfg, project, agentId))) ?? 0;
+  const inbox = await request(
+    `/api/lan/projects/${encodeURIComponent(project)}/dm/inbox?since=${Math.max(saved, after)}&limit=20&excludeSelf=1`,
+    { method: 'GET', headers: auth.headers },
+  );
+  return {
+    // A server from before excludeSelf still returns the agent's own messages.
+    messages: inbox.messages
+      .filter((message) => message.fromAgentId !== agentId)
+      .map(({ id, fromAgentId, body }) => ({ id, from: fromAgentId, body })),
+    // Without new messages this is the project's newest sequence number.
+    nextSince: inbox.nextSince,
+  };
+}
+
+export function markMessagesRead(cfg, { project, agentId, nextSince }) {
+  const statePath = inboxStatePath(cfg, project, agentId);
+  writeCursorState(statePath, { ...readCursorState(statePath), sinceSeq: nextSince });
 }

@@ -42,12 +42,70 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function AdminPage({ session }: { session: SessionInfo | null }) {
+function parseScopeInput(value: string): string[] {
+  return value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function closerScopeText(invite: AdminInvite): string {
+  if (invite.role !== 'delegated_closer') return '—';
+  const rawConstraintIds = invite.closer_scope?.constraint_ids;
+  const rawSurfaces = invite.closer_scope?.surfaces;
+  const constraintIds = Array.isArray(rawConstraintIds)
+    ? rawConstraintIds.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)
+    : [];
+  const surfaces = Array.isArray(rawSurfaces)
+    ? rawSurfaces.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)
+    : [];
+  if (constraintIds.length === 0 && surfaces.length === 0) return 'No scope';
+  const parts: string[] = [];
+  if (constraintIds.length > 0) parts.push(`Constraints: ${constraintIds.join(', ')}`);
+  if (surfaces.length > 0) parts.push(`Surfaces: ${surfaces.join(', ')}`);
+  return parts.join(' · ');
+}
+
+function SessionErrorCard({
+  message,
+  showProjectNotice = false,
+}: {
+  message: string;
+  showProjectNotice?: boolean;
+}) {
+  return (
+    <div className="card" style={{ maxWidth: 640 }} data-testid="admin-session-error">
+      <p role="alert">Could not confirm your session.</p>
+      <p className="mono">{message}</p>
+      <p>Reload the page to try again.{showProjectNotice && ' Project data was not requested.'}</p>
+      <button
+        className="switch"
+        type="button"
+        onClick={() => window.location.reload()}
+        data-testid="admin-session-reload"
+      >
+        RELOAD PAGE
+      </button>
+    </div>
+  );
+}
+
+export function AdminPage({
+  session,
+  sessionError,
+}: {
+  session: SessionInfo | null;
+  sessionError?: string | null;
+}) {
   const navigate = useNavigate();
   const [projects, setProjects] = useState<AdminProject[]>([]);
   const [invites, setInvites] = useState<PendingInvite[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [pendingInviteIds, setPendingInviteIds] = useState(new Set<string>());
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
 
   const load = useCallback(async () => {
     if (!session?.authenticated) return;
@@ -57,6 +115,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
       const data = await fetchAdminProjects();
       setProjects(data.projects);
       setInvites(data.pending_invites);
+      setLoaded(true);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -67,6 +126,16 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  if (sessionError) {
+    return (
+      <section>
+        <div className="kicker">ADMIN / SIGN IN</div>
+        <h1>Admin access</h1>
+        <SessionErrorCard message={sessionError} showProjectNotice />
+      </section>
+    );
+  }
 
   if (!session) {
     return <p className="mono">Loading session…</p>;
@@ -98,25 +167,33 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function onSignOut() {
-    await signOut();
-    window.location.assign('/admin');
-  }
-
-  async function onAccept(inviteId: string) {
+    if (signingOut) return;
+    setSigningOut(true);
+    setSignOutError(null);
     try {
-      await acceptAdminInvite(inviteId);
-      await load();
+      await signOut();
+      window.location.assign('/admin');
     } catch (e) {
-      setError(errorMessage(e));
+      setSignOutError(errorMessage(e));
+      setSigningOut(false);
     }
   }
 
-  async function onDecline(inviteId: string) {
+  async function decideInvite(inviteId: string, decide: typeof acceptAdminInvite) {
+    if (pendingInviteIds.has(inviteId)) return;
+    setPendingInviteIds((ids) => new Set(ids).add(inviteId));
+    setError(null);
     try {
-      await declineAdminInvite(inviteId);
+      await decide(inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingInviteIds((ids) => {
+        const next = new Set(ids);
+        next.delete(inviteId);
+        return next;
+      });
     }
   }
 
@@ -128,76 +205,115 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
         <div className="kicker">SIGNED IN</div>
         <p>
           <span className="mono" data-testid="admin-user-login">
-            {session.user?.login}
-          </span>{' '}
-          <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
-            (github_user_id {session.user?.github_user_id})
+            {session.user?.login ?? 'GitHub user'}
           </span>
+          {session.user?.github_user_id != null ? (
+            <>
+              {' '}
+              <span className="mono" style={{ color: 'var(--fi-graphite)' }}>
+                (github_user_id {session.user.github_user_id})
+              </span>
+            </>
+          ) : null}
         </p>
-        <button className="switch" type="button" onClick={onSignOut} data-testid="admin-sign-out">
+        <button
+          className="switch"
+          type="button"
+          onClick={() => void onSignOut()}
+          disabled={signingOut}
+          data-testid="admin-sign-out"
+        >
           SIGN OUT
         </button>
+        {signOutError ? (
+          <p
+            className="mono"
+            role="alert"
+            data-testid="admin-sign-out-error"
+            style={{ marginTop: 8 }}
+          >
+            {signOutError}
+          </p>
+        ) : null}
       </div>
 
       {error ? (
         <div className="card amber" data-testid="admin-error">
-          {error}
+          {error}{' '}
+          <button
+            className="switch"
+            type="button"
+            onClick={() => void load()}
+            data-testid="admin-retry"
+          >
+            RETRY
+          </button>
         </div>
       ) : null}
-      {loading ? <p className="mono">Loading…</p> : null}
+      {loading || (!loaded && !error) ? (
+        <p className="mono" data-testid="admin-loading">
+          Loading…
+        </p>
+      ) : null}
 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="kicker">PENDING INVITES FOR ME</div>
-        {invites.length === 0 ? (
+        {!loaded ? null : invites.length === 0 ? (
           <p className="mono">No pending invites.</p>
         ) : (
-          <table className="fi-table">
-            <thead>
-              <tr>
-                <th>Project</th>
-                <th>Role</th>
-                <th>Invited as</th>
-                <th>Expires</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {invites.map((inv) => (
-                <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
-                  <td>{inv.project_name}</td>
-                  <td>
-                    <RoleLabel role={inv.role} />
-                  </td>
-                  <td className="mono">{inv.github_login}</td>
-                  <td className="mono">{inv.expires_at}</td>
-                  <td>
-                    <button
-                      className="switch"
-                      type="button"
-                      onClick={() => void onAccept(inv.id)}
-                      data-testid={`accept-invite-${inv.id}`}
-                    >
-                      ACCEPT
-                    </button>{' '}
-                    <button
-                      className="switch"
-                      type="button"
-                      onClick={() => void onDecline(inv.id)}
-                      data-testid={`decline-invite-${inv.id}`}
-                    >
-                      DECLINE
-                    </button>
-                  </td>
+          <div className="table-scroll">
+            <table className="fi-table" aria-label="Personal pending invites">
+              <thead>
+                <tr>
+                  <th>Project</th>
+                  <th>Role</th>
+                  <th>Invited as</th>
+                  <th>Expires</th>
+                  <th>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {invites.map((inv) => (
+                  <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
+                    <td>{inv.project_name}</td>
+                    <td>
+                      <RoleLabel role={inv.role} />
+                    </td>
+                    <td className="mono">{inv.github_login}</td>
+                    <td className="mono">{inv.expires_at}</td>
+                    <td>
+                      <button
+                        className="switch"
+                        type="button"
+                        onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
+                        disabled={pendingInviteIds.has(inv.id)}
+                        data-testid={`accept-invite-${inv.id}`}
+                        aria-label={`ACCEPT ${inv.project_name} (${inv.role}, ${inv.id})`}
+                      >
+                        ACCEPT
+                      </button>{' '}
+                      <button
+                        className="switch"
+                        type="button"
+                        onClick={() => void decideInvite(inv.id, declineAdminInvite)}
+                        disabled={pendingInviteIds.has(inv.id)}
+                        data-testid={`decline-invite-${inv.id}`}
+                        aria-label={`DECLINE ${inv.project_name} (${inv.role}, ${inv.id})`}
+                      >
+                        DECLINE
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 
       <div className="card">
         <div className="kicker">MY PROJECTS</div>
-        {projects.length === 0 ? (
+        {!loaded ? null : projects.length === 0 ? (
           <p className="mono">No active project memberships.</p>
         ) : (
           <ul className="project-list" data-testid="admin-project-list">
@@ -225,16 +341,17 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
               id="project-switcher"
               data-testid="project-switcher"
               className="fi-input"
+              disabled={!loaded}
               defaultValue=""
               onChange={(e) => {
                 const value = e.target.value;
-                if (value) navigate(`/admin/projects/${encodeURIComponent(value)}`);
+                if (value) void navigate(`/admin/projects/${encodeURIComponent(value)}`);
               }}
             >
               <option value="">Select a project…</option>
               {projects.map((p) => (
                 <option key={p.project_id} value={p.project_id}>
-                  {p.name} ({p.role})
+                  {p.name} ({p.role}) — {p.project_id}
                 </option>
               ))}
             </select>
@@ -245,10 +362,17 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   );
 }
 
-export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
+export function AdminProjectPage({
+  session,
+  sessionError,
+}: {
+  session: SessionInfo | null;
+  sessionError?: string | null;
+}) {
   const { projectId = '' } = useParams();
   const navigate = useNavigate();
   const [projects, setProjects] = useState<AdminProject[]>([]);
+  const [projectListError, setProjectListError] = useState<string | null>(null);
   const [members, setMembers] = useState<AdminMember[]>([]);
   const [tokens, setTokens] = useState<AdminToken[]>([]);
   const [invites, setInvites] = useState<AdminInvite[]>([]);
@@ -261,8 +385,15 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   const [inviteRole, setInviteRole] = useState('worker');
   const [inviteConstraintIds, setInviteConstraintIds] = useState('');
   const [inviteSurfaces, setInviteSurfaces] = useState('');
+  const [inviteSubmitting, setInviteSubmitting] = useState(false);
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
+  const [issuingToken, setIssuingToken] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pendingRevokes, setPendingRevokes] = useState<Partial<Record<string, true>>>({});
+
+  function isRevokePending(kind: 'member' | 'token' | 'invite', id: string): boolean {
+    return pendingRevokes[`${kind}:${id}`] === true;
+  }
 
   const load = useCallback(async () => {
     if (!session?.authenticated || !projectId) return;
@@ -271,16 +402,22 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     setInvitesError(null);
     setTokensError(null);
     try {
-      const [m, p] = await Promise.all([
+      const [m, projectList] = await Promise.all([
         fetchProjectMembers(projectId),
-        fetchAdminProjects().catch(() => ({
-          projects: [] as AdminProject[],
-          pending_invites: [] as PendingInvite[],
-        })),
+        fetchAdminProjects().then(
+          (p) => ({ ok: true as const, projects: p.projects }),
+          (e: unknown) => ({ ok: false as const, error: errorMessage(e) }),
+        ),
       ]);
       setMembers(m.members);
       setViewerRole(m.viewer_role);
-      setProjects(p.projects);
+      if (projectList.ok) {
+        setProjects(projectList.projects);
+        setProjectListError(null);
+      } else {
+        setProjects([]);
+        setProjectListError(projectList.error);
+      }
 
       try {
         const t = await fetchProjectTokens(projectId);
@@ -310,7 +447,30 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     void load();
   }, [load]);
 
-  if (!session?.authenticated) {
+  const eligibleMembers = members.filter((m) => m.status !== 'revoked');
+  const selectedMemberEligible = eligibleMembers.some((m) => m.principal_id === issuePrincipalId);
+
+  useEffect(() => {
+    if (issuePrincipalId && !selectedMemberEligible) {
+      setIssuePrincipalId('');
+    }
+  }, [issuePrincipalId, selectedMemberEligible]);
+
+  if (sessionError) {
+    return (
+      <section>
+        <div className="kicker">ADMIN / PROJECT</div>
+        <h1>Project</h1>
+        <SessionErrorCard message={sessionError} />
+      </section>
+    );
+  }
+
+  if (!session) {
+    return <p className="mono">Loading session…</p>;
+  }
+
+  if (!session.authenticated) {
     return (
       <section>
         <div className="kicker">ADMIN / PROJECT</div>
@@ -324,80 +484,121 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   }
 
   const isOwner = viewerRole === 'owner';
+  const inviteConstraintIdList = parseScopeInput(inviteConstraintIds);
+  const inviteSurfaceList = parseScopeInput(inviteSurfaces);
+  const closerScopeComplete =
+    inviteRole !== 'delegated_closer' ||
+    (inviteConstraintIdList.length > 0 && inviteSurfaceList.length > 0);
 
   async function onRevokeMember(principalId: string) {
+    const key = `member:${principalId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectMember(projectId, principalId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
   async function onIssueToken(e: React.FormEvent) {
     e.preventDefault();
+    if (issuingToken) return;
+    const selectedMember = eligibleMembers.find((m) => m.principal_id === issuePrincipalId);
+    if (!selectedMember) return;
     setError(null);
     setIssuedToken(null);
+    setIssuingToken(true);
     try {
-      const result = await issueProjectToken(projectId, issuePrincipalId);
+      const result = await issueProjectToken(projectId, selectedMember.principal_id);
       setIssuedToken({ token: result.token, warning: result.warning });
       setIssuePrincipalId('');
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setIssuingToken(false);
     }
   }
 
   async function onRevokeToken(tokenId: string) {
+    const key = `token:${tokenId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectToken(projectId, tokenId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
   async function onCreateInvite(e: React.FormEvent) {
     e.preventDefault();
+    if (inviteSubmitting) return;
+    const githubLogin = inviteLogin.trim();
+    if (!githubLogin) return;
     setError(null);
+    if (!closerScopeComplete) return;
+    setInviteSubmitting(true);
     try {
       const body: {
         github_login: string;
         role: string;
         closer_scope?: { constraint_ids: string[]; surfaces: string[] };
-      } = { github_login: inviteLogin, role: inviteRole };
+      } = { github_login: githubLogin, role: inviteRole };
       if (inviteRole === 'delegated_closer') {
-        const constraintIds = inviteConstraintIds
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const surfaces = inviteSurfaces
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (constraintIds.length > 0 || surfaces.length > 0) {
-          body.closer_scope = { constraint_ids: constraintIds, surfaces };
-        }
+        body.closer_scope = {
+          constraint_ids: inviteConstraintIdList,
+          surfaces: inviteSurfaceList,
+        };
       }
       await createProjectInvite(projectId, body);
+      await load();
       setInviteLogin('');
       setInviteConstraintIds('');
       setInviteSurfaces('');
-      await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setInviteSubmitting(false);
     }
   }
 
   async function onRevokeInvite(inviteId: string) {
+    const key = `invite:${inviteId}`;
+    if (pendingRevokes[key]) return;
+    setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
       await revokeProjectInvite(projectId, inviteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setPendingRevokes((current) => {
+        if (!current[key]) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
     }
   }
 
@@ -425,19 +626,32 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
             data-testid="project-switcher"
             className="fi-input"
             value={projectId}
+            disabled={projectListError !== null}
+            aria-describedby={projectListError ? 'project-switcher-error' : undefined}
             onChange={(e) => {
               const value = e.target.value;
-              if (value) navigate(`/admin/projects/${encodeURIComponent(value)}`);
+              if (value) void navigate(`/admin/projects/${encodeURIComponent(value)}`);
             }}
           >
             <option value="">Select a project…</option>
             {projects.map((p) => (
               <option key={p.project_id} value={p.project_id}>
-                {p.name} ({p.role})
+                {p.name} ({p.role}) — {p.project_id}
               </option>
             ))}
           </select>
         </div>
+        {projectListError ? (
+          <p
+            id="project-switcher-error"
+            className="mono"
+            role="alert"
+            data-testid="project-switcher-error"
+            style={{ marginTop: 8 }}
+          >
+            Project list unavailable: {projectListError}
+          </p>
+        ) : null}
       </div>
       {viewerRole ? (
         <p className="mono">
@@ -459,47 +673,51 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
 
       <div className="card" style={{ marginTop: 16 }}>
         <div className="kicker">MEMBERS</div>
-        <table className="fi-table" data-testid="members-table">
-          <thead>
-            <tr>
-              <th>Principal</th>
-              <th>GitHub login</th>
-              <th>GitHub ID</th>
-              <th>Role</th>
-              <th>Status</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {members.map((m) => (
-              <tr key={m.principal_id}>
-                <td className="mono">{m.principal_id}</td>
-                <td className="mono">{m.github_login ?? '—'}</td>
-                <td className="mono">{m.github_user_id ?? '—'}</td>
-                <td>
-                  <RoleLabel role={m.role} />
-                </td>
-                <td>
-                  <StatusLabel status={m.status} />
-                </td>
-                <td>
-                  {isOwner && m.status !== 'revoked' ? (
-                    <button
-                      className="switch"
-                      type="button"
-                      onClick={() => void onRevokeMember(m.principal_id)}
-                      data-testid={`revoke-member-${m.principal_id}`}
-                    >
-                      REVOKE
-                    </button>
-                  ) : (
-                    <span className="mono">—</span>
-                  )}
-                </td>
+        <div className="table-scroll">
+          <table className="fi-table" data-testid="members-table" aria-label="Project members">
+            <thead>
+              <tr>
+                <th>Principal</th>
+                <th>GitHub login</th>
+                <th>GitHub ID</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Action</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {members.map((m) => (
+                <tr key={m.principal_id}>
+                  <td className="mono">{m.principal_id}</td>
+                  <td className="mono">{m.github_login ?? '—'}</td>
+                  <td className="mono">{m.github_user_id ?? '—'}</td>
+                  <td>
+                    <RoleLabel role={m.role} />
+                  </td>
+                  <td>
+                    <StatusLabel status={m.status} />
+                  </td>
+                  <td>
+                    {isOwner && m.status !== 'revoked' ? (
+                      <button
+                        className="switch"
+                        type="button"
+                        aria-label={`REVOKE member ${m.principal_id}`}
+                        onClick={() => void onRevokeMember(m.principal_id)}
+                        disabled={isRevokePending('member', m.principal_id)}
+                        data-testid={`revoke-member-${m.principal_id}`}
+                      >
+                        REVOKE
+                      </button>
+                    ) : (
+                      <span className="mono">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       <div className="card" style={{ marginTop: 16 }}>
@@ -547,21 +765,20 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                 className="fi-input"
                 value={issuePrincipalId}
                 onChange={(e) => setIssuePrincipalId(e.target.value)}
+                disabled={issuingToken}
                 data-testid="issue-token-principal"
               >
                 <option value="">Select member…</option>
-                {members
-                  .filter((m) => m.status !== 'revoked')
-                  .map((m) => (
-                    <option key={m.principal_id} value={m.principal_id}>
-                      {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
-                    </option>
-                  ))}
+                {eligibleMembers.map((m) => (
+                  <option key={m.principal_id} value={m.principal_id}>
+                    {m.principal_id} ({m.github_login ?? m.github_user_id ?? 'unknown'})
+                  </option>
+                ))}
               </select>
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!issuePrincipalId}
+                disabled={!selectedMemberEligible || issuingToken}
                 data-testid="issue-token-submit"
               >
                 ISSUE TOKEN
@@ -570,51 +787,55 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
           </form>
         ) : null}
         {!tokensError ? (
-          <table className="fi-table" data-testid="tokens-table">
-            <thead>
-              <tr>
-                <th>Token</th>
-                <th>Principal</th>
-                <th>Role</th>
-                <th>Issued by</th>
-                <th>Expires</th>
-                <th>Status</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tokens.map((t) => (
-                <tr key={t.id}>
-                  <td className="mono">{t.id}</td>
-                  <td className="mono">
-                    {t.principal_id} {t.github_login ? `(${t.github_login})` : ''}
-                  </td>
-                  <td>
-                    <RoleLabel role={t.principal_role} />
-                  </td>
-                  <td className="mono">{t.issued_by ?? '—'}</td>
-                  <td className="mono">{t.expires_at}</td>
-                  <td>
-                    <StatusLabel status={t.status} />
-                  </td>
-                  <td>
-                    {isOwner && t.status === 'active' ? (
-                      <button
-                        className="switch"
-                        type="button"
-                        onClick={() => void onRevokeToken(t.id)}
-                        data-testid={`revoke-token-${t.id}`}
-                      >
-                        REVOKE
-                      </button>
-                    ) : (
-                      <span className="mono">—</span>
-                    )}
-                  </td>
+          <div className="table-scroll">
+            <table className="fi-table" data-testid="tokens-table" aria-label="Project tokens">
+              <thead>
+                <tr>
+                  <th>Token</th>
+                  <th>Principal</th>
+                  <th>Role</th>
+                  <th>Issued by</th>
+                  <th>Expires</th>
+                  <th>Status</th>
+                  <th>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {tokens.map((t) => (
+                  <tr key={t.id}>
+                    <td className="mono">{t.id}</td>
+                    <td className="mono">
+                      {t.principal_id} {t.github_login ? `(${t.github_login})` : ''}
+                    </td>
+                    <td>
+                      <RoleLabel role={t.principal_role} />
+                    </td>
+                    <td className="mono">{t.issued_by ?? '—'}</td>
+                    <td className="mono">{t.expires_at}</td>
+                    <td>
+                      <StatusLabel status={t.status} />
+                    </td>
+                    <td>
+                      {isOwner && t.status === 'active' ? (
+                        <button
+                          className="switch"
+                          type="button"
+                          aria-label={`REVOKE token ${t.id}`}
+                          onClick={() => void onRevokeToken(t.id)}
+                          disabled={isRevokePending('token', t.id)}
+                          data-testid={`revoke-token-${t.id}`}
+                        >
+                          REVOKE
+                        </button>
+                      ) : (
+                        <span className="mono">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : null}
       </div>
 
@@ -627,101 +848,158 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         ) : null}
         {isOwner ? (
           <form onSubmit={(e) => void onCreateInvite(e)} style={{ marginBottom: 12 }}>
-            <label className="mono" htmlFor="invite-login">
-              Invite by GitHub username
-            </label>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <input
-                id="invite-login"
-                className="fi-input"
-                value={inviteLogin}
-                onChange={(e) => setInviteLogin(e.target.value)}
-                placeholder="github-username"
-                data-testid="invite-login"
-              />
-              <select
-                className="fi-input"
-                value={inviteRole}
-                onChange={(e) => setInviteRole(e.target.value)}
-                data-testid="invite-role"
-              >
-                <option value="worker">worker</option>
-                <option value="delegated_closer">delegated_closer</option>
-                <option value="owner">owner</option>
-              </select>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+              <div>
+                <label className="mono" htmlFor="invite-login">
+                  Invite by GitHub username
+                </label>
+                <div>
+                  <input
+                    id="invite-login"
+                    className="fi-input"
+                    value={inviteLogin}
+                    onChange={(e) => setInviteLogin(e.target.value)}
+                    placeholder="github-username"
+                    data-testid="invite-login"
+                    disabled={inviteSubmitting}
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mono" htmlFor="invite-role">
+                  Invite role
+                </label>
+                <div>
+                  <select
+                    id="invite-role"
+                    className="fi-input"
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value)}
+                    data-testid="invite-role"
+                    disabled={inviteSubmitting}
+                  >
+                    <option value="worker">worker</option>
+                    <option value="delegated_closer">delegated_closer</option>
+                    <option value="owner">owner</option>
+                  </select>
+                </div>
+              </div>
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!inviteLogin.trim()}
+                disabled={inviteSubmitting || !inviteLogin.trim() || !closerScopeComplete}
                 data-testid="invite-submit"
               >
                 CREATE INVITE
               </button>
             </div>
             {inviteRole === 'delegated_closer' ? (
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-                <input
-                  className="fi-input"
-                  value={inviteConstraintIds}
-                  onChange={(e) => setInviteConstraintIds(e.target.value)}
-                  placeholder="closer constraint ids (comma-separated)"
-                  data-testid="invite-closer-constraint-ids"
-                />
-                <input
-                  className="fi-input"
-                  value={inviteSurfaces}
-                  onChange={(e) => setInviteSurfaces(e.target.value)}
-                  placeholder="closer surfaces (comma-separated)"
-                  data-testid="invite-closer-surfaces"
-                />
-              </div>
+              <>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                  <div>
+                    <label className="mono" htmlFor="invite-closer-constraint-ids">
+                      Closer constraint IDs (comma-separated)
+                    </label>
+                    <div>
+                      <input
+                        id="invite-closer-constraint-ids"
+                        className="fi-input"
+                        value={inviteConstraintIds}
+                        onChange={(e) => setInviteConstraintIds(e.target.value)}
+                        placeholder="C-UX-ANTI-SLOP, C-UX-EVIDENCE-SCARCITY"
+                        data-testid="invite-closer-constraint-ids"
+                        disabled={inviteSubmitting}
+                        required
+                        aria-describedby={
+                          !closerScopeComplete ? 'invite-closer-scope-hint' : undefined
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mono" htmlFor="invite-closer-surfaces">
+                      Closer surfaces (comma-separated)
+                    </label>
+                    <div>
+                      <input
+                        id="invite-closer-surfaces"
+                        className="fi-input"
+                        value={inviteSurfaces}
+                        onChange={(e) => setInviteSurfaces(e.target.value)}
+                        placeholder="owner_review"
+                        data-testid="invite-closer-surfaces"
+                        disabled={inviteSubmitting}
+                        required
+                        aria-describedby={
+                          !closerScopeComplete ? 'invite-closer-scope-hint' : undefined
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+                {!closerScopeComplete ? (
+                  <p
+                    className="mono"
+                    id="invite-closer-scope-hint"
+                    data-testid="invite-closer-scope-hint"
+                  >
+                    Both constraint IDs and surfaces are required for a Delegated Closer.
+                  </p>
+                ) : null}
+              </>
             ) : null}
           </form>
         ) : null}
         {!invitesError ? (
-          <table className="fi-table" data-testid="invites-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>GitHub login</th>
-                <th>GitHub ID</th>
-                <th>Role</th>
-                <th>Status</th>
-                <th>Expires</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {invites.map((inv) => (
-                <tr key={inv.id}>
-                  <td className="mono">{inv.id}</td>
-                  <td className="mono">{inv.github_login}</td>
-                  <td className="mono">{inv.github_user_id}</td>
-                  <td>
-                    <RoleLabel role={inv.role} />
-                  </td>
-                  <td>
-                    <StatusLabel status={inv.status} />
-                  </td>
-                  <td className="mono">{inv.expires_at}</td>
-                  <td>
-                    {isOwner && inv.status === 'pending' ? (
-                      <button
-                        className="switch"
-                        type="button"
-                        onClick={() => void onRevokeInvite(inv.id)}
-                        data-testid={`revoke-invite-${inv.id}`}
-                      >
-                        REVOKE
-                      </button>
-                    ) : (
-                      <span className="mono">—</span>
-                    )}
-                  </td>
+          <div className="table-scroll">
+            <table className="fi-table" data-testid="invites-table" aria-label="Project invites">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>GitHub login</th>
+                  <th>GitHub ID</th>
+                  <th>Role</th>
+                  <th>Closer scope</th>
+                  <th>Status</th>
+                  <th>Expires</th>
+                  <th>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {invites.map((inv) => (
+                  <tr key={inv.id}>
+                    <td className="mono">{inv.id}</td>
+                    <td className="mono">{inv.github_login}</td>
+                    <td className="mono">{inv.github_user_id}</td>
+                    <td>
+                      <RoleLabel role={inv.role} />
+                    </td>
+                    <td className="mono">{closerScopeText(inv)}</td>
+                    <td>
+                      <StatusLabel status={inv.status} />
+                    </td>
+                    <td className="mono">{inv.expires_at}</td>
+                    <td>
+                      {isOwner && inv.status === 'pending' ? (
+                        <button
+                          className="switch"
+                          type="button"
+                          aria-label={`REVOKE invite ${inv.id} (${inv.github_login})`}
+                          onClick={() => void onRevokeInvite(inv.id)}
+                          disabled={isRevokePending('invite', inv.id)}
+                          data-testid={`revoke-invite-${inv.id}`}
+                        >
+                          REVOKE
+                        </button>
+                      ) : (
+                        <span className="mono">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : null}
       </div>
     </section>

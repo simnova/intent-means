@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 // scripts/lan-mission.test.mjs, scripts/lan-model.test.mjs, and
 // scripts/lan-team.test.mjs spawn the LAN server from scripts/lan-server.mjs.
+// scripts/lan-join-config.test.mjs uses a local stub HTTP server instead.
 // The kernel vitest config only includes packages/kernel tests, so these
 // wrappers run those suites inside CI; without them, server-side changes in
 // scripts/lan-mission.mjs (for example the UNKNOWN_INTENT task-create
@@ -25,7 +26,7 @@ function runScriptSuite(script: string) {
 describe('scripts/lan-mission.test.mjs', () => {
   it('passes', () => {
     runScriptSuite('scripts/lan-mission.test.mjs');
-  }, 120_000);
+  }, 300_000);
 });
 
 describe('scripts/lan-model.test.mjs', () => {
@@ -34,8 +35,20 @@ describe('scripts/lan-model.test.mjs', () => {
   }, 240_000);
 });
 
+describe('scripts/lan-join-config.test.mjs', () => {
+  it('passes', () => {
+    runScriptSuite('scripts/lan-join-config.test.mjs');
+  }, 300_000);
+});
+
 describe('scripts/lan-team.test.mjs', () => {
   it('passes', () => {
     runScriptSuite('scripts/lan-team.test.mjs');
   }, 300_000);
+});
+
+describe('scripts/lan-team-messages.test.mjs', () => {
+  it('passes', () => {
+    runScriptSuite('scripts/lan-team-messages.test.mjs');
+  }, 120_000);
 });

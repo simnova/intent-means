@@ -20,6 +20,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -84,6 +85,7 @@ interface Waiter {
   agentId: string;
   since: number;
   limit: number;
+  excludeSelf: boolean;
   res: ServerResponse;
   req: IncomingMessage;
   done: boolean;
@@ -213,14 +215,29 @@ function writeJsonAtomic(filePath: string, value: unknown): void {
   const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${randomHex(4)}`);
-  const fd = openSync(tmp, 'w', 0o600);
+  let fd: number | null = null;
   try {
+    fd = openSync(tmp, 'w', 0o600);
     writeSync(fd, `${JSON.stringify(value, null, 2)}\n`, null, 'utf8');
     fsyncSync(fd);
-  } finally {
     closeSync(fd);
+    fd = null;
+    renameSync(tmp, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // best effort; preserve the original error
+      }
+    }
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // best effort; preserve the original error
+    }
+    throw err;
   }
-  renameSync(tmp, filePath);
   try {
     chmodSync(filePath, 0o600);
   } catch {
@@ -310,6 +327,21 @@ export class LanAgentDmStore {
     writeJsonAtomic(this.filePath, this.state);
   }
 
+  private snapshotState(): AgentDmState {
+    // State is plain JSON data (loaded from JSON and mutated only with JSON
+    // values), so a JSON round-trip is a faithful deep clone.
+    return JSON.parse(JSON.stringify(this.state)) as AgentDmState;
+  }
+
+  private persistOrRollback(snapshot: AgentDmState): void {
+    try {
+      this.persist();
+    } catch (err) {
+      this.state = snapshot;
+      throw err;
+    }
+  }
+
   project(projectId: string): AgentDmProjectState {
     if (!isPlainObject(this.state.projects[projectId])) {
       this.state.projects[projectId] = emptyProjectState();
@@ -389,6 +421,7 @@ export class LanAgentDmStore {
         },
       };
     }
+    const snapshot = this.snapshotState();
     const p = this.project(projectId);
     const existing = isPlainObject(p.agents[agentId])
       ? (p.agents[agentId] as unknown as AgentDmAgent)
@@ -419,7 +452,7 @@ export class LanAgentDmStore {
       };
       this.upsertLinks(agent, taskIds, sessionId ?? agent.sessionId ?? null, undefined);
       p.agents[agentId] = agent;
-      this.persist();
+      this.persistOrRollback(snapshot);
       return {
         status: 201,
         body: {
@@ -453,7 +486,7 @@ export class LanAgentDmStore {
       sessionId !== undefined ? sessionId : (agent.sessionId ?? null),
       undefined,
     );
-    this.persist();
+    this.persistOrRollback(snapshot);
     return {
       status: 200,
       body: {
@@ -469,6 +502,7 @@ export class LanAgentDmStore {
     secret: unknown,
     body: JsonRecord,
   ): { status: number; body: JsonRecord } {
+    const snapshot = this.snapshotState();
     const auth = this.requireAgentSecret(projectId, agentId, secret);
     if (!auth.ok)
       return { status: auth.status, body: { error: auth.error, message: auth.message } };
@@ -498,7 +532,7 @@ export class LanAgentDmStore {
         link.linkedAt = now;
       }
     }
-    this.persist();
+    this.persistOrRollback(snapshot);
     const link = agent.links.find((l) => l && l.taskId === taskId);
     return {
       status: 200,
@@ -544,6 +578,7 @@ export class LanAgentDmStore {
     secret: unknown,
     body: JsonRecord,
   ): { status: number; body: JsonRecord } {
+    const snapshot = this.snapshotState();
     const fromAgentId = normalizeAgentId(body.fromAgentId);
     if (!fromAgentId) {
       return { status: 400, body: { error: 'INVALID_INPUT', message: 'fromAgentId is required' } };
@@ -650,7 +685,7 @@ export class LanAgentDmStore {
     const sender = auth.agent;
     sender.lastSeenAt = now;
     sender.updatedAt = now;
-    this.persist();
+    this.persistOrRollback(snapshot);
     this.notify(projectId, message);
     return { status: 201, body: { message: publicMessage(message) } };
   }
@@ -660,16 +695,18 @@ export class LanAgentDmStore {
     agentId: string,
     since: number,
     limit: number,
+    excludeSelf: boolean,
   ): { messages: JsonRecord[]; nextSince: number; hasMore: boolean } {
     const p = this.project(projectId);
+    const isVisible = (m: AgentDmMessage): boolean =>
+      m.fromAgentId === agentId
+        ? !excludeSelf
+        : Array.isArray(m.toAgentIds) && m.toAgentIds.includes(agentId);
     const out: JsonRecord[] = [];
     for (const m of p.messages) {
       if (!m || typeof m !== 'object') continue;
       if (typeof m.seq !== 'number' || m.seq <= since) continue;
-      if (
-        m.fromAgentId === agentId ||
-        (Array.isArray(m.toAgentIds) && m.toAgentIds.includes(agentId))
-      ) {
+      if (isVisible(m)) {
         out.push(publicMessage(m));
         if (out.length >= limit) break;
       }
@@ -684,10 +721,7 @@ export class LanAgentDmStore {
     for (const m of p.messages) {
       if (!m || typeof m !== 'object') continue;
       if (typeof m.seq !== 'number' || m.seq <= nextSince) continue;
-      if (
-        m.fromAgentId === agentId ||
-        (Array.isArray(m.toAgentIds) && m.toAgentIds.includes(agentId))
-      ) {
+      if (isVisible(m)) {
         hasMore = true;
         break;
       }
@@ -705,7 +739,7 @@ export class LanAgentDmStore {
     projectId: string,
     agentId: string,
     secret: unknown,
-    options: { since: number; limit: number; waitMs: number },
+    options: { since: number; limit: number; waitMs: number; excludeSelf: boolean },
     req: IncomingMessage,
     res: ServerResponse,
   ): void {
@@ -718,8 +752,8 @@ export class LanAgentDmStore {
     auth.agent.lastSeenAt = nowIso();
     // don't persist on every poll read to avoid churn; not required.
 
-    const { since, limit, waitMs } = options;
-    const immediate = this.visibleMessages(projectId, agentId, since, limit);
+    const { since, limit, waitMs, excludeSelf } = options;
+    const immediate = this.visibleMessages(projectId, agentId, since, limit, excludeSelf);
     if (immediate.messages.length > 0 || waitMs <= 0) {
       sendJson(res, 200, { projectId, agentId, since, ...immediate });
       return;
@@ -730,6 +764,7 @@ export class LanAgentDmStore {
       agentId,
       since,
       limit,
+      excludeSelf,
       res,
       req,
       done: false,
@@ -758,7 +793,7 @@ export class LanAgentDmStore {
     };
 
     waiter.timer = setTimeout(() => {
-      finish(this.visibleMessages(projectId, agentId, since, limit));
+      finish(this.visibleMessages(projectId, agentId, since, limit, excludeSelf));
     }, waitMs);
     // Don't keep the process alive just for a waiter.
     if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
@@ -791,7 +826,13 @@ export class LanAgentDmStore {
       if (waiter.done) continue;
       if (!recipients.has(waiter.agentId)) continue;
       // Only wake if there is actually a visible message for this waiter.
-      const result = this.visibleMessages(projectId, waiter.agentId, waiter.since, waiter.limit);
+      const result = this.visibleMessages(
+        projectId,
+        waiter.agentId,
+        waiter.since,
+        waiter.limit,
+        waiter.excludeSelf,
+      );
       if (result.messages.length === 0) continue;
       waiter.done = true;
       if (waiter.timer) clearTimeout(waiter.timer);
@@ -856,7 +897,13 @@ export class LanAgentDmStore {
               projectId,
               agentId: waiter.agentId,
               since: waiter.since,
-              ...this.visibleMessages(projectId, waiter.agentId, waiter.since, waiter.limit),
+              ...this.visibleMessages(
+                projectId,
+                waiter.agentId,
+                waiter.since,
+                waiter.limit,
+                waiter.excludeSelf,
+              ),
             });
           } catch {
             try {

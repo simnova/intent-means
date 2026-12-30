@@ -215,14 +215,10 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
 
   async findMergedPullBySha(
     _installationId: number,
-    repoFullName: string,
+    _repoFullName: string,
     sha: string,
   ): Promise<boolean> {
-    if (this.mergedShas.has(sha)) {
-      return true;
-    }
-    const parents = this.parents.get(`${repoFullName}:${sha}`) ?? [];
-    return parents.some((parent) => this.mergedShas.has(parent));
+    return this.mergedShas.has(sha);
   }
 
   async listCommitFiles(

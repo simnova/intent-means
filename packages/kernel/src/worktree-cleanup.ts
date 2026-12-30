@@ -1,14 +1,18 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  chmodSync,
+  closeSync,
   copyFileSync,
   type Dirent,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -30,7 +34,7 @@ const DU_BIN =
     existsSync(candidate),
   ) ?? '/usr/bin/du';
 
-export const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
+const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
   'node_modules',
   '.next',
   'dist',
@@ -44,9 +48,19 @@ export const REGENERABLE_DIRECTORY_NAMES: readonly string[] = [
   '.parcel-cache',
 ];
 
-export const REGENERABLE_DIR_NAMES: readonly string[] = [...REGENERABLE_DIRECTORY_NAMES];
+// Untracked files git does not ignore are exempt from backup only here. Names
+// such as `build` or `dist` can hold source nobody has committed yet.
+const DEPENDENCY_CACHE_DIRECTORY_NAMES: ReadonlySet<string> = new Set([
+  'node_modules',
+  '.venv',
+  '__pycache__',
+  '.next',
+  '.turbo',
+  '.cache',
+  '.parcel-cache',
+]);
 
-export const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
+const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
   '.glb',
   '.gltf',
   '.blend',
@@ -67,9 +81,7 @@ export const NON_REGENERABLE_EXTENSIONS: readonly string[] = [
   '.db',
 ];
 
-export const DEFAULT_PRESERVE_EXTENSIONS: readonly string[] = [...NON_REGENERABLE_EXTENSIONS];
-
-export type WorktreeCleanupClassification =
+type WorktreeCleanupClassification =
   | 'removable-clean'
   | 'removable-after-backup'
   | 'skip-active'
@@ -77,10 +89,11 @@ export type WorktreeCleanupClassification =
   | 'skip-uncertain'
   | 'skip-main'
   | 'skip-protected'
+  | 'skip-locked'
   | 'skip-outside'
   | 'skip-backup-failed';
 
-export interface WorktreeCleanupEntry {
+interface WorktreeCleanupEntry {
   path: string;
   worktreePath: string;
   managedRoot: string;
@@ -96,6 +109,14 @@ export interface WorktreeCleanupEntry {
   uncommittedChanges: string[];
   stagedFiles: string[];
   ignoredPaths: string[];
+  /** Untracked, non-ignored files and symlinks outside regenerable directories. */
+  untrackedFiles: string[];
+  /** Ignored files and symlinks outside regenerable directories. */
+  ignoredFiles: string[];
+  /** Tracked files whose edits git hides (assume-unchanged / skip-worktree). */
+  hiddenTrackedFiles: string[];
+  locked: boolean;
+  lockReason?: string;
   unpushedCommits: number;
   mergedIntoRemote: boolean;
   headOnRemote: boolean;
@@ -118,19 +139,22 @@ export interface WorktreeCleanupEntry {
   error?: string;
 }
 
-export type ManagedWorktreeEntry = WorktreeCleanupEntry;
-export type WorktreeScanEntry = WorktreeCleanupEntry;
-export type WorktreeCleanupCandidate = WorktreeCleanupEntry;
-
-export interface WorktreeBackupManifestFile {
+interface WorktreeBackupManifestFile {
   path: string;
   sha256: string;
   bytes: number;
   kind?: string;
   source?: string;
+  /** Permission bits of the source file (octal); the backup copy itself is 0600. */
+  mode?: string;
 }
 
-export interface WorktreeBackupManifest {
+interface WorktreeBackupManifestSymlink {
+  path: string;
+  target: string;
+}
+
+interface WorktreeBackupManifest {
   version: 1;
   worktree: string;
   createdAt: string;
@@ -138,9 +162,11 @@ export interface WorktreeBackupManifest {
   branch?: string | null;
   files: WorktreeBackupManifestFile[];
   entries: WorktreeBackupManifestFile[];
+  /** Untracked or ignored symlinks, recorded by target and never followed. */
+  symlinks: WorktreeBackupManifestSymlink[];
 }
 
-export interface WorktreeBackupInfo {
+interface WorktreeBackupInfo {
   backupPath: string;
   backupDir: string;
   manifestPath: string;
@@ -149,7 +175,7 @@ export interface WorktreeBackupInfo {
   worktreePath: string;
 }
 
-export interface LiveProcessInfo {
+interface LiveProcessInfo {
   pid: number;
   cwd?: string;
   exe?: string;
@@ -158,16 +184,16 @@ export interface LiveProcessInfo {
   command?: string;
 }
 
-export interface LiveProcessProbeResultObject {
+interface LiveProcessProbeResultObject {
   ok: boolean;
   error?: string;
   processes?: LiveProcessInfo[];
   excludePids?: number[];
 }
 
-export type LiveProcessProbeResult = LiveProcessProbeResultObject | LiveProcessInfo[];
+type LiveProcessProbeResult = LiveProcessProbeResultObject | LiveProcessInfo[];
 
-export interface LiveProcessMatch {
+interface LiveProcessMatch {
   pid: number;
   candidate: string;
   candidatePath?: string;
@@ -178,7 +204,7 @@ export interface LiveProcessMatch {
   reason: string;
 }
 
-export interface DetectLiveProcessWorktreeUsageOptions {
+interface DetectLiveProcessWorktreeUsageOptions {
   candidatePath?: string;
   candidatePaths?: string[];
   candidate?: string;
@@ -194,11 +220,9 @@ export interface DetectLiveProcessWorktreeUsageOptions {
   psPath?: string;
 }
 
-export type LiveProcessProbe = (
-  options?: DetectLiveProcessWorktreeUsageOptions,
-) => LiveProcessProbeResult;
+type LiveProcessProbe = (options?: DetectLiveProcessWorktreeUsageOptions) => LiveProcessProbeResult;
 
-export interface LiveProcessUsageResult {
+interface LiveProcessUsageResult {
   ok: boolean;
   error?: string;
   processes: LiveProcessInfo[];
@@ -206,7 +230,7 @@ export interface LiveProcessUsageResult {
   excludePids: number[];
 }
 
-export interface PersistentProtectedPathsOptions {
+interface PersistentProtectedPathsOptions {
   protectedPathsFile?: string;
   protectedFile?: string;
   protectedWorktreesFile?: string;
@@ -216,13 +240,13 @@ export interface PersistentProtectedPathsOptions {
   homeDir?: string;
 }
 
-export interface PersistentProtectedPathsResult {
+interface PersistentProtectedPathsResult {
   file: string;
   exists: boolean;
   paths: string[];
 }
 
-export interface ScanManagedWorktreesOptions {
+interface ScanManagedWorktreesOptions {
   managedRoots: string[];
   protectedPaths?: string[];
   protectedPathsFile?: string;
@@ -258,13 +282,13 @@ export interface ScanManagedWorktreesOptions {
   gitPath?: string;
 }
 
-export interface CleanupManagedWorktreesOptions extends ScanManagedWorktreesOptions {
+interface CleanupManagedWorktreesOptions extends ScanManagedWorktreesOptions {
   dryRun?: boolean;
   onBackupCreated?: (info: WorktreeBackupInfo) => void | Promise<void>;
   verifyBackup?: (info: WorktreeBackupInfo) => boolean | Promise<boolean>;
 }
 
-export interface WorktreeCleanupReport {
+interface WorktreeCleanupReport {
   dryRun: boolean;
   scannedAt: string;
   managedRoots: string[];
@@ -327,6 +351,12 @@ interface GitInspection {
   uncommittedChanges: string[];
   stagedFiles: string[];
   ignoredPaths: string[];
+  untrackedFiles: string[];
+  ignoredFiles: string[];
+  hiddenTrackedFiles: string[];
+  untrackedRegenerableDirs: string[];
+  locked: boolean;
+  lockReason?: string;
   trackedFiles: Set<string>;
   modifiedTrackedFiles: Set<string>;
   unpushedCommits: number;
@@ -359,16 +389,12 @@ function canonicalPath(input: string): string {
   }
 }
 
-export function isPathInsideDirectory(child: string, parent: string): boolean {
+function isPathInsideDirectory(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
   return (
     relative === '' ||
     (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
   );
-}
-
-export function isPathWithinDirectory(child: string, parent: string): boolean {
-  return isPathInsideDirectory(child, parent);
 }
 
 function pathsOverlap(a: string, b: string): boolean {
@@ -403,9 +429,7 @@ function expandHomePath(input: string, home: string): string {
   return input;
 }
 
-export function resolveProtectedWorktreesFile(
-  options?: PersistentProtectedPathsOptions | string,
-): string {
+function resolveProtectedWorktreesFile(options?: PersistentProtectedPathsOptions | string): string {
   const home = homeDirForOptions(options);
   if (typeof options === 'string') {
     const trimmed = options.trim();
@@ -911,7 +935,7 @@ function findLiveMatchesForCandidate(
   return matches;
 }
 
-export function detectLiveProcessWorktreeUsage(
+function detectLiveProcessWorktreeUsage(
   options: DetectLiveProcessWorktreeUsageOptions = {},
 ): LiveProcessUsageResult {
   const exclude = new Set<number>([process.pid, ...(options.excludePids ?? [])]);
@@ -1217,7 +1241,7 @@ function collectCandidatesForRoot(managedRootLogical: string): CandidatePath[] {
 function runGit(gitPath: string, cwd: string, args: string[]): GitResult {
   const result = spawnSync(gitPath, ['-C', cwd, ...args], {
     encoding: 'utf8',
-    maxBuffer: 10 * 1024 * 1024,
+    maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error) {
     return { exit: -1, stdout: '', stderr: result.error.message };
@@ -1279,8 +1303,125 @@ function parseStatusZ(stdout: string): StatusRecord[] {
   return records;
 }
 
-function inspectGit(candidateReal: string, ctx: ResolvedCleanupContext): GitInspection {
-  const base: GitInspection = {
+interface WorktreeLock {
+  locked: boolean;
+  reason?: string;
+}
+
+/** Reads git's per-worktree `locked` marker; an unreadable marker counts as locked. */
+function readWorktreeLock(gitDir: string): WorktreeLock {
+  try {
+    const reason = readFileSync(path.join(gitDir, 'locked'), 'utf8').trim();
+    return { locked: true, ...(reason ? { reason } : {}) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { locked: false };
+    }
+    return { locked: true, reason: 'lock state could not be read' };
+  }
+}
+
+function describeLock(reason?: string): string {
+  return `Worktree is locked${reason ? ` (${reason})` : ''}; run git worktree unlock to allow cleanup`;
+}
+
+function hasTrackedFilesInside(trackedFiles: ReadonlySet<string>, dirRelative: string): boolean {
+  const prefix = dirRelative.endsWith('/') ? dirRelative : `${dirRelative}/`;
+  for (const file of trackedFiles) {
+    if (file.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns the outermost regenerable directory containing a git-reported path,
+ * or null. Only directory components count: a file named `build` is not
+ * regenerable. Git marks directories with a trailing slash.
+ *
+ * A regenerable-named directory that contains git-tracked files is treated as
+ * source (not regenerable) so untracked files beside tracked ones are backed up.
+ * Dependency caches (node_modules, .venv, etc.) remain regenerable even when
+ * tracked files exist inside them.
+ */
+function regenerableDirOf(
+  gitRelativePath: string,
+  regenerableDirs: ReadonlySet<string>,
+  trackedFiles?: ReadonlySet<string>,
+): string | null {
+  const directories = gitRelativePath.split('/').slice(0, -1);
+  for (let index = 0; index < directories.length; index += 1) {
+    const segment = directories[index];
+    if (!segment) {
+      continue;
+    }
+    const lower = segment.toLowerCase();
+    if (!regenerableDirs.has(lower)) {
+      continue;
+    }
+    // Dependency caches are always regenerable.
+    if (DEPENDENCY_CACHE_DIRECTORY_NAMES.has(lower)) {
+      return directories.slice(0, index + 1).join('/');
+    }
+    const dirPath = directories.slice(0, index + 1).join('/');
+    if (trackedFiles && hasTrackedFilesInside(trackedFiles, dirPath)) {
+      continue;
+    }
+    return dirPath;
+  }
+  return null;
+}
+
+/**
+ * Expands a git-reported path into individual files and symlinks. Git reports
+ * wholly ignored directories and embedded repositories as one `dir/` entry.
+ * Read errors propagate so the caller can treat the worktree as uncertain.
+ */
+function expandGitPath(
+  root: string,
+  gitRelativePath: string,
+  regenerable: ReadonlySet<string>,
+  trackedFiles?: ReadonlySet<string>,
+): string[] {
+  if (!gitRelativePath.endsWith('/')) {
+    return [gitRelativePath];
+  }
+  const files: string[] = [];
+  const stack = [{ dir: gitRelativePath.slice(0, -1), insideGitDir: false }];
+  for (let current = stack.pop(); current; current = stack.pop()) {
+    for (const child of readdirSync(path.join(root, current.dir), { withFileTypes: true })) {
+      const relative = `${current.dir}/${child.name}`;
+      if (child.isDirectory()) {
+        // Repository metadata may legitimately contain names such as
+        // refs/heads/build, so nothing inside .git counts as regenerable.
+        const insideGitDir = current.insideGitDir || child.name === '.git';
+        const isRegenerableName = !insideGitDir && regenerable.has(child.name.toLowerCase());
+        const isDepCache =
+          isRegenerableName && DEPENDENCY_CACHE_DIRECTORY_NAMES.has(child.name.toLowerCase());
+        const hasTracked =
+          isRegenerableName && !isDepCache && trackedFiles
+            ? hasTrackedFilesInside(trackedFiles, relative)
+            : false;
+        if (insideGitDir || !isRegenerableName || hasTracked) {
+          stack.push({ dir: relative, insideGitDir });
+        }
+      } else if (child.isFile() && child.name === '.git') {
+        // A linked worktree keeps its index and HEAD elsewhere, and may be
+        // locked or in use itself; it must be cleaned up on its own first.
+        throw new GitInspectionError('nested-git-worktree');
+      } else if (child.isFile() || child.isSymbolicLink()) {
+        files.push(relative);
+      }
+    }
+  }
+  return files.sort();
+}
+
+class GitInspectionError extends Error {}
+
+function emptyGitInspection(): GitInspection {
+  return {
     ok: false,
     isMain: false,
     isLinkedWorktree: false,
@@ -1289,106 +1430,100 @@ function inspectGit(candidateReal: string, ctx: ResolvedCleanupContext): GitInsp
     uncommittedChanges: [],
     stagedFiles: [],
     ignoredPaths: [],
+    untrackedFiles: [],
+    ignoredFiles: [],
+    hiddenTrackedFiles: [],
+    untrackedRegenerableDirs: [],
+    locked: false,
     trackedFiles: new Set<string>(),
     modifiedTrackedFiles: new Set<string>(),
     unpushedCommits: 0,
     headOnRemote: false,
     mergedIntoRemote: false,
   };
-  const gitPath = ctx.gitPath;
-  let gitEntryIsDirectory = false;
-  let gitEntryIsFile = false;
+}
+
+/** Any failed command or directory read yields `ok: false`, never a clean result. */
+function inspectGit(candidateReal: string, ctx: ResolvedCleanupContext): GitInspection {
+  const inspection = emptyGitInspection();
   try {
     const gitStat = lstatSync(path.join(candidateReal, '.git'));
-    gitEntryIsDirectory = gitStat.isDirectory();
-    gitEntryIsFile = gitStat.isFile();
+    inspection.isMain = gitStat.isDirectory();
+    inspection.isLinkedWorktree = gitStat.isFile();
   } catch {
-    return { ...base, error: 'no-git-entry' };
+    inspection.error = 'no-git-entry';
+    return inspection;
   }
-  base.isMain = gitEntryIsDirectory;
-  base.isLinkedWorktree = gitEntryIsFile;
+  try {
+    inspectGitRepository(inspection, candidateReal, ctx);
+    inspection.ok = true;
+  } catch (error) {
+    inspection.error =
+      error instanceof GitInspectionError ? error.message : 'worktree-files-unreadable';
+  }
+  return inspection;
+}
 
-  const headResult = runGit(gitPath, candidateReal, ['rev-parse', 'HEAD']);
-  if (headResult.exit !== 0 || !headResult.stdout.trim()) {
-    return { ...base, error: 'git-head-unavailable' };
-  }
-  const head = headResult.stdout.trim();
+function inspectGitRepository(
+  base: GitInspection,
+  candidateReal: string,
+  ctx: ResolvedCleanupContext,
+): void {
+  const git = (failure: string, args: string[], allowedExits: number[] = [0]): GitResult => {
+    const result = runGit(ctx.gitPath, candidateReal, args);
+    if (!allowedExits.includes(result.exit)) {
+      throw new GitInspectionError(failure);
+    }
+    return result;
+  };
+  const revParse = (failure: string, arg: string): string => {
+    const value = git(failure, ['rev-parse', arg]).stdout.trim();
+    if (!value) {
+      throw new GitInspectionError(failure);
+    }
+    return value;
+  };
+
+  const head = revParse('git-head-unavailable', 'HEAD');
   base.head = head;
+  base.toplevel = resolveGitPath(
+    candidateReal,
+    revParse('git-toplevel-unavailable', '--show-toplevel'),
+  );
+  base.gitDir = resolveGitPath(candidateReal, revParse('git-dir-unavailable', '--git-dir'));
+  base.commonDir = resolveGitPath(
+    candidateReal,
+    revParse('git-common-dir-unavailable', '--git-common-dir'),
+  );
+  base.branch = git('git-branch-failed', ['branch', '--show-current']).stdout.trim() || null;
+  const lock = readWorktreeLock(base.gitDir);
+  base.locked = lock.locked;
+  base.lockReason = lock.reason;
 
-  const toplevelResult = runGit(gitPath, candidateReal, ['rev-parse', '--show-toplevel']);
-  if (toplevelResult.exit === 0 && toplevelResult.stdout.trim()) {
-    base.toplevel = resolveGitPath(candidateReal, toplevelResult.stdout.trim());
-  }
-  const gitDirResult = runGit(gitPath, candidateReal, ['rev-parse', '--git-dir']);
-  if (gitDirResult.exit === 0 && gitDirResult.stdout.trim()) {
-    base.gitDir = resolveGitPath(candidateReal, gitDirResult.stdout.trim());
-  }
-  const commonDirResult = runGit(gitPath, candidateReal, ['rev-parse', '--git-common-dir']);
-  if (commonDirResult.exit === 0 && commonDirResult.stdout.trim()) {
-    base.commonDir = resolveGitPath(candidateReal, commonDirResult.stdout.trim());
-  }
-  const branchResult = runGit(gitPath, candidateReal, ['branch', '--show-current']);
-  base.branch =
-    branchResult.exit === 0 && branchResult.stdout.trim() ? branchResult.stdout.trim() : null;
-
-  const statusResult = runGit(gitPath, candidateReal, [
+  collectTrackedFiles(
+    base,
+    git('git-ls-files-failed', ['ls-files', '-v', '--stage', '-z']).stdout,
+    candidateReal,
+  );
+  // `--untracked-files=all` overrides the user's status.showUntrackedFiles.
+  const statusResult = git('git-status-failed', [
     'status',
     '--porcelain=v1',
+    '--untracked-files=all',
     '--ignored=matching',
     '-z',
   ]);
-  if (statusResult.exit !== 0) {
-    return { ...base, error: 'git-status-failed' };
-  }
-  const records = parseStatusZ(statusResult.stdout);
-  for (const record of records) {
-    if (record.code === '!!') {
-      base.ignoredPaths.push(record.path);
-    } else if (record.code === '??') {
-      base.dirty = true;
-      base.uncommittedChanges.push(record.path);
-      if (record.originalPath) {
-        base.uncommittedChanges.push(record.originalPath);
-      }
-    } else if (record.code.trim() !== '') {
-      base.dirty = true;
-      base.uncommittedChanges.push(record.path);
-      base.modifiedTrackedFiles.add(record.path);
-      if (record.originalPath) {
-        base.modifiedTrackedFiles.add(record.originalPath);
-      }
-      if (record.code[0] && record.code[0] !== ' ' && record.code[0] !== '?') {
-        base.stagedFiles.push(record.path);
-      }
-    }
-  }
+  collectStatusRecords(base, parseStatusZ(statusResult.stdout), candidateReal, ctx);
 
-  const lsFilesResult = runGit(gitPath, candidateReal, ['ls-files', '-z']);
-  if (lsFilesResult.exit === 0) {
-    for (const token of lsFilesResult.stdout.split('\0')) {
-      if (token) {
-        base.trackedFiles.add(token);
-      }
-    }
-  }
-
-  const refsResult = runGit(gitPath, candidateReal, [
-    'for-each-ref',
-    '--format=%(refname)\t%(objectname)',
-  ]);
-  const refNames: string[] = [];
-  if (refsResult.exit === 0) {
-    for (const line of refsResult.stdout.split('\n')) {
-      const refName = line.split('\t')[0]?.trim();
-      if (refName) {
-        refNames.push(refName);
-      }
-    }
-  }
+  const refNames = git('git-for-each-ref-failed', ['for-each-ref', '--format=%(refname)'])
+    .stdout.split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
   const remoteRefs = refNames.filter((ref) => ref.startsWith('refs/remotes/'));
 
+  // Exit 1 is git's "no" answer for both commands below; anything else failed.
   const isAncestor = (ref: string): boolean =>
-    runGit(gitPath, candidateReal, ['merge-base', '--is-ancestor', head, ref]).exit === 0;
+    git('git-merge-base-failed', ['merge-base', '--is-ancestor', head, ref], [0, 1]).exit === 0;
 
   // Check the primary base refs first (at most four refs), instead of
   // spawning a subprocess per remote ref.
@@ -1397,7 +1532,11 @@ function inspectGit(candidateReal: string, ctx: ResolvedCleanupContext): GitInsp
   let mergedIntoPrimary = false;
   let headOnRemote = false;
   for (const name of primaryRefs) {
-    const verify = runGit(gitPath, candidateReal, ['rev-parse', '--verify', `${name}^{commit}`]);
+    const verify = git(
+      'git-rev-parse-failed',
+      ['rev-parse', '--verify', '--quiet', `${name}^{commit}`],
+      [0, 1],
+    );
     if (verify.exit !== 0) {
       continue;
     }
@@ -1413,21 +1552,18 @@ function inspectGit(candidateReal: string, ctx: ResolvedCleanupContext): GitInsp
   // One git call to tell whether HEAD is contained in any remote ref,
   // rather than one `merge-base --is-ancestor` per remote ref.
   if (!headOnRemote) {
-    const containsResult = runGit(gitPath, candidateReal, [
+    const containsResult = git('git-for-each-ref-failed', [
       'for-each-ref',
       '--contains',
       head,
       '--format=%(refname)',
       'refs/remotes',
     ]);
-    headOnRemote =
-      containsResult.exit === 0 &&
-      containsResult.stdout.split('\n').some((line) => line.trim().length > 0);
+    headOnRemote = containsResult.stdout.trim() !== '';
   }
   base.headOnRemote = headOnRemote;
-  base.mergedIntoRemote = base.headOnRemote;
+  base.mergedIntoRemote = headOnRemote;
 
-  let unpushed = 0;
   if (!headOnRemote && !mergedIntoPrimary) {
     let countArgs: string[];
     if (remoteRefs.length > 0) {
@@ -1448,15 +1584,91 @@ function inspectGit(candidateReal: string, ctx: ResolvedCleanupContext): GitInsp
           ? ['rev-list', '--count', head, '--not', ...exclusions]
           : ['rev-list', '--count', head];
     }
-    const countResult = runGit(gitPath, candidateReal, countArgs);
-    if (countResult.exit === 0) {
-      const parsed = Number.parseInt(countResult.stdout.trim(), 10);
-      unpushed = Number.isFinite(parsed) ? parsed : 0;
+    const count = Number.parseInt(git('git-rev-list-failed', countArgs).stdout.trim(), 10);
+    if (!Number.isFinite(count)) {
+      throw new GitInspectionError('git-rev-list-failed');
+    }
+    base.unpushedCommits = count;
+  }
+}
+
+function collectStatusRecords(
+  base: GitInspection,
+  records: StatusRecord[],
+  candidateReal: string,
+  ctx: ResolvedCleanupContext,
+): void {
+  const regenerableUntracked = new Set<string>();
+  for (const record of records) {
+    // Untracked (non-ignored) files: only dependency caches are excluded by
+    // name, because names such as build/dist can hold source (3d68ef9).
+    // Ignored files: all regenerable names are excluded, except when the
+    // directory contains git-tracked files (then it is a source dir).
+    const skippedDirs =
+      record.code === '??' ? DEPENDENCY_CACHE_DIRECTORY_NAMES : ctx.regenerableDirs;
+    const regenerableDir = regenerableDirOf(record.path, skippedDirs, base.trackedFiles);
+    if (record.code === '!!') {
+      base.ignoredPaths.push(record.path);
+      if (regenerableDir === null) {
+        base.ignoredFiles.push(
+          ...expandGitPath(candidateReal, record.path, skippedDirs, base.trackedFiles),
+        );
+      }
+    } else if (record.code === '??') {
+      base.dirty = true;
+      if (regenerableDir === null) {
+        base.uncommittedChanges.push(record.path);
+        base.untrackedFiles.push(
+          ...expandGitPath(candidateReal, record.path, skippedDirs, base.trackedFiles),
+        );
+      } else if (!regenerableUntracked.has(regenerableDir)) {
+        // Report the directory once rather than, say, all of node_modules.
+        regenerableUntracked.add(regenerableDir);
+        base.uncommittedChanges.push(`${regenerableDir}/`);
+      }
+    } else if (record.code.trim() !== '') {
+      base.dirty = true;
+      base.uncommittedChanges.push(record.path);
+      base.modifiedTrackedFiles.add(record.path);
+      if (record.originalPath) {
+        base.modifiedTrackedFiles.add(record.originalPath);
+      }
+      if (record.code[0] !== ' ') {
+        base.stagedFiles.push(record.path);
+      }
     }
   }
-  base.unpushedCommits = unpushed;
-  base.ok = true;
-  return base;
+  base.untrackedRegenerableDirs = [...regenerableUntracked];
+}
+
+function collectTrackedFiles(base: GitInspection, stdout: string, candidateReal: string): void {
+  for (const token of stdout.split('\0')) {
+    if (!token) {
+      continue;
+    }
+    // "<tag> <mode> <object> <stage>\t<path>"
+    const tab = token.indexOf('\t');
+    const [tag, mode] = token.slice(0, tab).split(' ');
+    const file = token.slice(tab + 1);
+    if (tab < 0 || !tag || !mode || !file) {
+      throw new GitInspectionError('git-ls-files-failed');
+    }
+    base.trackedFiles.add(file);
+    if (mode === '160000' && hasGitEntry(path.join(candidateReal, file))) {
+      // A submodule's own commits, edits and untracked files are invisible to
+      // the superproject's diff, so they cannot be backed up from here.
+      throw new GitInspectionError('populated-submodule');
+    }
+    // Lowercase tag: assume-unchanged. "S": skip-worktree. Status and diff
+    // report neither, so local edits to these files would be missed.
+    if ((tag === 'S' || tag !== tag.toUpperCase()) && pathEntryExists(candidateReal, file)) {
+      base.hiddenTrackedFiles.push(file);
+    }
+  }
+}
+
+function pathEntryExists(root: string, relative: string): boolean {
+  return lstatSync(path.join(root, relative), { throwIfNoEntry: false }) !== undefined;
 }
 
 function measureDirectorySizeJs(dirPath: string): number {
@@ -1571,12 +1783,17 @@ function scanCandidateFiles(
         if (entry.name.toLowerCase() === '.git') {
           continue;
         }
-        const regenerable =
-          current.regenerableAncestor || ctx.regenerableDirs.has(entry.name.toLowerCase());
+        const nameLower = entry.name.toLowerCase();
+        const isRegenerableName =
+          !current.regenerableAncestor && ctx.regenerableDirs.has(nameLower);
+        const isDepCache = isRegenerableName && DEPENDENCY_CACHE_DIRECTORY_NAMES.has(nameLower);
+        const trackedInside =
+          isRegenerableName && !isDepCache && hasTrackedFilesInside(git.trackedFiles, relative);
+        const regenerable = current.regenerableAncestor || (isRegenerableName && !trackedInside);
         if (regenerable && !current.regenerableAncestor) {
-          // Regenerable caches never contain non-regenerable assets to
-          // preserve, so measure size quickly instead of recursing
-          // file-by-file (millions of lstatSync calls in node_modules).
+          // Regenerable caches/output never contain work to preserve, so measure
+          // size quickly instead of recursing file-by-file. Directories named
+          // like build output but containing tracked files are treated as source.
           const size = measureRegenerableDirectorySize(fullPath);
           stats.totalBytes += size;
           stats.regenerableBytes += size;
@@ -1594,7 +1811,20 @@ function scanCandidateFiles(
       stats.totalBytes += entryStat.size;
       const isRegenerable =
         current.regenerableAncestor ||
-        relative.split('/').some((segment) => ctx.regenerableDirs.has(segment.toLowerCase()));
+        (() => {
+          const segments = relative.split('/');
+          const dirs = segments.slice(0, -1);
+          for (let i = 0; i < dirs.length; i += 1) {
+            const segment = dirs[i];
+            if (!segment) continue;
+            const lower = segment.toLowerCase();
+            if (!ctx.regenerableDirs.has(lower)) continue;
+            if (DEPENDENCY_CACHE_DIRECTORY_NAMES.has(lower)) return true;
+            const dirPath = dirs.slice(0, i + 1).join('/');
+            if (!hasTrackedFilesInside(git.trackedFiles, dirPath)) return true;
+          }
+          return false;
+        })();
       if (isRegenerable) {
         stats.regenerableBytes += entryStat.size;
         continue;
@@ -1621,19 +1851,23 @@ function scanCandidateFiles(
   return stats;
 }
 
-function preservedBytesFor(stats: ScanStats, candidateReal: string): number {
-  // Recompute from the preserved list only when a git inspection was available;
-  // scanCandidateFiles already filters tracked-clean assets out of that list.
-  void candidateReal;
-  if (stats.preservedAssets.length === 0) {
-    return 0;
-  }
+/** Every file or symlink that must be copied or recorded before removal. */
+function filesToPreserve(
+  git: Pick<GitInspection, 'untrackedFiles' | 'ignoredFiles' | 'hiddenTrackedFiles'>,
+  assets: string[],
+): string[] {
+  return [
+    ...new Set([...assets, ...git.untrackedFiles, ...git.ignoredFiles, ...git.hiddenTrackedFiles]),
+  ];
+}
+
+function preservedBytesFor(files: string[], candidateReal: string): number {
   let total = 0;
-  for (const relative of stats.preservedAssets) {
+  for (const relative of files) {
     try {
       total += lstatSync(path.join(candidateReal, relative)).size;
     } catch {
-      // Asset disappeared during scan; ignore its bytes.
+      // File disappeared during scan; ignore its bytes.
     }
   }
   return total;
@@ -1667,19 +1901,8 @@ function inspectCandidate(
   );
 
   let git: GitInspection = {
-    ok: false,
+    ...emptyGitInspection(),
     isMain: gitEntryIsDirectory,
-    isLinkedWorktree: false,
-    branch: null,
-    dirty: false,
-    uncommittedChanges: [],
-    stagedFiles: [],
-    ignoredPaths: [],
-    trackedFiles: new Set<string>(),
-    modifiedTrackedFiles: new Set<string>(),
-    unpushedCommits: 0,
-    headOnRemote: false,
-    mergedIntoRemote: false,
     error: 'not-inspected',
   };
   let stats: ScanStats = {
@@ -1720,7 +1943,9 @@ function inspectCandidate(
   const active = slotActive || liveActive;
   const preservedAssets = git.ok ? stats.preservedAssets : [];
   const nonRegenerableBytes = stats.allNonRegenerableBytes;
-  const preservedBytes = git.ok ? preservedBytesFor(stats, candidate.realPath) : 0;
+  const preservedBytes = git.ok
+    ? preservedBytesFor(filesToPreserve(git, preservedAssets), candidate.realPath)
+    : 0;
 
   let classification: WorktreeCleanupClassification;
   if (candidate.symlinkEscapes) {
@@ -1741,6 +1966,9 @@ function inspectCandidate(
     if (existsAsDirectory && git.ok && !git.isLinkedWorktree) {
       reasons.push('not-a-linked-worktree');
     }
+  } else if (git.locked) {
+    classification = 'skip-locked';
+    reasons.push('locked-worktree', describeLock(git.lockReason));
   } else if (liveActive) {
     classification = 'skip-active';
     reasons.push('live-process');
@@ -1762,13 +1990,31 @@ function inspectCandidate(
   } else if (ctx.minAgeHours > 0 && ageHours < ctx.minAgeHours) {
     classification = 'skip-recent';
     reasons.push('recent-worktree');
-  } else if (git.unpushedCommits > 0 || git.dirty || preservedAssets.length > 0) {
+  } else if (
+    git.unpushedCommits > 0 ||
+    git.dirty ||
+    filesToPreserve(git, preservedAssets).length > 0
+  ) {
     classification = 'removable-after-backup';
     if (git.unpushedCommits > 0) {
       reasons.push('unpushed-commits');
     }
     if (git.dirty) {
       reasons.push('uncommitted-changes');
+    }
+    if (git.untrackedFiles.length > 0) {
+      reasons.push('untracked-files');
+    }
+    if (git.ignoredFiles.length > 0) {
+      reasons.push('ignored-files');
+    }
+    if (git.hiddenTrackedFiles.length > 0) {
+      reasons.push('tracked-files-hidden-from-status');
+    }
+    if (git.untrackedRegenerableDirs.length > 0) {
+      reasons.push(
+        `untracked files not backed up (regenerable): ${git.untrackedRegenerableDirs.join(', ')}`,
+      );
     }
     if (preservedAssets.length > 0) {
       reasons.push('non-regenerable-assets');
@@ -1797,6 +2043,11 @@ function inspectCandidate(
     uncommittedChanges: [...git.uncommittedChanges],
     stagedFiles: [...git.stagedFiles],
     ignoredPaths: [...git.ignoredPaths],
+    untrackedFiles: [...git.untrackedFiles],
+    ignoredFiles: [...git.ignoredFiles],
+    hiddenTrackedFiles: [...git.hiddenTrackedFiles],
+    locked: git.locked,
+    ...(git.lockReason ? { lockReason: git.lockReason } : {}),
     unpushedCommits: git.unpushedCommits,
     mergedIntoRemote: git.mergedIntoRemote,
     headOnRemote: git.headOnRemote,
@@ -1889,13 +2140,19 @@ function buildReport(
   };
 }
 
-export function scanManagedWorktrees(options: ScanManagedWorktreesOptions): WorktreeCleanupReport {
-  const { ctx, entries } = inspectAllCandidates(options);
-  return buildReport(true, ctx, entries);
-}
-
 function sha256File(filePath: string): string {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  // Hash in chunks: readFileSync cannot load files over 2 GiB.
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const fd = openSync(filePath, 'r');
+  try {
+    for (let read = readSync(fd, buffer); read > 0; read = readSync(fd, buffer)) {
+      hash.update(buffer.subarray(0, read));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest('hex');
 }
 
 function slugify(input: string): string {
@@ -1918,6 +2175,36 @@ interface BackupAttemptResult {
   error?: string;
 }
 
+// Backups can hold secrets such as .env files, so only the owner may read them.
+const BACKUP_DIR_MODE = 0o700;
+const BACKUP_FILE_MODE = 0o600;
+
+/** Diffs tracked changes, ignoring user config that would make the patch unusable. */
+function diffTracked(worktreePath: string, gitPath: string, revision: 'HEAD' | '--cached'): Buffer {
+  const result = runGitBuffer(gitPath, worktreePath, [
+    'diff',
+    revision,
+    '--binary',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-color',
+  ]);
+  if (result.exit !== 0) {
+    throw new Error(`git diff ${revision} failed: ${result.stderr.trim() || 'unknown error'}`);
+  }
+  return result.stdout;
+}
+
+function preservedKind(entry: WorktreeCleanupEntry, relative: string): string {
+  if (entry.nonRegenerableAssets.includes(relative)) {
+    return 'preserved-asset';
+  }
+  if (entry.hiddenTrackedFiles.includes(relative)) {
+    return 'tracked-hidden';
+  }
+  return entry.ignoredFiles.includes(relative) ? 'ignored' : 'untracked';
+}
+
 async function createVerifiedBackup(
   entry: WorktreeCleanupEntry,
   ctx: ResolvedCleanupContext,
@@ -1936,18 +2223,29 @@ async function createVerifiedBackup(
     backupDir = path.join(backupRoot, `${baseName}-${suffix}`);
     suffix += 1;
   }
+  if (isPathInsideDirectory(canonicalPath(backupDir), canonicalPath(entry.path))) {
+    return { error: 'backup directory is inside the worktree being removed' };
+  }
   try {
-    mkdirSync(path.join(backupDir, 'preserved'), { recursive: true });
+    mkdirSync(path.join(backupDir, 'preserved'), { recursive: true, mode: BACKUP_DIR_MODE });
     const files: WorktreeBackupManifestFile[] = [];
-    const recordFile = (relativeToBackup: string, kind: string, source?: string): void => {
+    const symlinks: WorktreeBackupManifestSymlink[] = [];
+    const recordFile = (
+      relativeToBackup: string,
+      kind: string,
+      source?: { path: string; mode: number },
+    ): void => {
       const fullPath = path.join(backupDir, relativeToBackup);
+      chmodSync(fullPath, BACKUP_FILE_MODE);
       const bytes = statSync(fullPath).size;
       files.push({
         path: toSlashes(relativeToBackup),
         sha256: sha256File(fullPath),
         bytes,
         kind,
-        ...(source ? { source } : {}),
+        ...(source
+          ? { source: source.path, mode: (source.mode & 0o777).toString(8).padStart(4, '0') }
+          : {}),
       });
     };
 
@@ -1970,35 +2268,37 @@ async function createVerifiedBackup(
     }
 
     if (entry.dirty) {
-      const diffArgs = entry.head ? ['diff', 'HEAD', '--binary'] : ['diff', '--binary'];
-      const diffResult = runGitBuffer(gitPath, entry.path, diffArgs);
-      if (diffResult.exit !== 0) {
-        throw new Error(`git diff HEAD failed: ${diffResult.stderr.trim() || 'unknown error'}`);
-      }
-      writeFileSync(path.join(backupDir, 'uncommitted.patch'), diffResult.stdout);
+      const uncommitted = diffTracked(entry.path, gitPath, 'HEAD');
+      writeFileSync(path.join(backupDir, 'uncommitted.patch'), uncommitted);
       recordFile('uncommitted.patch', 'patch');
       if (entry.stagedFiles.length > 0) {
-        const stagedResult = runGitBuffer(gitPath, entry.path, ['diff', '--cached', '--binary']);
-        if (stagedResult.exit !== 0) {
-          throw new Error(
-            `git diff --cached failed: ${stagedResult.stderr.trim() || 'unknown error'}`,
-          );
-        }
-        writeFileSync(path.join(backupDir, 'staged.patch'), stagedResult.stdout);
+        const staged = diffTracked(entry.path, gitPath, '--cached');
+        writeFileSync(path.join(backupDir, 'staged.patch'), staged);
         recordFile('staged.patch', 'staged-patch');
       }
     }
 
-    for (const relative of entry.nonRegenerableAssets) {
+    const worktreeReal = canonicalPath(entry.path);
+    for (const relative of filesToPreserve(entry, entry.nonRegenerableAssets)) {
       const sourcePath = path.join(entry.path, relative);
-      const sourceReal = canonicalPath(sourcePath);
-      if (!isPathInsideDirectory(sourceReal, canonicalPath(entry.path))) {
-        throw new Error(`preserved asset escapes worktree: ${relative}`);
+      const sourceStat = lstatSync(sourcePath);
+      if (sourceStat.isSymbolicLink()) {
+        symlinks.push({ path: relative, target: readlinkSync(sourcePath) });
+        continue;
+      }
+      if (!sourceStat.isFile()) {
+        throw new Error(`not a regular file: ${relative}`);
+      }
+      if (!isPathInsideDirectory(canonicalPath(sourcePath), worktreeReal)) {
+        throw new Error(`preserved file escapes worktree: ${relative}`);
       }
       const destPath = path.join(backupDir, 'preserved', relative);
-      mkdirSync(path.dirname(destPath), { recursive: true });
-      copyFileSync(sourceReal, destPath);
-      recordFile(path.join('preserved', relative), 'preserved-asset', relative);
+      mkdirSync(path.dirname(destPath), { recursive: true, mode: BACKUP_DIR_MODE });
+      copyFileSync(sourcePath, destPath);
+      recordFile(path.join('preserved', relative), preservedKind(entry, relative), {
+        path: relative,
+        mode: sourceStat.mode,
+      });
     }
 
     const manifest: WorktreeBackupManifest = {
@@ -2009,9 +2309,13 @@ async function createVerifiedBackup(
       branch: entry.branch ?? null,
       files,
       entries: files,
+      symlinks,
     };
     const manifestPath = path.join(backupDir, 'manifest.json');
-    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: BACKUP_FILE_MODE,
+    });
 
     const info: WorktreeBackupInfo = {
       backupPath: backupDir,
@@ -2097,7 +2401,69 @@ async function verifyBackupOnDisk(
       }
     }
   }
-  return { ok: true };
+  try {
+    const mismatch = findUnbackedWork(info, manifest, ctx);
+    return mismatch ? { ok: false, error: mismatch } : { ok: true };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Re-inspects the live worktree and returns why the manifest does not cover it,
+ * or null when it does. Comparing against the worktree rather than the backup
+ * step's own file list also catches omissions and edits made during the backup.
+ */
+function findUnbackedWork(
+  info: Pick<WorktreeBackupInfo, 'entry' | 'worktreePath'>,
+  manifest: WorktreeBackupManifest,
+  ctx: ResolvedCleanupContext,
+): string | null {
+  const { entry, worktreePath } = info;
+  const git = inspectGit(worktreePath, ctx);
+  if (!git.ok) {
+    return `worktree could not be re-inspected: ${git.error ?? 'unknown error'}`;
+  }
+  if (git.head !== entry.head) {
+    return 'worktree HEAD moved during backup';
+  }
+  const shaByPath = new Map(manifest.files.map((file) => [file.path, file.sha256]));
+  const sha256 = (data: Buffer): string => createHash('sha256').update(data).digest('hex');
+  if (git.unpushedCommits > 0 && !shaByPath.has('repo.bundle')) {
+    return 'backup manifest is missing repo.bundle';
+  }
+  if (
+    git.dirty &&
+    shaByPath.get('uncommitted.patch') !== sha256(diffTracked(worktreePath, ctx.gitPath, 'HEAD'))
+  ) {
+    return 'backup does not match worktree: uncommitted.patch';
+  }
+  if (
+    git.stagedFiles.length > 0 &&
+    shaByPath.get('staged.patch') !== sha256(diffTracked(worktreePath, ctx.gitPath, '--cached'))
+  ) {
+    return 'backup does not match worktree: staged.patch';
+  }
+  const targetByPath = new Map(
+    (manifest.symlinks ?? []).map((symlink) => [symlink.path, symlink.target]),
+  );
+  for (const relative of filesToPreserve(git, entry.nonRegenerableAssets)) {
+    const sourcePath = path.join(worktreePath, relative);
+    if (lstatSync(sourcePath).isSymbolicLink()) {
+      if (targetByPath.get(relative) !== readlinkSync(sourcePath)) {
+        return `backup manifest is missing symlink: ${relative}`;
+      }
+      continue;
+    }
+    const backedUpSha = shaByPath.get(`preserved/${relative}`);
+    if (backedUpSha === undefined) {
+      return `backup manifest is missing file: ${relative}`;
+    }
+    if (backedUpSha !== sha256File(sourcePath)) {
+      return `worktree file changed during backup: ${relative}`;
+    }
+  }
+  return null;
 }
 
 function deriveMainRepoPath(entry: WorktreeCleanupEntry): string | null {
@@ -2117,13 +2483,59 @@ function deriveMainRepoPath(entry: WorktreeCleanupEntry): string | null {
   return null;
 }
 
+/** Returns why a worktree classified removable-clean no longer is, or null. */
+function findChangeSinceInspection(
+  entry: WorktreeCleanupEntry,
+  ctx: ResolvedCleanupContext,
+): string | null {
+  const git = inspectGit(entry.path, ctx);
+  if (!git.ok) {
+    return git.error ?? 'unknown error';
+  }
+  const unchanged =
+    git.head === entry.head &&
+    git.unpushedCommits === 0 &&
+    !git.dirty &&
+    filesToPreserve(git, []).length === 0;
+  return unchanged ? null : 'worktree changed since it was inspected';
+}
+
+interface RemovalResult {
+  removed: boolean;
+  error?: string;
+  /** Set when removal was refused for safety rather than having failed. */
+  skip?: 'skip-locked' | 'skip-uncertain';
+}
+
 function removeWorktreeEntry(
   entry: WorktreeCleanupEntry,
   ctx: ResolvedCleanupContext,
-): { removed: boolean; error?: string } {
+  backupManifest?: WorktreeBackupManifest,
+): RemovalResult {
   const targetPath = entry.path;
   if (!existsSync(targetPath)) {
     return { removed: true };
+  }
+  // Checked before every destructive step: git's own refusal must never be
+  // overridden for a worktree that was locked, or edited, after inspection.
+  const refuse = (): RemovalResult | null => {
+    const lock: WorktreeLock = entry.gitDir ? readWorktreeLock(entry.gitDir) : { locked: false };
+    if (lock.locked) {
+      return { removed: false, skip: 'skip-locked', error: describeLock(lock.reason) };
+    }
+    let change: string | null;
+    try {
+      change = backupManifest
+        ? findUnbackedWork({ entry, worktreePath: targetPath }, backupManifest, ctx)
+        : findChangeSinceInspection(entry, ctx);
+    } catch (error) {
+      change = error instanceof Error ? error.message : String(error);
+    }
+    return change ? { removed: false, skip: 'skip-uncertain', error: change } : null;
+  };
+  const refusedBeforeRemoval = refuse();
+  if (refusedBeforeRemoval) {
+    return refusedBeforeRemoval;
   }
   const mainRepo = deriveMainRepoPath(entry);
   const errors: string[] = [];
@@ -2135,12 +2547,20 @@ function removeWorktreeEntry(
     if (plain.stderr.trim()) {
       errors.push(plain.stderr.trim());
     }
+    const refusedBeforeForce = refuse();
+    if (refusedBeforeForce) {
+      return refusedBeforeForce;
+    }
     const forced = runGit(ctx.gitPath, mainRepo, ['worktree', 'remove', '--force', targetPath]);
     if (forced.exit === 0 && !existsSync(targetPath)) {
       return { removed: true };
     }
     if (forced.stderr.trim()) {
       errors.push(forced.stderr.trim());
+    }
+    const refusedBeforeDelete = refuse();
+    if (refusedBeforeDelete) {
+      return refusedBeforeDelete;
     }
   }
   try {
@@ -2160,6 +2580,26 @@ function removeWorktreeEntry(
   };
 }
 
+function applyRemoval(
+  entry: WorktreeCleanupEntry,
+  ctx: ResolvedCleanupContext,
+  backupManifest?: WorktreeBackupManifest,
+): void {
+  const removal = removeWorktreeEntry(entry, ctx, backupManifest);
+  entry.removed = removal.removed;
+  if (removal.removed) {
+    return;
+  }
+  if (removal.skip) {
+    entry.classification = removal.skip;
+  }
+  entry.error = removal.error;
+  entry.reasons.push(removal.skip === 'skip-locked' ? 'locked-worktree' : 'remove-failed');
+  if (removal.error) {
+    entry.reasons.push(removal.error);
+  }
+}
+
 export async function cleanupManagedWorktrees(
   options: CleanupManagedWorktreesOptions,
 ): Promise<WorktreeCleanupReport> {
@@ -2168,15 +2608,7 @@ export async function cleanupManagedWorktrees(
   if (!dryRun) {
     for (const entry of entries) {
       if (entry.classification === 'removable-clean') {
-        const removal = removeWorktreeEntry(entry, ctx);
-        entry.removed = removal.removed;
-        if (!removal.removed) {
-          entry.error = removal.error;
-          entry.reasons.push('remove-failed');
-          if (removal.error) {
-            entry.reasons.push(removal.error);
-          }
-        }
+        applyRemoval(entry, ctx);
       } else if (entry.classification === 'removable-after-backup') {
         const backup = await createVerifiedBackup(entry, ctx);
         if (backup.backupPath) {
@@ -2194,15 +2626,7 @@ export async function cleanupManagedWorktrees(
           continue;
         }
         entry.backupVerified = true;
-        const removal = removeWorktreeEntry(entry, ctx);
-        entry.removed = removal.removed;
-        if (!removal.removed) {
-          entry.error = removal.error;
-          entry.reasons.push('remove-failed');
-          if (removal.error) {
-            entry.reasons.push(removal.error);
-          }
-        }
+        applyRemoval(entry, ctx, backup.manifest);
       }
     }
   }

@@ -69,13 +69,38 @@ export function verdictCertifiedPrefixes(
   return derived.length > 0 ? derived : null;
 }
 
-/** Proof diagnosis for a certified Decision, or null when its certified tree is unchanged. */
+/**
+ * Whether the constraints now watch different paths in the certified repo than
+ * they did at certification. The certified tree says nothing about added paths.
+ */
+function watchedPathsChanged(
+  decision: Pick<DecisionRecord, 'constraint_ids' | 'verdict'>,
+  constraints: HardConstraint[],
+  githubRepoId: number,
+): boolean {
+  const verdict = decision.verdict;
+  if (!verdict?.certified_prefixes || verdict.github_repo_id !== githubRepoId) {
+    return false;
+  }
+  const certified = new Set(
+    verdict.certified_prefixes_from === 'scope' ? [] : verdict.certified_prefixes,
+  );
+  const current = decisionConstraintPaths(decision, constraints, githubRepoId);
+  return current.length !== certified.size || current.some((prefix) => !certified.has(prefix));
+}
+
+/** Proof diagnosis for a certified Decision, or null when what was certified still holds. */
 export function certifiedTreeDiagnosis(
-  decision: Pick<DecisionRecord, 'id' | 'verdict'>,
+  decision: Pick<DecisionRecord, 'id' | 'constraint_ids' | 'verdict'>,
+  constraints: HardConstraint[],
+  githubRepoId: number,
   currentTree: string | undefined,
 ): string | null {
   if (decision.verdict?.certified_prefixes?.length === 0) {
     return `PROOF pending CERTIFIED_PATHS_MISSING ${decision.id}`;
+  }
+  if (watchedPathsChanged(decision, constraints, githubRepoId)) {
+    return `PROOF pending CERTIFIED_PATHS_CHANGED ${decision.id}`;
   }
   const certified = decision.verdict?.certified_tree_sha;
   return certified && certified === currentTree
@@ -119,6 +144,9 @@ export function matchDecisionsForPull(args: {
   return matched;
 }
 
+const HEX_REF = /^[0-9a-f]+$/i;
+const ABBREVIATED_SHA_REF = /^[0-9a-f]{7,40}$/i;
+
 export function resolveContenderId(args: {
   decision: DecisionRecord;
   githubRepoId: number;
@@ -132,14 +160,30 @@ export function resolveContenderId(args: {
   const repoContenders = args.decision.contenders.filter(
     (contender) => contender.github_repo_id === args.githubRepoId,
   );
-  const byRef = repoContenders.find(
+  // Exact matches (branch, or full SHA compared case-insensitively) win
+  // across every contender before any abbreviated-SHA prefix is considered.
+  // An empty ref never matches.
+  const exact = repoContenders.find(
     (contender) =>
-      contender.ref === args.headBranch ||
-      contender.ref === args.headSha ||
-      args.headSha.startsWith(contender.ref),
+      contender.ref !== '' &&
+      (contender.ref === args.headBranch ||
+        contender.ref === args.headSha ||
+        (HEX_REF.test(contender.ref) &&
+          contender.ref.toLowerCase() === args.headSha.toLowerCase())),
   );
-  if (byRef) {
-    return byRef.id;
+  if (exact) {
+    return exact.id;
+  }
+  const headSha = args.headSha.toLowerCase();
+  const abbreviated = repoContenders.filter(
+    (contender) =>
+      ABBREVIATED_SHA_REF.test(contender.ref) && headSha.startsWith(contender.ref.toLowerCase()),
+  );
+  if (abbreviated.length === 1) {
+    return abbreviated[0]?.id ?? null;
+  }
+  if (abbreviated.length > 1) {
+    return null;
   }
   if (isRuling(args.decision)) {
     return defaultWinnerId(args.decision);

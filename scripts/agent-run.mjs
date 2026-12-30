@@ -128,19 +128,39 @@ function runAudit(cmdArgs) {
 
   try {
     const json = JSON.parse(stdout.trim());
-    const vulns = json?.metadata?.vulnerabilities || {};
-    const keys = ['info', 'low', 'moderate', 'high', 'critical'];
-    const counts = keys.map((k) => `${k}=${vulns[k] ?? 0}`).join(' ');
-    console.log(`audit: ${counts}`);
-    const advisories = json?.advisories || {};
-    for (const [key, adv] of Object.entries(advisories)) {
-      const severity = adv?.severity;
-      if (severity === 'high' || severity === 'critical') {
-        const id = adv?.id ?? key;
-        const title = adv?.title || '';
-        const moduleName = adv?.module_name || adv?.module || '';
-        console.log(`  ${severity} ${id} ${title} (${moduleName})`.trim());
+    if (json?.error) {
+      const error = json.error;
+      const code =
+        typeof error === 'object' && error !== null ? (error.code ?? error.name) : undefined;
+      const message =
+        typeof error === 'string'
+          ? error
+          : typeof error === 'object' && error !== null
+            ? error.message
+            : undefined;
+      const details = [code, message].filter(Boolean).join(' ');
+      console.log(details ? `audit failed: ${details}` : 'audit failed');
+    } else if (
+      json?.metadata?.vulnerabilities &&
+      typeof json.metadata.vulnerabilities === 'object' &&
+      !Array.isArray(json.metadata.vulnerabilities)
+    ) {
+      const vulns = json.metadata.vulnerabilities;
+      const keys = ['info', 'low', 'moderate', 'high', 'critical'];
+      const counts = keys.map((k) => `${k}=${vulns[k] ?? 0}`).join(' ');
+      console.log(`audit: ${counts}`);
+      const advisories = json?.advisories || {};
+      for (const [key, adv] of Object.entries(advisories)) {
+        const severity = adv?.severity;
+        if (severity === 'high' || severity === 'critical') {
+          const id = adv?.id ?? key;
+          const title = adv?.title || '';
+          const moduleName = adv?.module_name || adv?.module || '';
+          console.log(`  ${severity} ${id} ${title} (${moduleName})`.trim());
+        }
       }
+    } else if (stdout) {
+      process.stdout.write(stdout);
     }
   } catch {
     if (stdout) process.stdout.write(stdout);

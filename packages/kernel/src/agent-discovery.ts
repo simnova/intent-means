@@ -5,7 +5,7 @@ import path from 'node:path';
 
 export type CodingAgentId = 'claude' | 'codex' | 'grok' | 'opencode' | 'cursor' | 'antigravity';
 
-export type AgentAuthSource = 'local-subscription' | 'local-cli' | 'none';
+type AgentAuthSource = 'local-subscription' | 'local-cli' | 'none';
 
 export interface DiscoveredAgent {
   id: CodingAgentId;
@@ -26,7 +26,7 @@ export interface AgentDiscoveryReport {
   agents: DiscoveredAgent[];
 }
 
-export interface AgentProbeDeps {
+interface AgentProbeDeps {
   which: (command: string) => string | null | undefined;
   exists: (targetPath: string) => boolean;
   isNonEmptyFile: (targetPath: string) => boolean;
@@ -460,6 +460,25 @@ function isSignedJsonFile(deps: ResolvedDeps, targetPath: string): boolean {
   return deps.customExists && !deps.customIsNonEmptyFile && !deps.customReadJsonKeysOnly;
 }
 
+/**
+ * Signed-in check for OpenCode/Codex auth files: only a JSON object with at
+ * least one top-level key counts. Empty files, `{}`, JSON arrays and invalid
+ * JSON all yield no keys and are not signed in — file size alone never
+ * counts. The sole exception preserves the established fake-FS shape: a
+ * caller that supplies only the `exists` probe (neither size nor keys) keeps
+ * existence as its signed-in signal. Only key names are inspected; values
+ * are parsed transiently by the keys probe and never enter the report.
+ */
+function isSignedAuthJsonFile(deps: ResolvedDeps, targetPath: string): boolean {
+  if (safeJsonKeys(deps, targetPath).length > 0) {
+    return true;
+  }
+  if (!safeExists(deps, targetPath)) {
+    return false;
+  }
+  return deps.customExists && !deps.customIsNonEmptyFile && !deps.customReadJsonKeysOnly;
+}
+
 function safeRunVersion(deps: ResolvedDeps, binaryPath: string): string | null {
   try {
     const raw = deps.runVersion(binaryPath);
@@ -630,9 +649,10 @@ export function detectLocalAgents(deps?: Partial<AgentProbeDeps>): AgentDiscover
     }),
   );
 
-  // codex: PATH; signed in when ~/.codex/auth.json exists and is non-empty.
+  // codex: PATH; signed in when ~/.codex/auth.json is a JSON object with at
+  // least one top-level key.
   const codexBinary = safeWhich(resolved, 'codex');
-  const codexSigned = isSignedJsonFile(resolved, path.join(home, '.codex', 'auth.json'));
+  const codexSigned = isSignedAuthJsonFile(resolved, path.join(home, '.codex', 'auth.json'));
   agents.push(
     buildAgent({
       id: 'codex',
@@ -662,16 +682,15 @@ export function detectLocalAgents(deps?: Partial<AgentProbeDeps>): AgentDiscover
     }),
   );
 
-  // opencode: PATH or ~/.opencode/bin/opencode; signed in when an auth file
-  // is non-empty or the config directory exists.
+  // opencode: PATH or ~/.opencode/bin/opencode; signed in only when the auth
+  // file is a JSON object with at least one top-level key. The config
+  // directory alone means installed but not signed in.
   const opencodeAuth = path.join(home, '.local', 'share', 'opencode', 'auth.json');
-  const opencodeConfigDir = path.join(home, '.config', 'opencode');
   const opencodeFallback = path.join(home, '.opencode', 'bin', 'opencode');
   const opencodeBinary =
     safeWhich(resolved, 'opencode') ??
     (safeExists(resolved, opencodeFallback) ? opencodeFallback : null);
-  const opencodeSigned =
-    isSignedJsonFile(resolved, opencodeAuth) || safeExists(resolved, opencodeConfigDir);
+  const opencodeSigned = isSignedAuthJsonFile(resolved, opencodeAuth);
   agents.push(
     buildAgent({
       id: 'opencode',

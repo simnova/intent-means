@@ -1,17 +1,11 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import {
-  isTaskDeferred,
-  isTaskOpen,
-  LanTeamClient,
-  type LanTeamServer,
-  rankTasks,
-  startLanTeamServer,
-} from '@intentmeans/kernel';
+import { LanTeamClient } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
 // @ts-expect-error root .mjs script has no declaration file
 import * as lanTeam from '../../../scripts/lan-team.mjs';
+import { type LanTeamServer, startLanTeamServer } from './helpers/lan-server.js';
 
 const {
   buildScoutPrompt,
@@ -62,22 +56,36 @@ async function joinWorker(serverUrl: string, ownerToken: string, label: string) 
 }
 
 describe('deferred/hold task status and expired-lease auto-reclamation', () => {
-  it('excludes deferred and hold tasks from isTaskOpen and rankTasks', () => {
-    const t1 = { id: 't1', status: 'deferred', priority: 90, assignedNodeId: null };
-    const t2 = { id: 't2', status: 'hold', priority: 80, assignedNodeId: null };
-    const t3 = { id: 't3', status: 'open', priority: 20, assignedNodeId: null };
-    const tasks = [t1, t2, t3];
-    expect(isTaskDeferred(t1)).toBe(true);
-    expect(isTaskDeferred(t2)).toBe(true);
-    expect(isTaskDeferred(t3)).toBe(false);
-    expect(isTaskOpen(t1)).toBe(false);
-    expect(isTaskOpen(t2)).toBe(false);
-    expect(isTaskOpen(t3)).toBe(true);
-
-    const ranked = rankTasks(tasks, {
-      suitableFor: { nodeId: 'node_1', agents: ['opencode'], capabilities: ['opencode'] },
-    });
-    expect(ranked.map((t) => t.id)).toEqual(['t3']);
+  it('never offers deferred and hold tasks to a worker', async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), 'lan-supervisor-deferred-'));
+    tempDirs.push(dataDir);
+    const server = await startLanTeamServer({ dataDir, port: 0, projects: ['p'] });
+    servers.push(server);
+    const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
+    const owner = new LanTeamClient({ serverUrl: server.url, token: ownerToken });
+    for (const [status, priority] of [
+      ['deferred', 90],
+      ['hold', 80],
+      ['open', 20],
+    ] as const) {
+      await owner.request('/api/lan/projects/p/tasks', {
+        method: 'POST',
+        body: { title: status, status, priority },
+      });
+    }
+    const suitable = (await owner.request(
+      '/api/lan/projects/p/tasks?suitable=1&agents=opencode',
+    )) as {
+      tasks: Array<{ title: string }>;
+    };
+    expect(suitable.tasks.map((task) => task.title)).toEqual(['open']);
+    const claimNext = async () =>
+      (await owner.request('/api/lan/projects/p/tasks/claim-next', {
+        method: 'POST',
+        body: { agents: ['opencode'] },
+      })) as { claimed: boolean; task: { title: string } | null };
+    expect((await claimNext()).task?.title).toBe('open');
+    expect((await claimNext()).claimed).toBe(false);
   });
 
   it('skips deferred/hold tasks in claimNextTask, counts them in overview, and auto-reclaims expired leases', async () => {
@@ -213,6 +221,17 @@ describe('lan-team.mjs scout and adaptive concurrency helpers', () => {
     });
     expect(d3.shouldRun).toBe(false);
     expect(d3.reason).toBe('above_low_water_mark');
+  });
+
+  it('stops scouting while open PRs wait for review, but not when the count is unknown', () => {
+    const base = { tasks: [], nowMs: 100_000, maxOpenPrs: 10 };
+    expect(shouldScoutReplenish({ ...base, openPrCount: 10 })).toMatchObject({
+      shouldRun: false,
+      budget: 0,
+      reason: 'pr_backlog',
+    });
+    expect(shouldScoutReplenish({ ...base, openPrCount: 9 }).shouldRun).toBe(true);
+    expect(shouldScoutReplenish({ ...base, openPrCount: null }).shouldRun).toBe(true);
   });
 
   it('scales concurrency up on healthy demand and throttles back on load/failures/conflicts', () => {
@@ -456,6 +475,21 @@ describe('tiered manager delegation, runner command building, and heartbeat agen
       '/Volumes/files/src/openclinxr',
       '/Users/patrick/.opencode/bin/opencode',
     ]);
+  });
+
+  it('lets the scout create nothing, and shows it the rejected PRs', () => {
+    const sp = buildScoutPrompt({
+      project: 'intent-means',
+      missionText: '{}',
+      budget: 4,
+      configPath: '/tmp/cfg.json',
+      clientScriptPath: '/tmp/lan-client.mjs',
+      rejectedPrs: '[{"number":183,"title":"keep newer bootstrap"}]',
+    });
+    expect(sp).toContain('Create between 0 and 4');
+    expect(sp).toContain('Never create a task that only adds tests');
+    expect(sp).not.toContain('narrow unit tests');
+    expect(sp.slice(sp.indexOf('## PRs Closed Without Merging'))).toContain('"number":183');
   });
 
   it('includes tiered delegation instructions in buildScoutPrompt', () => {

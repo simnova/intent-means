@@ -238,11 +238,21 @@ export function normalizeStringList(raw: unknown, maxItems = 25, maxLen = 400): 
       continue;
     }
     const trimmed = item.trim();
-    if (trimmed === '' || trimmed.length > maxLen || seen.has(trimmed)) {
+    if (trimmed === '') {
       continue;
     }
-    seen.add(trimmed);
-    out.push(trimmed);
+    let normalized = trimmed;
+    if (trimmed.length > maxLen) {
+      if (maxLen < 1) {
+        continue;
+      }
+      normalized = `${trimmed.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+    }
+    if (seen.has(normalized)) {
+      continue;
+    }
+    seen.add(normalized);
+    out.push(normalized);
     if (out.length >= maxItems) {
       break;
     }
@@ -360,23 +370,28 @@ export function assessTaskStall(
     reasons.push('lease_expired');
   }
 
-  const progressAnchorIso =
-    typeof task.lastProgressAt === 'string' && task.lastProgressAt.trim() !== ''
-      ? task.lastProgressAt
-      : typeof latestProgress?.createdAt === 'string'
-        ? latestProgress.createdAt
-        : typeof task.claimedAt === 'string'
-          ? task.claimedAt
-          : null;
+  // Anchor on the latest valid claim/progress timestamp so a fresh claimant
+  // is not blamed for silence that predates the current claim. lastProgressAt
+  // is never cleared on release/reclaim, so it may be older than claimedAt.
+  let progressAnchorMs: number | null = null;
+  for (const candidate of [task.claimedAt, task.lastProgressAt, latestProgress?.createdAt]) {
+    if (typeof candidate !== 'string' || candidate.trim() === '') {
+      continue;
+    }
+    const candidateMs = Date.parse(candidate);
+    if (
+      Number.isFinite(candidateMs) &&
+      (progressAnchorMs === null || candidateMs > progressAnchorMs)
+    ) {
+      progressAnchorMs = candidateMs;
+    }
+  }
 
   let msSinceLastProgress: number | null = null;
-  if (progressAnchorIso !== null) {
-    const anchorMs = Date.parse(progressAnchorIso);
-    if (Number.isFinite(anchorMs)) {
-      msSinceLastProgress = Math.max(0, nowMs - anchorMs);
-      if (msSinceLastProgress >= noProgressMs) {
-        reasons.push('no_progress');
-      }
+  if (progressAnchorMs !== null) {
+    msSinceLastProgress = Math.max(0, nowMs - progressAnchorMs);
+    if (msSinceLastProgress >= noProgressMs) {
+      reasons.push('no_progress');
     }
   }
 

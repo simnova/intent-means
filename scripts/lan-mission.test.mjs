@@ -3,8 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { LanTeamClient, startLanTeamServer } from '../packages/kernel/dist/index.js';
+import { LanTeamClient } from '../packages/kernel/dist/index.js';
 import { attachMissionBriefs } from './lan-mission.mjs';
+import { startLanTeamServer } from './lan-test-server.mjs';
 
 function seedHierarchy(dataDir) {
   const hierarchy = {
@@ -265,16 +266,20 @@ describe('lan-mission mission briefs', () => {
     assert.ok(typeof ctx.missionBrief.briefText === 'string');
   });
 
-  it('new task without intent gets default link', async () => {
+  it('new task without intent gets default link', async (t) => {
     const task = await owner.createTask('intent-means', { title: 'Needs default link' });
-    // give the async post-create hook a moment
-    await new Promise((r) => setTimeout(r, 150));
-    const dataDir = path.join(tmpDir, 'server');
-    const hierarchy = JSON.parse(readFileSync(path.join(dataDir, 'intent-hierarchy.json'), 'utf8'));
     const key = `intent-means::${task.id}`;
-    assert.ok(hierarchy.taskLinks[key], 'expected explicit default link');
-    assert.equal(hierarchy.taskLinks[key].intentId, 'intent:prj_intentmeans');
-    assert.equal(hierarchy.taskLinks[key].linkedBy, 'mission-briefs-default');
+    let link;
+    await t.waitFor(
+      async () => {
+        const hierarchy = await owner.request('/api/lan/projects/intent-means/intents/hierarchy');
+        link = hierarchy.taskLinks[key];
+        assert.ok(link, 'expected explicit default link');
+      },
+      { timeout: 5000 },
+    );
+    assert.equal(link.intentId, 'intent:prj_intentmeans');
+    assert.equal(link.linkedBy, 'mission-briefs-default');
   });
 
   it('notify-changes notifies only affected active tasks', async () => {

@@ -17,22 +17,22 @@ importers:
         specifier: ^0.6.3
         version: 0.6.3
       '@intentmeans/admin':
-        specifier: workspace:*
+        specifier: link:apps/admin
         version: link:apps/admin
       '@intentmeans/api':
-        specifier: workspace:*
+        specifier: link:apps/api
         version: link:apps/api
       '@intentmeans/db':
-        specifier: workspace:*
+        specifier: link:packages/db
         version: link:packages/db
       '@intentmeans/engine':
-        specifier: workspace:*
+        specifier: link:packages/engine
         version: link:packages/engine
       '@intentmeans/github':
-        specifier: workspace:*
+        specifier: link:packages/github
         version: link:packages/github
       '@intentmeans/kernel':
-        specifier: workspace:*
+        specifier: link:packages/kernel
         version: link:packages/kernel
       next:
         specifier: ^16.5.3
@@ -291,6 +291,9 @@ importers:
       canonicalize:
         specifier: ^5.1.0
         version: 5.1.0
+      oxc-parser:
+        specifier: ^0.162.0
+        version: 0.162.0
     devDependencies:
       '@intentmeans/config-rolldown':
         specifier: workspace:*

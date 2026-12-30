@@ -1,5 +1,4 @@
 import { createHmac } from 'node:crypto';
-import { createDb } from '@intentmeans/db';
 import {
   createRuntime,
   handleHttpTool,
@@ -10,6 +9,7 @@ import {
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openTestDb } from './helpers/db.js';
 
 const LOSER_SHA = 'a'.repeat(40);
 const WINNER_SHA = 'b'.repeat(40);
@@ -22,6 +22,7 @@ type Verdict = {
   winner_id: string;
   certified_tree_sha: string;
   certified_prefixes?: string[];
+  certified_prefixes_from?: string;
 };
 
 describe('certified Decision paths', () => {
@@ -30,9 +31,10 @@ describe('certified Decision paths', () => {
   let ownerToken: string;
   let workerToken: string;
   let delivery = 0;
+  let intentVersion = 0;
 
   beforeEach(async () => {
-    const db = await createDb({ usePglite: true });
+    const db = await openTestDb();
     github = new FakeGithubClient();
     github.seedUser('oauth-owner', { id: 1, login: 'owner' });
     github.seedRepo({
@@ -175,12 +177,23 @@ describe('certified Decision paths', () => {
     expect((await evaluateGroup()).diagnosis).toContain(`CONTENDER_DRIFTED ${id}`);
   });
 
-  it('keeps the certified paths when a constraint is edited afterwards', async () => {
+  it('asks for certification again while the watched paths differ from the certified ones', async () => {
     const id = await openDecision(['C-1']);
-    await claim(id, 2, LOSER_PATH);
-    expect((await certify(id)).certified_prefixes).toEqual([WINNER_PATH]);
-    // Still matches the change, but re-deriving would hash a different path.
-    await upsertIntent(1, 'packages/');
+    await claim(id, 2, 'packages/');
+    expect(await certify(id)).toMatchObject({
+      certified_prefixes: [WINNER_PATH],
+      certified_prefixes_from: 'constraints',
+    });
+    // No certified file changes in any of these; only the watched list does.
+    for (const watched of [[WINNER_PATH, LOSER_PATH], ['packages/'], []]) {
+      await setWatchPaths(watched);
+      const pr = await evaluatePr(2, 'opt-2', WINNER_SHA, 'packages/beta/x.ts');
+      for (const row of [pr, await evaluateGroup()]) {
+        expect(row.proof_status).toBe('pending');
+        expect(row.diagnosis).toContain(`CERTIFIED_PATHS_CHANGED ${id}`);
+      }
+    }
+    await setWatchPaths([WINNER_PATH]);
     expect(await evaluateGroup()).toMatchObject({ proof_status: 'verified' });
   });
 
@@ -263,7 +276,8 @@ describe('certified Decision paths', () => {
   }
 
   // The constraint has no surface, so only the Decision can hold proof back.
-  async function upsertIntent(version: number, constraintPrefix: string) {
+  async function upsertIntent(version: number, ...constraintPrefixes: string[]) {
+    intentVersion = version + 1;
     await call('upsert_intent', {
       expected_intent_version: version,
       purpose: 'Ship',
@@ -281,7 +295,7 @@ describe('certified Decision paths', () => {
         {
           id: 'C-1',
           invariant: 'Beta stays reviewed',
-          watch_paths: [{ github_repo_id: 11, prefix: constraintPrefix }],
+          watch_paths: constraintPrefixes.map((prefix) => ({ github_repo_id: 11, prefix })),
           surface: null,
           blocks_merge: false,
           status: 'active',
@@ -290,6 +304,10 @@ describe('certified Decision paths', () => {
       forbidden: [],
       unlocked: [],
     });
+  }
+
+  async function setWatchPaths(prefixes: string[]) {
+    await upsertIntent(intentVersion, ...prefixes);
   }
 
   async function openDecision(constraintIds: string[] = []): Promise<string> {
@@ -360,7 +378,7 @@ describe('certified Decision paths', () => {
 
   async function forgetPrefixes(id: string) {
     await runtime.db.query(
-      `UPDATE decisions SET verdict = verdict - 'certified_prefixes' WHERE id = $1`,
+      `UPDATE decisions SET verdict = verdict - 'certified_prefixes' - 'certified_prefixes_from' WHERE id = $1`,
       [id],
     );
   }

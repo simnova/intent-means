@@ -2,6 +2,8 @@ name: ci
 
 on:
   pull_request:
+  # The merge queue tests each pull request together with those ahead of it.
+  merge_group:
   push:
     branches: [main]
 
@@ -40,9 +42,11 @@ jobs:
       - name: typecheck (affected)
         if: github.event_name == 'pull_request'
         run: pnpm run typecheck:affected
+      # Two packages at a time: with all of them at once, the database tests
+      # compete for the runner's CPU and pass their time limits.
       - name: test (affected)
         if: github.event_name == 'pull_request'
-        run: pnpm run test:affected
+        run: pnpm run test:affected --concurrency=2
       - name: build (affected)
         if: github.event_name == 'pull_request'
         run: pnpm run build:affected
@@ -62,19 +66,19 @@ jobs:
         if: github.event_name == 'pull_request'
         run: pnpm run hygiene
 
-      # Push to main: full verification
+      # Merge queue and push to main: full verification
       - name: typecheck
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         run: pnpm typecheck
       - name: lint (full)
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         run: pnpm lint
       - name: test (full)
-        if: github.event_name == 'push'
-        run: pnpm test
+        if: github.event_name != 'pull_request'
+        run: pnpm test --concurrency=2
       - name: build (full)
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         run: pnpm build
       - name: hygiene (full)
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         run: pnpm run hygiene

@@ -148,13 +148,20 @@ async function requireActiveContext(
   db: SqlClient,
   projectId: string,
   contextKey: string,
+  termStatus: GlossaryTerm['status'],
 ): Promise<void> {
-  const rows = await db.query(
-    `SELECT context_key FROM bounded_contexts WHERE project_id = $1 AND context_key = $2`,
+  const rows = await db.query<{ status: string }>(
+    `SELECT status FROM bounded_contexts WHERE project_id = $1 AND context_key = $2`,
     [projectId, contextKey],
   );
   if (!rows[0]) {
     throw new IntentMeansError('NOT_FOUND', `Unknown bounded context ${contextKey}`);
+  }
+  if (termStatus === 'active' && rows[0].status !== 'active') {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      `Bounded context ${contextKey} is archived; active glossary terms require an active bounded context`,
+    );
   }
 }
 
@@ -253,7 +260,12 @@ export async function upsertGlossaryTerm(
   requireOwner(principal);
   const parsed = parseGlossaryTermInput(asObject(bodyUnknown ?? {}));
   if (parsed.bounded_context_key) {
-    await requireActiveContext(runtime.db, principal.projectId, parsed.bounded_context_key);
+    await requireActiveContext(
+      runtime.db,
+      principal.projectId,
+      parsed.bounded_context_key,
+      parsed.status,
+    );
   }
   await runtime.db.query(
     `INSERT INTO glossary_terms (
