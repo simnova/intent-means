@@ -537,6 +537,17 @@ export function AdminProjectPage({
     setError(null);
     try {
       await revokeProjectToken(projectId, tokenId);
+      setTokens((current) =>
+        current.map((t) =>
+          t.id === tokenId
+            ? {
+                ...t,
+                status: 'revoked' as const,
+                revoked_at: t.revoked_at ?? new Date().toISOString(),
+              }
+            : t,
+        ),
+      );
       await load();
     } catch (e) {
       setError(errorMessage(e));
@@ -589,6 +600,17 @@ export function AdminProjectPage({
     setError(null);
     try {
       await revokeProjectInvite(projectId, inviteId);
+      setInvites((current) =>
+        current.map((inv) =>
+          inv.id === inviteId
+            ? {
+                ...inv,
+                status: 'revoked' as const,
+                revoked_at: inv.revoked_at ?? new Date().toISOString(),
+              }
+            : inv,
+        ),
+      );
       await load();
     } catch (e) {
       setError(errorMessage(e));
