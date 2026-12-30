@@ -165,6 +165,14 @@ function parseJson(text: string): unknown {
   }
 }
 
+function isJsonContentType(response: Response): boolean {
+  const media =
+    (response.headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return (
+    media === 'application/json' || (media.startsWith('application/') && media.endsWith('+json'))
+  );
+}
+
 /** A short plain-text error is worth showing; an HTML error page is not. */
 function plainErrorText(response: Response, text: string): string {
   const isHtml = /html/i.test(response.headers.get('content-type') ?? '') || text.startsWith('<');
@@ -186,7 +194,8 @@ async function parse(response: Response): Promise<unknown> {
   const body = parseJson(text);
   if (!response.ok) {
     const message = jsonErrorMessage(body);
-    const plain = body === undefined ? plainErrorText(response, text) : '';
+    const plain =
+      body === undefined && !isJsonContentType(response) ? plainErrorText(response, text) : '';
     throw new Error(message || plain || `HTTP ${response.status}`);
   }
   return body === undefined ? {} : body;

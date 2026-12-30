@@ -73,6 +73,29 @@ describe('what the admin app shows when the API answers with an error', () => {
     openWithSessionResponse(new Response(JSON.stringify({ message }), { status: 500 }));
     expect(await screen.findByText(message)).toBeInTheDocument();
   });
+
+  it.each([
+    [
+      'a truncated application/json body with charset',
+      new Response('{"message":"SENTINEL', {
+        status: 500,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      }),
+      'SENTINEL',
+    ],
+    [
+      'a truncated application/problem+json body with charset',
+      new Response('{"error":"SENTINEL', {
+        status: 502,
+        headers: { 'content-type': 'application/problem+json; charset=utf-8' },
+      }),
+      'SENTINEL',
+    ],
+  ])('falls back to status for %s and hides the sentinel', async (_name, response, sentinel) => {
+    openWithSessionResponse(response);
+    expect(await screen.findByText(`HTTP ${response.status}`)).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(sentinel))).not.toBeInTheDocument();
+  });
 });
 
 describe('what the admin app shows when the session response is malformed', () => {
