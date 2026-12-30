@@ -764,6 +764,10 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         placeholder="C-UX-ANTI-SLOP, C-UX-EVIDENCE-SCARCITY"
                         data-testid="invite-closer-constraint-ids"
                         disabled={inviteSubmitting}
+                        required
+                        aria-describedby={
+                          !closerScopeComplete ? 'invite-closer-scope-hint' : undefined
+                        }
                       />
                     </div>
                   </div>
@@ -780,12 +784,20 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
                         placeholder="owner_review"
                         data-testid="invite-closer-surfaces"
                         disabled={inviteSubmitting}
+                        required
+                        aria-describedby={
+                          !closerScopeComplete ? 'invite-closer-scope-hint' : undefined
+                        }
                       />
                     </div>
                   </div>
                 </div>
                 {!closerScopeComplete ? (
-                  <p className="mono" data-testid="invite-closer-scope-hint">
+                  <p
+                    className="mono"
+                    id="invite-closer-scope-hint"
+                    data-testid="invite-closer-scope-hint"
+                  >
                     Both constraint IDs and surfaces are required for a Delegated Closer.
                   </p>
                 ) : null}
