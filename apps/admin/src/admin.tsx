@@ -573,6 +573,7 @@ export function AdminProjectPage({
       await createProjectInvite(projectId, body);
       await load();
       setInviteLogin('');
+      setInviteRole('worker');
       setInviteConstraintIds('');
       setInviteSurfaces('');
     } catch (e) {

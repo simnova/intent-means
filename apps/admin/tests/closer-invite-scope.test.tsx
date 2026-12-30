@@ -37,7 +37,10 @@ function inviteResponse(fixture: InviteFixture) {
   };
 }
 
-function installFetch(invites: InviteFixture[] = []) {
+function installFetch(
+  invites: InviteFixture[] = [],
+  options?: { invitePost?: () => Promise<Response> },
+) {
   const calls: RecordedCall[] = [];
 
   vi.stubGlobal(
@@ -88,6 +91,7 @@ function installFetch(invites: InviteFixture[] = []) {
         return json({ project_id: 'prj_demo', invites: invites.map(inviteResponse) });
       }
       if (url.endsWith('/invites') && method === 'POST') {
+        if (options?.invitePost) return options.invitePost();
         const posted = body as {
           github_login: string;
           role: string;
@@ -237,6 +241,61 @@ describe('delegated closer invite scope', () => {
       expect(invitePosts(calls)).toHaveLength(1);
     });
     expect(invitePosts(calls)[0]?.body).toEqual({ github_login: 'alice', role });
+  });
+
+  it('sends owner then worker without scope for consecutive invites without reselecting the role', async () => {
+    const calls = installFetch();
+    const user = userEvent.setup();
+    await renderProjectPage();
+
+    await user.type(screen.getByTestId('invite-login'), 'alice');
+    await user.selectOptions(screen.getByTestId('invite-role'), 'owner');
+    await user.click(screen.getByTestId('invite-submit'));
+
+    await waitFor(() => {
+      expect(invitePosts(calls)).toHaveLength(1);
+    });
+    expect(invitePosts(calls)[0]?.body).toEqual({ github_login: 'alice', role: 'owner' });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('invite-login')).toHaveValue('');
+    });
+    expect(screen.getByTestId('invite-role')).toHaveValue('worker');
+
+    // The owner invites alice, then types bob's login without touching the
+    // role selector: the second invite must not stay privileged.
+    await user.type(screen.getByTestId('invite-login'), 'bob');
+    await user.click(screen.getByTestId('invite-submit'));
+
+    await waitFor(() => {
+      expect(invitePosts(calls)).toHaveLength(2);
+    });
+    expect(invitePosts(calls)[1]?.body).toEqual({ github_login: 'bob', role: 'worker' });
+  });
+
+  it('keeps the login and owner role after a failed invite POST', async () => {
+    const calls = installFetch([], {
+      invitePost: async () => json({ message: 'Invite failed' }, 500),
+    });
+    const user = userEvent.setup();
+    await renderProjectPage();
+
+    await user.type(screen.getByTestId('invite-login'), 'alice');
+    await user.selectOptions(screen.getByTestId('invite-role'), 'owner');
+    await user.click(screen.getByTestId('invite-submit'));
+
+    await waitFor(() => {
+      expect(invitePosts(calls)).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('admin-project-error')).toHaveTextContent('Invite failed');
+    });
+
+    // Failure preserves the draft so the owner can retry unchanged.
+    expect(screen.getByTestId('invite-login')).toHaveValue('alice');
+    expect(screen.getByTestId('invite-role')).toHaveValue('owner');
+    expect(screen.getByTestId('invite-role')).not.toBeDisabled();
+    expect(screen.getByTestId('invite-submit')).toBeEnabled();
   });
 
   it('renders scoped, unscoped and non-closer invites in the table', async () => {
