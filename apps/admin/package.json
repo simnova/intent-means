@@ -29,6 +29,7 @@
     "vitest": "^5.1.2"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./closer-binding": "./src/closer-binding.ts"
   }
 }
