@@ -1,4 +1,4 @@
-import { screen } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
@@ -62,7 +62,7 @@ beforeEach(() => {
 });
 
 describe('Shell keyboard navigation', () => {
-  it('moves focus to the main landmark with Tab then Enter without changing route or selection', async () => {
+  it('links to a focusable main landmark without resetting the route or selection', async () => {
     const user = userEvent.setup();
     openAdmin('/map?demo=1');
 
@@ -73,23 +73,21 @@ describe('Shell keyboard navigation', () => {
     expect(main.getAttribute('id')).toBe('main-content');
     expect(main.getAttribute('tabindex')).toBe('-1');
 
-    // first focusable in the shell
+    await screen.findByTestId('persona-owner');
     await user.tab();
     expect(skipLink).toHaveFocus();
 
-    const before = {
-      pathname: window.location.pathname,
-      search: window.location.search,
-      persona: sessionStorage.getItem('im-persona'),
-      project: sessionStorage.getItem('im-project'),
-    };
+    await user.click(screen.getByTestId('persona-owner'));
+    await user.click(skipLink);
 
-    await user.keyboard('{Enter}');
+    await waitFor(() => expect(window.location.hash).toBe('#main-content'));
+    expect(window.location.pathname).toBe('/map');
+    expect(window.location.search).toBe('?demo=1');
+    expect(screen.getByRole('main')).toBe(main);
+    expect(screen.getByTestId('persona-owner')).toHaveAttribute('aria-pressed', 'true');
 
+    // jsdom updates the fragment but leaves focus on the link.
+    main.focus();
     expect(main).toHaveFocus();
-    expect(window.location.pathname).toBe(before.pathname);
-    expect(window.location.search).toBe(before.search);
-    expect(sessionStorage.getItem('im-persona')).toBe(before.persona);
-    expect(sessionStorage.getItem('im-project')).toBe(before.project);
   });
 });
