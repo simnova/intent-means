@@ -489,15 +489,21 @@ export async function handleWebhook(
     } else if (eventType === 'merge_group') {
       const mergeGroup = asRecord(payload.merge_group);
       const headSha = typeof mergeGroup?.head_sha === 'string' ? mergeGroup.head_sha : null;
-      const baseBranch =
-        typeof mergeGroup?.base_ref === 'string'
-          ? mergeGroup.base_ref.replace('refs/heads/', '')
-          : asString(repo.default_branch);
-      const baseSha =
-        typeof mergeGroup?.base_sha === 'string' && mergeGroup.base_sha !== ''
-          ? mergeGroup.base_sha
-          : null;
-      if (headSha) {
+      const action = typeof payload.action === 'string' ? payload.action : '';
+      if (headSha && action === 'destroyed') {
+        await runtime.db.query(
+          `DELETE FROM merge_group_evaluations WHERE project_id = $1 AND github_repo_id = $2 AND head_sha = $3`,
+          [asString(repo.project_id), asNumber(repo.github_repo_id), headSha],
+        );
+      } else if (headSha) {
+        const baseBranch =
+          typeof mergeGroup?.base_ref === 'string'
+            ? mergeGroup.base_ref.replace('refs/heads/', '')
+            : asString(repo.default_branch);
+        const baseSha =
+          typeof mergeGroup?.base_sha === 'string' && mergeGroup.base_sha !== ''
+            ? mergeGroup.base_sha
+            : null;
         await runtime.db.query(
           `INSERT INTO merge_group_evaluations (github_repo_id, head_sha, project_id, base_branch, base_sha, needs_eval, eval_generation, next_run_at)
          VALUES ($1,$2,$3,$4,$5,true,1,now())
