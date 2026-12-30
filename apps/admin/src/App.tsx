@@ -84,8 +84,20 @@ function Shell({
   setDogfoodProject: (project: DogfoodProject) => void;
 }) {
   const location = useLocation();
+  const mainRef = useRef<HTMLElement>(null);
   return (
     <div className="shell">
+      {/* biome-ignore lint/a11y/useValidAnchor: skip link needs a focus-managing click handler while keeping anchor semantics */}
+      <a
+        className="skip-link"
+        href="#main-content"
+        onClick={(event) => {
+          event.preventDefault();
+          mainRef.current?.focus();
+        }}
+      >
+        Skip to main content
+      </a>
       <header className="topbar">
         <div className="brand">
           <CaliperMark />
@@ -146,7 +158,9 @@ function Shell({
             </Link>
           ))}
         </nav>
-        {children}
+        <main id="main-content" ref={mainRef} tabIndex={-1}>
+          {children}
+        </main>
       </div>
       <footer className="footer">
         Token spec · 14 bound color variants · Inter / PT Mono / PT Serif · Zero AI gradients or

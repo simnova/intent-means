@@ -44,6 +44,32 @@ a {
   display: flex;
   flex-direction: column;
 }
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: auto;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.skip-link:focus,
+.skip-link:focus-visible {
+  position: fixed;
+  left: 12px;
+  top: 12px;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  padding: 10px 14px;
+  background: var(--fi-cartridge);
+  color: var(--fi-carbon);
+  border: 2px solid var(--fi-orange);
+  z-index: 1000;
+  font-family: "PT Mono", monospace;
+  font-size: 12px;
+  text-decoration: none;
+}
 .topbar {
   display: flex;
   align-items: center;
