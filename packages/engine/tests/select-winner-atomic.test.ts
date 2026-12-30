@@ -308,11 +308,12 @@ describe('select_winner settlement is atomic', () => {
         expect(body.decision.budget?.max_rounds).toBe(4);
       }
       const evidence = await runtime.db.query(
-        `SELECT id, result FROM evidence WHERE project_id = $1 AND id = $2`,
+        `SELECT id, result, summary FROM evidence WHERE project_id = $1 AND id = $2`,
         [projectId, body.evidence_id],
       );
       expect(evidence).toHaveLength(1);
       expect(evidence[0]?.result).toBe(outcome.evidenceResult);
+      expect(evidence[0]?.summary).toBe('closer verdict');
     }
   });
 
