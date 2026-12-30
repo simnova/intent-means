@@ -1225,6 +1225,40 @@ function selectedDecision(decisions: ConsoleDecision[], selectedId: string | nul
   return decisions.find((item) => item.id === selectedId) ?? defaultDecision(decisions);
 }
 
+// Only open and awaiting_real_surface Decisions are open Cage Matches.
+// Settled ones must be named by their real status, never called open.
+function ownerHeading(decision: ConsoleDecision | undefined) {
+  if (!decision) {
+    return 'No open Cage Match decisions';
+  }
+  if (decision.status === 'open' || decision.status === 'awaiting_real_surface') {
+    return `${decision.id} · Open Cage Match`;
+  }
+  if (decision.status === 'certified') {
+    return `${decision.id} · Certified`;
+  }
+  if (decision.status === 'retired') {
+    return `${decision.id} · Retired`;
+  }
+  if (decision.status === 'revisit_flagged') {
+    return `${decision.id} · Flagged for revisit`;
+  }
+  return `${decision.id} · ${decision.status}`;
+}
+
+// Certified and retired Decisions are already settled: a proof request would
+// write a false blocker note on them. revisit_flagged stays requestable so a
+// human can still be asked for proof before the Decision reopens.
+function proofRequestBlockedReason(decision: ConsoleDecision | undefined) {
+  if (decision?.status === 'certified') {
+    return 'This Decision is certified; its human verdict is already sealed.';
+  }
+  if (decision?.status === 'retired') {
+    return 'This Decision is retired; it no longer takes proof requests.';
+  }
+  return null;
+}
+
 // select_winner rejects any kind outside the decision surface's
 // accepted_kinds, so never fall back to a hard-coded kind: prefer 'trace'
 // only when the surface accepts it, otherwise its first accepted kind.
@@ -1297,10 +1331,11 @@ function OwnerPage({
   const [pendingDecisionId, setPendingDecisionId] = useState<string | null>(null);
   const [error, setError] = useState<{ decisionId: string; message: string } | null>(null);
   const activeError = error && error.decisionId === decision?.id ? error.message : null;
+  const proofBlockedReason = proofRequestBlockedReason(decision);
 
   async function requestHumanProof() {
     const decisionId = decision?.id;
-    if (!decisionId || pendingDecisionId) {
+    if (!decisionId || pendingDecisionId || proofBlockedReason !== null) {
       return;
     }
     setError((current) => (current?.decisionId === decisionId ? null : current));
@@ -1331,7 +1366,7 @@ function OwnerPage({
   return (
     <section>
       <div className="kicker">PROJECT OWNER CONSOLE · CAGE MATCH</div>
-      <h1>{decision ? `${decision.id} · Open Cage Match` : 'No open Cage Match decisions'}</h1>
+      <h1>{ownerHeading(decision)}</h1>
       <p>
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
@@ -1432,11 +1467,14 @@ function OwnerPage({
         <ThrowSwitch
           testId="request-human-proof"
           tone="primary"
-          disabled={!decision || pendingDecisionId !== null}
+          disabled={!decision || proofBlockedReason !== null || pendingDecisionId !== null}
           onClick={() => void requestHumanProof()}
         >
           REQUEST HUMAN PROOF
         </ThrowSwitch>
+        {proofBlockedReason ? (
+          <p style={{ alignSelf: 'center', margin: 0 }}>{proofBlockedReason}</p>
+        ) : null}
         {target ? (
           <ThrowSwitch
             testId="settle-decision"
