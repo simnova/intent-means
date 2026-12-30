@@ -458,6 +458,8 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
   async function onCreateInvite(e: React.FormEvent) {
     e.preventDefault();
     if (inviteSubmitting) return;
+    const githubLogin = inviteLogin.trim();
+    if (!githubLogin) return;
     setError(null);
     if (!closerScopeComplete) return;
     setInviteSubmitting(true);
@@ -466,7 +468,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         github_login: string;
         role: string;
         closer_scope?: { constraint_ids: string[]; surfaces: string[] };
-      } = { github_login: inviteLogin, role: inviteRole };
+      } = { github_login: githubLogin, role: inviteRole };
       if (inviteRole === 'delegated_closer') {
         body.closer_scope = {
           constraint_ids: inviteConstraintIdList,
