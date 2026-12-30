@@ -233,6 +233,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                         onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
                         disabled={inviteActionId !== null}
                         data-testid={`accept-invite-${inv.id}`}
+                        aria-label={`ACCEPT ${inv.project_name} (${inv.role}, ${inv.id})`}
                       >
                         ACCEPT
                       </button>{' '}
@@ -242,6 +243,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                         onClick={() => void decideInvite(inv.id, declineAdminInvite)}
                         disabled={inviteActionId !== null}
                         data-testid={`decline-invite-${inv.id}`}
+                        aria-label={`DECLINE ${inv.project_name} (${inv.role}, ${inv.id})`}
                       >
                         DECLINE
                       </button>
