@@ -294,7 +294,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
               <option value="">Select a project…</option>
               {projects.map((p) => (
                 <option key={p.project_id} value={p.project_id}>
-                  {p.name} ({p.role})
+                  {p.name} ({p.role}) — {p.project_id}
                 </option>
               ))}
             </select>
@@ -502,7 +502,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
             <option value="">Select a project…</option>
             {projects.map((p) => (
               <option key={p.project_id} value={p.project_id}>
-                {p.name} ({p.role})
+                {p.name} ({p.role}) — {p.project_id}
               </option>
             ))}
           </select>
