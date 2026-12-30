@@ -162,7 +162,7 @@ describe('AdminPage loading states', () => {
     expect(screen.getByTestId('project-switcher')).toBeEnabled();
   });
 
-  it('keeps loaded rows visible with the error when a refresh fails', async () => {
+  it('keeps loaded projects visible and drops the resolved invite when a refresh fails', async () => {
     const user = userEvent.setup();
     const sessionOrBootstrap = stubSessionAndBootstrap();
     let projectsCalls = 0;
@@ -209,10 +209,15 @@ describe('AdminPage loading states', () => {
     await user.click(screen.getByTestId('accept-invite-inv_1'));
 
     expect(await screen.findByTestId('admin-error')).toHaveTextContent('refresh failed');
+    expect(screen.getByTestId('admin-error')).toHaveTextContent(/decision succeeded/);
+    expect(screen.getByTestId('admin-error')).toHaveTextContent(/could not be refreshed/);
     expect(screen.getByTestId('admin-retry')).toBeInTheDocument();
     expect(screen.getByTestId('project-link-prj_demo')).toHaveTextContent('Demo');
-    expect(screen.getByTestId('pending-invite-inv_1')).toBeInTheDocument();
-    expect(screen.queryByText('No pending invites.')).not.toBeInTheDocument();
+    // The write succeeded, so the resolved invite must not stay actionable.
+    expect(screen.queryByTestId('pending-invite-inv_1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('accept-invite-inv_1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('decline-invite-inv_1')).not.toBeInTheDocument();
+    expect(screen.getByText('No pending invites.')).toBeInTheDocument();
     expect(screen.queryByText('No active project memberships.')).not.toBeInTheDocument();
     expect(screen.getByTestId('project-switcher')).toBeEnabled();
   });
@@ -326,11 +331,16 @@ describe('AdminPage loading states', () => {
         expect(screen.getByTestId(`${opposite}-invite-inv_1`)).toBeEnabled();
       });
 
-      // Retry succeeds; buttons stay disabled through the refresh, then list refreshes.
+      // Retry succeeds: the resolved row is removed as soon as the write lands,
+      // so no actionable button for it remains while the refresh is pending.
       await user.click(screen.getByTestId(`${action}-invite-inv_1`));
-      expect(screen.getByTestId(`${action}-invite-inv_1`)).toBeDisabled();
-      expect(screen.getByTestId(`${opposite}-invite-inv_1`)).toBeDisabled();
+      await waitFor(() => {
+        expect(screen.queryByTestId('pending-invite-inv_1')).not.toBeInTheDocument();
+      });
+      expect(screen.queryByTestId(`${action}-invite-inv_1`)).not.toBeInTheDocument();
+      expect(screen.queryByTestId(`${opposite}-invite-inv_1`)).not.toBeInTheDocument();
       expect(actionCalls).toBe(2);
+      expect(screen.getByTestId('accept-invite-inv_2')).toBeEnabled();
 
       refresh.resolve(json({ projects: [demoProject], pending_invites: [] }));
 
