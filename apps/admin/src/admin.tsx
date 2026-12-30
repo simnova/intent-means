@@ -497,6 +497,19 @@ export function AdminProjectPage({
     setError(null);
     try {
       await revokeProjectMember(projectId, principalId);
+      // The DELETE is confirmed: apply it locally before reloading so a
+      // failed refresh cannot resurrect the member for token issuance or
+      // a repeat revocation. load() retains current members on failure.
+      setMembers((current) =>
+        current.map((m) =>
+          m.principal_id === principalId
+            ? { ...m, status: 'revoked', revoked_at: m.revoked_at ?? new Date().toISOString() }
+            : m,
+        ),
+      );
+      if (issuePrincipalId === principalId) {
+        setIssuePrincipalId('');
+      }
       await load();
     } catch (e) {
       setError(errorMessage(e));
