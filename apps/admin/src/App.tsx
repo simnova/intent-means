@@ -1724,7 +1724,9 @@ function SettlePage({
   const rationale = target
     ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
     : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
-  const [error, setError] = useState<string | null>(null);
+  // Scoped by Decision: a late failure belongs to the submitted Decision,
+  // never to whatever the owner has since navigated to.
+  const [error, setError] = useState<{ decisionId: string; message: string } | null>(null);
   // A failed console refresh must not erase earlier successful writes: the
   // mounted view remembers every recorded Decision, not just the latest one.
   const [recordedIds, setRecordedIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -1744,15 +1746,18 @@ function SettlePage({
   }, []);
 
   const currentDecisionId = decision?.id ?? null;
+  const activeError = error && decision && error.decisionId === decision.id ? error.message : null;
   const previousDecisionIdRef = useRef<string | null>(null);
-  // A picker pick clears these synchronously; this also covers selection
-  // changes from back/forward navigation or another shared link.
+  const currentDecisionIdRef = useRef<string | null>(null);
+  // A picker pick clears the review choice synchronously; this also covers
+  // selection changes from back/forward navigation or another shared link.
+  // The scoped error is kept: it reappears under its own Decision, not B's.
   useEffect(() => {
+    currentDecisionIdRef.current = currentDecisionId;
     if (previousDecisionIdRef.current === currentDecisionId) {
       return;
     }
     previousDecisionIdRef.current = currentDecisionId;
-    setError(null);
     setReviewSurfaceChoice(null);
   }, [currentDecisionId]);
 
@@ -1760,7 +1765,6 @@ function SettlePage({
     if (submittingRef.current) {
       return;
     }
-    setError(null);
     setReviewSurfaceChoice(null);
     setPinnedId(null);
     // URLSearchParams.set collapses every existing decision param into one,
@@ -1786,7 +1790,9 @@ function SettlePage({
     }
     submittingRef.current = true;
     setSubmitting(true);
-    setError(null);
+    if (decisionId) {
+      setError((current) => (current?.decisionId === decisionId ? null : current));
+    }
     let submitted = false;
     try {
       if (!token) {
@@ -1822,9 +1828,12 @@ function SettlePage({
       submittedDecisionIdsRef.current.add(decision.id);
       setRecordedIds((current) => new Set(current).add(decision.id));
       // Without ?decision= the reload would otherwise move to another Decision.
-      setPinnedId(decision.id);
+      // But a late completion must not rewrite a selection the owner has since
+      // moved to (e.g. Back to an earlier ?decision=): only pin the URL and
+      // clear the review choice while the submitted Decision is still shown.
       // Writing the URL after the owner left would pull them back to this page.
-      if (mountedRef.current) {
+      if (mountedRef.current && currentDecisionIdRef.current === decision.id) {
+        setPinnedId(decision.id);
         setSearchParams(
           (previousParams) => {
             const nextParams = new URLSearchParams(previousParams);
@@ -1833,12 +1842,17 @@ function SettlePage({
           },
           { replace: true },
         );
+        setReviewSurfaceChoice(null);
       }
-      setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Charter record failed';
-      setError(submitted ? `Charter recorded, but refresh failed: ${message}` : message);
+      if (decisionId) {
+        setError({
+          decisionId,
+          message: submitted ? `Charter recorded, but refresh failed: ${message}` : message,
+        });
+      }
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
@@ -1954,7 +1968,7 @@ function SettlePage({
                 {decision.id} recorded in the Living Charter.
               </p>
             ) : null}
-            {error ? <p role="alert">{error}</p> : null}
+            {activeError ? <p role="alert">{activeError}</p> : null}
           </div>
           <div className="card">
             <div className="kicker">CHARTER ENTRY · {decision.id}</div>
