@@ -193,6 +193,9 @@ describe('project invite create when the inventory refresh fails', () => {
       );
       expect(screen.getByTestId('invite-create-confirmation')).toBeInTheDocument();
       expect(screen.getByTestId('invite-refresh-retry')).toBeEnabled();
+      // The confirmed invite already offers its retry; the top-level error
+      // card must not offer a second one for the same failed refresh.
+      expect(screen.queryByTestId('admin-project-retry')).not.toBeInTheDocument();
 
       // RETRY only re-reads the lists; the invite is never posted again.
       await user.click(screen.getByTestId('invite-refresh-retry'));
