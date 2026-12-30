@@ -60,7 +60,13 @@ function closerScopeText(invite: AdminInvite): string {
   return parts.join(' · ');
 }
 
-export function AdminPage({ session }: { session: SessionInfo | null }) {
+export function AdminPage({
+  session,
+  sessionError,
+}: {
+  session: SessionInfo | null;
+  sessionError?: string | null;
+}) {
   const navigate = useNavigate();
   const [projects, setProjects] = useState<AdminProject[]>([]);
   const [invites, setInvites] = useState<PendingInvite[]>([]);
@@ -90,6 +96,28 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  if (sessionError) {
+    return (
+      <section>
+        <div className="kicker">ADMIN / SIGN IN</div>
+        <h1>Admin access</h1>
+        <div className="card" style={{ maxWidth: 640 }} data-testid="admin-session-error">
+          <p role="alert">Could not confirm your session.</p>
+          <p className="mono">{sessionError}</p>
+          <p>Reload the page to try again. Project data was not requested.</p>
+          <button
+            className="switch"
+            type="button"
+            onClick={() => window.location.reload()}
+            data-testid="admin-session-reload"
+          >
+            RELOAD PAGE
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   if (!session) {
     return <p className="mono">Loading session…</p>;
@@ -305,7 +333,13 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   );
 }
 
-export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
+export function AdminProjectPage({
+  session,
+  sessionError,
+}: {
+  session: SessionInfo | null;
+  sessionError?: string | null;
+}) {
   const { projectId = '' } = useParams();
   const navigate = useNavigate();
   const [projects, setProjects] = useState<AdminProject[]>([]);
@@ -372,7 +406,33 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
     void load();
   }, [load]);
 
-  if (!session?.authenticated) {
+  if (sessionError) {
+    return (
+      <section>
+        <div className="kicker">ADMIN / PROJECT</div>
+        <h1>Project</h1>
+        <div className="card" style={{ maxWidth: 640 }} data-testid="admin-session-error">
+          <p role="alert">Could not confirm your session.</p>
+          <p className="mono">{sessionError}</p>
+          <p>Reload the page to try again.</p>
+          <button
+            className="switch"
+            type="button"
+            onClick={() => window.location.reload()}
+            data-testid="admin-session-reload"
+          >
+            RELOAD PAGE
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!session) {
+    return <p className="mono">Loading session…</p>;
+  }
+
+  if (!session.authenticated) {
     return (
       <section>
         <div className="kicker">ADMIN / PROJECT</div>
