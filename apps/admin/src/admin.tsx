@@ -73,7 +73,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const [inviteActionId, setInviteActionId] = useState<string | null>(null);
+  const [pendingInviteIds, setPendingInviteIds] = useState(new Set<string>());
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
 
@@ -140,8 +140,8 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
   }
 
   async function decideInvite(inviteId: string, decide: typeof acceptAdminInvite) {
-    if (inviteActionId) return;
-    setInviteActionId(inviteId);
+    if (pendingInviteIds.has(inviteId)) return;
+    setPendingInviteIds((ids) => new Set(ids).add(inviteId));
     setError(null);
     try {
       await decide(inviteId);
@@ -149,7 +149,11 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
     } catch (e) {
       setError(errorMessage(e));
     } finally {
-      setInviteActionId(null);
+      setPendingInviteIds((ids) => {
+        const next = new Set(ids);
+        next.delete(inviteId);
+        return next;
+      });
     }
   }
 
@@ -242,7 +246,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                         className="switch"
                         type="button"
                         onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
-                        disabled={inviteActionId !== null}
+                        disabled={pendingInviteIds.has(inv.id)}
                         data-testid={`accept-invite-${inv.id}`}
                         aria-label={`ACCEPT ${inv.project_name} (${inv.role}, ${inv.id})`}
                       >
@@ -252,7 +256,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
                         className="switch"
                         type="button"
                         onClick={() => void decideInvite(inv.id, declineAdminInvite)}
-                        disabled={inviteActionId !== null}
+                        disabled={pendingInviteIds.has(inv.id)}
                         data-testid={`decline-invite-${inv.id}`}
                         aria-label={`DECLINE ${inv.project_name} (${inv.role}, ${inv.id})`}
                       >
