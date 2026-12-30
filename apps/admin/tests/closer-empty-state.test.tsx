@@ -120,6 +120,16 @@ describe('closer empty starting state', () => {
     fireEvent.change(notes, { target: { value: '        ' } });
     expect(screen.getByTestId('review-confirm-verdict')).toBeDisabled();
 
+    // Padded seven-character notes show seven trimmed characters and stay blocked.
+    fireEvent.change(notes, { target: { value: '  1234567  ' } });
+    expect(screen.getByTestId('verdict-notes-guidance')).toHaveTextContent('7/8');
+    expect(screen.getByTestId('review-confirm-verdict')).toBeDisabled();
+
+    // Eight trimmed characters satisfy the notes gate when other conditions are met.
+    fireEvent.change(notes, { target: { value: '  12345678  ' } });
+    expect(screen.getByTestId('verdict-notes-guidance')).toHaveTextContent('8/8');
+    expect(screen.getByTestId('review-confirm-verdict')).toBeEnabled();
+
     fireEvent.change(notes, { target: { value: '  Valid observation notes  ' } });
     expect(screen.getByTestId('review-confirm-verdict')).toBeEnabled();
   });
