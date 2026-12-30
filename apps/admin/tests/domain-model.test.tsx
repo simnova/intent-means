@@ -172,6 +172,39 @@ describe('BoundedContextMap', () => {
     expect(populated).toHaveTextContent('apps/orders/** · packages/order-rules/**');
     expect(populated).toHaveTextContent('Owns Order, Fulfilment.');
   });
+
+  it('gives each context article a unique accessible name when display names collide', async () => {
+    await openDomainModel({
+      contexts: [
+        context({
+          context_key: 'ctx-billing-us',
+          name: 'Billing',
+          purpose: 'Handles US billing and invoicing.',
+          watch_paths: ['apps/billing-us/**'],
+        }),
+        context({
+          context_key: 'ctx-billing-eu',
+          name: 'Billing',
+          purpose: 'Handles EU billing and VAT rules.',
+          watch_paths: ['apps/billing-eu/**'],
+        }),
+      ],
+    });
+
+    const us = screen.getByRole('article', { name: 'ctx-billing-us Billing' });
+    expect(us).toHaveTextContent('Handles US billing and invoicing.');
+    expect(us).toHaveTextContent('apps/billing-us/**');
+    expect(us).not.toHaveTextContent('Handles EU billing and VAT rules.');
+    expect(us).not.toHaveTextContent('apps/billing-eu/**');
+
+    const eu = screen.getByRole('article', { name: 'ctx-billing-eu Billing' });
+    expect(eu).toHaveTextContent('Handles EU billing and VAT rules.');
+    expect(eu).toHaveTextContent('apps/billing-eu/**');
+    expect(eu).not.toHaveTextContent('Handles US billing and invoicing.');
+    expect(eu).not.toHaveTextContent('apps/billing-us/**');
+
+    expect(us).not.toBe(eu);
+  });
 });
 
 describe('UbiquitousLanguageList', () => {

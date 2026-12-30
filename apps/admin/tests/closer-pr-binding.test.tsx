@@ -310,7 +310,7 @@ describe('stale head and per-PR pins', () => {
     const user = renderAt('/closer?repo=1&pr=7');
     await screen.findByTestId('selected-pr');
     expect(screen.queryByTestId('stale-head-guard')).toBeNull();
-    expect(sessionStorage.getItem('im-reviewed-sha:prj_demo:1:7')).toBe(SHA_A);
+    await waitFor(() => expect(sessionStorage.getItem('im-reviewed-sha:prj_demo:1:7')).toBe(SHA_A));
 
     await fillVerdict(user);
     expect(screen.getByTestId('stale-head-guard')).toBeInTheDocument();
@@ -369,6 +369,78 @@ describe('nothing to seal', () => {
     pullRequests = [pullRequest(1, 7, SHA_A, [constraint('C-ONE')])];
     await expectBlocked(path, 'not open in this project');
     expect(screen.queryByTestId('selected-pr')).toBeNull();
+  });
+});
+
+describe('closer PR picker names unnamed repositories', () => {
+  it('gives distinct visible and accessible names and activates only the selected tuple', async () => {
+    const sharedSha = 'd'.repeat(40);
+    pullRequests = [
+      {
+        pr_number: 42,
+        head_sha: sharedSha,
+        head_sha_short: sharedSha.slice(0, 7),
+        head_branch: 'feat/shared',
+        github_repo_id: 101,
+        repo_full_name: '',
+        evaluation_pending: false,
+        amber: false,
+        cleared: false,
+        path_group_limit: 2,
+        path_groups: [],
+        triggered_constraints: [constraint('C-ONE')],
+        changed_files: [],
+      },
+      {
+        pr_number: 42,
+        head_sha: sharedSha,
+        head_sha_short: sharedSha.slice(0, 7),
+        head_branch: 'feat/shared',
+        github_repo_id: 202,
+        repo_full_name: '   ',
+        evaluation_pending: false,
+        amber: false,
+        cleared: false,
+        path_group_limit: 2,
+        path_groups: [],
+        triggered_constraints: [constraint('C-TWO')],
+        changed_files: [],
+      },
+    ];
+    const user = renderAt('/closer');
+
+    const first = await screen.findByRole('button', {
+      name: /GitHub repository 101\s+·\s+PR #42/i,
+    });
+    const second = screen.getByRole('button', {
+      name: /GitHub repository 202\s+·\s+PR #42/i,
+    });
+
+    // Distinct visible names.
+    expect(first).toHaveTextContent('GitHub repository 101 · PR #42');
+    expect(second).toHaveTextContent('GitHub repository 202 · PR #42');
+    expect(first.textContent).not.toBe(second.textContent);
+
+    // Distinct accessible names (role queries above already bind by name).
+    expect(first).toHaveAccessibleName(/GitHub repository 101/);
+    expect(second).toHaveAccessibleName(/GitHub repository 202/);
+    expect(first).not.toHaveAccessibleName(/GitHub repository 202/);
+    expect(first).toHaveAttribute('aria-pressed', 'false');
+    expect(second).toHaveAttribute('aria-pressed', 'false');
+
+    await user.click(first);
+    expect(screen.getByTestId('closer-pr-101-42')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('closer-pr-202-42')).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByTestId('selected-pr')).toHaveTextContent('PR #42');
+    expect(screen.getByTestId('selected-pr')).toHaveTextContent(sharedSha);
+    expect(screen.getByTestId('touched-constraint-C-ONE')).toBeInTheDocument();
+    expect(screen.queryByTestId('touched-constraint-C-TWO')).toBeNull();
+
+    await user.click(second);
+    expect(screen.getByTestId('closer-pr-101-42')).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByTestId('closer-pr-202-42')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('touched-constraint-C-TWO')).toBeInTheDocument();
+    expect(screen.queryByTestId('touched-constraint-C-ONE')).toBeNull();
   });
 });
 

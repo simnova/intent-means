@@ -342,10 +342,7 @@ function antiSlopViolations(css: string): string[] {
         let match: RegExpExecArray | null = gradientPattern.exec(declaration.value);
         while (match !== null) {
           const fn = (match[1] ?? '').toLowerCase();
-          const isVernierTicks = fn === 'repeating-linear-gradient' && selector === '.vernier';
-          if (!isVernierTicks) {
-            violations.push(`Forbidden ${fn} in ${selector}`);
-          }
+          violations.push(`Forbidden ${fn} in ${selector}`);
           match = gradientPattern.exec(declaration.value);
         }
         if (
@@ -385,7 +382,7 @@ describe('admin design tokens', () => {
     expect(unsealedViolations(stylesCss)).toEqual([]);
   });
 
-  it('has no decorative styling except the .vernier ruler ticks', () => {
+  it('has no decorative styling', () => {
     expect(antiSlopViolations(stylesCss)).toEqual([]);
   });
 });
@@ -468,10 +465,10 @@ describe('design-token helpers fail on bad samples', () => {
     }
   });
 
-  it('allows only the .vernier repeating-linear-gradient ticks', () => {
+  it('fails on gradient in .vernier and elsewhere', () => {
     const ticks =
       '.vernier { background: repeating-linear-gradient(90deg, red 0 1px, transparent 1px 8px); }';
-    expect(antiSlopViolations(ticks)).toEqual([]);
+    expect(antiSlopViolations(ticks).join('\n')).toContain('.vernier');
     expect(
       antiSlopViolations('.card { background: repeating-linear-gradient(90deg, red, blue); }').join(
         '\n',
