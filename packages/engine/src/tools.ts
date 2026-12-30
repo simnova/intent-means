@@ -403,6 +403,20 @@ async function registerRepo(
         ],
       );
       if (oldDefaultBranch !== repo.default_branch) {
+        // The new default branch has no CI evidence yet: reset the old
+        // branch's recorded health instead of presenting it as the new
+        // branch's health.
+        await tx.query(
+          `UPDATE project_repos
+           SET ci_health_status = 'unknown',
+               ci_last_green_sha = NULL,
+               ci_last_checked_sha = NULL,
+               ci_health_updated_at = NULL,
+               ci_consecutive_red_count = 0,
+               ci_failing_checks = '[]'::jsonb
+           WHERE project_id = $1 AND github_repo_id = $2`,
+          [principal.projectId, githubRepoId],
+        );
         await tx.query(
           `UPDATE pr_evaluations
            SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
@@ -448,9 +462,17 @@ async function registerRepo(
   }
   const attachWorkflowMode: WorkflowMode = requestedWorkflowMode ?? 'pr_gated';
   if (existing[0]) {
+    // Re-activation starts from a clean slate: CI evidence recorded before
+    // the repo was unregistered must not come back as current health.
     await runtime.db.query(
       `UPDATE project_repos
-       SET archived_at = NULL, installation_id = $3, repo_full_name = $4, default_branch = $5, enforcement_status = 'notify_only', workflow_mode = $6
+       SET archived_at = NULL, installation_id = $3, repo_full_name = $4, default_branch = $5, enforcement_status = 'notify_only', workflow_mode = $6,
+           ci_health_status = 'unknown',
+           ci_last_green_sha = NULL,
+           ci_last_checked_sha = NULL,
+           ci_health_updated_at = NULL,
+           ci_consecutive_red_count = 0,
+           ci_failing_checks = '[]'::jsonb
        WHERE project_id = $1 AND github_repo_id = $2`,
       [
         principal.projectId,
