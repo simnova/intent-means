@@ -1111,14 +1111,16 @@ function DecisionPicker({
   onChange,
   testId,
   disabled = false,
+  unavailable = false,
 }: {
   decisions: ConsoleDecision[];
   value: string;
   onChange: (decisionId: string) => void;
   testId: string;
   disabled?: boolean;
+  unavailable?: boolean;
 }) {
-  if (decisions.length <= 1) {
+  if (decisions.length <= 1 && !unavailable) {
     return null;
   }
   return (
@@ -1131,6 +1133,11 @@ function DecisionPicker({
         onChange={(event) => onChange(event.target.value)}
         style={{ display: 'block', marginTop: 8 }}
       >
+        {unavailable ? (
+          <option value={value} disabled>
+            {value ? `Unavailable selection: ${value}` : 'Unavailable selection'}
+          </option>
+        ) : null}
         {decisions.map((item) => (
           <option key={item.id} value={item.id}>
             {item.id} · {item.status}
@@ -1318,10 +1325,20 @@ function SettlePage({
   onDone: () => Promise<void>;
 }) {
   const [searchParams] = useSearchParams();
+  const decisionParams = searchParams.getAll('decision');
+  const hasExplicitDecisionParam = decisionParams.length > 0;
   // OwnerPage names the decision it was settling; the picker can change it.
-  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get('decision'));
+  // An explicit but unknown/blank/ambiguous decision param must not fall back.
+  const [selectedId, setSelectedId] = useState<string | null>(() => {
+    if (!hasExplicitDecisionParam) return null;
+    return decisionParams.length === 1 ? (decisionParams[0] ?? '') : '';
+  });
   const decisions = state?.decisions ?? [];
-  const decision = selectedDecision(decisions, selectedId);
+  const matchedDecision = decisions.find((item) => item.id === selectedId) ?? null;
+  const explicitSelectionUnavailable =
+    hasExplicitDecisionParam && decisions.length > 0 && matchedDecision === null;
+  const decision =
+    matchedDecision ?? (hasExplicitDecisionParam ? undefined : defaultDecision(decisions));
   const target = settlementTarget(decision);
   const kind = settlementKind(state, decision);
   const sealed = decision?.status === 'certified' || target !== null;
@@ -1461,11 +1478,17 @@ function SettlePage({
       ) : null}
       <DecisionPicker
         decisions={decisions}
-        value={decision?.id ?? ''}
+        value={explicitSelectionUnavailable ? (selectedId ?? '') : (decision?.id ?? '')}
         onChange={pickDecision}
         testId="settle-decision-picker"
         disabled={submitting}
+        unavailable={explicitSelectionUnavailable}
       />
+      {explicitSelectionUnavailable ? (
+        <p data-testid="settle-decision-unavailable">
+          The requested decision is unavailable. Choose a valid decision to continue.
+        </p>
+      ) : null}
       {decision ? (
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
