@@ -1816,7 +1816,12 @@ export async function recordEvidence(
           'contender github_repo_id must match the Decision contender',
         );
       }
-      if (decision.budget) {
+      // The budget caps agent rounds only (DESIGN.md: "hard cap on
+      // per-contender agent_harness evidence rows"). A human verdict
+      // (real_surface_verdict) must still be recordable once agents have
+      // spent the rounds, and it never consumes a round because the count
+      // query filters to tier = 'agent_harness'.
+      if (decision.budget && tier === 'agent_harness') {
         const counted = await runtime.db.query(
           `SELECT id FROM evidence
            WHERE project_id = $1 AND target_type = 'contender' AND target_id = $2 AND tier = 'agent_harness'`,
