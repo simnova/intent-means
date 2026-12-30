@@ -104,10 +104,17 @@ export async function getConsoleState(
     const githubRepoId = asNumber(pr.github_repo_id);
     const repo = repos.find((row) => asNumber(row.github_repo_id) === githubRepoId);
     const details = pr.details ? asJson<Record<string, unknown>>(pr.details) : {};
-    let changedFiles = Array.isArray(details.changed_files)
-      ? (details.changed_files as Array<{ path?: string }>).map((file) => String(file.path ?? file))
-      : [];
-    if (changedFiles.length === 0 && repo) {
+    const scopeStatus = asStringOrNull(pr.scope_status);
+    const storedChangedFiles =
+      scopeStatus !== null && Array.isArray(details.changed_files)
+        ? (details.changed_files as Array<{ path?: string }>).map((file) =>
+            String(file.path ?? file),
+          )
+        : null;
+    let changedFiles: string[];
+    if (storedChangedFiles !== null) {
+      changedFiles = storedChangedFiles;
+    } else if (repo) {
       try {
         const files = await runtime.github.listPullRequestFiles(
           asNumber(repo.installation_id),
@@ -118,6 +125,8 @@ export async function getConsoleState(
       } catch {
         changedFiles = [];
       }
+    } else {
+      changedFiles = [];
     }
     const groups = new Map<string, string[]>();
     for (const path of changedFiles) {
@@ -147,7 +156,6 @@ export async function getConsoleState(
         definition_sha256: constraint.definition_sha256,
         touched: touched.includes(constraint.id),
       }));
-    const scopeStatus = asStringOrNull(pr.scope_status);
     const proofStatus = asStringOrNull(pr.proof_status);
     const storedBlast = details.blast_radius;
     const blastRadius =
