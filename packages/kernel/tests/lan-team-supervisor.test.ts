@@ -223,6 +223,17 @@ describe('lan-team.mjs scout and adaptive concurrency helpers', () => {
     expect(d3.reason).toBe('above_low_water_mark');
   });
 
+  it('stops scouting while open PRs wait for review, but not when the count is unknown', () => {
+    const base = { tasks: [], nowMs: 100_000, maxOpenPrs: 10 };
+    expect(shouldScoutReplenish({ ...base, openPrCount: 10 })).toMatchObject({
+      shouldRun: false,
+      budget: 0,
+      reason: 'pr_backlog',
+    });
+    expect(shouldScoutReplenish({ ...base, openPrCount: 9 }).shouldRun).toBe(true);
+    expect(shouldScoutReplenish({ ...base, openPrCount: null }).shouldRun).toBe(true);
+  });
+
   it('scales concurrency up on healthy demand and throttles back on load/failures/conflicts', () => {
     const up = computeAdaptiveTargetConcurrency({
       currentTarget: 2,
@@ -464,6 +475,21 @@ describe('tiered manager delegation, runner command building, and heartbeat agen
       '/Volumes/files/src/openclinxr',
       '/Users/patrick/.opencode/bin/opencode',
     ]);
+  });
+
+  it('lets the scout create nothing, and shows it the rejected PRs', () => {
+    const sp = buildScoutPrompt({
+      project: 'intent-means',
+      missionText: '{}',
+      budget: 4,
+      configPath: '/tmp/cfg.json',
+      clientScriptPath: '/tmp/lan-client.mjs',
+      rejectedPrs: '[{"number":183,"title":"keep newer bootstrap"}]',
+    });
+    expect(sp).toContain('Create between 0 and 4');
+    expect(sp).toContain('Never create a task that only adds tests');
+    expect(sp).not.toContain('narrow unit tests');
+    expect(sp.slice(sp.indexOf('## PRs Closed Without Merging'))).toContain('"number":183');
   });
 
   it('includes tiered delegation instructions in buildScoutPrompt', () => {

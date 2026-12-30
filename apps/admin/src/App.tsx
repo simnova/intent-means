@@ -144,15 +144,16 @@ function Shell({
           </>
         ) : null}
         <nav className="nav" aria-label="Admin screens">
-          {NAV.map(([href, label]) => (
-            <Link
-              key={href}
-              to={href}
-              aria-current={location.pathname === href ? 'page' : undefined}
-            >
-              {label}
-            </Link>
-          ))}
+          {NAV.map(([href, label]) => {
+            const current =
+              location.pathname === href ||
+              (href === '/admin' && location.pathname.startsWith('/admin/projects/'));
+            return (
+              <Link key={href} to={href} aria-current={current ? 'page' : undefined}>
+                {label}
+              </Link>
+            );
+          })}
         </nav>
         {children}
       </div>
@@ -166,11 +167,13 @@ function Shell({
 
 function AdminProjectRoute({
   session,
+  sessionError,
 }: {
   session: Parameters<typeof AdminProjectPage>[0]['session'];
+  sessionError: string | null;
 }) {
   const { projectId } = useParams();
-  return <AdminProjectPage key={projectId ?? ''} session={session} />;
+  return <AdminProjectPage key={projectId ?? ''} session={session} sessionError={sessionError} />;
 }
 
 function BrandPage({ state }: { state: ConsoleState | null }) {
@@ -340,7 +343,30 @@ function MapPage({ state }: { state: ConsoleState | null }) {
         </div>
       ) : (
         <>
-          <div className="card">
+          {(state?.project.intent_version ?? 0) > 0 &&
+          (state?.locked_constraints?.length ?? 0) > 0 ? (
+            <div
+              className="card"
+              data-testid="state-map-locked-constraints"
+              style={{ marginTop: 12 }}
+            >
+              <div className="kicker">LOCKED CONSTRAINTS</div>
+              {(state?.locked_constraints ?? []).map((constraint) => (
+                <p key={constraint.id} data-testid="state-map-locked-constraint">
+                  <strong>{constraint.id}</strong> {constraint.invariant}
+                </p>
+              ))}
+            </div>
+          ) : null}
+          <div
+            className="card"
+            style={
+              (state?.project.intent_version ?? 0) > 0 &&
+              (state?.locked_constraints?.length ?? 0) > 0
+                ? { marginTop: 12 }
+                : undefined
+            }
+          >
             <div className="kicker">FLOW 01 · ORG ENGINEER</div>
             <p>Scope gate → amber triage → pinned handoff → green cleared.</p>
           </div>
@@ -644,22 +670,26 @@ function CloserPage(props: CloserPageProps) {
       <fieldset data-testid="closer-pr-picker">
         <legend className="kicker">OPEN PULL REQUESTS</legend>
         <div className="grid-3">
-          {(state?.pull_requests ?? []).map((item) => (
-            <button
-              key={`${item.github_repo_id}:${item.pr_number}`}
-              type="button"
-              className="choice"
-              data-testid={`closer-pr-${item.github_repo_id}-${item.pr_number}`}
-              aria-pressed={item === pr}
-              onClick={() => navigate(`/closer${pullRequestSearch(item)}`)}
-            >
-              {item.repo_full_name} · PR #{item.pr_number}
-              <br />
-              <span className="mono">
-                {item.head_branch} · {item.head_sha.slice(0, 7)}
-              </span>
-            </button>
-          ))}
+          {(state?.pull_requests ?? []).map((item) => {
+            const repoLabel =
+              item.repo_full_name?.trim() || `GitHub repository ${item.github_repo_id}`;
+            return (
+              <button
+                key={`${item.github_repo_id}:${item.pr_number}`}
+                type="button"
+                className="choice"
+                data-testid={`closer-pr-${item.github_repo_id}-${item.pr_number}`}
+                aria-pressed={item === pr}
+                onClick={() => navigate(`/closer${pullRequestSearch(item)}`)}
+              >
+                {repoLabel} · PR #{item.pr_number}
+                <br />
+                <span className="mono">
+                  {item.head_branch} · {item.head_sha.slice(0, 7)}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </fieldset>
       <CloserEmptyState state={state} review={review} />
@@ -988,6 +1018,7 @@ function ConfirmPage(
             value={reviewSurfaceChoice}
             onChange={setReviewSurfaceChoice}
             testIdPrefix="review-surface-choice"
+            disabled={writing}
           />
           {reviewSurfaceChoice
             ? targets
@@ -1119,14 +1150,16 @@ function DecisionPicker({
   onChange,
   testId,
   disabled = false,
+  unavailable = false,
 }: {
   decisions: ConsoleDecision[];
   value: string;
   onChange: (decisionId: string) => void;
   testId: string;
   disabled?: boolean;
+  unavailable?: boolean;
 }) {
-  if (decisions.length <= 1) {
+  if (decisions.length <= 1 && !unavailable) {
     return null;
   }
   return (
@@ -1139,6 +1172,11 @@ function DecisionPicker({
         onChange={(event) => onChange(event.target.value)}
         style={{ display: 'block', marginTop: 8 }}
       >
+        {unavailable ? (
+          <option value={value} disabled>
+            {value ? `Unavailable selection: ${value}` : 'Unavailable selection'}
+          </option>
+        ) : null}
         {decisions.map((item) => (
           <option key={item.id} value={item.id}>
             {item.id} · {item.status}
@@ -1174,6 +1212,13 @@ function OwnerPage({
       return;
     }
     setError((current) => (current?.decisionId === decisionId ? null : current));
+    if (!token) {
+      setError({
+        decisionId,
+        message: 'Owner credential unavailable for the selected project.',
+      });
+      return;
+    }
     setPendingDecisionId(decisionId);
     try {
       await callTool(token, 'record_note', {
@@ -1218,62 +1263,76 @@ function OwnerPage({
           </div>
           <p>{item.question}</p>
           <div className="grid-2">
-            {item.contenders.map((contender, index) => (
-              <div key={contender.id} className={`card ${contender.proof_attached ? 'green' : ''}`}>
-                <div className="kicker">CONTENDER 0{index + 1}</div>
-                <h2>{contender.label}</h2>
-                {contender.proof_attached ? (
-                  <>
-                    <StruckVerdictStamp
-                      title={
-                        contender.human_verdict?.review_surface === 'web_reviewed'
-                          ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
-                          : 'SEALED · HUMAN VERDICT'
-                      }
-                      quote={
-                        contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'
-                      }
-                      meta={contender.id}
-                    />
-                    <ReviewSurfaceBadge
-                      reviewSurface={
-                        contender.human_verdict?.review_surface as
-                          | 'web_reviewed'
-                          | 'headset_worn'
-                          | 'automated'
-                          | null
-                          | undefined
-                      }
-                      environmentTier={contender.human_verdict?.environment_tier}
-                    />
-                  </>
-                ) : contender.human_verdict ? (
-                  <div data-testid="unproven-human-verdict">
-                    <p>
-                      <strong>
-                        HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
-                        {contender.human_verdict.result === 'pass'
-                          ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
-                          : ''}
-                      </strong>
-                    </p>
-                    <p className="serif">{contender.human_verdict.summary}</p>
-                    <p className="mono">
-                      SHA {contender.human_verdict.head_sha?.slice(0, 7) ?? 'not recorded'}
-                    </p>
-                  </div>
-                ) : (
-                  <UnsealedSocket>
-                    AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
-                  </UnsealedSocket>
-                )}
-                {contender.automated_runs.map((run) => (
-                  <UnsealedSocket key={run.summary ?? contender.id}>
-                    AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'} · {run.summary}
-                  </UnsealedSocket>
-                ))}
-              </div>
-            ))}
+            {item.contenders.map((contender, index) => {
+              const verdictSha = contender.human_verdict?.head_sha?.trim() ?? '';
+              const hasPinnedVerdictSha = verdictSha.length > 0;
+              const sealed = contender.proof_attached && hasPinnedVerdictSha;
+              return (
+                <div key={contender.id} className={`card ${sealed ? 'green' : ''}`}>
+                  <div className="kicker">CONTENDER 0{index + 1}</div>
+                  <h2>{contender.label}</h2>
+                  {sealed ? (
+                    <>
+                      <StruckVerdictStamp
+                        title={
+                          contender.human_verdict?.review_surface === 'web_reviewed'
+                            ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+                            : 'SEALED · HUMAN VERDICT'
+                        }
+                        quote={
+                          contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'
+                        }
+                        meta={`${contender.id} · SHA ${verdictSha.slice(0, 7)}`}
+                      />
+                      <ReviewSurfaceBadge
+                        reviewSurface={
+                          contender.human_verdict?.review_surface as
+                            | 'web_reviewed'
+                            | 'headset_worn'
+                            | 'automated'
+                            | null
+                            | undefined
+                        }
+                        environmentTier={contender.human_verdict?.environment_tier}
+                      />
+                    </>
+                  ) : contender.human_verdict ? (
+                    hasPinnedVerdictSha ? (
+                      <div data-testid="unproven-human-verdict">
+                        <p>
+                          <strong>
+                            HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
+                            {contender.human_verdict.result === 'pass'
+                              ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
+                              : ''}
+                          </strong>
+                        </p>
+                        <p className="serif">{contender.human_verdict.summary}</p>
+                        <p className="mono">SHA {verdictSha.slice(0, 7)}</p>
+                      </div>
+                    ) : (
+                      <div data-testid="verdict-sha-unavailable">
+                        <p>
+                          <strong>HUMAN VERDICT · SHA UNAVAILABLE</strong>
+                        </p>
+                        <p className="mono">
+                          Reviewed SHA unavailable; verdict cannot be pinned to a head.
+                        </p>
+                      </div>
+                    )
+                  ) : (
+                    <UnsealedSocket>
+                      AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
+                    </UnsealedSocket>
+                  )}
+                  {contender.automated_runs.map((run) => (
+                    <UnsealedSocket key={run.summary ?? contender.id}>
+                      AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'} · {run.summary}
+                    </UnsealedSocket>
+                  ))}
+                </div>
+              );
+            })}
           </div>
         </div>
       ))}
@@ -1316,6 +1375,19 @@ function OwnerPage({
   );
 }
 
+function settlementProvenance(state: ConsoleState | null): string {
+  const parts: string[] = [];
+  const projectId = state?.project.id;
+  const intentVersion = state?.project.intent_version;
+  if (projectId) {
+    parts.push(`project ${projectId}`);
+  }
+  if (intentVersion != null) {
+    parts.push(`intent v${intentVersion}`);
+  }
+  return parts.join(' · ');
+}
+
 function SettlePage({
   state,
   token,
@@ -1326,10 +1398,20 @@ function SettlePage({
   onDone: () => Promise<void>;
 }) {
   const [searchParams] = useSearchParams();
+  const decisionParams = searchParams.getAll('decision');
+  const hasExplicitDecisionParam = decisionParams.length > 0;
   // OwnerPage names the decision it was settling; the picker can change it.
-  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get('decision'));
+  // An explicit but unknown/blank/ambiguous decision param must not fall back.
+  const [selectedId, setSelectedId] = useState<string | null>(() => {
+    if (!hasExplicitDecisionParam) return null;
+    return decisionParams.length === 1 ? (decisionParams[0] ?? '') : '';
+  });
   const decisions = state?.decisions ?? [];
-  const decision = selectedDecision(decisions, selectedId);
+  const matchedDecision = decisions.find((item) => item.id === selectedId) ?? null;
+  const explicitSelectionUnavailable =
+    hasExplicitDecisionParam && decisions.length > 0 && matchedDecision === null;
+  const decision =
+    matchedDecision ?? (hasExplicitDecisionParam ? undefined : defaultDecision(decisions));
   const target = settlementTarget(decision);
   const kind = settlementKind(state, decision);
   const sealed = decision?.status === 'certified' || target !== null;
@@ -1365,7 +1447,7 @@ function SettlePage({
     let submitted = false;
     try {
       if (!token) {
-        throw new Error('Owner session token missing');
+        throw new Error('Owner credential unavailable for the selected project.');
       }
       if (!decision || !target) {
         throw new Error('No contender holds a passing human verdict for its current head.');
@@ -1428,9 +1510,7 @@ function SettlePage({
         </div>
         <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
         <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-        <ProvenanceDrawer>
-          project {state?.project.id} · seed intentmeans-self-model
-        </ProvenanceDrawer>
+        <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
       </section>
     );
   }
@@ -1460,20 +1540,34 @@ function SettlePage({
       {(state?.settled_decisions ?? []).length > 0 ? (
         <div className="card" data-testid="settled-decisions" style={{ marginTop: 12 }}>
           <div className="kicker">SETTLED DECISIONS</div>
-          {(state?.settled_decisions ?? []).map((item) => (
-            <p key={item.id}>
-              <strong>{item.id}</strong> {item.settled_choice}
-            </p>
-          ))}
+          {(state?.settled_decisions ?? []).map((item) => {
+            const question = item.original_question?.trim();
+            const source = item.settled_by?.trim();
+            return (
+              <div key={item.id} data-testid={`settled-decision-${item.id}`}>
+                <p>
+                  <strong>{item.id}</strong> {item.settled_choice}
+                </p>
+                {question ? <p>Question: {question}</p> : null}
+                {source ? <p>Settlement source: {source}</p> : null}
+              </div>
+            );
+          })}
         </div>
       ) : null}
       <DecisionPicker
         decisions={decisions}
-        value={decision?.id ?? ''}
+        value={explicitSelectionUnavailable ? (selectedId ?? '') : (decision?.id ?? '')}
         onChange={pickDecision}
         testId="settle-decision-picker"
         disabled={submitting}
+        unavailable={explicitSelectionUnavailable}
       />
+      {explicitSelectionUnavailable ? (
+        <p data-testid="settle-decision-unavailable">
+          The requested decision is unavailable. Choose a valid decision to continue.
+        </p>
+      ) : null}
       {decision ? (
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
@@ -1522,10 +1616,16 @@ function SettlePage({
       ) : null}
       <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-      <ProvenanceDrawer>project {state?.project.id} · seed openclinxr-model-v4</ProvenanceDrawer>
+      <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
     </section>
   );
 }
+
+type SessionInfo = {
+  authenticated: boolean;
+  oauth_configured: boolean;
+  user?: { login: string; github_user_id: number };
+};
 
 export function App() {
   const location = useLocation();
@@ -1536,21 +1636,28 @@ export function App() {
 
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [persona, setPersona] = useState<PersonaKey>(() => {
-    const stored = sessionStorage.getItem('im-persona');
-    return stored === 'closer' || stored === 'owner' || stored === 'engineer' ? stored : 'engineer';
+    try {
+      const stored = sessionStorage.getItem('im-persona');
+      return stored === 'closer' || stored === 'owner' || stored === 'engineer'
+        ? stored
+        : 'engineer';
+    } catch {
+      return 'engineer';
+    }
   });
   const [consoleState, setConsoleState] = useState<ConsoleState | null>(null);
   const [sessionNote, setSessionNote] = useState('Loading session');
-  const [sessionInfo, setSessionInfo] = useState<{
-    authenticated: boolean;
-    oauth_configured: boolean;
-    user?: { login: string; github_user_id: number };
-  } | null>(null);
+  const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [draft, setDraft] = useState<CloserDraft | null>(null);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [dogfoodProject, setDogfoodProject] = useState<DogfoodProject>(() => {
-    const stored = sessionStorage.getItem('im-project');
-    return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
+    try {
+      const stored = sessionStorage.getItem('im-project');
+      return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
+    } catch {
+      return 'openclinxr';
+    }
   });
 
   const consoleRequestRef = useRef(0);
@@ -1595,21 +1702,39 @@ export function App() {
 
   useEffect(() => {
     void (async () => {
+      let session: SessionInfo;
       try {
-        const session = await fetchSession();
-        setSessionInfo(session as typeof sessionInfo);
-        setOauthConfigured(session.oauth_configured);
+        session = await fetchSession();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to load session';
+        setSessionError(message);
+        setSessionNote(message);
+        return;
+      }
+      setSessionInfo(session);
+      setOauthConfigured(session.oauth_configured);
+      try {
         const boot = await fetchBootstrap();
         setBootstrap(boot);
         if (boot) {
           setSessionNote('Local dogfood mode');
-          const stored = sessionStorage.getItem('im-persona');
+          let stored: string | null = null;
+          try {
+            stored = sessionStorage.getItem('im-persona');
+          } catch {
+            // Best effort: denied storage must not block dogfood boot.
+          }
           const initial =
             stored === 'closer' || stored === 'owner' || stored === 'engineer'
               ? stored
               : 'engineer';
           setPersona(initial);
-          const storedProject = sessionStorage.getItem('im-project');
+          let storedProject: string | null = null;
+          try {
+            storedProject = sessionStorage.getItem('im-project');
+          } catch {
+            // Best effort: denied storage must not block dogfood boot.
+          }
           const initialProject = storedProject === 'intentmeans' ? 'intentmeans' : 'openclinxr';
           const initialToken =
             initialProject === 'intentmeans' && boot.self_model
@@ -1639,6 +1764,7 @@ export function App() {
           setSessionNote('Configure GitHub OAuth or local dogfood mode');
         }
       } catch (error) {
+        // Session lookup already succeeded; this is a later bootstrap/console error.
         setSessionNote(error instanceof Error ? error.message : 'Failed to load');
       }
     })();
@@ -1651,6 +1777,10 @@ export function App() {
         ? bootstrap.self_model.engineer.token
         : bootstrap.self_model.owner.token
       : (bootstrap?.personas[persona]?.token ?? '');
+  const ownerToken =
+    dogfoodProject === 'intentmeans'
+      ? (bootstrap?.self_model?.owner.token ?? '')
+      : (bootstrap?.personas.owner.token ?? '');
   const dogfood = Boolean(bootstrap);
 
   const body = useMemo(() => {
@@ -1685,29 +1815,24 @@ export function App() {
             />
           }
         />
-        <Route path="/admin" element={<AdminPage session={sessionInfo} />} />
+        <Route
+          path="/admin"
+          element={<AdminPage session={sessionInfo} sessionError={sessionError} />}
+        />
         <Route
           path="/admin/projects/:projectId"
-          element={<AdminProjectRoute session={sessionInfo} />}
+          element={<AdminProjectRoute session={sessionInfo} sessionError={sessionError} />}
         />
         <Route
           path="/owner"
           element={
-            <OwnerPage
-              state={consoleState}
-              token={bootstrap?.personas.owner.token ?? token}
-              onDone={() => reload('owner')}
-            />
+            <OwnerPage state={consoleState} token={ownerToken} onDone={() => reload('owner')} />
           }
         />
         <Route
           path="/owner/settle"
           element={
-            <SettlePage
-              state={consoleState}
-              token={bootstrap?.personas.owner.token ?? token}
-              onDone={() => reload('owner')}
-            />
+            <SettlePage state={consoleState} token={ownerToken} onDone={() => reload('owner')} />
           }
         />
       </Routes>
@@ -1720,8 +1845,10 @@ export function App() {
     draft,
     oauthConfigured,
     reload,
+    sessionError,
     sessionInfo,
     token,
+    ownerToken,
   ]);
 
   return (
@@ -1729,14 +1856,22 @@ export function App() {
       sessionNote={sessionNote}
       persona={persona}
       setPersona={(next) => {
-        sessionStorage.setItem('im-persona', next);
+        try {
+          sessionStorage.setItem('im-persona', next);
+        } catch {
+          // Best effort: selection must still apply in memory.
+        }
         setPersona(next);
         void reloadForSwitch(next);
       }}
       dogfood={dogfood}
       dogfoodProject={dogfoodProject}
       setDogfoodProject={(next) => {
-        sessionStorage.setItem('im-project', next);
+        try {
+          sessionStorage.setItem('im-project', next);
+        } catch {
+          // Best effort: selection must still apply in memory.
+        }
         setDogfoodProject(next);
         void reloadForSwitch(persona, bootstrap, next);
       }}
