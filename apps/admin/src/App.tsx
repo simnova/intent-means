@@ -980,6 +980,7 @@ function ConfirmPage(
             value={reviewSurfaceChoice}
             onChange={setReviewSurfaceChoice}
             testIdPrefix="review-surface-choice"
+            disabled={writing}
           />
           {reviewSurfaceChoice
             ? targets
