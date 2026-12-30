@@ -1932,10 +1932,22 @@ export function App() {
     }
   });
 
+  // Live-selection refs. Owner and closer writes capture onDone at click time; when
+  // the write settles after a persona or project switch, the follow-up refresh must
+  // consult the selection as it stands then — never the persona or project the write
+  // started under — so a stale-project reload cannot drag the previous project's
+  // console back over the switched project's state.
+  const personaRef = useRef(persona);
+  const dogfoodProjectRef = useRef(dogfoodProject);
+
   const consoleRequestRef = useRef(0);
 
   const reload = useCallback(
-    async (nextPersona = persona, boot = bootstrap, nextProject = dogfoodProject) => {
+    async (
+      nextPersona = personaRef.current,
+      boot = bootstrap,
+      nextProject = dogfoodProjectRef.current,
+    ) => {
       consoleRequestRef.current += 1;
       const requestId = consoleRequestRef.current;
       const nextToken =
@@ -1959,7 +1971,7 @@ export function App() {
       setConsoleState(state);
       setSessionNote('Local dogfood mode');
     },
-    [bootstrap, dogfoodProject, persona],
+    [bootstrap],
   );
 
   const reloadForSwitch = useCallback(
@@ -2101,8 +2113,9 @@ export function App() {
         <Route
           path="/owner"
           element={
-            // Owner writes must not replace the selected persona's console: the refresh
-            // reloads the viewer's own state, so the scope shown stays the principal's.
+            // Owner writes must not replace the selected persona's or project's
+            // console: the refresh consults the live selection, so the scope shown
+            // stays the principal's even when the write settles after a switch.
             <OwnerPage state={consoleState} token={ownerToken} onDone={() => reload()} />
           }
         />
@@ -2136,6 +2149,7 @@ export function App() {
         } catch {
           // Best effort: selection must still apply in memory.
         }
+        personaRef.current = next;
         setPersona(next);
         void reloadForSwitch(next);
       }}
@@ -2147,6 +2161,7 @@ export function App() {
         } catch {
           // Best effort: selection must still apply in memory.
         }
+        dogfoodProjectRef.current = next;
         setDogfoodProject(next);
         void reloadForSwitch(persona, bootstrap, next);
       }}
