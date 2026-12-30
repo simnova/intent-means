@@ -136,15 +136,16 @@ function Shell({
           </>
         ) : null}
         <nav className="nav" aria-label="Admin screens">
-          {NAV.map(([href, label]) => (
-            <Link
-              key={href}
-              to={href}
-              aria-current={location.pathname === href ? 'page' : undefined}
-            >
-              {label}
-            </Link>
-          ))}
+          {NAV.map(([href, label]) => {
+            const current =
+              location.pathname === href ||
+              (href === '/admin' && location.pathname.startsWith('/admin/projects/'));
+            return (
+              <Link key={href} to={href} aria-current={current ? 'page' : undefined}>
+                {label}
+              </Link>
+            );
+          })}
         </nav>
         {children}
       </div>
