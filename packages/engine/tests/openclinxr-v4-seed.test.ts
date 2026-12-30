@@ -188,6 +188,80 @@ describe('OpenClinXR v4 seed', () => {
     ]);
   });
 
+  it('does not surface ordinary worker notes with SD- ref_ids as settled decisions', async () => {
+    const tokens = await seedDevConsole(runtime);
+
+    const hairNote = await handleHttpTool(
+      runtime,
+      'record_note',
+      { kind: 'blocker', ref_id: 'SD-HAIR', message: 'Use X for hair (worker note)' },
+      auth(tokens.engineer),
+    );
+    expect(hairNote.status).toBe(200);
+
+    const newNote = await handleHttpTool(
+      runtime,
+      'record_note',
+      { kind: 'blocker', ref_id: 'SD-NEW', message: 'Invent a settled decision (worker note)' },
+      auth(tokens.engineer),
+    );
+    expect(newNote.status).toBe(200);
+
+    // The notes themselves remain valid and readable via list_notes.
+    const listed = await handleHttpTool(runtime, 'list_notes', {}, auth(tokens.engineer));
+    expect(listed.status).toBe(200);
+    const listedMessages = (listed.body as { notes: Array<{ message: string }> }).notes.map(
+      (note) => note.message,
+    );
+    expect(listedMessages).toContain('Use X for hair (worker note)');
+    expect(listedMessages).toContain('Invent a settled decision (worker note)');
+
+    const consoleState = await handleHttpTool(
+      runtime,
+      'get_console_state',
+      {},
+      auth(tokens.engineer),
+    );
+    expect(consoleState.status).toBe(200);
+    const settled = (
+      consoleState.body as {
+        settled_decisions: Array<{ id: string; settled_choice: string; settled_by: string }>;
+      }
+    ).settled_decisions;
+
+    // Neither worker message appears as (or inside) a settled decision.
+    expect(JSON.stringify(settled)).not.toContain('Use X for hair (worker note)');
+    expect(JSON.stringify(settled)).not.toContain('Invent a settled decision (worker note)');
+
+    // The four seeded entries are still returned once each, unchanged.
+    expect(settled).toHaveLength(4);
+    expect(settled.map((decision) => decision.id).sort()).toEqual([
+      'SD-BODY-SOURCE',
+      'SD-HAIR',
+      'SD-PERSISTENCE',
+      'SD-RENDER-LOCATION',
+    ]);
+    const byId = new Map(settled.map((decision) => [decision.id, decision]));
+    expect(byId.get('SD-HAIR')).toMatchObject({
+      settled_choice:
+        'Strands on hardware GPU with cards fallback; hair frozen at 2026-12-19 level.',
+      settled_by: 'Shipped code (load-strand-hair.ts) + operator freeze 2026-12-19',
+    });
+    expect(byId.get('SD-BODY-SOURCE')).toMatchObject({
+      settled_choice: 'MPFB/hm08 runtime body, Anny proportional reference.',
+      settled_by: 'MADRs 0044, 0051, 0052 and directive D11',
+    });
+    expect(byId.get('SD-PERSISTENCE')).toMatchObject({
+      settled_choice: 'MongoDB durable records + Colyseus live state.',
+      settled_by: 'AGENTS.md product goal; MADR 0013',
+    });
+    expect(byId.get('SD-RENDER-LOCATION')).toMatchObject({
+      settled_choice:
+        'Server-side rendering streamed via open-cloudxr. Do not optimize for on-headset performance; render on the server and stream via OpenCloudXR (Patrick confirmed 2026-12-25).',
+      settled_by: 'Patrick operator order 2026-12-16 (server-rendering order)',
+    });
+  });
+
   it('seeds the demo PR touched constraints from the files it actually changes', async () => {
     const tokens = await seedDevConsole(runtime);
     const res = await handleHttpTool(runtime, 'get_console_state', {}, auth(tokens.closer));

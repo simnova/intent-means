@@ -763,4 +763,63 @@ describe('Cage Match settlement binding', () => {
     fireEvent.click(confirm);
     expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(1);
   });
+
+  it('remembers every recorded decision across failed charter refreshes', async () => {
+    const recordable = (id: string) =>
+      decisionWith(id, {
+        proof_attached: true,
+        settle_unlocked: true,
+        settleable_contender_id: `${id}:opt-2`,
+        verified_head_sha: PROVEN_SHA,
+        contenders: [contender(1, 'fail', false, id), contender(2, 'pass', true, id)],
+      });
+    consoleState = { ...stateWith({}), decisions: [recordable('D-A'), recordable('D-B')] };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('D-A');
+
+    // Every console refresh after a write fails from here on.
+    consoleStateImpl = async () => {
+      throw new Error('refresh exploded');
+    };
+
+    // Record A using web review; its post-write refresh fails.
+    await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('refresh exploded'));
+    expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-A recorded');
+
+    // Record B using web review; its post-write refresh fails too.
+    await user.selectOptions(picker, 'D-B');
+    expect(screen.queryByTestId('charter-recorded')).toBeNull();
+    await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    const confirm = screen.getByTestId('confirm-record-charter');
+    await user.click(confirm);
+    await waitFor(() =>
+      expect(toolCalls.filter((c) => c.name === 'select_winner')).toHaveLength(2),
+    );
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('refresh exploded'));
+    expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-B recorded');
+
+    // Pick A again: the earlier write is still remembered, on selection.
+    await user.selectOptions(picker, 'D-A');
+    const recorded = screen.getByTestId('charter-recorded');
+    expect(recorded).toHaveTextContent('D-A recorded');
+    expect(recorded).not.toHaveTextContent('D-B');
+    // Choosing web review again must not unlock a duplicate write for A.
+    await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+
+    // Both notices stay tied to their selection, and exactly two writes happened.
+    await user.selectOptions(picker, 'D-B');
+    expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-B recorded');
+    const selectWinnerCalls = toolCalls.filter((c) => c.name === 'select_winner');
+    expect(selectWinnerCalls).toHaveLength(2);
+    expect(selectWinnerCalls.map((c) => c.body.decision_id)).toEqual(['D-A', 'D-B']);
+    for (const call of selectWinnerCalls) {
+      expect(call.body).toMatchObject({ review_surface: 'web_reviewed' });
+    }
+  });
 });

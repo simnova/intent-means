@@ -454,6 +454,11 @@ textarea:focus-visible {
   letter-spacing: 0.04em;
   color: var(--fi-graphite);
 }
+.pending-invite-project-id {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--fi-graphite);
+}
 .fi-input {
   border: 1px solid var(--fi-carbon);
   background: var(--fi-cartridge);

@@ -825,19 +825,25 @@ describe('analyzeReachability: directory entrypoints and glob safety', () => {
   });
 
   it('matches a pathological globstar pattern without backtracking delay', () => {
-    const deepFile = 'a/b/c/d/e/f/g/h/i/j/k/y.ts';
+    // A backtracking matcher needs C(32, 16) = 601 million steps here (several
+    // seconds of CPU); the segment matcher needs a few hundred.
+    const deepFile = `${'d/'.repeat(15)}y.ts`;
     const root = makeRepo({
       'src/main.ts': 'export const main = 1;\n',
       [deepFile]: 'export const y = 1;\n',
     });
-    const started = performance.now();
+    // CPU time of this thread, not wall-clock: other processes' load must not count.
+    const started = process.threadCpuUsage();
     const result = analyzeReachability({
       repoRoot: root,
       entrypoints: ['src/main.ts'],
       changedFiles: [deepFile],
-      ignorePaths: ['/**/**/**/**/**/**/**/**/**/**/**/**/x'],
+      // No leading "/": it would add an empty segment that fails before any "**".
+      ignorePaths: [`${'**/'.repeat(16)}x`],
     });
-    expect(performance.now() - started).toBeLessThan(50);
+    const used = process.threadCpuUsage(started);
+    expect((used.user + used.system) / 1000).toBeLessThan(1000);
     expect(result.reachable_files).toEqual(['src/main.ts']);
+    expect(result.unreachable_files.map((finding) => finding.file)).toEqual([deepFile]);
   });
 });

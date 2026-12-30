@@ -8,6 +8,7 @@ import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 import { countLanModelTables } from '../packages/kernel/dist/index.js';
+import { fetchFresh } from './lan-test-server.mjs';
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.dirname(scriptsDir);
@@ -416,7 +417,7 @@ describe('lan-model CLI and server integration', () => {
     assert.equal(means.operatingMeans[0].standing, 'provisional');
 
     // Create a task through the API, then link + read its context via CLI.
-    const created = await fetch(`${url}/api/lan/projects/testproj/tasks`, {
+    const created = await fetchFresh(`${url}/api/lan/projects/testproj/tasks`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${ownerToken}`,
@@ -474,7 +475,7 @@ describe('lan-model CLI and server integration', () => {
     assert.ok(context.evidence.some((e) => e.id === 'ev-1'));
 
     // Unauthenticated model access is rejected.
-    const unauthenticated = await fetch(`${url}/api/lan/projects/testproj/model`);
+    const unauthenticated = await fetchFresh(`${url}/api/lan/projects/testproj/model`);
     assert.equal(unauthenticated.status, 401);
   });
 
@@ -497,12 +498,12 @@ describe('lan-model CLI and server integration', () => {
     const url = `http://127.0.0.1:${port}`;
     const ownerToken = readFileSync(path.join(dataDir, 'owner-token.txt'), 'utf8').trim();
 
-    const projects = await fetch(`${url}/api/lan/projects`, {
+    const projects = await fetchFresh(`${url}/api/lan/projects`, {
       headers: { authorization: `Bearer ${ownerToken}` },
     });
     assert.equal(projects.status, 200);
 
-    const model = await fetch(`${url}/api/lan/projects/openclinxr/model`, {
+    const model = await fetchFresh(`${url}/api/lan/projects/openclinxr/model`, {
       headers: { authorization: `Bearer ${ownerToken}` },
     });
     assert.equal(model.status, 404);
@@ -538,7 +539,7 @@ describe('lan-model CLI and server integration', () => {
     const clientJson = (args) =>
       JSON.parse(runOk(clientScript, ['--config', configPath, ...args, '--json']).stdout);
 
-    const createdTask = await fetch(`${url}/api/lan/projects/testproj/tasks`, {
+    const createdTask = await fetchFresh(`${url}/api/lan/projects/testproj/tasks`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${ownerToken}`,
