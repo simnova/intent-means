@@ -88,6 +88,27 @@ export function selectPullRequest(
   return open.length === 1 ? (open[0] ?? null) : null;
 }
 
+// The local dogfood fixture behind POST /api/dev/stale-head moves exactly this demo
+// PR's head; the API route keeps that target fixed. The confirm-screen control is
+// bound to the same target so it never offers, and never asks, to move a head the
+// fixture cannot move.
+const STALE_HEAD_FIXTURE_REPO_ID = 1230462619;
+const STALE_HEAD_FIXTURE_PR_NUMBER = 13;
+
+// True only in dogfood mode for the one PR the stale-head fixture actually updates:
+// never for a missing selection, another repo with the same PR number, or another PR.
+export function isStaleHeadFixtureTarget(
+  dogfood: boolean,
+  pr: PullRequestView | null,
+): pr is PullRequestView {
+  return (
+    dogfood &&
+    pr !== null &&
+    pr.github_repo_id === STALE_HEAD_FIXTURE_REPO_ID &&
+    pr.pr_number === STALE_HEAD_FIXTURE_PR_NUMBER
+  );
+}
+
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 
 function pinStorageKey(projectId: string, pr: PullRequestView): string {
