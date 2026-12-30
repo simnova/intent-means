@@ -2582,6 +2582,11 @@ type TelemetryRow = {
   outcome: string;
 };
 
+// Summaries read matching rows in id batches of this size instead of one
+// capped query, so projects with more calls than this are still summarised
+// in full.
+const TELEMETRY_READ_BATCH = 10000;
+
 // Setup tools are typed against TOOL_NAMES (plus the `init` alias) so a
 // renamed tool fails typecheck instead of silently changing classification.
 // `get_telemetry_summary` itself is setup, even when called with a card id.
@@ -2640,7 +2645,10 @@ function summariseTelemetryRows(rows: TelemetryRow[]) {
     p95_latency_ms: percentile95(rows.map((row) => row.latency_ms)),
     avg_approx_tokens:
       tokens.length === 0 ? 0 : tokens.reduce((sum, value) => sum + value, 0) / tokens.length,
-    max_approx_tokens: tokens.length === 0 ? 0 : Math.max(...tokens),
+    // A reduce rather than Math.max(...tokens): summaries now cover every
+    // matching row, and spreading very large arrays can overflow the call
+    // argument limit.
+    max_approx_tokens: tokens.reduce((max, value) => Math.max(max, value), 0),
   };
 }
 
@@ -2688,20 +2696,44 @@ async function getTelemetrySummary(
       clauses.push(`${column} = $${params.length}`);
     }
   }
-  const rows = (
-    await runtime.db.query(
-      `SELECT tool_name, card_id, arm, latency_ms, approx_tokens, outcome
-       FROM tool_telemetry WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT 10000`,
-      params,
-    )
-  ).map((row) => ({
-    tool_name: asString(row.tool_name),
-    card_id: asStringOrNull(row.card_id),
-    arm: asStringOrNull(row.arm),
-    latency_ms: asNumber(row.latency_ms),
-    approx_tokens: asNumber(row.approx_tokens),
-    outcome: asString(row.outcome),
-  }));
+  // Read every matching row in id batches: a single LIMIT would summarise
+  // the oldest rows forever and hide new errors, latency and cards from
+  // owners once a project exceeds the batch size. The read is bounded by
+  // the max id present when the summary starts, so calls recorded while the
+  // summary runs cannot extend it mid-read.
+  const boundRows = await runtime.db.query(
+    `SELECT MAX(id) AS max_id FROM tool_telemetry WHERE ${clauses.join(' AND ')}`,
+    params,
+  );
+  const maxId = asNumberOrNull(boundRows[0]?.max_id);
+  const rows: TelemetryRow[] = [];
+  if (maxId !== null) {
+    let lastId = 0;
+    for (;;) {
+      const batch = await runtime.db.query(
+        `SELECT id, tool_name, card_id, arm, latency_ms, approx_tokens, outcome
+         FROM tool_telemetry
+         WHERE ${clauses.join(' AND ')}
+           AND id > $${params.length + 1} AND id <= $${params.length + 2}
+         ORDER BY id ASC LIMIT ${TELEMETRY_READ_BATCH}`,
+        [...params, lastId, maxId],
+      );
+      for (const row of batch) {
+        lastId = asNumber(row.id);
+        rows.push({
+          tool_name: asString(row.tool_name),
+          card_id: asStringOrNull(row.card_id),
+          arm: asStringOrNull(row.arm),
+          latency_ms: asNumber(row.latency_ms),
+          approx_tokens: asNumber(row.approx_tokens),
+          outcome: asString(row.outcome),
+        });
+      }
+      if (batch.length < TELEMETRY_READ_BATCH) {
+        break;
+      }
+    }
+  }
   const groupBy = (keyOf: (row: TelemetryRow) => string) => {
     const groups = new Map<string, TelemetryRow[]>();
     for (const row of rows) {
