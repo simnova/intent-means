@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   type AdminInvite,
@@ -107,24 +107,41 @@ export function AdminPage({
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
 
-  const refreshProjects = useCallback(async () => {
-    const data = await fetchAdminProjects();
-    setProjects(data.projects);
-    setInvites(data.pending_invites);
-    setLoaded(true);
+  // Inventory reads are versioned: starting a read, or saving an invite
+  // decision, retires every inventory read that started earlier. A snapshot
+  // taken before a decision was saved can never restore the decided invite
+  // or hide the membership it created, no matter which response lands last.
+  const inventoryReadRef = useRef(0);
+
+  /** One inventory read; `current: false` marks a read a newer one retired. */
+  const refreshProjects = useCallback(async (): Promise<{
+    current: boolean;
+    error?: unknown;
+  }> => {
+    const readId = ++inventoryReadRef.current;
+    try {
+      const data = await fetchAdminProjects();
+      if (readId !== inventoryReadRef.current) return { current: false };
+      setProjects(data.projects);
+      setInvites(data.pending_invites);
+      setLoaded(true);
+      return { current: true };
+    } catch (error) {
+      // A retired read leaves its results, its error, and loading to the
+      // newer read that retired it.
+      if (readId !== inventoryReadRef.current) return { current: false };
+      return { current: true, error };
+    }
   }, []);
 
   const load = useCallback(async () => {
     if (!session?.authenticated) return;
     setLoading(true);
     setError(null);
-    try {
-      await refreshProjects();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setLoading(false);
-    }
+    const result = await refreshProjects();
+    if (!result.current) return;
+    if (result.error !== undefined) setError(errorMessage(result.error));
+    setLoading(false);
   }, [refreshProjects, session?.authenticated]);
 
   useEffect(() => {
@@ -195,21 +212,25 @@ export function AdminPage({
         setError(errorMessage(e));
         return;
       }
-      // The decision is saved: drop only this row locally so a failed
-      // refresh below cannot leave it actionable again. RETRY reloads
-      // inventory via load() without repeating the decision.
+      // The decision is saved: retire every inventory read that started
+      // earlier, because none of their snapshots can include this decision,
+      // and drop only this row locally so a failed refresh below cannot
+      // leave it actionable again. RETRY reloads inventory via load()
+      // without repeating the decision.
+      inventoryReadRef.current += 1;
       setInvites((current) => current.filter((inv) => inv.id !== inviteId));
       setLoading(true);
-      try {
-        await refreshProjects();
-      } catch (e) {
+      const result = await refreshProjects();
+      // A retired refresh leaves results, errors, and loading to the newer
+      // read that retired it; only a current refresh may settle them.
+      if (!result.current) return;
+      if (result.error !== undefined) {
         setError(
-          `Your decision succeeded and was saved, but the list could not be refreshed (${errorMessage(e)}). ` +
+          `Your decision succeeded and was saved, but the list could not be refreshed (${errorMessage(result.error)}). ` +
             'Use RETRY to refresh the list; your decision will not be repeated.',
         );
-      } finally {
-        setLoading(false);
       }
+      setLoading(false);
     } finally {
       setPendingInviteIds((ids) => {
         const next = new Set(ids);
