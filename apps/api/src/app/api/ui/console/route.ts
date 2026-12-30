@@ -72,13 +72,15 @@ export async function GET(request: Request): Promise<Response> {
         let allowed = false;
         let admin = false;
         for (const repo of repos) {
-          if (
-            await runtime.github.userCanReadRepo(session.oauthToken, Number(repo.github_repo_id))
-          ) {
+          const repoId = Number(repo.github_repo_id);
+          if (await runtime.github.userCanReadRepo(session.oauthToken, repoId)) {
             allowed = true;
-          }
-          if (await runtime.github.userIsAdmin(session.oauthToken, Number(repo.github_repo_id))) {
-            admin = true;
+            // Ask admin only for readable repos: the live client's userIsAdmin
+            // throws on 403/404 repo lookups, and a repo the user cannot read
+            // can never make them an admin.
+            if (await runtime.github.userIsAdmin(session.oauthToken, repoId)) {
+              admin = true;
+            }
           }
         }
         const principals = await runtime.db.query(

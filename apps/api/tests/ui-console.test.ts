@@ -2,7 +2,7 @@ import { getRuntime } from '@intentmeans/api';
 import { GET } from '@intentmeans/api/routes/ui-console';
 import { createUiSession, handleHttpTool } from '@intentmeans/engine';
 import type { FakeGithubClient } from '@intentmeans/github';
-import { DEFAULT_PROFILE } from '@intentmeans/kernel';
+import { DEFAULT_PROFILE, IntentMeansError } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type TestRuntime = Awaited<ReturnType<typeof getRuntime>>;
@@ -177,6 +177,81 @@ describe('ui console route', () => {
       { project_id: projectId, role: 'delegated_closer', can_mutate: true },
     ]);
     expect(body.read_only).toBe(false);
+  });
+
+  it('keeps 200 and the stored role when userIsAdmin rejects like the live client', async () => {
+    const { runtime, github, projectId } = await load();
+    await addRepo(runtime, projectId, 91009);
+    await addPrincipal(runtime, projectId, 'closer-principal', 'delegated_closer', 309);
+
+    const member = await makeSession(runtime, github, 309, 'no-access-closer');
+    vi.spyOn(github, 'userCanReadRepo').mockResolvedValue(false);
+    const isAdminSpy = vi
+      .spyOn(github, 'userIsAdmin')
+      .mockRejectedValue(new Error('GitHub repo lookup failed: 404'));
+
+    const res = await getConsole(member.sessionId);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ConsoleBody;
+    expect(body.authenticated).toBe(true);
+    expect(body.projects).toEqual([
+      { project_id: projectId, role: 'delegated_closer', can_mutate: true },
+    ]);
+    expect(isAdminSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps 200 and the role from the readable repo when a sibling repo is unreadable', async () => {
+    const { runtime, github, projectId } = await load();
+    await addRepo(runtime, projectId, 91010);
+    await addRepo(runtime, projectId, 91011);
+
+    const viewer = await makeSession(runtime, github, 310, 'partial-viewer');
+    const owner = await makeSession(runtime, github, 311, 'partial-owner');
+    vi.spyOn(github, 'userCanReadRepo').mockImplementation(
+      async (token, repoId) =>
+        (token === viewer.oauthToken || token === owner.oauthToken) && repoId === 91010,
+    );
+    const isAdminSpy = vi.spyOn(github, 'userIsAdmin').mockImplementation(async (token, repoId) => {
+      if (repoId !== 91010) {
+        // Mirrors LiveGithubClient.userIsAdmin failing on a repo the token cannot read.
+        throw new Error('GitHub repo lookup failed: 404');
+      }
+      return token === owner.oauthToken;
+    });
+
+    const viewerRes = await getConsole(viewer.sessionId);
+    expect(viewerRes.status).toBe(200);
+    const viewerBody = (await viewerRes.json()) as ConsoleBody;
+    expect(viewerBody.projects).toEqual([
+      { project_id: projectId, role: 'viewer', can_mutate: false },
+    ]);
+    expect(viewerBody.read_only).toBe(true);
+
+    const ownerRes = await getConsole(owner.sessionId);
+    expect(ownerRes.status).toBe(200);
+    const ownerBody = (await ownerRes.json()) as ConsoleBody;
+    expect(ownerBody.projects).toEqual([
+      { project_id: projectId, role: 'owner', can_mutate: true },
+    ]);
+
+    expect(isAdminSpy).toHaveBeenCalledWith(viewer.oauthToken, 91010);
+    expect(isAdminSpy).toHaveBeenCalledWith(owner.oauthToken, 91010);
+    expect(isAdminSpy).not.toHaveBeenCalledWith(expect.anything(), 91011);
+  });
+
+  it('still surfaces GitHub outages as SERVICE_UNAVAILABLE instead of hiding them', async () => {
+    const { runtime, github, projectId } = await load();
+    await addRepo(runtime, projectId, 91012);
+    await addPrincipal(runtime, projectId, 'closer-principal', 'delegated_closer', 312);
+
+    const member = await makeSession(runtime, github, 312, 'outage-closer');
+    vi.spyOn(github, 'userCanReadRepo').mockRejectedValue(
+      new IntentMeansError('SERVICE_UNAVAILABLE', 'GitHub unavailable'),
+    );
+
+    const res = await getConsole(member.sessionId);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'SERVICE_UNAVAILABLE' });
   });
 
   it('returns 401 for a signed-in user with no membership and no readable repo', async () => {
