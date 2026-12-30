@@ -78,6 +78,15 @@ function titleForPathname(pathname: string): string {
 
 type DogfoodProject = 'openclinxr' | 'intentmeans';
 
+const INTENTMEANS_SELF_MODEL_UNAVAILABLE =
+  'IntentMeans self-model is unavailable in this bootstrap.';
+
+function intentMeansToken(boot: Bootstrap | null | undefined, persona: PersonaKey): string | null {
+  const self = boot?.self_model;
+  if (!self) return null;
+  return persona === 'engineer' ? self.engineer.token : self.owner.token;
+}
+
 function Shell({
   children,
   sessionNote,
@@ -1677,12 +1686,15 @@ export function App() {
       consoleRequestRef.current += 1;
       const requestId = consoleRequestRef.current;
       const nextToken =
-        nextProject === 'intentmeans' && boot?.self_model
-          ? nextPersona === 'engineer'
-            ? boot.self_model.engineer.token
-            : boot.self_model.owner.token
+        nextProject === 'intentmeans'
+          ? intentMeansToken(boot, nextPersona)
           : boot?.personas[nextPersona]?.token;
-      if (!nextToken) return;
+      if (!nextToken) {
+        setConsoleState(null);
+        if (boot && nextProject === 'intentmeans')
+          setSessionNote(INTENTMEANS_SELF_MODEL_UNAVAILABLE);
+        return;
+      }
       let state: ConsoleState;
       try {
         state = await fetchConsole(nextToken);
@@ -1747,23 +1759,25 @@ export function App() {
           }
           const initialProject = storedProject === 'intentmeans' ? 'intentmeans' : 'openclinxr';
           const initialToken =
-            initialProject === 'intentmeans' && boot.self_model
-              ? initial === 'engineer'
-                ? boot.self_model.engineer.token
-                : boot.self_model.owner.token
+            initialProject === 'intentmeans'
+              ? intentMeansToken(boot, initial)
               : boot.personas[initial]?.token;
-          if (initialToken) {
-            consoleRequestRef.current += 1;
-            const requestId = consoleRequestRef.current;
-            try {
-              const initialState = await fetchConsole(initialToken);
-              if (requestId === consoleRequestRef.current) {
-                setConsoleState(initialState);
-              }
-            } catch (error) {
-              if (requestId === consoleRequestRef.current) {
-                setSessionNote(error instanceof Error ? error.message : 'Failed to load');
-              }
+          if (!initialToken) {
+            setConsoleState(null);
+            if (initialProject === 'intentmeans')
+              setSessionNote(INTENTMEANS_SELF_MODEL_UNAVAILABLE);
+            return;
+          }
+          consoleRequestRef.current += 1;
+          const requestId = consoleRequestRef.current;
+          try {
+            const initialState = await fetchConsole(initialToken);
+            if (requestId === consoleRequestRef.current) {
+              setConsoleState(initialState);
+            }
+          } catch (error) {
+            if (requestId === consoleRequestRef.current) {
+              setSessionNote(error instanceof Error ? error.message : 'Failed to load');
             }
           }
         } else if (session.authenticated) {
@@ -1782,14 +1796,12 @@ export function App() {
   }, []);
 
   const token =
-    dogfoodProject === 'intentmeans' && bootstrap?.self_model
-      ? persona === 'engineer'
-        ? bootstrap.self_model.engineer.token
-        : bootstrap.self_model.owner.token
+    dogfoodProject === 'intentmeans'
+      ? (intentMeansToken(bootstrap, persona) ?? '')
       : (bootstrap?.personas[persona]?.token ?? '');
   const ownerToken =
     dogfoodProject === 'intentmeans'
-      ? (bootstrap?.self_model?.owner.token ?? '')
+      ? (intentMeansToken(bootstrap, 'owner') ?? '')
       : (bootstrap?.personas.owner.token ?? '');
   const dogfood = Boolean(bootstrap);
 
