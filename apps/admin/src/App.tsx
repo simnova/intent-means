@@ -193,6 +193,134 @@ function AdminProjectRoute({
   return <AdminProjectPage key={projectId ?? ''} session={session} sessionError={sessionError} />;
 }
 
+// Console watch paths arrive as repo-qualified prefix entries; a console may
+// also send plain path strings. Only what the console actually sent is shown —
+// never a repaired, defaulted, or inferred path.
+function watchPathLabel(entry: unknown, repoNames: ReadonlyMap<number, string>): string | null {
+  if (typeof entry === 'string') {
+    const path = entry.trim();
+    return path.length > 0 ? path : null;
+  }
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    return null;
+  }
+  const row = entry as Record<string, unknown>;
+  const prefix = typeof row.prefix === 'string' ? row.prefix.trim() : '';
+  if (prefix.length === 0) {
+    return null;
+  }
+  const repoId = row.github_repo_id;
+  if (typeof repoId === 'number' && Number.isFinite(repoId)) {
+    return `${repoNames.get(repoId) ?? `GitHub repository ${repoId}`} · ${prefix}`;
+  }
+  return prefix;
+}
+
+// One constraint exactly as the console reported it for a PR: the id, the full
+// definition digest, and the watched paths. No verdict styling lives here —
+// provenance is plain text, never a seal, green, or pass/fail claim.
+function BrandConstraintProvenance({
+  constraint,
+  repoNames,
+}: {
+  constraint: TriggeredConstraint;
+  repoNames: ReadonlyMap<number, string>;
+}) {
+  const watchPaths = constraint.watch_paths
+    .map((entry) => watchPathLabel(entry, repoNames))
+    .filter((label): label is string => label !== null);
+  return (
+    <div data-testid="brand-provenance-constraint">
+      <p>{constraint.id}</p>
+      <p>
+        {constraint.definition_sha256
+          ? `definition_sha256 ${constraint.definition_sha256}`
+          : 'definition_sha256 missing from this console response'}
+      </p>
+      {watchPaths.length > 0 ? (
+        // Duplicate labels carry no extra provenance; the set keeps one row per
+        // distinct path so each row can be keyed by its own text.
+        [...new Set(watchPaths)].map((label) => <p key={label}>watch path {label}</p>)
+      ) : (
+        <p>
+          {isProjectWide(constraint)
+            ? 'watch path none — project-wide, not tied to a watched path'
+            : 'watch paths present but unreadable in this console response'}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// The current console's triggered constraints, grouped repo → PR (number +
+// head SHA) → constraint. PRs without triggered constraints contribute
+// nothing, and the fully-empty case says so instead of placeholder rows.
+function brandProvenanceGroups(state: ConsoleState) {
+  const repoNames = new Map<number, string>();
+  const byRepo = new Map<number, Array<ConsoleState['pull_requests'][number]>>();
+  for (const pr of state.pull_requests) {
+    const name = pr.repo_full_name?.trim();
+    if (name && !repoNames.has(pr.github_repo_id)) {
+      repoNames.set(pr.github_repo_id, name);
+    }
+    if (pr.triggered_constraints.length > 0) {
+      const list = byRepo.get(pr.github_repo_id) ?? [];
+      list.push(pr);
+      byRepo.set(pr.github_repo_id, list);
+    }
+  }
+  if (byRepo.size === 0) {
+    const open = state.pull_requests.length;
+    return (
+      <p>
+        {open === 0
+          ? `Project ${state.project.name} has no open pull request, so there are no triggered constraints to show.`
+          : `Project ${state.project.name} has ${open} open pull request${open === 1 ? '' : 's'}; none reports triggered constraints.`}
+      </p>
+    );
+  }
+  return [...byRepo.entries()].map(([repoId, prs]) => {
+    const repo = prs[0];
+    return (
+      <div key={repoId} data-testid="brand-provenance-repo">
+        <p>{repo ? pullRequestRepoLabel(repo) : `GitHub repository ${repoId}`}</p>
+        {prs.map((pr) => (
+          <div key={`${repoId}:${pr.pr_number}:${pr.head_sha}`} data-testid="brand-provenance-pr">
+            <p>
+              PR #{pr.pr_number} · head {pr.head_sha}
+            </p>
+            {pr.triggered_constraints.map((constraint) => (
+              <BrandConstraintProvenance
+                key={constraint.id}
+                constraint={constraint}
+                repoNames={repoNames}
+              />
+            ))}
+          </div>
+        ))}
+      </div>
+    );
+  });
+}
+
+// The Brand drawer's technical provenance: real console data only. Absent
+// state and no triggered constraints are stated plainly, never filled in.
+function BrandProvenance({ state }: { state: ConsoleState | null }) {
+  return (
+    <div data-testid="brand-provenance">
+      <p>
+        SHA-256 digests, watch-path maps, and constraint definition hashes stay collapsed here.
+        {state ? ` Project ${state.project.name}.` : ''}
+      </p>
+      {state ? (
+        brandProvenanceGroups(state)
+      ) : (
+        <p>Console state has not loaded; no constraint provenance to show yet.</p>
+      )}
+    </div>
+  );
+}
+
 function BrandPage({ state }: { state: ConsoleState | null }) {
   return (
     <section>
@@ -250,8 +378,7 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
           </div>
         ))}
       <ProvenanceDrawer>
-        SHA-256 digests, watch-path maps, and constraint definition hashes stay collapsed here.
-        {state ? ` Project ${state.project.name}.` : ''}
+        <BrandProvenance state={state} />
       </ProvenanceDrawer>
     </section>
   );
@@ -1232,6 +1359,40 @@ function selectedDecision(decisions: ConsoleDecision[], selectedId: string | nul
   return decisions.find((item) => item.id === selectedId) ?? defaultDecision(decisions);
 }
 
+// Only open and awaiting_real_surface Decisions are open Cage Matches.
+// Settled ones must be named by their real status, never called open.
+function ownerHeading(decision: ConsoleDecision | undefined) {
+  if (!decision) {
+    return 'No open Cage Match decisions';
+  }
+  if (decision.status === 'open' || decision.status === 'awaiting_real_surface') {
+    return `${decision.id} · Open Cage Match`;
+  }
+  if (decision.status === 'certified') {
+    return `${decision.id} · Certified`;
+  }
+  if (decision.status === 'retired') {
+    return `${decision.id} · Retired`;
+  }
+  if (decision.status === 'revisit_flagged') {
+    return `${decision.id} · Flagged for revisit`;
+  }
+  return `${decision.id} · ${decision.status}`;
+}
+
+// Certified and retired Decisions are already settled: a proof request would
+// write a false blocker note on them. revisit_flagged stays requestable so a
+// human can still be asked for proof before the Decision reopens.
+function proofRequestBlockedReason(decision: ConsoleDecision | undefined) {
+  if (decision?.status === 'certified') {
+    return 'This Decision is certified; its human verdict is already sealed.';
+  }
+  if (decision?.status === 'retired') {
+    return 'This Decision is retired; it no longer takes proof requests.';
+  }
+  return null;
+}
+
 // select_winner rejects any kind outside the decision surface's
 // accepted_kinds, so never fall back to a hard-coded kind: prefer 'trace'
 // only when the surface accepts it, otherwise its first accepted kind.
@@ -1304,10 +1465,11 @@ function OwnerPage({
   const [pendingDecisionId, setPendingDecisionId] = useState<string | null>(null);
   const [error, setError] = useState<{ decisionId: string; message: string } | null>(null);
   const activeError = error && error.decisionId === decision?.id ? error.message : null;
+  const proofBlockedReason = proofRequestBlockedReason(decision);
 
   async function requestHumanProof() {
     const decisionId = decision?.id;
-    if (!decisionId || pendingDecisionId) {
+    if (!decisionId || pendingDecisionId || proofBlockedReason !== null) {
       return;
     }
     setError((current) => (current?.decisionId === decisionId ? null : current));
@@ -1343,7 +1505,7 @@ function OwnerPage({
   return (
     <section>
       <div className="kicker">PROJECT OWNER CONSOLE · CAGE MATCH</div>
-      <h1>{decision ? `${decision.id} · Open Cage Match` : 'No open Cage Match decisions'}</h1>
+      <h1>{ownerHeading(decision)}</h1>
       <p>
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
@@ -1444,11 +1606,14 @@ function OwnerPage({
         <ThrowSwitch
           testId="request-human-proof"
           tone="primary"
-          disabled={!decision || pendingDecisionId !== null}
+          disabled={!decision || proofBlockedReason !== null || pendingDecisionId !== null}
           onClick={() => void requestHumanProof()}
         >
           REQUEST HUMAN PROOF
         </ThrowSwitch>
+        {proofBlockedReason ? (
+          <p style={{ alignSelf: 'center', margin: 0 }}>{proofBlockedReason}</p>
+        ) : null}
         {target ? (
           <ThrowSwitch
             testId="settle-decision"
@@ -1501,21 +1666,33 @@ function SettlePage({
   token: string;
   onDone: () => Promise<void>;
 }) {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const decisionParams = searchParams.getAll('decision');
   const hasExplicitDecisionParam = decisionParams.length > 0;
   // OwnerPage names the decision it was settling; the picker can change it.
-  // An explicit but unknown/blank/ambiguous decision param must not fall back.
-  const [selectedId, setSelectedId] = useState<string | null>(() => {
-    if (!hasExplicitDecisionParam) return null;
-    return decisionParams.length === 1 ? (decisionParams[0] ?? '') : '';
-  });
+  // The URL is the selection: explicit picks write ?decision= so a copied or
+  // refreshed link reopens the same preview. An explicit but
+  // unknown/blank/ambiguous decision param must not fall back.
+  const selectedId = hasExplicitDecisionParam
+    ? decisionParams.length === 1
+      ? (decisionParams[0] ?? '')
+      : ''
+    : null;
+  // Holds a just-recorded decision until its ?decision= navigation lands, so
+  // the post-submit reload cannot briefly default to another Decision.
+  // Explicit picker selections clear it and write the URL instead.
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
   const decisions = state?.decisions ?? [];
   const matchedDecision = decisions.find((item) => item.id === selectedId) ?? null;
+  const pinnedDecision =
+    !hasExplicitDecisionParam && pinnedId
+      ? (decisions.find((item) => item.id === pinnedId) ?? null)
+      : null;
   const explicitSelectionUnavailable =
     hasExplicitDecisionParam && decisions.length > 0 && matchedDecision === null;
   const decision =
-    matchedDecision ?? (hasExplicitDecisionParam ? undefined : defaultDecision(decisions));
+    matchedDecision ??
+    (hasExplicitDecisionParam ? undefined : (pinnedDecision ?? defaultDecision(decisions)));
   const target = settlementTarget(decision);
   const kind = settlementKind(state, decision);
   const sealed = decision?.status === 'certified' || target !== null;
@@ -1533,13 +1710,44 @@ function SettlePage({
   const submittingRef = useRef(false);
   const submittedDecisionIdsRef = useRef<Set<string>>(new Set());
 
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const currentDecisionId = decision?.id ?? null;
+  const previousDecisionIdRef = useRef<string | null>(null);
+  // A picker pick clears these synchronously; this also covers selection
+  // changes from back/forward navigation or another shared link.
+  useEffect(() => {
+    if (previousDecisionIdRef.current === currentDecisionId) {
+      return;
+    }
+    previousDecisionIdRef.current = currentDecisionId;
+    setError(null);
+    setReviewSurfaceChoice(null);
+  }, [currentDecisionId]);
+
   function pickDecision(decisionId: string) {
     if (submittingRef.current) {
       return;
     }
-    setSelectedId(decisionId);
     setError(null);
     setReviewSurfaceChoice(null);
+    setPinnedId(null);
+    // URLSearchParams.set collapses every existing decision param into one,
+    // preserves unrelated params, and encodes opaque IDs.
+    setSearchParams(
+      (previousParams) => {
+        const nextParams = new URLSearchParams(previousParams);
+        nextParams.set('decision', decisionId);
+        return nextParams;
+      },
+      { replace: true },
+    );
   }
   const selfModel = state?.project.id === 'prj_intentmeans';
 
@@ -1589,7 +1797,18 @@ function SettlePage({
       submittedDecisionIdsRef.current.add(decision.id);
       setRecordedIds((current) => new Set(current).add(decision.id));
       // Without ?decision= the reload would otherwise move to another Decision.
-      setSelectedId(decision.id);
+      setPinnedId(decision.id);
+      // Writing the URL after the owner left would pull them back to this page.
+      if (mountedRef.current) {
+        setSearchParams(
+          (previousParams) => {
+            const nextParams = new URLSearchParams(previousParams);
+            nextParams.set('decision', decision.id);
+            return nextParams;
+          },
+          { replace: true },
+        );
+      }
       setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {

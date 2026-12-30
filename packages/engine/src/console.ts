@@ -303,16 +303,13 @@ export async function getConsoleState(
      ORDER BY ref_id ASC`,
     [principal.projectId],
   );
-  const settledDecisions = settledRows.map((row) => {
+  const settledDecisions = settledRows.flatMap((row) => {
     const payload = asJson<Record<string, unknown>>(row.payload ?? {});
     const settled = payload.settled_decision;
     if (settled && typeof settled === 'object' && !Array.isArray(settled)) {
-      return settled as Record<string, unknown>;
+      return [settled as Record<string, unknown>];
     }
-    return {
-      id: asString(row.ref_id),
-      settled_choice: typeof payload.message === 'string' ? payload.message : '',
-    };
+    return [];
   });
 
   const receipts = evidence

@@ -535,6 +535,31 @@ describe('Cage Match settlement binding', () => {
     expect(toolCalls).toHaveLength(0);
   });
 
+  it('does not pull the owner back when they leave while a settlement is pending', async () => {
+    consoleState = provenSecond;
+    const gate = deferred<Response>();
+    selectWinnerImpl = () => gate.promise;
+    renderAt('/owner/settle?decision=D-1');
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() => expect(toolCalls).toHaveLength(1));
+    await user.click(screen.getByRole('link', { name: 'Brand' }));
+    await waitFor(() => expect(window.location.pathname).toBe('/'));
+
+    const consoleReloaded = new Promise<void>((resolve) => {
+      consoleStateImpl = async () => {
+        resolve();
+        return json(consoleState);
+      };
+    });
+    gate.resolve(json({ ok: true }));
+    await consoleReloaded;
+    expect(window.location.pathname).toBe('/');
+    expect(screen.queryByTestId('settle-decision-picker')).not.toBeInTheDocument();
+  });
+
   it('ignores rapid repeat confirm clicks while settlement is pending', async () => {
     const base = stateWith({});
     consoleState = {
@@ -821,5 +846,107 @@ describe('Cage Match settlement binding', () => {
     for (const call of selectWinnerCalls) {
       expect(call.body).toMatchObject({ review_surface: 'web_reviewed' });
     }
+  });
+
+  it('keeps the settlement link in sync when the picker changes and preserves unrelated params', async () => {
+    const unlocked = (id: string) =>
+      decisionWith(id, {
+        proof_attached: true,
+        settle_unlocked: true,
+        settleable_contender_id: `${id}:opt-2`,
+        verified_head_sha: PROVEN_SHA,
+        contenders: [contender(1, 'fail', false, id), contender(2, 'pass', true, id)],
+      });
+    consoleState = { ...stateWith({}), decisions: [unlocked('D-A'), unlocked('D-B')] };
+    const user = userEvent.setup();
+    renderAt('/owner/settle?decision=D-A&ref=keep%20this&other=1');
+
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('D-A');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-A');
+
+    // A surface chosen for A must not carry over to B.
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    expect(screen.getByTestId('settle-review-surface-choice-headset-worn')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    await user.selectOptions(picker, 'D-B');
+
+    await waitFor(() =>
+      expect(new URLSearchParams(window.location.search).getAll('decision')).toEqual(['D-B']),
+    );
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get('ref')).toBe('keep this');
+    expect(params.get('other')).toBe('1');
+    expect(screen.getByTestId('settle-decision-picker')).toHaveValue('D-B');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
+    expect(screen.getByTestId('settle-review-surface-choice-headset-worn')).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+    expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(0);
+
+    // Reloading the copied link reopens B and its preview, not A.
+    const copiedLink = `${window.location.pathname}${window.location.search}`;
+    renderAt(copiedLink);
+    expect(await screen.findByTestId('settle-decision-picker')).toHaveValue('D-B');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
+    expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(0);
+  });
+
+  it('encodes opaque decision ids, replaces duplicate params on explicit selection, and survives reload', async () => {
+    const opaqueId = 'D/B&?=+';
+    const unlocked = (id: string) =>
+      decisionWith(id, {
+        proof_attached: true,
+        settle_unlocked: true,
+        settleable_contender_id: `${id}:opt-2`,
+        verified_head_sha: PROVEN_SHA,
+        contenders: [contender(1, 'fail', false, id), contender(2, 'pass', true, id)],
+      });
+    consoleState = { ...stateWith({}), decisions: [unlocked('D-A'), unlocked(opaqueId)] };
+    const user = userEvent.setup();
+
+    // Duplicate decision params stay blocked until an explicit selection.
+    renderAt('/owner/settle?ref=x&decision=D-A&decision=D-A');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('');
+    expect(screen.getByTestId('settle-decision-unavailable')).toBeInTheDocument();
+    expect(screen.queryByTestId('settlement-diff')).toBeNull();
+
+    // Explicit selection collapses the duplicates to one encoded param.
+    await user.selectOptions(picker, opaqueId);
+    await waitFor(() =>
+      expect(new URLSearchParams(window.location.search).getAll('decision')).toEqual([opaqueId]),
+    );
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get('ref')).toBe('x');
+    // The raw separator characters in the id must be percent-encoded.
+    expect(window.location.search).toContain(encodeURIComponent(opaqueId));
+    expect(screen.queryByTestId('settle-decision-unavailable')).toBeNull();
+    expect(screen.getByTestId('settle-decision-picker')).toHaveValue(opaqueId);
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent(opaqueId);
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+
+    // Reloading the copied link shows the opaque decision and its preview.
+    const copiedLink = `${window.location.pathname}${window.location.search}`;
+    renderAt(copiedLink);
+    expect(await screen.findByTestId('settle-decision-picker')).toHaveValue(opaqueId);
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent(opaqueId);
+
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() =>
+      expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
+    );
+    expect(toolCalls[0]).toMatchObject({
+      name: 'select_winner',
+      body: { decision_id: opaqueId, winner_id: `${opaqueId}:opt-2` },
+    });
+    expect(new URLSearchParams(window.location.search).getAll('decision')).toEqual([opaqueId]);
+    expect(new URLSearchParams(window.location.search).get('ref')).toBe('x');
   });
 });
