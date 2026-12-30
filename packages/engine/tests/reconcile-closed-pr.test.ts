@@ -31,6 +31,8 @@ type PrRow = {
   leased_until: unknown;
   eval_generation: number;
   scope_status: string | null;
+  check_run_id: number | null;
+  check_run_head_sha: string | null;
 };
 
 type ScopeRow = {
@@ -156,12 +158,15 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
     baseBranch?: string;
     needsEval?: boolean;
     publishPending?: boolean;
+    checkRunId?: number | null;
+    checkRunHeadSha?: string | null;
   }): Promise<void> {
     await runtime.db.query(
       `INSERT INTO pr_evaluations (
          github_repo_id, pr_number, project_id, head_repo_id, head_sha, head_branch, base_branch,
-         pr_author_gh_id, last_sender_gh_id, pr_state, needs_eval, publish_pending, eval_generation
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,42,42,'open',$8,$9,1)`,
+         pr_author_gh_id, last_sender_gh_id, pr_state, needs_eval, publish_pending, eval_generation,
+         check_run_id, check_run_head_sha
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,42,42,'open',$8,$9,1,$10,$11)`,
       [
         REPO_ID,
         input.prNumber,
@@ -172,13 +177,15 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
         input.baseBranch ?? 'main',
         input.needsEval ?? true,
         input.publishPending ?? false,
+        input.checkRunId ?? null,
+        input.checkRunHeadSha ?? null,
       ],
     );
   }
 
   async function loadPr(prNumber: number): Promise<PrRow> {
     const rows = await runtime.db.query(
-      `SELECT pr_state, head_sha, base_branch, needs_eval, publish_pending, lease_owner, leased_until, eval_generation, scope_status
+      `SELECT pr_state, head_sha, base_branch, needs_eval, publish_pending, lease_owner, leased_until, eval_generation, scope_status, check_run_id, check_run_head_sha
        FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
       [REPO_ID, prNumber],
     );
@@ -445,5 +452,36 @@ describe('reconcile closes PRs whose closed webhook was missed', () => {
     scope = await loadScope('feat-base-change');
     expect(scope.closed_at).toBeNull();
     expect(scope.closed_by_pr).toBeNull();
+  });
+
+  it('clears the stored check run when reconcile syncs a base-only change', async () => {
+    await claimScope('feat-base-check-run');
+    await insertPr({
+      prNumber: 13,
+      headBranch: 'feat-base-check-run',
+      checkRunId: 4242,
+      checkRunHeadSha: HEAD_SHA,
+    });
+    github.seedPr('simnova/demo', 13, {
+      head_sha: HEAD_SHA,
+      head_branch: 'feat-base-check-run',
+      base_branch: 'develop',
+      state: 'open',
+    });
+
+    await reconcileOnce(runtime, 'lease-base-check-run');
+
+    const row = await loadPr(13);
+    expect(row.head_sha).toBe(HEAD_SHA);
+    expect(row.base_branch).toBe('develop');
+    expect(row.pr_state).toBe('open');
+    expect(row.needs_eval).toBe(true);
+    expect(row.lease_owner).toBeNull();
+    // The check was posted under the old base's check name, so it must not
+    // be kept as the stored check run for the new base.
+    expect(row.check_run_id).toBeNull();
+    expect(row.check_run_head_sha).toBeNull();
+    expect(github.checkRuns).toHaveLength(0);
+    expect(await prEvaluatedEvents(13)).toBe(0);
   });
 });

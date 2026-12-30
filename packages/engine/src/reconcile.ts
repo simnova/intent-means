@@ -196,6 +196,13 @@ async function evaluateLeasedPr(
   }) => {
     const liveState = live.state === 'closed' || live.state === 'merged' ? live.state : 'open';
     const headChanged = live.head_sha !== asString(row.head_sha);
+    // The check name depends on the base branch, so the stored check run
+    // belongs to the old head/base and must be cleared on either change.
+    const gateChanged =
+      headChanged ||
+      (live.base_branch !== null &&
+        live.base_branch !== undefined &&
+        live.base_branch !== asString(row.base_branch));
     const updated = await runtime.db.query(
       `UPDATE pr_evaluations
        SET head_sha = $3,
@@ -204,8 +211,8 @@ async function evaluateLeasedPr(
            pr_updated_at = COALESCE($6::timestamptz, pr_updated_at),
            head_pushed_at = CASE WHEN $7 THEN now() ELSE head_pushed_at END,
            last_sender_gh_id = CASE WHEN $7 THEN 0 ELSE last_sender_gh_id END,
-           check_run_id = CASE WHEN $7 THEN NULL ELSE check_run_id END,
-           check_run_head_sha = CASE WHEN $7 THEN NULL ELSE check_run_head_sha END,
+           check_run_id = CASE WHEN $10 THEN NULL ELSE check_run_id END,
+           check_run_head_sha = CASE WHEN $10 THEN NULL ELSE check_run_head_sha END,
            exception_id = CASE WHEN $7 THEN NULL ELSE exception_id END,
            needs_eval = CASE WHEN $5 = 'open' THEN true ELSE false END,
            publish_pending = CASE WHEN $5 = 'open' THEN publish_pending ELSE false END,
@@ -226,6 +233,7 @@ async function evaluateLeasedPr(
         headChanged,
         generation,
         leaseOwner,
+        gateChanged,
       ],
     );
     if (updated.length === 0 || liveState === 'open') {
