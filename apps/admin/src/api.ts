@@ -332,12 +332,44 @@ export async function fetchAdminProjects(): Promise<{
   return adminRequest('/api/ui/admin/projects');
 }
 
+const INVALID_INVENTORY_RESPONSE = 'Invalid project inventory response';
+
+function assertProjectInventory<T extends { project_id: string }>(
+  projectId: string,
+  value: unknown,
+  collectionKey: string,
+): T {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(INVALID_INVENTORY_RESPONSE);
+  }
+  const record = value as Record<string, unknown>;
+  if (record.project_id !== projectId) {
+    throw new Error(INVALID_INVENTORY_RESPONSE);
+  }
+  const collection = record[collectionKey];
+  if (!Array.isArray(collection)) {
+    throw new Error(INVALID_INVENTORY_RESPONSE);
+  }
+  for (const row of collection) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new Error(INVALID_INVENTORY_RESPONSE);
+    }
+    if ((row as Record<string, unknown>).project_id !== projectId) {
+      throw new Error(INVALID_INVENTORY_RESPONSE);
+    }
+  }
+  return value as T;
+}
+
 export async function fetchProjectMembers(projectId: string): Promise<{
   project_id: string;
   viewer_role: string;
   members: AdminMember[];
 }> {
-  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/members`);
+  const value = await adminRequest<unknown>(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/members`,
+  );
+  return assertProjectInventory(projectId, value, 'members');
 }
 
 export async function fetchProjectTokens(projectId: string): Promise<{
@@ -345,14 +377,20 @@ export async function fetchProjectTokens(projectId: string): Promise<{
   viewer_role: string;
   tokens: AdminToken[];
 }> {
-  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/tokens`);
+  const value = await adminRequest<unknown>(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/tokens`,
+  );
+  return assertProjectInventory(projectId, value, 'tokens');
 }
 
 export async function fetchProjectInvites(projectId: string): Promise<{
   project_id: string;
   invites: AdminInvite[];
 }> {
-  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/invites`);
+  const value = await adminRequest<unknown>(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/invites`,
+  );
+  return assertProjectInventory(projectId, value, 'invites');
 }
 
 const UNUSABLE_TOKEN_ISSUANCE_MESSAGE =
