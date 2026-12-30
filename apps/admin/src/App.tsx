@@ -1489,21 +1489,33 @@ function SettlePage({
   token: string;
   onDone: () => Promise<void>;
 }) {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const decisionParams = searchParams.getAll('decision');
   const hasExplicitDecisionParam = decisionParams.length > 0;
   // OwnerPage names the decision it was settling; the picker can change it.
-  // An explicit but unknown/blank/ambiguous decision param must not fall back.
-  const [selectedId, setSelectedId] = useState<string | null>(() => {
-    if (!hasExplicitDecisionParam) return null;
-    return decisionParams.length === 1 ? (decisionParams[0] ?? '') : '';
-  });
+  // The URL is the selection: explicit picks write ?decision= so a copied or
+  // refreshed link reopens the same preview. An explicit but
+  // unknown/blank/ambiguous decision param must not fall back.
+  const selectedId = hasExplicitDecisionParam
+    ? decisionParams.length === 1
+      ? (decisionParams[0] ?? '')
+      : ''
+    : null;
+  // Holds a just-recorded decision until its ?decision= navigation lands, so
+  // the post-submit reload cannot briefly default to another Decision.
+  // Explicit picker selections clear it and write the URL instead.
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
   const decisions = state?.decisions ?? [];
   const matchedDecision = decisions.find((item) => item.id === selectedId) ?? null;
+  const pinnedDecision =
+    !hasExplicitDecisionParam && pinnedId
+      ? (decisions.find((item) => item.id === pinnedId) ?? null)
+      : null;
   const explicitSelectionUnavailable =
     hasExplicitDecisionParam && decisions.length > 0 && matchedDecision === null;
   const decision =
-    matchedDecision ?? (hasExplicitDecisionParam ? undefined : defaultDecision(decisions));
+    matchedDecision ??
+    (hasExplicitDecisionParam ? undefined : (pinnedDecision ?? defaultDecision(decisions)));
   const target = settlementTarget(decision);
   const kind = settlementKind(state, decision);
   const sealed = decision?.status === 'certified' || target !== null;
@@ -1519,13 +1531,36 @@ function SettlePage({
   const submittingRef = useRef(false);
   const submittedDecisionRef = useRef<string | null>(null);
 
+  const currentDecisionId = decision?.id ?? null;
+  const previousDecisionIdRef = useRef<string | null>(null);
+  // A picker pick clears these synchronously; this also covers selection
+  // changes from back/forward navigation or another shared link.
+  useEffect(() => {
+    if (previousDecisionIdRef.current === currentDecisionId) {
+      return;
+    }
+    previousDecisionIdRef.current = currentDecisionId;
+    setError(null);
+    setReviewSurfaceChoice(null);
+  }, [currentDecisionId]);
+
   function pickDecision(decisionId: string) {
     if (submittingRef.current) {
       return;
     }
-    setSelectedId(decisionId);
     setError(null);
     setReviewSurfaceChoice(null);
+    setPinnedId(null);
+    // URLSearchParams.set collapses every existing decision param into one,
+    // preserves unrelated params, and encodes opaque IDs.
+    setSearchParams(
+      (previousParams) => {
+        const nextParams = new URLSearchParams(previousParams);
+        nextParams.set('decision', decisionId);
+        return nextParams;
+      },
+      { replace: true },
+    );
   }
   const selfModel = state?.project.id === 'prj_intentmeans';
 
@@ -1571,7 +1606,15 @@ function SettlePage({
       submittedDecisionRef.current = decision.id;
       setRecordedId(decision.id);
       // Without ?decision= the reload would otherwise move to another Decision.
-      setSelectedId(decision.id);
+      setPinnedId(decision.id);
+      setSearchParams(
+        (previousParams) => {
+          const nextParams = new URLSearchParams(previousParams);
+          nextParams.set('decision', decision.id);
+          return nextParams;
+        },
+        { replace: true },
+      );
       setReviewSurfaceChoice(null);
       await onDone();
     } catch (err) {
