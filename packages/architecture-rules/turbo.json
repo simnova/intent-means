@@ -10,6 +10,7 @@
         "../../apps/*/index.html",
         "../../src/**",
         "../../scripts/**",
+        "../../.githooks/**",
         "../../package.json",
         "tests/**",
         "vitest.config.ts",
