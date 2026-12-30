@@ -11,6 +11,8 @@ function signGithubPayload(secret: string, payload: string): string {
 
 const REPO_ID = 11;
 const REPO = 'simnova/demo';
+const OTHER_REPO_ID = 12;
+const OTHER_REPO = 'simnova/other';
 const FORK_REPO_ID = 999;
 const OPT1_SHA = 'a'.repeat(40);
 const OPT2_SHA = 'b'.repeat(40);
@@ -53,9 +55,10 @@ type EvidenceRow = {
   result: string;
   head_sha: string | null;
   summary: string | null;
+  github_repo_id: number | null;
 };
 
-describe('/im verdict pass on a cage-match Decision certifies only the PR contender', () => {
+describe('/im verdict on a cage-match Decision records only the PR contender', () => {
   let runtime: Runtime;
   let github: FakeGithubClient;
   let ownerToken: string;
@@ -75,15 +78,27 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
       adminUsers: [1],
       installationId: 22,
     });
+    github.seedRepo({
+      id: OTHER_REPO_ID,
+      full_name: OTHER_REPO,
+      default_branch: 'main',
+      archived: false,
+      adminUsers: [1],
+      installationId: 22,
+    });
     for (const sha of [OPT1_SHA, OPT2_SHA, UNRELATED_SHA, FORK_SHA, SCOPE_SHA]) {
-      github.trees.set(`${REPO_ID}:${sha}`, 'treeoidtreeoidtreeoidtreeoidtreeoidtreeo');
-      github.objects.set(`${REPO_ID}:${sha}:packages/auth`, {
-        oid: 'authoidauthoidauthoidauthoidauthoidauthoid',
-        typename: 'Tree',
-      });
+      for (const repoId of [REPO_ID, OTHER_REPO_ID]) {
+        github.trees.set(`${repoId}:${sha}`, 'treeoidtreeoidtreeoidtreeoidtreeoidtreeo');
+        github.objects.set(`${repoId}:${sha}:packages/auth`, {
+          oid: 'authoidauthoidauthoidauthoidauthoidauthoid',
+          typename: 'Tree',
+        });
+      }
     }
     github.refs.set(`${REPO}:opt-1`, OPT1_SHA);
     github.refs.set(`${REPO}:opt-2`, OPT2_SHA);
+    github.refs.set(`${OTHER_REPO}:opt-1`, OPT1_SHA);
+    github.refs.set(`${OTHER_REPO}:opt-2`, OPT2_SHA);
     runtime = createRuntime(db, github, {
       webhookSecret: 'webhook-secret',
       githubAppId: '99',
@@ -103,6 +118,12 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
       runtime,
       'register_repo',
       { github_repo_id: REPO_ID, installation_id: 22, github_oauth_token: 'oauth-owner' },
+      auth(ownerToken),
+    );
+    await handleHttpTool(
+      runtime,
+      'register_repo',
+      { github_repo_id: OTHER_REPO_ID, installation_id: 22, github_oauth_token: 'oauth-owner' },
       auth(ownerToken),
     );
     const intent = await handleHttpTool(
@@ -174,7 +195,13 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
       verdict: { winner_id: `${decisionId}:opt-2`, head_sha: OPT2_SHA },
     });
     expect(await loadDecisionEvidence()).toEqual([
-      { target_id: decisionId, result: 'pass', head_sha: OPT2_SHA, summary: 'opt-2 reviewed' },
+      {
+        target_id: decisionId,
+        result: 'pass',
+        head_sha: OPT2_SHA,
+        summary: 'opt-2 reviewed',
+        github_repo_id: REPO_ID,
+      },
     ]);
   });
 
@@ -193,7 +220,13 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
       verdict: { winner_id: `${decisionId}:opt-1`, head_sha: OPT1_SHA },
     });
     expect(await loadDecisionEvidence()).toEqual([
-      { target_id: decisionId, result: 'pass', head_sha: OPT1_SHA, summary: 'opt-1 reviewed' },
+      {
+        target_id: decisionId,
+        result: 'pass',
+        head_sha: OPT1_SHA,
+        summary: 'opt-1 reviewed',
+        github_repo_id: REPO_ID,
+      },
     ]);
   });
 
@@ -293,7 +326,7 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
     });
   });
 
-  it('leaves fail verdicts unchanged', async () => {
+  it('keeps an explicit winner: on fail working as before', async () => {
     const decisionId = await openAwaitingDecision(['opt-1', 'opt-2']);
     await deliverPr({ number: 8, sha: OPT1_SHA, branch: 'opt-1' });
 
@@ -308,8 +341,125 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
       verdict: { winner_id: `${decisionId}:opt-2`, result: 'fail' },
     });
     expect(await loadDecisionEvidence()).toEqual([
-      { target_id: decisionId, result: 'fail', head_sha: OPT1_SHA, summary: 'opt-2 failed' },
+      {
+        target_id: decisionId,
+        result: 'fail',
+        head_sha: OPT1_SHA,
+        summary: 'opt-2 failed',
+        github_repo_id: REPO_ID,
+      },
     ]);
+  });
+
+  it('records opt-2 on a fail without winner: on the opt-2 PR across repos', async () => {
+    const decisionId = await openAwaitingDecision(['opt-1', 'opt-2'], [REPO_ID, OTHER_REPO_ID]);
+    await deliverPr({
+      number: 9,
+      sha: OPT2_SHA,
+      branch: 'opt-2',
+      repoId: OTHER_REPO_ID,
+      repoFullName: OTHER_REPO,
+    });
+
+    await deliverComment(`/im verdict ${decisionId} fail sha:${OPT2_SHA} 'opt-2 failed'`, 9, {
+      repoId: OTHER_REPO_ID,
+      repoFullName: OTHER_REPO,
+    });
+
+    expect(github.comments).toHaveLength(0);
+    expect(await loadDecision(decisionId)).toMatchObject({
+      status: 'retired',
+      verdict: { winner_id: `${decisionId}:opt-2`, result: 'fail' },
+    });
+    expect(await loadDecisionEvidence()).toEqual([
+      {
+        target_id: decisionId,
+        result: 'fail',
+        head_sha: OPT2_SHA,
+        summary: 'opt-2 failed',
+        github_repo_id: OTHER_REPO_ID,
+      },
+    ]);
+  });
+
+  it('records opt-2 repo and head on a tweak without winner: across repos', async () => {
+    const decisionId = await openAwaitingDecision(['opt-1', 'opt-2'], [REPO_ID, OTHER_REPO_ID]);
+    await deliverPr({
+      number: 9,
+      sha: OPT2_SHA,
+      branch: 'opt-2',
+      repoId: OTHER_REPO_ID,
+      repoFullName: OTHER_REPO,
+    });
+
+    await deliverComment(
+      `/im verdict ${decisionId} tweak sha:${OPT2_SHA} 'opt-2 needs a tweak'`,
+      9,
+      { repoId: OTHER_REPO_ID, repoFullName: OTHER_REPO },
+    );
+
+    expect(github.comments).toHaveLength(0);
+    expect(await loadDecision(decisionId)).toMatchObject({
+      status: 'open',
+      verdict: null,
+    });
+    expect(await loadDecisionEvidence()).toEqual([
+      {
+        target_id: decisionId,
+        result: 'partial',
+        head_sha: OPT2_SHA,
+        summary: 'opt-2 needs a tweak',
+        github_repo_id: OTHER_REPO_ID,
+      },
+    ]);
+  });
+
+  it('keeps an explicit winner: on tweak working as before', async () => {
+    const decisionId = await openAwaitingDecision(['opt-1', 'opt-2']);
+    await deliverPr({ number: 8, sha: OPT1_SHA, branch: 'opt-1' });
+
+    await deliverComment(
+      `/im verdict ${decisionId} tweak sha:${OPT1_SHA} winner:${decisionId}:opt-2 'opt-2 tweaked'`,
+      8,
+    );
+
+    expect(github.comments).toHaveLength(0);
+    expect(await loadDecision(decisionId)).toMatchObject({
+      status: 'open',
+      verdict: null,
+    });
+    expect(await loadDecisionEvidence()).toEqual([
+      {
+        target_id: decisionId,
+        result: 'partial',
+        head_sha: OPT1_SHA,
+        summary: 'opt-2 tweaked',
+        github_repo_id: REPO_ID,
+      },
+    ]);
+  });
+
+  it('refuses fail and tweak without winner: when no contender resolves from the PR', async () => {
+    const decisionId = await openAwaitingDecision(['opt-1', 'opt-2']);
+    await deliverPr({ number: 10, sha: UNRELATED_SHA, branch: 'feat-auth' });
+
+    await deliverComment(`/im verdict ${decisionId} fail sha:${UNRELATED_SHA} 'unrelated'`, 10);
+    expect(github.comments.at(-1)?.body).toContain('VALIDATION_ERROR');
+    expect(github.comments.at(-1)?.body).toContain('winner:');
+
+    await deliverComment(
+      `/im verdict ${decisionId} tweak sha:${UNRELATED_SHA} 'unrelated tweak'`,
+      10,
+    );
+    expect(github.comments.at(-1)?.body).toContain('VALIDATION_ERROR');
+    expect(github.comments.at(-1)?.body).toContain('winner:');
+    expect(github.comments.at(-1)?.body).toContain(`${decisionId}:opt-`);
+
+    expect(await loadDecision(decisionId)).toMatchObject({
+      status: 'awaiting_real_surface',
+      verdict: null,
+    });
+    expect(await loadDecisionEvidence()).toHaveLength(0);
   });
 
   it('keeps the tweak note in list_evidence and the console receipt', async () => {
@@ -373,7 +523,7 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
     expect(receipt?.summary).toBe('make the button larger');
   });
 
-  async function openAwaitingDecision(refs: string[]): Promise<string> {
+  async function openAwaitingDecision(refs: string[], repoIds?: number[]): Promise<string> {
     const opened = await handleHttpTool(
       runtime,
       'decision',
@@ -386,7 +536,7 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
         ...(refs.length >= 2 ? { budget: { max_rounds: 3 } } : {}),
         contenders: refs.map((ref, index) => ({
           label: `Build ${index + 1}`,
-          github_repo_id: REPO_ID,
+          github_repo_id: repoIds?.[index] ?? REPO_ID,
           ref,
         })),
       },
@@ -439,13 +589,17 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
     sha: string;
     branch: string;
     headRepoId?: number;
+    repoId?: number;
+    repoFullName?: string;
   }): Promise<void> {
-    const headRepoId = args.headRepoId ?? REPO_ID;
-    github.pulls.set(`${REPO}#${args.number}`, {
+    const repoId = args.repoId ?? REPO_ID;
+    const repoFullName = args.repoFullName ?? REPO;
+    const headRepoId = args.headRepoId ?? repoId;
+    github.pulls.set(`${repoFullName}#${args.number}`, {
       number: args.number,
       head_sha: args.sha,
       head_branch: args.branch,
-      html_url: `https://github.com/${REPO}/pull/${args.number}`,
+      html_url: `https://github.com/${repoFullName}/pull/${args.number}`,
     });
     const payload = JSON.stringify({
       action: 'opened',
@@ -458,7 +612,7 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
         head: { sha: args.sha, ref: args.branch, repo: { id: headRepoId } },
         base: { ref: 'main' },
       },
-      repository: { id: REPO_ID },
+      repository: { id: repoId },
       installation: { id: 22 },
       sender: { id: 42 },
     });
@@ -470,16 +624,21 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
     expect(result.status).toBe(202);
   }
 
-  async function deliverComment(body: string, prNumber: number) {
+  async function deliverComment(
+    body: string,
+    prNumber: number,
+    options?: { repoId?: number; repoFullName?: string },
+  ) {
+    const repoFullName = options?.repoFullName ?? REPO;
     const payload = JSON.stringify({
       action: 'created',
       issue: { number: prNumber, pull_request: { url: 'https://example.test' } },
       comment: {
         body,
-        html_url: `https://github.com/${REPO}/pull/${prNumber}#issuecomment-1`,
+        html_url: `https://github.com/${repoFullName}/pull/${prNumber}#issuecomment-1`,
         user: { id: 1, type: 'User' },
       },
-      repository: { id: REPO_ID },
+      repository: { id: options?.repoId ?? REPO_ID },
       installation: { id: 22 },
       sender: { id: 1 },
     });
@@ -510,7 +669,7 @@ describe('/im verdict pass on a cage-match Decision certifies only the PR conten
 
   async function loadDecisionEvidence(): Promise<EvidenceRow[]> {
     const rows = await runtime.db.query(
-      `SELECT target_id, result, head_sha, summary FROM evidence WHERE target_type = 'decision' ORDER BY seq ASC`,
+      `SELECT target_id, result, head_sha, summary, github_repo_id FROM evidence WHERE target_type = 'decision' ORDER BY seq ASC`,
     );
     return rows as unknown as EvidenceRow[];
   }

@@ -194,8 +194,8 @@ export async function handleIssueComment(
         throw new IntentMeansError('SHA_MISMATCH', 'sha must match current pull request head');
       }
       let winnerId = command.winnerId;
-      if (command.result === 'pass' && decision.contenders.length >= 2) {
-        // A cage-match pass must certify only the contender whose code this
+      if (decision.contenders.length >= 2) {
+        // A cage-match verdict must record only the contender whose code this
         // pull request carries. Resolve it the way the Scope Gate does; a
         // fork PR may still match a contender by head SHA, never by branch
         // name or branch scope.
@@ -224,19 +224,31 @@ export async function handleIssueComment(
           resolvedId && decision.contenders.some((contender) => contender.id === resolvedId)
             ? resolvedId
             : null;
-        if (!resolved) {
-          throw new IntentMeansError(
-            'VALIDATION_ERROR',
-            'winner does not resolve from this pull request; comment on the winning contender pull request',
-          );
+        if (command.result === 'pass') {
+          if (!resolved) {
+            throw new IntentMeansError(
+              'VALIDATION_ERROR',
+              'winner does not resolve from this pull request; comment on the winning contender pull request',
+            );
+          }
+          if (winnerId && winnerId !== resolved) {
+            throw new IntentMeansError(
+              'VALIDATION_ERROR',
+              `winner ${winnerId} does not match contender ${resolved} for this pull request`,
+            );
+          }
+          winnerId = winnerId ?? resolved;
+        } else if (!winnerId) {
+          if (!resolved) {
+            throw new IntentMeansError(
+              'VALIDATION_ERROR',
+              `winner does not resolve from this pull request; add winner:<decision_id:opt-N> (for example winner:${decision.id}:opt-1)`,
+            );
+          }
+          winnerId = resolved;
         }
-        if (winnerId && winnerId !== resolved) {
-          throw new IntentMeansError(
-            'VALIDATION_ERROR',
-            `winner ${winnerId} does not match contender ${resolved} for this pull request`,
-          );
-        }
-        winnerId = winnerId ?? resolved;
+        // An explicit winner: on fail or tweak keeps working as before, even
+        // when it names a contender other than the one this PR carries.
       }
       await selectWinner(runtime, actor, {
         decision_id: decision.id,
