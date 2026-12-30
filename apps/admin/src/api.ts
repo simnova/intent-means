@@ -387,12 +387,26 @@ export async function fetchAdminProjects(): Promise<{
   return value;
 }
 
+async function fetchProjectInventory<T>(
+  projectId: string,
+  key: 'members' | 'tokens' | 'invites',
+): Promise<T> {
+  const value = await adminRequest<unknown>(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/${key}`,
+  );
+  const rows = isRecord(value) && value.project_id === projectId ? value[key] : undefined;
+  if (!Array.isArray(rows) || !rows.every((row) => isRecord(row) && row.project_id === projectId)) {
+    throw new Error('Invalid project inventory response');
+  }
+  return value as T;
+}
+
 export async function fetchProjectMembers(projectId: string): Promise<{
   project_id: string;
   viewer_role: string;
   members: AdminMember[];
 }> {
-  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/members`);
+  return fetchProjectInventory(projectId, 'members');
 }
 
 export async function fetchProjectTokens(projectId: string): Promise<{
@@ -400,14 +414,14 @@ export async function fetchProjectTokens(projectId: string): Promise<{
   viewer_role: string;
   tokens: AdminToken[];
 }> {
-  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/tokens`);
+  return fetchProjectInventory(projectId, 'tokens');
 }
 
 export async function fetchProjectInvites(projectId: string): Promise<{
   project_id: string;
   invites: AdminInvite[];
 }> {
-  return adminRequest(`/api/ui/admin/projects/${encodeURIComponent(projectId)}/invites`);
+  return fetchProjectInventory(projectId, 'invites');
 }
 
 const UNUSABLE_TOKEN_ISSUANCE_MESSAGE =
