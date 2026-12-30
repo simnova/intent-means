@@ -537,6 +537,69 @@ describe('M1 engine with PGLite', () => {
     expect(mcp.status).toBe(200);
   });
 
+  it('resolves documented short SHA prefixes for /im promote against the stored PR head', async () => {
+    github.files.set('simnova/demo#9', [{ filename: 'packages/auth/a.ts', status: 'modified' }]);
+    await deliverPr(9, 'feat-auth', SHA, 42);
+
+    // A 7-char prefix of the current head creates one pr_override pinned to the full head.
+    await deliverComment(9, 1, `/im promote sha:${SHA.slice(0, 7)} waive_proof 'prefix head'`);
+    let override = await runtime.db.query(
+      `SELECT scope_value FROM exceptions WHERE scope_type = 'pr_override'`,
+    );
+    expect(override).toHaveLength(1);
+    let scopeValue =
+      typeof override[0]?.scope_value === 'string'
+        ? JSON.parse(override[0]!.scope_value)
+        : override[0]?.scope_value;
+    expect(scopeValue.head_sha).toBe(SHA);
+    expect(scopeValue.pr_number).toBe(9);
+
+    // A short SHA from an older head replies SHA_MISMATCH and creates no exception.
+    await deliverPr(9, 'feat-auth', SHA2, 42);
+    await deliverComment(9, 1, `/im promote sha:${SHA.slice(0, 7)} waive_proof 'older head sha'`);
+    expect(github.comments.at(-1)?.body).toContain('SHA_MISMATCH');
+    override = await runtime.db.query(
+      `SELECT scope_value FROM exceptions WHERE scope_type = 'pr_override'`,
+    );
+    expect(override).toHaveLength(1);
+
+    // A full SHA still works through the comment path.
+    await deliverComment(9, 1, `/im promote sha:${SHA2} waive_proof 'full sha ok'`);
+    override = await runtime.db.query(
+      `SELECT scope_value FROM exceptions WHERE scope_type = 'pr_override'`,
+    );
+    expect(override).toHaveLength(2);
+    scopeValue =
+      typeof override[1]?.scope_value === 'string'
+        ? JSON.parse(override[1]!.scope_value)
+        : override[1]?.scope_value;
+    expect(scopeValue.head_sha).toBe(SHA2);
+
+    // A direct promote_pr call with a short SHA is still rejected (H3 hardening).
+    const direct = await handleHttpTool(
+      runtime,
+      'promote_pr',
+      {
+        github_repo_id: 11,
+        pr_number: 9,
+        sha: SHA2.slice(0, 7),
+        waive_proof: true,
+        reason: 'short sha nope',
+      },
+      auth(ownerToken),
+    );
+    expect(direct.status).toBe(422);
+    expect((direct.body as { error: string }).error).toBe('VALIDATION_ERROR');
+
+    // A delegated_closer is still refused before any lookup.
+    await deliverComment(9, 77, `/im promote sha:${SHA2.slice(0, 7)} waive_proof 'closer nope'`);
+    expect(github.comments.at(-1)?.body).toContain('FORBIDDEN_ROLE');
+    override = await runtime.db.query(
+      `SELECT scope_value FROM exceptions WHERE scope_type = 'pr_override'`,
+    );
+    expect(override).toHaveLength(2);
+  });
+
   it('evaluates merge_group rows and records direct_push_fault for unassociated tips', async () => {
     github.commitFiles.set(`simnova/demo:${SHA}`, [
       { filename: 'packages/auth/login.ts', status: 'modified' },

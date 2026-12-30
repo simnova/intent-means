@@ -153,10 +153,25 @@ export async function handleIssueComment(
       if (actor.role !== 'owner') {
         throw new IntentMeansError('FORBIDDEN_ROLE', 'only owners may promote a pull request');
       }
+      // The documented command form accepts GitHub's displayed short SHA.
+      // Resolve it against the stored PR head so promotePr (and the
+      // promote_pr API) still only ever receives a full SHA.
+      const promoteRows = await runtime.db.query(
+        `SELECT head_sha FROM pr_evaluations
+         WHERE project_id = $1 AND github_repo_id = $2 AND pr_number = $3`,
+        [projectId, githubRepoId, issueNumber],
+      );
+      const storedHead = promoteRows[0] ? asString(promoteRows[0].head_sha) : null;
+      if (!storedHead) {
+        throw new IntentMeansError('NOT_FOUND', 'Unknown pull request evaluation');
+      }
+      if (!shaPrefixMatches(storedHead, command.sha)) {
+        throw new IntentMeansError('SHA_MISMATCH', 'sha does not match current PR head_sha');
+      }
       await promotePr(runtime, actor, {
         github_repo_id: githubRepoId,
         pr_number: issueNumber,
-        sha: command.sha,
+        sha: storedHead,
         allow_protected_deletions: command.allowProtectedDeletions,
         waive_proof: command.waiveProof,
         reason: command.reason,
