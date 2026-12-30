@@ -719,16 +719,7 @@ describe('admin pages', () => {
     expect(posts[0]?.body).toEqual({ principal_id: 'mem_b' });
   });
 
-  it.each([
-    ['an empty body', '', 200],
-    ['an HTML page', '<!doctype html><html><body>SECRET</body></html>', 200],
-    ['malformed JSON', '{"token":"SECRET', 200],
-    ['JSON null', 'null', 200],
-    ['no token', '{"token_record":{},"warning":"SECRET"}', 200],
-    ['a non-string token', '{"token":123,"warning":"SECRET"}', 200],
-    ['a blank token', '{"token":"  ","warning":"SECRET"}', 200],
-    ['an HTTP error', '{"message":"Forbidden"}', 403],
-  ])('shows an error and no token when issuing returns %s', async (_name, reply, status) => {
+  async function issueToken(reply: string, status = 200) {
     const user = userEvent.setup();
     let posts = 0;
     vi.stubGlobal(
@@ -794,6 +785,27 @@ describe('admin pages', () => {
     await user.selectOptions(await screen.findByTestId('issue-token-principal'), 'own_1');
     await user.click(screen.getByTestId('issue-token-submit'));
 
+    return posts;
+  }
+
+  it.each([undefined, 42, '   '])('shows the standard warning for warning %j', async (warning) => {
+    await issueToken(JSON.stringify({ token: 'issued-value', token_record: {}, warning }));
+    const panel = await screen.findByTestId('issued-token-panel');
+    expect(panel).toHaveTextContent('This token is shown once. Save it securely now.');
+    expect(panel).toHaveTextContent('issued-value');
+  });
+
+  it.each([
+    ['an empty body', '', 200],
+    ['an HTML page', '<!doctype html><html><body>SECRET</body></html>', 200],
+    ['malformed JSON', '{"token":"SECRET', 200],
+    ['JSON null', 'null', 200],
+    ['no token', '{"token_record":{},"warning":"SECRET"}', 200],
+    ['a non-string token', '{"token":123,"warning":"SECRET"}', 200],
+    ['a blank token', '{"token":"  ","warning":"SECRET"}', 200],
+    ['an HTTP error', '{"message":"Forbidden"}', 403],
+  ])('shows an error and no token when issuing returns %s', async (_name, reply, status) => {
+    const posts = await issueToken(reply, status);
     expect(
       await screen.findByText(
         status === 200 ? /Check token inventory before issuing again/ : /Forbidden/,
