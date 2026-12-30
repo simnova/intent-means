@@ -754,6 +754,7 @@ function CloserPage(props: CloserPageProps) {
             Required observation notes
             <textarea
               data-testid="verdict-notes"
+              aria-describedby="verdict-notes-guidance"
               value={notes}
               disabled={!review.canClose}
               onChange={(event) => {
@@ -764,7 +765,9 @@ function CloserPage(props: CloserPageProps) {
               style={{ width: '100%', marginTop: 8 }}
             />
           </label>
-          <p className="mono">{notes.length} characters</p>
+          <p className="mono" id="verdict-notes-guidance" data-testid="verdict-notes-guidance">
+            {notes.trim().length}/{MIN_NOTES} characters after trim (minimum {MIN_NOTES})
+          </p>
           <ThrowSwitch
             testId="review-confirm-verdict"
             tone="go"
