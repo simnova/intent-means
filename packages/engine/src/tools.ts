@@ -22,6 +22,7 @@ import {
   randomId,
   randomToken,
   safeEqual,
+  shaPrefixMatches,
   validateProfile,
   type WorkflowMode,
 } from '@intentmeans/kernel';
@@ -218,6 +219,53 @@ async function loadRepoByGithubId(db: SqlClient, projectId: string, githubRepoId
   return row;
 }
 
+const HUMAN_VERDICT_HEAD_SHA = /^([0-9a-f]{7,40}|[0-9a-f]{64})$/i;
+
+// A human verdict that carries a head_sha must store the full canonical
+// commit SHA of the registered repo, never a caller-supplied abbreviation,
+// case variant, branch name, or arbitrary string. Resolution fails closed:
+// no evidence row is written when GitHub cannot verify the commit.
+async function resolveHumanVerdictHeadSha(
+  runtime: Runtime,
+  projectId: string,
+  githubRepoId: number | null,
+  suppliedSha: string,
+): Promise<string> {
+  if (githubRepoId === null) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      'real_surface_verdict with head_sha requires github_repo_id',
+    );
+  }
+  if (!HUMAN_VERDICT_HEAD_SHA.test(suppliedSha)) {
+    throw new IntentMeansError('VALIDATION_ERROR', 'head_sha must be a hex commit SHA');
+  }
+  const repo = await loadRepoByGithubId(runtime.db, projectId, githubRepoId);
+  let resolved: string | null;
+  try {
+    resolved = await runtime.github.resolveRef(
+      asNumber(repo.installation_id),
+      asString(repo.repo_full_name),
+      suppliedSha,
+    );
+  } catch (error) {
+    if (error instanceof IntentMeansError) {
+      throw error;
+    }
+    throw new IntentMeansError('SERVICE_UNAVAILABLE', 'GitHub ref resolution unavailable');
+  }
+  if (!resolved) {
+    throw new IntentMeansError(
+      'SHA_MISMATCH',
+      'head_sha is not a known commit on the registered repo',
+    );
+  }
+  if (!shaPrefixMatches(resolved, suppliedSha)) {
+    throw new IntentMeansError('SHA_MISMATCH', 'head_sha does not match the resolved commit');
+  }
+  return resolved.toLowerCase();
+}
+
 async function issueToken(
   db: SqlClient,
   projectId: string,
@@ -411,6 +459,8 @@ async function registerRepo(
            SET ci_health_status = 'unknown',
                ci_last_green_sha = NULL,
                ci_last_checked_sha = NULL,
+               ci_last_checked_commit_at = NULL,
+               default_branch_tip_sha = NULL,
                ci_health_updated_at = NULL,
                ci_consecutive_red_count = 0,
                ci_failing_checks = '[]'::jsonb
@@ -470,6 +520,8 @@ async function registerRepo(
            ci_health_status = 'unknown',
            ci_last_green_sha = NULL,
            ci_last_checked_sha = NULL,
+           ci_last_checked_commit_at = NULL,
+           default_branch_tip_sha = NULL,
            ci_health_updated_at = NULL,
            ci_consecutive_red_count = 0,
            ci_failing_checks = '[]'::jsonb
@@ -1682,7 +1734,7 @@ export async function recordEvidence(
     }
     githubRepoId = body.github_repo_id;
   }
-  const headSha = optionalString(body, 'head_sha') ?? null;
+  let headSha = optionalString(body, 'head_sha') ?? null;
   let watchTreeSha: string | null = null;
 
   if (targetType === 'constraint') {
@@ -1730,6 +1782,14 @@ export async function recordEvidence(
         );
       }
       const repo = await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);
+      if (tier === 'real_surface_verdict') {
+        headSha = await resolveHumanVerdictHeadSha(
+          runtime,
+          principal.projectId,
+          githubRepoId,
+          headSha,
+        );
+      }
       const lookup = pathLookupFor(
         runtime.github,
         asNumber(repo.installation_id),
@@ -1781,6 +1841,14 @@ export async function recordEvidence(
       throw new IntentMeansError(
         'FORBIDDEN_SCOPE',
         'delegated_closer cannot stamp real_surface_verdict on an outcome',
+      );
+    }
+    if (tier === 'real_surface_verdict' && headSha !== null) {
+      headSha = await resolveHumanVerdictHeadSha(
+        runtime,
+        principal.projectId,
+        githubRepoId,
+        headSha,
       );
     }
   } else if (targetType === 'decision' || targetType === 'contender') {
@@ -1853,6 +1921,14 @@ export async function recordEvidence(
           throw new IntentMeansError('BUDGET_EXCEEDED', 'contender evidence budget exceeded');
         }
       }
+    }
+    if (tier === 'real_surface_verdict' && headSha !== null) {
+      headSha = await resolveHumanVerdictHeadSha(
+        runtime,
+        principal.projectId,
+        githubRepoId,
+        headSha,
+      );
     }
     if (githubRepoId !== null && headSha) {
       const repo = await loadRepoByGithubId(runtime.db, principal.projectId, githubRepoId);

@@ -177,6 +177,7 @@ async function enqueuePullRequest(
     headSha,
     prNumber,
     asString(repo.default_branch),
+    existingHead,
   );
 
   if ((action === 'closed' || state !== 'open') && headRepoId === githubRepoId) {
@@ -240,6 +241,12 @@ async function handlePush(
   if (!after || /^0{40}$/.test(after) || /^0{64}$/.test(after)) {
     return;
   }
+  // A forced push or an out-of-order commit date can make the tip older than the
+  // last checked commit. Remember the tip so that its CI results still count.
+  await runtime.db.query(
+    `UPDATE project_repos SET default_branch_tip_sha = $2 WHERE id = $1 AND default_branch = $3`,
+    [asString(repo.id), after, defaultBranch],
+  );
   if (asString(repo.workflow_mode ?? 'pr_gated') === 'trunk_direct') {
     await evaluateTrunkPush(runtime, repo, payload);
     return;
@@ -327,6 +334,7 @@ async function handleDefaultBranchCi(
     await applyDefaultBranchCiEvent(runtime.db, repo, {
       headBranch: typeof suite?.head_branch === 'string' ? suite.head_branch : null,
       headSha: typeof suite?.head_sha === 'string' ? suite.head_sha : null,
+      headCommittedAt: nestedString(suite, ['head_commit', 'timestamp']),
       conclusion: typeof suite?.conclusion === 'string' ? suite.conclusion : null,
       checkName: typeof app?.name === 'string' ? app.name : 'check_suite',
       ...(typeof suite?.url === 'string'
@@ -341,6 +349,7 @@ async function handleDefaultBranchCi(
   await applyDefaultBranchCiEvent(runtime.db, repo, {
     headBranch: typeof run?.head_branch === 'string' ? run.head_branch : null,
     headSha: typeof run?.head_sha === 'string' ? run.head_sha : null,
+    headCommittedAt: nestedString(run, ['head_commit', 'timestamp']),
     conclusion: typeof run?.conclusion === 'string' ? run.conclusion : null,
     checkName: typeof run?.name === 'string' ? run.name : 'workflow_run',
     ...(typeof run?.html_url === 'string' ? { checkUrl: run.html_url } : {}),
@@ -378,6 +387,8 @@ async function handleRepoMetadata(
                ci_health_status = 'unknown',
                ci_last_green_sha = NULL,
                ci_last_checked_sha = NULL,
+               ci_last_checked_commit_at = NULL,
+               default_branch_tip_sha = NULL,
                ci_health_updated_at = NULL,
                ci_consecutive_red_count = 0,
                ci_failing_checks = '[]'::jsonb,

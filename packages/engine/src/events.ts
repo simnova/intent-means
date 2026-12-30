@@ -62,19 +62,20 @@ export async function enqueuePrincipalPrs(
   );
 }
 
-/** Re-queue the other open PRs (default base) on a head SHA so they re-evaluate. */
+/** Refresh shared checks on both heads. A base-only change matches each sibling once. */
 export async function enqueueSiblingPrs(
   db: SqlClient,
   githubRepoId: number,
   headSha: string,
   prNumber: number,
   defaultBranch: string,
+  previousHeadSha: string | null,
 ): Promise<void> {
   await db.query(
     `UPDATE pr_evaluations
      SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
-     WHERE github_repo_id = $1 AND head_sha = $2 AND pr_number <> $3
+     WHERE github_repo_id = $1 AND head_sha IN ($2, $5) AND pr_number <> $3
        AND pr_state = 'open' AND base_branch = $4`,
-    [githubRepoId, headSha, prNumber, defaultBranch],
+    [githubRepoId, headSha, prNumber, defaultBranch, previousHeadSha],
   );
 }
