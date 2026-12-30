@@ -1524,8 +1524,14 @@ export function App() {
   const location = useLocation();
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [persona, setPersona] = useState<PersonaKey>(() => {
-    const stored = sessionStorage.getItem('im-persona');
-    return stored === 'closer' || stored === 'owner' || stored === 'engineer' ? stored : 'engineer';
+    try {
+      const stored = sessionStorage.getItem('im-persona');
+      return stored === 'closer' || stored === 'owner' || stored === 'engineer'
+        ? stored
+        : 'engineer';
+    } catch {
+      return 'engineer';
+    }
   });
   const [consoleState, setConsoleState] = useState<ConsoleState | null>(null);
   const [sessionNote, setSessionNote] = useState('Loading session');
@@ -1537,8 +1543,12 @@ export function App() {
   const [draft, setDraft] = useState<CloserDraft | null>(null);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [dogfoodProject, setDogfoodProject] = useState<DogfoodProject>(() => {
-    const stored = sessionStorage.getItem('im-project');
-    return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
+    try {
+      const stored = sessionStorage.getItem('im-project');
+      return stored === 'intentmeans' ? 'intentmeans' : 'openclinxr';
+    } catch {
+      return 'openclinxr';
+    }
   });
 
   const consoleRequestRef = useRef(0);
@@ -1591,13 +1601,23 @@ export function App() {
         setBootstrap(boot);
         if (boot) {
           setSessionNote('Local dogfood mode');
-          const stored = sessionStorage.getItem('im-persona');
+          let stored: string | null = null;
+          try {
+            stored = sessionStorage.getItem('im-persona');
+          } catch {
+            // Best effort: denied storage must not block dogfood boot.
+          }
           const initial =
             stored === 'closer' || stored === 'owner' || stored === 'engineer'
               ? stored
               : 'engineer';
           setPersona(initial);
-          const storedProject = sessionStorage.getItem('im-project');
+          let storedProject: string | null = null;
+          try {
+            storedProject = sessionStorage.getItem('im-project');
+          } catch {
+            // Best effort: denied storage must not block dogfood boot.
+          }
           const initialProject = storedProject === 'intentmeans' ? 'intentmeans' : 'openclinxr';
           const initialToken =
             initialProject === 'intentmeans' && boot.self_model
@@ -1717,14 +1737,22 @@ export function App() {
       sessionNote={sessionNote}
       persona={persona}
       setPersona={(next) => {
-        sessionStorage.setItem('im-persona', next);
+        try {
+          sessionStorage.setItem('im-persona', next);
+        } catch {
+          // Best effort: selection must still apply in memory.
+        }
         setPersona(next);
         void reloadForSwitch(next);
       }}
       dogfood={dogfood}
       dogfoodProject={dogfoodProject}
       setDogfoodProject={(next) => {
-        sessionStorage.setItem('im-project', next);
+        try {
+          sessionStorage.setItem('im-project', next);
+        } catch {
+          // Best effort: selection must still apply in memory.
+        }
         setDogfoodProject(next);
         void reloadForSwitch(persona, bootstrap, next);
       }}
