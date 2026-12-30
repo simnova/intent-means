@@ -1511,13 +1511,15 @@ function SettlePage({
     ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
     : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
   const [error, setError] = useState<string | null>(null);
-  const [recordedId, setRecordedId] = useState<string | null>(null);
+  // A failed console refresh must not erase earlier successful writes: the
+  // mounted view remembers every recorded Decision, not just the latest one.
+  const [recordedIds, setRecordedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [reviewSurfaceChoice, setReviewSurfaceChoice] = useState<ReviewSurfaceChoiceValue | null>(
     null,
   );
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
-  const submittedDecisionRef = useRef<string | null>(null);
+  const submittedDecisionIdsRef = useRef<Set<string>>(new Set());
 
   function pickDecision(decisionId: string) {
     if (submittingRef.current) {
@@ -1530,7 +1532,11 @@ function SettlePage({
   const selfModel = state?.project.id === 'prj_intentmeans';
 
   async function recordCharter() {
-    if (submittingRef.current || submittedDecisionRef.current === decision?.id) {
+    const decisionId = decision?.id;
+    if (
+      submittingRef.current ||
+      (decisionId != null && submittedDecisionIdsRef.current.has(decisionId))
+    ) {
       return;
     }
     submittingRef.current = true;
@@ -1568,8 +1574,8 @@ function SettlePage({
         review_surface: reviewSurfaceChoice,
       });
       submitted = true;
-      submittedDecisionRef.current = decision.id;
-      setRecordedId(decision.id);
+      submittedDecisionIdsRef.current.add(decision.id);
+      setRecordedIds((current) => new Set(current).add(decision.id));
       // Without ?decision= the reload would otherwise move to another Decision.
       setSelectedId(decision.id);
       setReviewSurfaceChoice(null);
@@ -1677,13 +1683,17 @@ function SettlePage({
               testId="confirm-record-charter"
               tone="go"
               disabled={
-                submitting || recordedId === decision.id || !target || !kind || !reviewSurfaceChoice
+                submitting ||
+                recordedIds.has(decision.id) ||
+                !target ||
+                !kind ||
+                !reviewSurfaceChoice
               }
               onClick={() => void recordCharter()}
             >
               CONFIRM & RECORD IN CHARTER
             </ThrowSwitch>
-            {recordedId === decision.id || decision.status === 'certified' ? (
+            {recordedIds.has(decision.id) || decision.status === 'certified' ? (
               <p data-testid="charter-recorded" role="status">
                 {decision.id} recorded in the Living Charter.
               </p>
