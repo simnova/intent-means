@@ -60,6 +60,30 @@ function closerScopeText(invite: AdminInvite): string {
   return parts.join(' · ');
 }
 
+function SessionErrorCard({
+  message,
+  showProjectNotice = false,
+}: {
+  message: string;
+  showProjectNotice?: boolean;
+}) {
+  return (
+    <div className="card" style={{ maxWidth: 640 }} data-testid="admin-session-error">
+      <p role="alert">Could not confirm your session.</p>
+      <p className="mono">{message}</p>
+      <p>Reload the page to try again.{showProjectNotice && ' Project data was not requested.'}</p>
+      <button
+        className="switch"
+        type="button"
+        onClick={() => window.location.reload()}
+        data-testid="admin-session-reload"
+      >
+        RELOAD PAGE
+      </button>
+    </div>
+  );
+}
+
 export function AdminPage({
   session,
   sessionError,
@@ -102,19 +126,7 @@ export function AdminPage({
       <section>
         <div className="kicker">ADMIN / SIGN IN</div>
         <h1>Admin access</h1>
-        <div className="card" style={{ maxWidth: 640 }} data-testid="admin-session-error">
-          <p role="alert">Could not confirm your session.</p>
-          <p className="mono">{sessionError}</p>
-          <p>Reload the page to try again. Project data was not requested.</p>
-          <button
-            className="switch"
-            type="button"
-            onClick={() => window.location.reload()}
-            data-testid="admin-session-reload"
-          >
-            RELOAD PAGE
-          </button>
-        </div>
+        <SessionErrorCard message={sessionError} showProjectNotice />
       </section>
     );
   }
@@ -416,19 +428,7 @@ export function AdminProjectPage({
       <section>
         <div className="kicker">ADMIN / PROJECT</div>
         <h1>Project</h1>
-        <div className="card" style={{ maxWidth: 640 }} data-testid="admin-session-error">
-          <p role="alert">Could not confirm your session.</p>
-          <p className="mono">{sessionError}</p>
-          <p>Reload the page to try again.</p>
-          <button
-            className="switch"
-            type="button"
-            onClick={() => window.location.reload()}
-            data-testid="admin-session-reload"
-          >
-            RELOAD PAGE
-          </button>
-        </div>
+        <SessionErrorCard message={sessionError} />
       </section>
     );
   }
