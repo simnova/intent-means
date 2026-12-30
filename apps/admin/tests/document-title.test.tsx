@@ -1,7 +1,7 @@
-import { act, render, waitFor } from '@testing-library/react';
-import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { act, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from '../src/App';
+import { openAdmin } from './helpers/open-admin.js';
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -56,31 +56,20 @@ describe('document title', () => {
   });
 
   it('tracks the active screen and ignores query values', async () => {
-    const router = createMemoryRouter([{ path: '*', element: <App /> }], {
-      initialEntries: ['/map?token=secret123&decision=dec_hidden'],
-    });
-    render(<RouterProvider router={router} />);
+    const user = userEvent.setup();
+    openAdmin('/map?token=secret123&decision=dec_hidden');
 
-    await waitFor(() => {
-      expect(document.title).toBe('IntentMeans · State map');
-    });
-    expect(document.title).not.toContain('secret123');
-    expect(document.title).not.toContain('dec_hidden');
-    expect(document.title).not.toContain('token=');
-    expect(document.title).not.toContain('?');
+    await waitFor(() => expect(document.title).toBe('IntentMeans · State map'));
 
-    await act(async () => {
-      await router.navigate('/engineer/handoff');
-    });
-    await waitFor(() => {
-      expect(document.title).toBe('IntentMeans · Handoff');
-    });
+    await user.click(await screen.findByRole('link', { name: 'Handoff' }));
+    await waitFor(() => expect(document.title).toBe('IntentMeans · Handoff'));
 
-    await act(async () => {
-      await router.navigate(-1);
-    });
-    await waitFor(() => {
-      expect(document.title).toBe('IntentMeans · State map');
-    });
+    act(() => window.history.back());
+    await waitFor(() => expect(document.title).toBe('IntentMeans · State map'));
+  });
+
+  it('uses the Admin title for project details', async () => {
+    openAdmin('/admin/projects/prj_demo');
+    await waitFor(() => expect(document.title).toBe('IntentMeans · Admin'));
   });
 });

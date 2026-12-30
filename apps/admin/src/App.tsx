@@ -67,8 +67,12 @@ const NAV = [
 const NAV_TITLE = new Map<string, string>(NAV.map(([href, label]) => [href, label]));
 const DEFAULT_DOCUMENT_TITLE = 'IntentMeans · Field Instrument';
 
+function sectionPath(pathname: string): string {
+  return pathname.startsWith('/admin/projects/') ? '/admin' : pathname;
+}
+
 function titleForPathname(pathname: string): string {
-  const label = NAV_TITLE.get(pathname);
+  const label = NAV_TITLE.get(sectionPath(pathname));
   return label ? `IntentMeans · ${label}` : DEFAULT_DOCUMENT_TITLE;
 }
 
@@ -145,9 +149,7 @@ function Shell({
         ) : null}
         <nav className="nav" aria-label="Admin screens">
           {NAV.map(([href, label]) => {
-            const current =
-              location.pathname === href ||
-              (href === '/admin' && location.pathname.startsWith('/admin/projects/'));
+            const current = sectionPath(location.pathname) === href;
             return (
               <Link key={href} to={href} aria-current={current ? 'page' : undefined}>
                 {label}
