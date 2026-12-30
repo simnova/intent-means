@@ -1936,14 +1936,14 @@ export function App() {
         <Route
           path="/owner"
           element={
-            <OwnerPage state={consoleState} token={ownerToken} onDone={() => reload('owner')} />
+            // Owner writes must not replace the selected persona's console: the refresh
+            // reloads the viewer's own state, so the scope shown stays the principal's.
+            <OwnerPage state={consoleState} token={ownerToken} onDone={() => reload()} />
           }
         />
         <Route
           path="/owner/settle"
-          element={
-            <SettlePage state={consoleState} token={ownerToken} onDone={() => reload('owner')} />
-          }
+          element={<SettlePage state={consoleState} token={ownerToken} onDone={() => reload()} />}
         />
       </Routes>
     );
