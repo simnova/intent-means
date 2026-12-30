@@ -238,6 +238,9 @@ separate DM scope/file). It advances the cursor only after output is delivered
 
 - `--since <seq>` overrides the saved cursor (explicit read).
 - `--full` reads from 0 but still advances the cursor after delivery.
+- `--include-self` also returns the agent's own messages. They are left out by
+  default (`excludeSelf=1` on the inbox request), so a sender that waits for an
+  answer is not woken by its own message.
 - default (no `--since`, no `--full`) uses the saved cursor, or 0 on first run.
 
 DM cursor files are separate from project event cursor files.
@@ -301,18 +304,24 @@ launch proceeds). The local secret is stored in the same location/format as
 ## Team supervisor integration (`lan-team.mjs supervise`)
 
 Every worker the supervisor starts gets the identity `<machine>-<harness>-<taskId>`,
-linked to its task. Its prompt says how to read messages, how to find the agent
-behind another task, and how to write to it. If registration fails, the worker
-runs without messaging and the supervisor log says so.
+linked to its task. Its prompt says how to find the agent behind another task and
+how to write to it. If registration fails, the worker runs without messaging and
+the supervisor log says so.
+
+A worker spends no turn on looking for messages. Waiting messages are part of its
+prompt, and `lan-coord.mjs progress` adds new ones to its output as `messages`
+whenever `INTENTMEANS_AGENT_ID` is set (`--no-dm` turns that off).
 
 When an OpenCode or Claude worker has finished, the supervisor looks for unread
 messages to it and restarts the same session in the same worktree path, on the
-same branch:
+same branch, with the messages in the prompt:
 
 - A message restarts an agent at most once. `--max-wakes <n>` limits the restarts
   per agent (default 5, 0 turns them off), so two agents cannot keep each other busy.
 - Restarts use the normal worker slots of the task's tier and go before new tasks.
-- `--message-poll-ms <ms>` sets how often it looks (default 60000).
+- `--message-poll-ms <ms>` sets how often it looks (default 10000). One
+  request per project is enough while nothing is new, because the reply carries
+  the project's newest message number.
 - The 50 most recent workers of the last 3 days are reachable. They are kept in
   `<base-dir>/agents.json`, so a supervisor restart does not lose them.
 - Codex and Cursor workers can exchange messages while they run. The supervisor

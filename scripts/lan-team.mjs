@@ -28,11 +28,12 @@ import {
 import { cpus, homedir, loadavg } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fetchUnreadMessages, markMessagesRead } from './lan-dm-shared.mjs';
 import {
   buildMessagingSection,
   buildWakePrompt,
+  MessageWatch,
   mayStillRun,
-  newestUnreadSeq,
   newTeamSessionId,
   registerTeamAgent,
   TeamAgentRecords,
@@ -66,7 +67,7 @@ export const DEFAULT_SUPERVISOR_OPTIONS = Object.freeze({
   scoutTimeoutMs: 600_000,
   maxLoadPerCpu: 0.85,
   scaleUpCooldownMs: 90_000,
-  messagePollMs: 60_000,
+  messagePollMs: 10_000,
   maxWakes: 5,
 });
 
@@ -678,6 +679,8 @@ export function buildWorkerPrompt({
   coordScriptPath,
   dmScriptPath,
   agentId = null,
+  messages = [],
+  restartable = false,
 }) {
   return [
     `You are autonomous builder worker ${workerId} (${agentKind}, tier=${tier} on ${machine}) executing an IntentMeans task.`,
@@ -703,7 +706,9 @@ export function buildWorkerPrompt({
     '4. NEVER run mise trust, pnpm hooks:install, git clean, git reset --hard, or git commit --no-verify.',
     '5. Never print secrets or tokens.',
     '',
-    agentId ? `${buildMessagingSection({ dmScriptPath, configPath, project, agentId })}\n` : '',
+    agentId
+      ? `${buildMessagingSection({ dmScriptPath, configPath, project, agentId, messages, restartable })}\n`
+      : '',
     '## Execution Steps',
     '1. Inspect the relevant code and tests inside your worktree.',
     '2. Implement the smallest, cleanest fix/feature that fully satisfies the task and its parent Intent.',
@@ -1088,6 +1093,13 @@ async function runSupervisor(parsed) {
     nodeId: nodeConfig.nodeId ?? null,
   };
   const agentRecords = new TeamAgentRecords(path.join(baseDir, 'agents.json'));
+  const fetchUnread = ({ project, agentId }, after) =>
+    fetchUnreadMessages((urlPath, init) => client.request(urlPath, init), dmConfig, {
+      project,
+      agentId,
+      after,
+    });
+  const messageWatch = new MessageWatch(fetchUnread);
   let lastMessagePollAtMs = 0;
 
   const log = (msg) => {
@@ -1255,6 +1267,7 @@ async function runSupervisor(parsed) {
 
     const sessionId = newTeamSessionId(workerAgentKind);
     let agentId = null;
+    let unread = { messages: [] };
     try {
       agentId = await registerTeamAgent(client, dmConfig, {
         project,
@@ -1264,8 +1277,9 @@ async function runSupervisor(parsed) {
         machine,
         sessionId,
       });
+      unread = await fetchUnread({ project, agentId }, 0);
     } catch (err) {
-      log(`worker ${workerId} runs without messaging: ${err?.message || err}`);
+      log(`messaging problem for worker ${workerId}: ${err?.message || err}`);
     }
 
     const prompt = buildWorkerPrompt({
@@ -1283,6 +1297,8 @@ async function runSupervisor(parsed) {
       coordScriptPath,
       dmScriptPath,
       agentId,
+      messages: unread.messages,
+      restartable: sessionId !== null,
     });
     const promptPath = path.join(baseDir, 'prompts', `${workerId}-${project}-${shortId}.md`);
     writeFileSync(promptPath, prompt, 'utf8');
@@ -1298,6 +1314,10 @@ async function runSupervisor(parsed) {
       sessionId,
       extraEnv: agentEnv(project, task.id, agentId, sessionId),
     });
+
+    if (unread.messages.length > 0) {
+      markMessagesRead(dmConfig, { project, agentId, nextSince: unread.nextSince });
+    }
 
     const renewTimer = setInterval(() => {
       client.renewTask(project, task.id, { leaseMs }).catch((err) => {
@@ -1432,10 +1452,10 @@ async function runSupervisor(parsed) {
     safeExec('git', ['-C', worktreePath, 'merge', '-q', '--ff-only', 'FETCH_HEAD'], worktreePath);
   };
 
-  const wakeAgent = (record, seq) => {
+  const wakeAgent = ({ record, messages, nextSince }) => {
     const { agentId, sessionId, project, taskId, agentKind: kind, worktreePath } = record;
     // Counted before the restart, so a failing restart cannot repeat forever.
-    agentRecords.update(agentId, { wokenForSeq: seq, wakes: record.wakes + 1 });
+    agentRecords.update(agentId, { wokenForSeq: nextSince, wakes: record.wakes + 1 });
     restoreWorktree(record);
     workerSeq += 1;
     const workerId = `${machine}-msg${workerSeq}`;
@@ -1443,7 +1463,7 @@ async function runSupervisor(parsed) {
     const child = spawnCliAgent({
       agentKind: kind,
       model: record.model,
-      prompt: buildWakePrompt({ ...record, dmScriptPath, configPath }),
+      prompt: buildWakePrompt({ ...record, messages, dmScriptPath, configPath }),
       cwd: worktreePath,
       logPath,
       direnvDir,
@@ -1451,6 +1471,7 @@ async function runSupervisor(parsed) {
       resume: true,
       extraEnv: agentEnv(project, taskId, agentId, sessionId),
     });
+    markMessagesRead(dmConfig, { project, agentId, nextSince });
     const timeoutTimer = setTimeout(() => {
       log(`worker ${workerId} timed out answering messages; terminating pid=${child.pid}`);
       child.kill('SIGTERM');
@@ -1463,7 +1484,9 @@ async function runSupervisor(parsed) {
       startedAt: new Date().toISOString(),
     });
     agentRecords.update(agentId, { pid: child.pid, lastRunAtMs: Date.now(), finished: false });
-    log(`restarted ${agentId} as ${workerId} pid=${child.pid} for message ${seq} log=${logPath}`);
+    log(
+      `restarted ${agentId} as ${workerId} pid=${child.pid} for ${messages.length} message(s) log=${logPath}`,
+    );
     child.once('close', (code) => {
       clearTimeout(timeoutTimer);
       activeWorkers.delete(workerId);
@@ -1485,18 +1508,30 @@ async function runSupervisor(parsed) {
       small: allowSmallPool ? currentTarget : 0,
       engineering: allowEngineeringPool ? engineeringWorkers : 0,
     };
-    for (const record of agentRecords.reachable(nowMs)) {
-      if (stopping) return;
-      if (!repos[record.project] || record.wakes >= maxWakes) continue;
-      if (countActiveByTier(record.tier) >= limits[record.tier]) continue;
-      if ([...activeWorkers.values()].some((w) => w.agentId === record.agentId)) continue;
-      if (mayStillRun(record, nowMs, 2 * agentTimeoutMs)) continue;
-      try {
-        const seq = await newestUnreadSeq(client, dmConfig, record);
-        if (seq !== null) wakeAgent(record, seq);
-      } catch (err) {
-        log(`messages for ${record.agentId}: ${err?.message || err}`);
+    const hasSlot = ({ tier }) => countActiveByTier(tier) < limits[tier];
+    const candidates = agentRecords
+      .reachable(nowMs)
+      .filter(
+        (record) =>
+          repos[record.project] &&
+          record.wakes < maxWakes &&
+          hasSlot(record) &&
+          ![...activeWorkers.values()].some((w) => w.agentId === record.agentId) &&
+          !mayStillRun(record, nowMs, 2 * agentTimeoutMs),
+      );
+    try {
+      for await (const found of messageWatch.unread(candidates)) {
+        if (stopping) return;
+        // Without a free slot the message stays unread for a later pass.
+        if (!hasSlot(found.record)) continue;
+        try {
+          wakeAgent(found);
+        } catch (err) {
+          log(`could not restart ${found.record.agentId}: ${err?.message || err}`);
+        }
       }
+    } catch (err) {
+      log(`message check failed: ${err?.message || err}`);
     }
   };
 
@@ -1725,7 +1760,7 @@ async function main(argv) {
         '  --min-workers <n>            Minimum small-task concurrency (default: 1)',
         '  --initial-workers <n>        Initial small-task concurrency',
         '  --max-workers <n>            Maximum small-task concurrency (default: 3)',
-        '  --message-poll-ms <ms>       How often to look for messages to finished agents (default: 60000)',
+        '  --message-poll-ms <ms>       How often to look for messages to finished agents (default: 10000)',
         '  --max-wakes <n>              Restarts per finished agent; 0 turns restarts off (default: 5)',
       ].join('\n'),
     );

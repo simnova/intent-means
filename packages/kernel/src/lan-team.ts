@@ -5159,7 +5159,12 @@ class LanTeamServer {
           projectId,
           agentId,
           secret,
-          { since, limit, waitMs },
+          {
+            since,
+            limit,
+            waitMs,
+            excludeSelf: ctx.url.searchParams.get('excludeSelf') === '1',
+          },
           ctx.req,
           ctx.res,
         );

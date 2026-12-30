@@ -7,10 +7,12 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { LanTeamClient } from '../packages/kernel/dist/index.js';
+import { runCoordCli } from './lan-coord.mjs';
 import { main as runDmCli } from './lan-dm.mjs';
 import { registerOrResumeAgent } from './lan-dm-shared.mjs';
 import { buildAgentCommand } from './lan-team.mjs';
 import {
+  MessageWatch,
   mayStillRun,
   newTeamSessionId,
   REMEMBER_MS,
@@ -22,8 +24,8 @@ import { startLanTeamServer } from './lan-test-server.mjs';
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT = 'intent-means';
 
-// Stands in for OpenCode: records how it was started, reads its inbox like a real
-// worker when READ_INBOX is set, and completes its task on the first run.
+// Stands in for OpenCode: records how it was started. On the first run it records
+// progress like a real worker and completes its task.
 const FAKE_OPENCODE = `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -31,12 +33,10 @@ const args = process.argv.slice(2);
 const env = process.env;
 const resumed = args.at(-1).startsWith('You have new messages');
 const common = ['--config', env.INTENTMEANS_CONFIG, '--project', env.INTENTMEANS_PROJECT];
-let inbox = null;
-if (resumed && env.READ_INBOX) {
-  inbox = JSON.parse(execFileSync(process.execPath, [env.SCRIPTS + '/lan-dm.mjs', 'inbox', ...common,
-    '--agent', env.INTENTMEANS_AGENT_ID, '--json'], { encoding: 'utf8' }));
-}
+let progress = null;
 if (!resumed) {
+  progress = JSON.parse(execFileSync(process.execPath, [env.SCRIPTS + '/lan-coord.mjs', 'progress', ...common,
+    '--task', env.INTENTMEANS_TASK, '--summary', 'working', '--json'], { encoding: 'utf8' }));
   execFileSync(process.execPath, [env.SCRIPTS + '/lan-client.mjs', 'task-complete', ...common,
     '--task', env.INTENTMEANS_TASK, '--summary', 'done']);
 }
@@ -47,7 +47,7 @@ appendFileSync(env.RUNS, JSON.stringify({
   cwd: process.cwd(),
   branch: execFileSync('git', ['branch', '--show-current'], { encoding: 'utf8' }).trim(),
   agentId: env.INTENTMEANS_AGENT_ID,
-  bodies: inbox?.messages.map((m) => m.body),
+  messagesError: progress?.messagesError,
 }) + '\\n');
 `;
 
@@ -67,6 +67,7 @@ describe('team supervisor messaging', () => {
   let owner;
   let configPath;
   let nodeCfg;
+  let nodeToken;
   const supervisors = [];
 
   before(async () => {
@@ -85,6 +86,7 @@ describe('team supervisor messaging', () => {
       method: 'POST',
       body: { code: pair.code, nodeName: 'm1', hostname: 'test-host', agents: [] },
     });
+    nodeToken = joined.token;
     configPath = path.join(dir, 'lan-node.json');
     writeFileSync(
       configPath,
@@ -191,18 +193,19 @@ describe('team supervisor messaging', () => {
 
   it('restarts a finished worker in its own session, once per message', async () => {
     const task = await owner.createTask(PROJECT, { title: 'Fix it', description: 'x' });
-    const first = startSupervisor('wake', { env: { READ_INBOX: '1' } });
+    const first = startSupervisor('wake');
     const [run] = await until(
       () => first.readRuns().length === 1 && first.readRuns(),
       'the task run',
     );
     assert.equal(run.agentId, teamAgentId('m1', 'opencode', task.id));
-    assert.match(run.prompt, /## Messages From Other Agents/);
+    assert.match(run.prompt, /No messages are waiting for you/);
+    assert.equal(run.messagesError, undefined);
     await until(() => !existsSync(run.cwd), 'the worktree to be removed');
 
     // The agent stays reachable after a supervisor restart.
     await stop(first.child);
-    const second = startSupervisor('wake', { env: { READ_INBOX: '1' } });
+    const second = startSupervisor('wake');
     await send(run.agentId, 'Please add a test');
     const runs = await until(
       () => second.readRuns().length === 2 && second.readRuns(),
@@ -212,7 +215,7 @@ describe('team supervisor messaging', () => {
     assert.equal(runs[1].session, run.session);
     assert.equal(runs[1].cwd, run.cwd);
     assert.equal(runs[1].branch, run.branch);
-    assert.deepEqual(runs[1].bodies, ['Please add a test']);
+    assert.match(runs[1].prompt, /from="reviewer">\nPlease add a test\n/);
 
     await until(() => /finished answering messages/.test(second.log()), 'the restart to finish');
     await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -220,7 +223,58 @@ describe('team supervisor messaging', () => {
     await stop(second.child);
   });
 
-  it('stops restarting an agent at --max-wakes, even when it never reads its messages', async () => {
+  it("shows new messages once in the progress output, without the sender's own", async () => {
+    const task = await owner.createTask(PROJECT, { title: 'Progress', description: 'x' });
+    const node = new LanTeamClient({ baseUrl: server.url, token: nodeToken });
+    await node.claimTask(PROJECT, task.id, { agent: 'opencode' });
+    await registerOrResumeAgent(node, nodeCfg, { project: PROJECT, agentId: 'builder' });
+    const progress = async () => {
+      const out = [];
+      await runCoordCli(
+        [
+          'progress',
+          '--config',
+          configPath,
+          '--project',
+          PROJECT,
+          '--task',
+          task.id,
+          '--summary',
+          's',
+          '--dm-agent',
+          'builder',
+          '--json',
+        ],
+        { out: (s) => out.push(s), err: () => {} },
+      );
+      return JSON.parse(out.join('')).messages?.map(({ from, body }) => ({ from, body }));
+    };
+    await send('builder', 'hello');
+    assert.deepEqual(await progress(), [{ from: 'reviewer', body: 'hello' }]);
+    assert.equal(await progress(), undefined);
+
+    // Waiting for an answer is not ended by the question the agent just sent.
+    const out = [];
+    const startedAt = Date.now();
+    await runDmCli(
+      [
+        'inbox',
+        '--config',
+        configPath,
+        '--project',
+        PROJECT,
+        '--agent',
+        'reviewer',
+        '--wait-ms',
+        '400',
+      ],
+      { out: (s) => out.push(s), err: () => {} },
+    );
+    assert.deepEqual(JSON.parse(out.join('')).messages, []);
+    assert.ok(Date.now() - startedAt >= 390);
+  });
+
+  it('stops restarting an agent at --max-wakes', async () => {
     await owner.createTask(PROJECT, { title: 'Second', description: 'x' });
     const sup = startSupervisor('limit', { flags: ['--max-wakes', '1'] });
     const [run] = await until(() => sup.readRuns().length === 1 && sup.readRuns(), 'the task run');
@@ -230,6 +284,33 @@ describe('team supervisor messaging', () => {
     await new Promise((resolve) => setTimeout(resolve, 1500));
     assert.equal(sup.readRuns().length, 2);
     await stop(sup.child);
+  });
+});
+
+describe('MessageWatch', () => {
+  it('settles a quiet project with one request and finds the agent with a message', async () => {
+    let newest = 7;
+    const inbox = {};
+    const asked = [];
+    const watch = new MessageWatch(async ({ agentId }, after) => {
+      asked.push(agentId);
+      const messages = (inbox[agentId] ?? []).filter((seq) => seq > after);
+      return { messages, nextSince: newest };
+    });
+    const records = ['a', 'b', 'c'].map((agentId) => ({ agentId, project: 'p', wokenForSeq: 0 }));
+    const pass = async () => {
+      asked.length = 0;
+      const found = [];
+      for await (const { record } of watch.unread(records)) found.push(record.agentId);
+      return { found, asked: [...asked] };
+    };
+    assert.deepEqual(await pass(), { found: [], asked: ['a', 'b', 'c'] });
+    assert.deepEqual(await pass(), { found: [], asked: ['a'] });
+    newest = 8;
+    inbox.c = [8];
+    assert.deepEqual(await pass(), { found: ['c'], asked: ['a', 'b', 'c'] });
+    records[2].wokenForSeq = 8;
+    assert.deepEqual(await pass(), { found: [], asked: ['a', 'c'] });
   });
 });
 
