@@ -332,7 +332,30 @@ function MapPage({ state }: { state: ConsoleState | null }) {
         </div>
       ) : (
         <>
-          <div className="card">
+          {(state?.project.intent_version ?? 0) > 0 &&
+          (state?.locked_constraints?.length ?? 0) > 0 ? (
+            <div
+              className="card"
+              data-testid="state-map-locked-constraints"
+              style={{ marginTop: 12 }}
+            >
+              <div className="kicker">LOCKED CONSTRAINTS</div>
+              {(state?.locked_constraints ?? []).map((constraint) => (
+                <p key={constraint.id} data-testid="state-map-locked-constraint">
+                  <strong>{constraint.id}</strong> {constraint.invariant}
+                </p>
+              ))}
+            </div>
+          ) : null}
+          <div
+            className="card"
+            style={
+              (state?.project.intent_version ?? 0) > 0 &&
+              (state?.locked_constraints?.length ?? 0) > 0
+                ? { marginTop: 12 }
+                : undefined
+            }
+          >
             <div className="kicker">FLOW 01 · ORG ENGINEER</div>
             <p>Scope gate → amber triage → pinned handoff → green cleared.</p>
           </div>
