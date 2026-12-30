@@ -13,11 +13,38 @@ if command -v mise >/dev/null 2>&1; then
   # fail when no global pnpm version is configured ("No version is set for shim: pnpm").
   if mise exec node@26.15.1 -- sh -c 'command -v corepack' >/dev/null 2>&1; then
     PNPM="mise exec node@26.15.1 -- corepack pnpm"
+    NESTED_PNPM="corepack pnpm"
   else
     # Fallback: npx is bundled with node and avoids the pnpm shim.
     PNPM="mise exec node@26.15.1 -- npx --yes pnpm@10.33.4"
+    NESTED_PNPM="npx --yes pnpm@10.33.4"
   fi
+  # The gates run the pinned pnpm, but commands they spawn also call bare
+  # `pnpm`: turbo runs package scripts via pnpm, the build script calls
+  # `pnpm --filter`, and the audit script runs `pnpm audit` through
+  # scripts/agent-run.mjs. Bare `pnpm` resolves from PATH, which can serve a
+  # different version (a mise-managed global 11.x, for example). That pnpm
+  # inherits COREPACK_ROOT from this pinned run and refuses:
+  # "This project is configured to use 10.33.4 of pnpm. Your current pnpm is
+  # v11.17.0. Corepack invoked pnpm with this version, and pnpm does not
+  # switch versions when running under corepack." Install a `pnpm` shim that
+  # execs the pinned pnpm and put it first on PATH so nested calls resolve to
+  # the pinned version too. The version check itself is not relaxed.
+  PNPM_SHIM_DIR=$(mktemp -d "${TMPDIR:-/tmp}/intentmeans-pnpm.XXXXXX") || {
+    echo "pre-commit: cannot create the pinned-pnpm shim dir" >&2
+    exit 1
+  }
+  trap 'rm -rf "$PNPM_SHIM_DIR"' EXIT
+  printf '#!/bin/sh\nexec %s "$@"\n' "$NESTED_PNPM" >"$PNPM_SHIM_DIR/pnpm" &&
+    chmod +x "$PNPM_SHIM_DIR/pnpm" || {
+    echo "pre-commit: cannot install the pinned-pnpm shim" >&2
+    exit 1
+  }
+  PATH="$PNPM_SHIM_DIR:$PATH"
+  export PATH
 else
+  # Without mise the gates and their nested `pnpm` calls resolve to the same
+  # PATH binary, so versions already agree and no shim is needed.
   PNPM="pnpm"
 fi
 

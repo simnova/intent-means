@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 
 const hook = readFileSync(new URL('../.githooks/pre-commit', import.meta.url), 'utf8');
+const rootPackage = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const pinnedPnpmVersion = rootPackage.packageManager.replace(/^pnpm@/, '').split('+')[0];
+
+function commandExists(command) {
+  const result = spawnSync('sh', ['-c', `command -v ${command}`], {
+    stdio: ['ignore', 'ignore', 'ignore'],
+  });
+  return result.status === 0;
+}
 
 test('mise branch runs pnpm via corepack (avoids mise pnpm shim)', () => {
   assert.match(
@@ -42,4 +53,123 @@ test('mise exec corepack pnpm resolves (shim-safe path)', (t) => {
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
   assert.match(out, /^\d+\.\d+\.\d+$/);
+});
+
+test('hook shadows nested bare pnpm with the pinned version', () => {
+  // Gates spawn bare `pnpm` (turbo package scripts, `pnpm --filter` in the
+  // build script, `pnpm audit` via scripts/agent-run.mjs). Those calls must
+  // resolve to the pinned pnpm while the gates run under corepack, not to
+  // whatever pnpm the ambient PATH serves.
+  assert.match(
+    hook,
+    /NESTED_PNPM="corepack pnpm"/,
+    'corepack branch should route nested pnpm calls through corepack',
+  );
+  assert.match(
+    hook,
+    /PNPM_SHIM_DIR=\$\(mktemp -d /,
+    'hook should create a temporary pnpm shim dir',
+  );
+  assert.match(
+    hook,
+    /trap 'rm -rf "\$PNPM_SHIM_DIR"' EXIT/,
+    'hook should remove the shim dir when it exits',
+  );
+  assert.match(
+    hook,
+    /PATH="\$PNPM_SHIM_DIR:\$PATH"\n\s*export PATH/,
+    'hook should export the shim dir first on PATH',
+  );
+  const pathExport = hook.indexOf('PATH="$PNPM_SHIM_DIR:$PATH"');
+  const firstGate = hook.indexOf('run_step "lint (biome)"');
+  assert.ok(
+    pathExport !== -1 && firstGate !== -1 && pathExport < firstGate,
+    'the shim must be on PATH before the first gate runs',
+  );
+});
+
+test('pinned-pnpm shim keeps nested pnpm on the pinned version', (t) => {
+  if (!commandExists('corepack')) {
+    t.skip('corepack not found in PATH');
+    return;
+  }
+  // The shim command the hook installs for nested bare `pnpm` calls.
+  const nested = hook.match(/NESTED_PNPM="([^"]+)"/);
+  assert.ok(nested, 'hook should define NESTED_PNPM');
+  assert.equal(nested[1], 'corepack pnpm');
+
+  const proj = mkdtempSync(path.join(tmpdir(), 'im-precommit-'));
+  const poisonDir = mkdtempSync(path.join(tmpdir(), 'im-precommit-poison-'));
+  const shimDir = mkdtempSync(path.join(tmpdir(), 'im-precommit-shim-'));
+  try {
+    // A project pinned like this repo whose script calls bare `pnpm`.
+    const fixture = {
+      name: 'precommit-fixture',
+      private: true,
+      packageManager: `pnpm@${pinnedPnpmVersion}`,
+      scripts: { whoami: 'pnpm --version' },
+    };
+    writeFileSync(path.join(proj, 'package.json'), `${JSON.stringify(fixture, null, 2)}\n`);
+
+    // A stand-in for the machine's global pnpm 11.x: it refuses to run when
+    // corepack pinned another version, exactly like the pnpm that broke
+    // commits with "This project is configured to use 10.33.4 of pnpm. Your
+    // current pnpm is v11.17.0. Corepack invoked pnpm with this version, and
+    // pnpm does not switch versions when running under corepack."
+    const poisonScript = [
+      '#!/bin/sh',
+      'if [ -n "$COREPACK_ROOT" ]; then',
+      '  echo "poison pnpm refuses under corepack" >&2',
+      '  exit 1',
+      'fi',
+      'echo "poison pnpm"',
+      'exit 0',
+      '',
+    ].join('\n');
+    writeFileSync(path.join(poisonDir, 'pnpm'), poisonScript);
+    chmodSync(path.join(poisonDir, 'pnpm'), 0o755);
+
+    // The shim exactly as the hook installs it.
+    writeFileSync(path.join(shimDir, 'pnpm'), `#!/bin/sh\nexec ${nested[1]} "$@"\n`);
+    chmodSync(path.join(shimDir, 'pnpm'), 0o755);
+
+    // The poison pnpm sits on PATH where the hook found the ambient pnpm.
+    const baseEnv = {
+      ...process.env,
+      PATH: `${poisonDir}:${process.env.PATH || ''}`,
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+    };
+
+    // Without the shim, the nested call resolves to the poison pnpm and the
+    // pinned run fails — the "==> audit" failure from the bug report.
+    const before = spawnSync('corepack', ['pnpm', 'run', 'whoami'], {
+      cwd: proj,
+      encoding: 'utf8',
+      env: baseEnv,
+    });
+    assert.notEqual(before.status, 0, 'the poison pnpm should break the nested call');
+    assert.match(
+      `${before.stdout}\n${before.stderr}`,
+      /poison pnpm refuses under corepack/,
+      'the control run should fail because of the poison pnpm',
+    );
+
+    // With the hook's shim first on PATH, the nested call resolves to the
+    // pinned pnpm and reports the pinned version.
+    const after = spawnSync('corepack', ['pnpm', 'run', 'whoami'], {
+      cwd: proj,
+      encoding: 'utf8',
+      env: { ...baseEnv, PATH: `${shimDir}:${baseEnv.PATH}` },
+    });
+    assert.equal(after.status, 0, `${after.stdout}\n${after.stderr}`);
+    assert.ok(
+      (after.stdout || '').includes(pinnedPnpmVersion),
+      `nested pnpm should report ${pinnedPnpmVersion}: ${after.stdout}`,
+    );
+    assert.doesNotMatch(after.stdout, /poison pnpm/, 'the shim should win PATH resolution');
+  } finally {
+    rmSync(proj, { recursive: true, force: true });
+    rmSync(poisonDir, { recursive: true, force: true });
+    rmSync(shimDir, { recursive: true, force: true });
+  }
 });
