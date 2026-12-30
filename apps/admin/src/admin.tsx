@@ -372,6 +372,7 @@ export function AdminProjectPage({
   const { projectId = '' } = useParams();
   const navigate = useNavigate();
   const [projects, setProjects] = useState<AdminProject[]>([]);
+  const [projectListError, setProjectListError] = useState<string | null>(null);
   const [members, setMembers] = useState<AdminMember[]>([]);
   const [tokens, setTokens] = useState<AdminToken[]>([]);
   const [invites, setInvites] = useState<AdminInvite[]>([]);
@@ -401,16 +402,22 @@ export function AdminProjectPage({
     setInvitesError(null);
     setTokensError(null);
     try {
-      const [m, p] = await Promise.all([
+      const [m, projectList] = await Promise.all([
         fetchProjectMembers(projectId),
-        fetchAdminProjects().catch(() => ({
-          projects: [] as AdminProject[],
-          pending_invites: [] as PendingInvite[],
-        })),
+        fetchAdminProjects().then(
+          (p) => ({ ok: true as const, projects: p.projects }),
+          (e: unknown) => ({ ok: false as const, error: errorMessage(e) }),
+        ),
       ]);
       setMembers(m.members);
       setViewerRole(m.viewer_role);
-      setProjects(p.projects);
+      if (projectList.ok) {
+        setProjects(projectList.projects);
+        setProjectListError(null);
+      } else {
+        setProjects([]);
+        setProjectListError(projectList.error);
+      }
 
       try {
         const t = await fetchProjectTokens(projectId);
@@ -619,6 +626,8 @@ export function AdminProjectPage({
             data-testid="project-switcher"
             className="fi-input"
             value={projectId}
+            disabled={projectListError !== null}
+            aria-describedby={projectListError ? 'project-switcher-error' : undefined}
             onChange={(e) => {
               const value = e.target.value;
               if (value) void navigate(`/admin/projects/${encodeURIComponent(value)}`);
@@ -632,6 +641,17 @@ export function AdminProjectPage({
             ))}
           </select>
         </div>
+        {projectListError ? (
+          <p
+            id="project-switcher-error"
+            className="mono"
+            role="alert"
+            data-testid="project-switcher-error"
+            style={{ marginTop: 8 }}
+          >
+            Project list unavailable: {projectListError}
+          </p>
+        ) : null}
       </div>
       {viewerRole ? (
         <p className="mono">
