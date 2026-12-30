@@ -12,6 +12,7 @@ export {
   findContender,
   mintContenderIds,
   publicDecision,
+  resolveContenderId,
   verdictCertifiedPrefixes,
 } from './decision.js';
 export {
