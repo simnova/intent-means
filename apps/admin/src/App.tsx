@@ -1312,17 +1312,22 @@ function OwnerPage({
       return;
     }
     setPendingDecisionId(decisionId);
+    let recorded = false;
     try {
       await callTool(token, 'record_note', {
         kind: 'blocker',
         ref_id: decisionId,
         message: `Request human proof for ${decisionId}`,
       });
+      recorded = true;
       await onDone();
     } catch (err) {
+      const message = err instanceof Error ? err.message : 'Request human proof failed';
       setError({
         decisionId,
-        message: err instanceof Error ? err.message : 'Request human proof failed',
+        message: recorded
+          ? `Human proof request for ${decisionId} was recorded, but only the refresh failed: ${message}`
+          : message,
       });
     } finally {
       setPendingDecisionId((current) => (current === decisionId ? null : current));

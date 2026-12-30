@@ -86,6 +86,7 @@ function stubFetchWithDeferredReload(
 ) {
   let holding = false;
   let reloads = 0;
+  let recordNoteWrites = 0;
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes('/api/ui/session')) {
@@ -114,6 +115,10 @@ function stubFetchWithDeferredReload(
       reloads += 1;
       return reload.promise;
     }
+    if (url.includes('/v1/record_note')) {
+      recordNoteWrites += 1;
+      return Promise.resolve(json({ ok: true }));
+    }
     if (url.includes('/v1/')) {
       return Promise.resolve(json({ ok: true }));
     }
@@ -122,6 +127,7 @@ function stubFetchWithDeferredReload(
   vi.stubGlobal('fetch', fetchMock);
   return {
     reloads: () => reloads,
+    recordNoteWrites: () => recordNoteWrites,
     holdReloads: async () => {
       // Let every initial load finish before holding the next one.
       await flushRejectionTurn();
@@ -152,9 +158,9 @@ async function flushRejectionTurn() {
 }
 
 describe('onDone reload failures at page call sites', () => {
-  it('owner request-human-proof shows the reload error, keeps console state, and does not reject unhandled', async () => {
+  it('owner request-human-proof says the request was recorded when only the refresh fails, keeps console state, and does not reject unhandled', async () => {
     const reload = deferred<Response>();
-    const { reloads, holdReloads } = stubFetchWithDeferredReload(reload);
+    const { reloads, recordNoteWrites, holdReloads } = stubFetchWithDeferredReload(reload);
     const unhandled = trackUnhandledRejections();
     try {
       const user = userEvent.setup();
@@ -174,7 +180,12 @@ describe('onDone reload failures at page call sites', () => {
         reload.resolve(json({ message: 'refresh failed' }, 500));
       });
 
-      expect(await screen.findByRole('alert')).toHaveTextContent('refresh failed');
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('D-1');
+      expect(alert).toHaveTextContent('was recorded');
+      expect(alert).toHaveTextContent('only the refresh failed');
+      expect(alert).toHaveTextContent('refresh failed');
+      expect(recordNoteWrites()).toBe(1);
       // Current console state stays visible on failure.
       expect(screen.getByTestId('cage-match-decision')).toHaveTextContent('D-1');
       expect(screen.getByTestId('request-human-proof')).toBeEnabled();

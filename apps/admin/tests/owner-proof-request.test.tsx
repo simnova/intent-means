@@ -201,7 +201,11 @@ describe('Owner request human proof', () => {
       first.reject(new Error('write failed'));
     });
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('write failed');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('write failed');
+    // A failed write was not saved, so the alert must not claim it was recorded.
+    expect(alert).not.toHaveTextContent('recorded');
+    expect(alert).not.toHaveTextContent('refresh failed');
     await waitFor(() => expect(button).toBeEnabled());
 
     // Retry: the second attempt should issue another write.
