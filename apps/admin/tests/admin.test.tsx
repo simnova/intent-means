@@ -902,6 +902,224 @@ describe('admin pages', () => {
     );
   });
 
+  function stubRevokeInventory() {
+    const scenario = {
+      calls: [] as Array<{ url: string; method: string }>,
+      failMembersRefresh: false,
+      tokenDeleteFailures: 0,
+      inviteDeleteFailures: 0,
+      revokedTokenIds: new Set<string>(),
+      revokedInviteIds: new Set<string>(),
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        scenario.calls.push({ url, method });
+
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'owner', github_user_id: 1 },
+          });
+        }
+        if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+        if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+          return json({
+            projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
+            pending_invites: [],
+          });
+        }
+        if (url.endsWith('/members') && method === 'GET') {
+          if (scenario.failMembersRefresh) {
+            return json({ message: 'Members refresh failed' }, 500);
+          }
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            members: [
+              {
+                principal_id: 'own_1',
+                project_id: 'prj_demo',
+                role: 'owner',
+                github_user_id: 1,
+                github_login: 'owner',
+                frozen_at: null,
+                revoked_at: null,
+                status: 'active',
+              },
+            ],
+          });
+        }
+        if (url.includes('/tokens/') && method === 'DELETE') {
+          if (scenario.tokenDeleteFailures > 0) {
+            scenario.tokenDeleteFailures -= 1;
+            return json({ message: 'Token revoke failed' }, 500);
+          }
+          scenario.revokedTokenIds.add(decodeURIComponent(url.split('/tokens/')[1] ?? ''));
+          return json({ ok: true });
+        }
+        if (url.endsWith('/tokens') && method === 'GET') {
+          const token = (
+            id: string,
+            principal_id: string,
+            principal_role: string,
+            github_login: string,
+            github_user_id: number,
+            expires_at: string,
+          ) => ({
+            id,
+            project_id: 'prj_demo',
+            principal_id,
+            principal_role,
+            github_login,
+            github_user_id,
+            issued_by: 'own_1',
+            expires_at,
+            revoked_at: scenario.revokedTokenIds.has(id) ? '2026-12-29T00:00:00Z' : null,
+            status: scenario.revokedTokenIds.has(id) ? 'revoked' : 'active',
+          });
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            tokens: [
+              token('tok_aaa', 'own_1', 'owner', 'owner', 1, '2027-01-01T00:00:00Z'),
+              token('tok_bbb', 'mem_2', 'member', 'alice', 2, '2027-02-01T00:00:00Z'),
+            ],
+          });
+        }
+        if (url.includes('/invites/') && method === 'DELETE') {
+          if (scenario.inviteDeleteFailures > 0) {
+            scenario.inviteDeleteFailures -= 1;
+            return json({ message: 'Invite revoke failed' }, 500);
+          }
+          scenario.revokedInviteIds.add(decodeURIComponent(url.split('/invites/')[1] ?? ''));
+          return json({ ok: true });
+        }
+        if (url.endsWith('/invites') && method === 'GET') {
+          const invite = (id: string, github_login: string, github_user_id: number) => ({
+            id,
+            project_id: 'prj_demo',
+            github_login,
+            github_user_id,
+            role: 'member',
+            invited_by: 'owner',
+            created_at: '2026-01-01T00:00:00Z',
+            expires_at: '2026-02-01T00:00:00Z',
+            accepted_at: null,
+            declined_at: null,
+            accepted_principal_id: null,
+            revoked_at: scenario.revokedInviteIds.has(id) ? '2026-12-29T00:00:00Z' : null,
+            status: scenario.revokedInviteIds.has(id) ? 'revoked' : 'pending',
+          });
+          return json({
+            project_id: 'prj_demo',
+            invites: [invite('inv_1', 'alice', 2), invite('inv_2', 'bob', 3)],
+          });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    return scenario;
+  }
+
+  it('keeps a revoked token and invite non-actionable when the post-revoke refresh fails', async () => {
+    const user = userEvent.setup();
+    const scenario = stubRevokeInventory();
+
+    openAdmin('/admin/projects/prj_demo');
+
+    await screen.findByTestId('revoke-token-tok_bbb');
+    await screen.findByTestId('revoke-invite-inv_2');
+
+    // The DELETEs below succeed, but the refresh they trigger fails on members.
+    scenario.failMembersRefresh = true;
+
+    await user.click(screen.getByTestId('revoke-token-tok_bbb'));
+
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
+      'Members refresh failed',
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('revoke-token-tok_bbb')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('tok_bbb')).toBeInTheDocument();
+    expect(screen.getByTestId('revoke-token-tok_aaa')).toBeEnabled();
+
+    await user.click(screen.getByTestId('revoke-invite-inv_2'));
+
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
+      'Members refresh failed',
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('revoke-invite-inv_2')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('inv_2')).toBeInTheDocument();
+    expect(screen.getByTestId('revoke-invite-inv_1')).toBeEnabled();
+    expect(screen.getByTestId('revoke-token-tok_aaa')).toBeEnabled();
+    expect(screen.queryByTestId('revoke-token-tok_bbb')).not.toBeInTheDocument();
+
+    expect(
+      scenario.calls.filter((c) => c.method === 'DELETE' && c.url.endsWith('/tokens/tok_bbb')),
+    ).toHaveLength(1);
+    expect(
+      scenario.calls.filter((c) => c.method === 'DELETE' && c.url.endsWith('/invites/inv_2')),
+    ).toHaveLength(1);
+  });
+
+  it('keeps token and invite actionable after a rejected DELETE so they can be retried', async () => {
+    const user = userEvent.setup();
+    const scenario = stubRevokeInventory();
+    scenario.tokenDeleteFailures = 1;
+    scenario.inviteDeleteFailures = 1;
+
+    openAdmin('/admin/projects/prj_demo');
+
+    await screen.findByTestId('revoke-token-tok_bbb');
+    await screen.findByTestId('revoke-invite-inv_2');
+
+    await user.click(screen.getByTestId('revoke-token-tok_bbb'));
+
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
+      'Token revoke failed',
+    );
+    expect(screen.getByTestId('revoke-token-tok_bbb')).toBeEnabled();
+    expect(screen.getByTestId('revoke-token-tok_aaa')).toBeEnabled();
+
+    await user.click(screen.getByTestId('revoke-invite-inv_2'));
+
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
+      'Invite revoke failed',
+    );
+    expect(screen.getByTestId('revoke-invite-inv_2')).toBeEnabled();
+    expect(screen.getByTestId('revoke-invite-inv_1')).toBeEnabled();
+
+    // Retrying each confirmed-failed DELETE succeeds and removes the action.
+    await user.click(screen.getByTestId('revoke-token-tok_bbb'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('revoke-token-tok_bbb')).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId('revoke-invite-inv_2'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('revoke-invite-inv_2')).not.toBeInTheDocument();
+    });
+
+    expect(
+      scenario.calls.filter((c) => c.method === 'DELETE' && c.url.endsWith('/tokens/tok_bbb')),
+    ).toHaveLength(2);
+    expect(
+      scenario.calls.filter((c) => c.method === 'DELETE' && c.url.endsWith('/invites/inv_2')),
+    ).toHaveLength(2);
+    expect(screen.getByTestId('revoke-token-tok_aaa')).toBeEnabled();
+    expect(screen.getByTestId('revoke-invite-inv_1')).toBeEnabled();
+  });
+
   async function issueToken(reply: string, status = 200) {
     const user = userEvent.setup();
     let posts = 0;
