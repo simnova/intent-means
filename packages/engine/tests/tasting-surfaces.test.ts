@@ -31,12 +31,17 @@ type Contender = {
   ref: string;
   ref_verified: boolean;
 };
+type MergeGroupView = {
+  github_repo_id: number;
+  head_sha: string;
+  proof_status: string | null;
+};
 type SurfaceView = {
   id: string;
   decisions: Array<{ id: string }>;
   pending_prs: Array<{ pr_number: number }>;
   total_pending_prs: number;
-  pending_merge_groups: unknown[];
+  pending_merge_groups: MergeGroupView[];
 };
 
 function auth(token: string): Headers {
@@ -182,6 +187,27 @@ describe('get_tasting_flight surfaces pending PRs by touched constraint surface'
     );
   }
 
+  async function insertMergeGroup(
+    seed: number,
+    options: { touched?: string[]; proofStatus?: string | null; needsEval?: boolean } = {},
+  ): Promise<string> {
+    const headSha = String(seed).padStart(40, '0');
+    await runtime.db.query(
+      `INSERT INTO merge_group_evaluations (
+         github_repo_id, head_sha, project_id, base_branch, proof_status, touched_constraints, needs_eval
+       ) VALUES ($1, $2, $3, 'main', $4, $5::jsonb, $6)`,
+      [
+        11,
+        headSha,
+        projectId,
+        options.proofStatus === undefined ? 'pending' : options.proofStatus,
+        JSON.stringify(options.touched ?? []),
+        options.needsEval ?? false,
+      ],
+    );
+    return headSha;
+  }
+
   async function insertDecision(
     id: string,
     surface: string,
@@ -220,6 +246,9 @@ describe('get_tasting_flight surfaces pending PRs by touched constraint surface'
 
   const prNumbers = (surface: SurfaceView): number[] =>
     surface.pending_prs.map((pr) => pr.pr_number);
+
+  const mergeGroupShas = (surface: SurfaceView): string[] =>
+    surface.pending_merge_groups.map((group) => group.head_sha);
 
   it('shows each PR only on its own surface when there are no decisions', async () => {
     await insertPr(1, { touched: ['C-ALPHA-1'] });
@@ -336,5 +365,72 @@ describe('get_tasting_flight surfaces pending PRs by touched constraint surface'
     const unfiltered = await handleHttpTool(runtime, 'get_tasting_flight', {}, auth(closerToken));
     expect(unfiltered.status).toBe(403);
     expect((unfiltered.body as { error: string }).error).toBe('FORBIDDEN_SCOPE');
+  });
+
+  it('shows an evaluated merge group only on its touched constraint surface', async () => {
+    const betaSha = await insertMergeGroup(1, { touched: ['C-BETA-1'] });
+
+    const views = byId(await tastingSurfaces(ownerToken));
+    expect(mergeGroupShas(views.alpha!)).toEqual([]);
+    expect(mergeGroupShas(views.beta!)).toEqual([betaSha]);
+    expect(views.beta!.pending_merge_groups[0]).toEqual({
+      github_repo_id: 11,
+      head_sha: betaSha,
+      proof_status: 'pending',
+    });
+
+    const scoped = await tastingSurfaces(closerToken, { surface: 'alpha' });
+    expect(scoped.map((surface) => surface.id)).toEqual(['alpha']);
+    expect(mergeGroupShas(scoped[0]!)).toEqual([]);
+  });
+
+  it('shows a merge group touching both surfaces on both', async () => {
+    const sha = await insertMergeGroup(1, { touched: ['C-ALPHA-1', 'C-BETA-1'] });
+
+    const views = byId(await tastingSurfaces(ownerToken));
+    expect(mergeGroupShas(views.alpha!)).toEqual([sha]);
+    expect(mergeGroupShas(views.beta!)).toEqual([sha]);
+  });
+
+  it('shows an unevaluated merge group on every returned surface', async () => {
+    const nullProofSha = await insertMergeGroup(1, {
+      touched: ['C-BETA-1'],
+      proofStatus: null,
+    });
+    const needsEvalSha = await insertMergeGroup(2, {
+      touched: ['C-BETA-1'],
+      needsEval: true,
+    });
+
+    const views = byId(await tastingSurfaces(ownerToken));
+    expect(mergeGroupShas(views.alpha!)).toEqual([nullProofSha, needsEvalSha]);
+    expect(mergeGroupShas(views.beta!)).toEqual([nullProofSha, needsEvalSha]);
+  });
+
+  it('shows a merge group with no surface-bound touched constraint and no matching decision on every surface', async () => {
+    const freeSha = await insertMergeGroup(1, { touched: ['C-FREE'] });
+    const unknownSha = await insertMergeGroup(2, { touched: ['C-UNKNOWN'] });
+
+    const views = byId(await tastingSurfaces(ownerToken));
+    expect(mergeGroupShas(views.alpha!)).toEqual([freeSha, unknownSha]);
+    expect(mergeGroupShas(views.beta!)).toEqual([freeSha, unknownSha]);
+  });
+
+  it('shows a merge group on the surface of an awaiting decision sharing a touched constraint', async () => {
+    await insertDecision('D-BETA', 'beta', ['C-ALPHA-1']);
+    const sha = await insertMergeGroup(1, { touched: ['C-ALPHA-1'] });
+
+    const views = byId(await tastingSurfaces(ownerToken));
+    expect(mergeGroupShas(views.alpha!)).toEqual([sha]);
+    expect(mergeGroupShas(views.beta!)).toEqual([sha]);
+  });
+
+  it('shows a merge group on the surface of an awaiting decision with no constraint_ids', async () => {
+    await insertDecision('D-BETA', 'beta', []);
+    const sha = await insertMergeGroup(1, { touched: ['C-ALPHA-1'] });
+
+    const views = byId(await tastingSurfaces(ownerToken));
+    expect(mergeGroupShas(views.alpha!)).toEqual([sha]);
+    expect(mergeGroupShas(views.beta!)).toEqual([sha]);
   });
 });

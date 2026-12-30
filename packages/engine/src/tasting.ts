@@ -119,6 +119,38 @@ export async function getTastingFlight(
       : new Set(surfaces.map((surface) => surface.id));
   });
 
+  // Match each pending merge group to the surfaces of the constraints it touches in the
+  // current intent version, plus the surface of any awaiting decision that shares a
+  // touched constraint (or names none), since such a decision can be what holds the
+  // group. A group that has not been evaluated yet (proof_status NULL or needs_eval) and
+  // a group with no surface-bound touched constraint and no matching decision fall back
+  // to every returned surface so it is not lost.
+  const mergeGroupSurfaces = mergeGroups.map((row) => {
+    const allSurfaces = new Set(surfaces.map((surface) => surface.id));
+    if (row.proof_status == null || row.needs_eval === true) {
+      return allSurfaces;
+    }
+    const touched = asJson<string[]>(row.touched_constraints ?? []);
+    const boundSurfaces = new Set<string>();
+    for (const constraintId of touched) {
+      const surface = constraintSurfaceById.get(constraintId);
+      if (surface) {
+        boundSurfaces.add(surface);
+      }
+    }
+    for (const decision of decisions) {
+      if (
+        !decision.constraint_ids?.length ||
+        decision.constraint_ids.some((constraintId) => touched.includes(constraintId))
+      ) {
+        if (decision.surface) {
+          boundSurfaces.add(decision.surface);
+        }
+      }
+    }
+    return boundSurfaces.size > 0 ? boundSurfaces : allSurfaces;
+  });
+
   const cap = profile.attention_budget.max_pending_prs_per_surface;
   return {
     surfaces: surfaces.map((surface) => {
@@ -144,6 +176,9 @@ export async function getTastingFlight(
           };
         });
       const matchingPrs = pendingPrs.filter((_, index) => prSurfaces[index]?.has(surface.id));
+      const matchingMergeGroups = mergeGroups.filter((_, index) =>
+        mergeGroupSurfaces[index]?.has(surface.id),
+      );
       const pending = matchingPrs.slice(0, cap).map((row) => {
         const githubRepoId = asNumber(row.github_repo_id);
         const fullName = repoName.get(githubRepoId) ?? String(githubRepoId);
@@ -161,7 +196,7 @@ export async function getTastingFlight(
         decisions: surfaceDecisions,
         pending_prs: pending,
         total_pending_prs: matchingPrs.length,
-        pending_merge_groups: mergeGroups.map((row) => ({
+        pending_merge_groups: matchingMergeGroups.map((row) => ({
           github_repo_id: asNumber(row.github_repo_id),
           head_sha: asString(row.head_sha),
           proof_status: row.proof_status,
