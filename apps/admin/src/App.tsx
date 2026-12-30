@@ -1611,8 +1611,10 @@ function OwnerPage({
                     </UnsealedSocket>
                   )}
                   {contender.automated_runs.map((run) => (
-                    <UnsealedSocket key={run.summary ?? contender.id}>
-                      AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'} · {run.summary}
+                    <UnsealedSocket key={run.id}>
+                      AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'}
+                      {run.summary ? ` · ${run.summary}` : ''} · reported result:{' '}
+                      {run.result?.trim() ? run.result.trim() : 'unavailable'}
                     </UnsealedSocket>
                   ))}
                 </div>

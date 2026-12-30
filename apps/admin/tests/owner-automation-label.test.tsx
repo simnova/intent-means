@@ -54,6 +54,8 @@ const consoleState = {
           proof_attached: false,
           automated_runs: [
             {
+              id: 'run-opt1-smoke',
+              result: 'pass',
               summary: 'smoke suite passed on the preview build',
               persona: { display_name: 'Org Engineer' },
             },
@@ -66,10 +68,14 @@ const consoleState = {
           proof_attached: true,
           automated_runs: [
             {
+              id: 'run-opt2-latency',
+              result: 'pass',
               summary: 'latency trace captured on the candidate',
               persona: { display_name: 'Maya' },
             },
             {
+              id: 'run-opt2-fallback',
+              result: 'fail',
               summary: 'fallback run without a named persona',
               persona: null,
             },
@@ -138,14 +144,14 @@ describe('Owner automation run labeling', () => {
     expect(runSockets).toHaveLength(3);
 
     expect(runSockets[0]).toHaveTextContent(
-      'AUTOMATED · UNSEALED · Org Engineer · smoke suite passed on the preview build',
+      'AUTOMATED · UNSEALED · Org Engineer · smoke suite passed on the preview build · reported result: pass',
     );
     expect(runSockets[1]).toHaveTextContent(
-      'AUTOMATED · UNSEALED · Maya · latency trace captured on the candidate',
+      'AUTOMATED · UNSEALED · Maya · latency trace captured on the candidate · reported result: pass',
     );
     // Agent fallback preserved when persona is missing.
     expect(runSockets[2]).toHaveTextContent(
-      'AUTOMATED · UNSEALED · agent · fallback run without a named persona',
+      'AUTOMATED · UNSEALED · agent · fallback run without a named persona · reported result: fail',
     );
 
     for (const run of runSockets) {
@@ -190,6 +196,8 @@ describe('Owner automation run labeling', () => {
               proof_attached: true,
               automated_runs: [
                 {
+                  id: 'run-missing-pin-smoke',
+                  result: 'pass',
                   summary: 'smoke suite passed on the preview build',
                   persona: { display_name: 'Org Engineer' },
                 },
@@ -251,5 +259,141 @@ describe('Owner automation run labeling', () => {
     expect(
       sockets.some((el) => el.textContent?.includes('AUTOMATED · UNSEALED · Org Engineer')),
     ).toBe(true);
+  });
+
+  it('distinguishes same-persona pass and fail runs sharing a summary or null summary after refresh', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const runs: Array<{
+        id: string;
+        result: string;
+        summary: string | null;
+        persona: { display_name: string };
+      }> = [
+        {
+          id: 'run-shared-pass',
+          result: 'pass',
+          summary: 'shared smoke summary',
+          persona: { display_name: 'Org Engineer' },
+        },
+        {
+          id: 'run-shared-fail',
+          result: 'fail',
+          summary: 'shared smoke summary',
+          persona: { display_name: 'Org Engineer' },
+        },
+        {
+          id: 'run-null-pass',
+          result: 'pass',
+          summary: null,
+          persona: { display_name: 'Org Engineer' },
+        },
+        {
+          id: 'run-null-fail',
+          result: 'fail',
+          summary: null,
+          persona: { display_name: 'Org Engineer' },
+        },
+        {
+          // A summary saying "passed" must never be read as a pass result.
+          id: 'run-blank-result',
+          result: '',
+          summary: 'smoke suite passed on the preview build',
+          persona: { display_name: 'Org Engineer' },
+        },
+      ];
+      const pairState = (orderedRuns: typeof runs) => ({
+        ...consoleState,
+        decisions: [
+          {
+            id: 'D-1',
+            version: 4,
+            status: 'awaiting_real_surface',
+            surface: 'quest3-webxr-runtime',
+            question: 'Which build for D-1?',
+            constraint_ids: ['CON-CLIN-03'],
+            current_head_sha: PR_SHA,
+            proof_attached: false,
+            settle_unlocked: false,
+            settleable_contender_id: null,
+            verified_head_sha: null,
+            contenders: [
+              {
+                id: 'D-1:opt-pair',
+                label: 'Build Pair',
+                proof_attached: false,
+                automated_runs: orderedRuns,
+                human_verdict: null,
+              },
+            ],
+          },
+        ],
+      });
+      let currentState = pairState(runs);
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/api/ui/session')) {
+            return json({ authenticated: false, dogfood: true, oauth_configured: false });
+          }
+          if (url.includes('/api/dev/bootstrap')) {
+            return json({
+              enabled: true,
+              project_id: 'prj_openclinxr',
+              personas: {
+                engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng' },
+                closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
+                owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
+              },
+            });
+          }
+          if (url.includes('/v1/get_console_state')) {
+            return json(currentState);
+          }
+          if (url.includes('/v1/')) {
+            return json({ ok: true });
+          }
+          return json({}, 404);
+        }),
+      );
+
+      const expectedTexts = [
+        'AUTOMATED · UNSEALED · Org Engineer · shared smoke summary · reported result: pass',
+        'AUTOMATED · UNSEALED · Org Engineer · shared smoke summary · reported result: fail',
+        'AUTOMATED · UNSEALED · Org Engineer · reported result: pass',
+        'AUTOMATED · UNSEALED · Org Engineer · reported result: fail',
+        'AUTOMATED · UNSEALED · Org Engineer · smoke suite passed on the preview build · reported result: unavailable',
+      ];
+      const orgEngineerRunTexts = () =>
+        screen
+          .getAllByTestId('unsealed-socket')
+          .filter((el) => el.textContent?.includes('· Org Engineer'))
+          .map((el) => el.textContent?.replace(/\s+/g, ' ').trim());
+
+      openAdmin('/owner');
+      expect(await screen.findByText('Build Pair')).toBeInTheDocument();
+      // Each pair shows its pass and fail exactly once, still hollow and unsealed.
+      expect(orgEngineerRunTexts()).toEqual(expectedTexts);
+      expect(screen.queryAllByTestId('struck-verdict-stamp')).toHaveLength(0);
+
+      // Refresh with the runs in the opposite order: each reported result must
+      // stay associated with its own run (keyed by run id), not its old position.
+      currentState = pairState([...runs].reverse());
+      openAdmin('/owner');
+      expect(await screen.findByText('Build Pair')).toBeInTheDocument();
+      expect(orgEngineerRunTexts()).toEqual([...expectedTexts].reverse());
+      expect(screen.queryAllByTestId('struck-verdict-stamp')).toHaveLength(0);
+
+      const keyWarnings = errorSpy.mock.calls.filter((call) =>
+        call.some(
+          (arg) => typeof arg === 'string' && (arg.includes('same key') || arg.includes('unique')),
+        ),
+      );
+      expect(keyWarnings).toEqual([]);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
