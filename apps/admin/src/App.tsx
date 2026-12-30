@@ -1211,62 +1211,76 @@ function OwnerPage({
           </div>
           <p>{item.question}</p>
           <div className="grid-2">
-            {item.contenders.map((contender, index) => (
-              <div key={contender.id} className={`card ${contender.proof_attached ? 'green' : ''}`}>
-                <div className="kicker">CONTENDER 0{index + 1}</div>
-                <h2>{contender.label}</h2>
-                {contender.proof_attached ? (
-                  <>
-                    <StruckVerdictStamp
-                      title={
-                        contender.human_verdict?.review_surface === 'web_reviewed'
-                          ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
-                          : 'SEALED · HUMAN VERDICT'
-                      }
-                      quote={
-                        contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'
-                      }
-                      meta={contender.id}
-                    />
-                    <ReviewSurfaceBadge
-                      reviewSurface={
-                        contender.human_verdict?.review_surface as
-                          | 'web_reviewed'
-                          | 'headset_worn'
-                          | 'automated'
-                          | null
-                          | undefined
-                      }
-                      environmentTier={contender.human_verdict?.environment_tier}
-                    />
-                  </>
-                ) : contender.human_verdict ? (
-                  <div data-testid="unproven-human-verdict">
-                    <p>
-                      <strong>
-                        HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
-                        {contender.human_verdict.result === 'pass'
-                          ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
-                          : ''}
-                      </strong>
-                    </p>
-                    <p className="serif">{contender.human_verdict.summary}</p>
-                    <p className="mono">
-                      SHA {contender.human_verdict.head_sha?.slice(0, 7) ?? 'not recorded'}
-                    </p>
-                  </div>
-                ) : (
-                  <UnsealedSocket>
-                    AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
-                  </UnsealedSocket>
-                )}
-                {contender.automated_runs.map((run) => (
-                  <UnsealedSocket key={run.summary ?? contender.id}>
-                    AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'} · {run.summary}
-                  </UnsealedSocket>
-                ))}
-              </div>
-            ))}
+            {item.contenders.map((contender, index) => {
+              const verdictSha = contender.human_verdict?.head_sha?.trim() ?? '';
+              const hasPinnedVerdictSha = verdictSha.length > 0;
+              const sealed = contender.proof_attached && hasPinnedVerdictSha;
+              return (
+                <div key={contender.id} className={`card ${sealed ? 'green' : ''}`}>
+                  <div className="kicker">CONTENDER 0{index + 1}</div>
+                  <h2>{contender.label}</h2>
+                  {sealed ? (
+                    <>
+                      <StruckVerdictStamp
+                        title={
+                          contender.human_verdict?.review_surface === 'web_reviewed'
+                            ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+                            : 'SEALED · HUMAN VERDICT'
+                        }
+                        quote={
+                          contender.human_verdict?.summary ?? 'SHA-pinned human verdict attached.'
+                        }
+                        meta={`${contender.id} · SHA ${verdictSha.slice(0, 7)}`}
+                      />
+                      <ReviewSurfaceBadge
+                        reviewSurface={
+                          contender.human_verdict?.review_surface as
+                            | 'web_reviewed'
+                            | 'headset_worn'
+                            | 'automated'
+                            | null
+                            | undefined
+                        }
+                        environmentTier={contender.human_verdict?.environment_tier}
+                      />
+                    </>
+                  ) : contender.human_verdict ? (
+                    hasPinnedVerdictSha ? (
+                      <div data-testid="unproven-human-verdict">
+                        <p>
+                          <strong>
+                            HUMAN VERDICT · {contender.human_verdict.result.toUpperCase()}
+                            {contender.human_verdict.result === 'pass'
+                              ? ' · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE'
+                              : ''}
+                          </strong>
+                        </p>
+                        <p className="serif">{contender.human_verdict.summary}</p>
+                        <p className="mono">SHA {verdictSha.slice(0, 7)}</p>
+                      </div>
+                    ) : (
+                      <div data-testid="verdict-sha-unavailable">
+                        <p>
+                          <strong>HUMAN VERDICT · SHA UNAVAILABLE</strong>
+                        </p>
+                        <p className="mono">
+                          Reviewed SHA unavailable; verdict cannot be pinned to a head.
+                        </p>
+                      </div>
+                    )
+                  ) : (
+                    <UnsealedSocket>
+                      AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
+                    </UnsealedSocket>
+                  )}
+                  {contender.automated_runs.map((run) => (
+                    <UnsealedSocket key={run.summary ?? contender.id}>
+                      AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'} · {run.summary}
+                    </UnsealedSocket>
+                  ))}
+                </div>
+              );
+            })}
           </div>
         </div>
       ))}
