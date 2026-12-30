@@ -301,6 +301,31 @@ describe('partial failure', () => {
     expect(screen.getByTestId('confirm-strike-seal')).toBeDisabled();
     expect(screen.getByTestId('receipt-C-ONE')).not.toHaveClass('green');
   });
+
+  it('aborts all writes when the first head check fails', async () => {
+    let checks = 0;
+    respond = (name) => {
+      if (name !== 'confirm_human_verdict') {
+        return json({ evidence_id: 'EV-UNEXPECTED' });
+      }
+      checks += 1;
+      pullRequests = pullRequests.map((pr) =>
+        pr.github_repo_id === 2 ? { ...pr, head_sha: SHA_NEW } : pr,
+      );
+      return json({ message: 'STALE_HEAD: a newer commit landed before the first write' }, 422);
+    };
+
+    const user = await toConfirm();
+    await user.click(screen.getByTestId('confirm-strike-seal'));
+
+    expect(await screen.findByTestId('stale-head-guard')).toBeInTheDocument();
+    expect(checks).toBe(1);
+    expect(recorded()).toHaveLength(0);
+    expect(screen.getByTestId('seal-summary')).toHaveTextContent('Not recorded: C-ONE, C-TWO.');
+    expect(screen.getByTestId('receipt-C-ONE')).not.toHaveClass('green');
+    expect(screen.getByTestId('receipt-C-TWO')).not.toHaveClass('green');
+    expect(screen.getByTestId('confirm-strike-seal')).toBeDisabled();
+  });
 });
 
 describe('stale head and per-PR pins', () => {
