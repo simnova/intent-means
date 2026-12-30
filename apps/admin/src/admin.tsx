@@ -441,6 +441,16 @@ export function AdminProjectPage({
   const [inviteConstraintIds, setInviteConstraintIds] = useState('');
   const [inviteSurfaces, setInviteSurfaces] = useState('');
   const [inviteSubmitting, setInviteSubmitting] = useState(false);
+  // A created invite is confirmed only against the project it was posted to;
+  // any other project page shows nothing, so the note cannot be misattributed.
+  const [inviteConfirmation, setInviteConfirmation] = useState<{
+    projectId: string;
+    login: string;
+    role: string;
+  } | null>(null);
+  // True while the most recent inventory refresh failed; the confirmed invite
+  // then offers a read-only RETRY that re-reads the lists without re-posting.
+  const [inventoryRefreshFailed, setInventoryRefreshFailed] = useState(false);
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
   const [issuingToken, setIssuingToken] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -456,6 +466,8 @@ export function AdminProjectPage({
     setError(null);
     setInvitesError(null);
     setTokensError(null);
+    setInventoryRefreshFailed(false);
+    let refreshed = true;
     try {
       const [m, projectList] = await Promise.all([
         fetchProjectMembers(projectId),
@@ -470,6 +482,7 @@ export function AdminProjectPage({
         setProjects(projectList.projects);
         setProjectListError(null);
       } else {
+        refreshed = false;
         setProjects([]);
         setProjectListError(projectList.error);
       }
@@ -479,6 +492,7 @@ export function AdminProjectPage({
         setTokens(t.tokens);
       } catch (e) {
         // Token inventory is owner-only.
+        refreshed = false;
         setTokens([]);
         setTokensError(errorMessage(e));
       }
@@ -488,13 +502,16 @@ export function AdminProjectPage({
         setInvites(inv.invites);
       } catch (e) {
         // Non-owners get 403; show clear message.
+        refreshed = false;
         setInvites([]);
         setInvitesError(errorMessage(e));
       }
     } catch (e) {
+      refreshed = false;
       setError(errorMessage(e));
     } finally {
       setBusy(false);
+      setInventoryRefreshFailed(!refreshed);
     }
   }, [projectId, session?.authenticated]);
 
@@ -641,6 +658,9 @@ export function AdminProjectPage({
     if (!githubLogin) return;
     setError(null);
     if (!closerScopeComplete) return;
+    // The next submission supersedes any earlier confirmation: nothing is
+    // confirmed again until this POST succeeds.
+    setInviteConfirmation(null);
     setInviteSubmitting(true);
     try {
       const body: {
@@ -655,12 +675,19 @@ export function AdminProjectPage({
         };
       }
       await createProjectInvite(projectId, body);
-      await load();
+      // The POST is confirmed: name the login and role before the refresh
+      // below, so a failed read cannot be mistaken for a failed create.
+      setInviteConfirmation({ projectId, login: githubLogin, role: inviteRole });
+      // The invite is saved, so the form clears even when the refresh below
+      // fails; the confirmation and RETRY keep the outcome unambiguous.
       setInviteLogin('');
       setInviteRole('worker');
       setInviteConstraintIds('');
       setInviteSurfaces('');
+      await load();
     } catch (e) {
+      // The POST failed: keep the draft for a corrected retry and show no
+      // success confirmation.
       setError(errorMessage(e));
     } finally {
       setInviteSubmitting(false);
@@ -940,6 +967,39 @@ export function AdminProjectPage({
 
       <div className="card" style={{ marginTop: 16 }}>
         <div className="kicker">INVITES</div>
+        {inviteConfirmation && inviteConfirmation.projectId === projectId ? (
+          <div
+            className="card"
+            data-testid="invite-create-confirmation"
+            role="status"
+            style={{ marginBottom: 12 }}
+          >
+            <div className="kicker">INVITE CREATED</div>
+            <p>
+              Invite created for <span className="mono">{inviteConfirmation.login}</span> as{' '}
+              <RoleLabel role={inviteConfirmation.role} /> in project{' '}
+              <span className="mono">{inviteConfirmation.projectId}</span>. Submitting the form
+              again would create a second invite.
+            </p>
+            {inventoryRefreshFailed ? (
+              <>
+                <p className="mono">
+                  The project lists could not be refreshed after this create. RETRY REFRESH re-reads
+                  them; the invite is not posted again.
+                </p>
+                <button
+                  className="switch"
+                  type="button"
+                  onClick={() => void load()}
+                  disabled={busy}
+                  data-testid="invite-refresh-retry"
+                >
+                  RETRY REFRESH
+                </button>
+              </>
+            ) : null}
+          </div>
+        ) : null}
         {invitesError ? (
           <p className="mono" data-testid="invites-owner-only">
             {invitesError}
