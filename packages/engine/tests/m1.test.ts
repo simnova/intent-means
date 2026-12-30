@@ -598,6 +598,14 @@ describe('M1 engine with PGLite', () => {
       `SELECT scope_value FROM exceptions WHERE scope_type = 'pr_override'`,
     );
     expect(override).toHaveLength(2);
+
+    // A pull request the engine has never evaluated replies NOT_FOUND and creates no exception.
+    await deliverComment(404, 1, `/im promote sha:${SHA2.slice(0, 7)} waive_proof 'unknown pr'`);
+    expect(github.comments.at(-1)?.body).toContain('NOT_FOUND');
+    override = await runtime.db.query(
+      `SELECT scope_value FROM exceptions WHERE scope_type = 'pr_override'`,
+    );
+    expect(override).toHaveLength(2);
   });
 
   it('evaluates merge_group rows and records direct_push_fault for unassociated tips', async () => {
