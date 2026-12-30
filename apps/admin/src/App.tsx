@@ -541,14 +541,25 @@ type CloserPageProps = {
   setDraft: React.Dispatch<React.SetStateAction<CloserDraft | null>>;
 };
 
+type PinWriteState = { key: string; ok: boolean; error: string | null };
+
 function useCloserReview({ state, draft, setDraft }: CloserPageProps) {
   const { search } = useLocation();
   const navigate = useNavigate();
   const pr = selectPullRequest(state, search);
   const projectId = state?.project.id ?? '';
-  const head = pr ? reviewedHead(projectId, pr) : { pinned: '', current: '', stale: false };
+  const head = pr
+    ? reviewedHead(projectId, pr)
+    : {
+        pinned: '',
+        current: '',
+        stale: false,
+        storageError: null as string | null,
+        persisted: false,
+      };
   const key = pr ? `${projectId}:${pr.github_repo_id}:${pr.pr_number}@${head.pinned}` : '';
   const review = draftFor(draft, key);
+  const [pinWrite, setPinWrite] = useState<PinWriteState | null>(null);
   const touched = touchedConstraints(pr).map((constraint) => ({
     constraint,
     blocker: state ? closeBlocker(state.viewer, constraint) : null,
@@ -558,13 +569,47 @@ function useCloserReview({ state, draft, setDraft }: CloserPageProps) {
     .map((item) => item.constraint);
 
   // The first look at a PR pins its head; only an explicit re-pin replaces it.
+  // A storage failure here blocks recording: a verdict must never be written
+  // against a pin that was not confirmed in browser storage.
   useEffect(() => {
-    if (pr) pinReviewedHead(projectId, pr, head.pinned);
-  }, [projectId, pr, head.pinned]);
+    if (!pr || head.storageError) {
+      setPinWrite(null);
+      return;
+    }
+    if (head.persisted) {
+      setPinWrite({ key, ok: true, error: null });
+      return;
+    }
+    if (!head.pinned) {
+      setPinWrite({
+        key,
+        ok: false,
+        error: 'Could not confirm the reviewed-commit pin: browser storage is unavailable.',
+      });
+      return;
+    }
+    if (!pinReviewedHead(projectId, pr, head.pinned)) {
+      setPinWrite({
+        key,
+        ok: false,
+        error: 'Could not save the reviewed-commit pin: browser storage is unavailable.',
+      });
+      return;
+    }
+    setPinWrite({ key, ok: true, error: null });
+  }, [projectId, pr, head.storageError, head.persisted, head.pinned, key]);
+
+  const pinError =
+    head.storageError ?? (pinWrite && pinWrite.key === key && !pinWrite.ok ? pinWrite.error : null);
+  const pinConfirmed =
+    !head.storageError &&
+    Boolean(head.pinned) &&
+    (head.persisted || (pinWrite?.key === key && pinWrite.ok));
 
   const ready =
     Boolean(pr && head.current) &&
     !head.stale &&
+    pinConfirmed &&
     targets.length > 0 &&
     targets.every((constraint) => evidenceKind(constraint, review.verdict.kinds)) &&
     review.verdict.outcome !== null &&
@@ -578,11 +623,20 @@ function useCloserReview({ state, draft, setDraft }: CloserPageProps) {
     targets,
     ready,
     canClose: touched.some((item) => !item.blocker),
+    pinError,
+    pinConfirmed,
     update: (change: (current: CloserDraft) => CloserDraft) =>
       setDraft((current) => change(draftFor(current, key))),
     repin: () => {
       if (!pr) return;
-      pinReviewedHead(projectId, pr, head.current);
+      if (!pinReviewedHead(projectId, pr, head.current)) {
+        setPinWrite({
+          key,
+          ok: false,
+          error: 'Could not replace the reviewed-commit pin: browser storage is unavailable.',
+        });
+        return;
+      }
       // The verdict was formed on the old commit, so it is dropped with the old pin.
       setDraft(null);
       navigate(`/closer${pullRequestSearch(pr)}`);
@@ -634,18 +688,37 @@ function SelectedPullRequest({ review }: { review: CloserReview }) {
   );
 }
 
+function PinStorageError({ review }: { review: CloserReview }) {
+  if (!review.pinError) return null;
+  return (
+    <div className="card" data-testid="pin-storage-error" role="alert">
+      <div className="kicker">REVIEW PIN NOT CONFIRMED · STORAGE BLOCKED</div>
+      <p>
+        This verdict cannot be recorded until the reviewed commit is pinned in browser storage.
+        Nothing was written and no stale pin was advanced.
+      </p>
+      <p className="mono">{review.pinError}</p>
+    </div>
+  );
+}
+
 function StaleHeadInterlock({ review }: { review: CloserReview }) {
   const { head } = review;
-  return head.stale ? (
+  return (
     <>
-      <StaleHeadGuard reviewedSha={head.pinned} newestSha={head.current || 'unknown'} />
-      {head.current ? (
-        <ThrowSwitch testId="repin-newest-head" onClick={review.repin}>
-          PIN STRICTLY TO NEW HEAD {head.current.slice(0, 7)}
-        </ThrowSwitch>
+      <PinStorageError review={review} />
+      {head.stale ? (
+        <>
+          <StaleHeadGuard reviewedSha={head.pinned} newestSha={head.current || 'unknown'} />
+          {head.current ? (
+            <ThrowSwitch testId="repin-newest-head" onClick={review.repin}>
+              PIN STRICTLY TO NEW HEAD {head.current.slice(0, 7)}
+            </ThrowSwitch>
+          ) : null}
+        </>
       ) : null}
     </>
-  ) : null;
+  );
 }
 
 function ConstraintIdentity({ constraint }: { constraint: TriggeredConstraint }) {
@@ -1069,7 +1142,7 @@ function ConfirmPage(
           ) : null}
         </div>
         <div>
-          {head.stale ? (
+          {head.stale || review.pinError ? (
             <StaleHeadInterlock review={review} />
           ) : (
             <div className="card carbon">
