@@ -67,8 +67,8 @@ const consoleState = {
   pull_requests: [
     {
       pr_number: 13,
-      head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-      head_sha_short: '2a5c992',
+      head_sha: 'b7e2d94aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      head_sha_short: 'b7e2d94',
       head_branch: 'feat/api-friction-fixes-v2',
       github_repo_id: 1230462619,
       amber: true,
@@ -126,7 +126,7 @@ const consoleState = {
       settle_unlocked: false,
       settleable_contender_id: null,
       verified_head_sha: null,
-      current_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      current_head_sha: 'b7e2d94aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       constraint_ids: ['CON-CLIN-03'],
       contenders: [
         {
@@ -386,7 +386,7 @@ describe('IntentMeans admin persona flows', () => {
                 summary: 'Verdict sealed',
                 review_surface: 'headset_worn',
                 environment_tier: 'real_surface_verdict',
-                head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                head_sha: 'b7e2d94aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
                 actor_id: 'wrk_closer',
               },
             ],

@@ -298,7 +298,7 @@ async function createTaskWithPr(url: string, token: string) {
   return created.body.task as { id: string };
 }
 
-describe('LAN full-model routes', { timeout: 30_000 }, () => {
+describe('LAN full-model routes', () => {
   it('requires auth, returns owner-approved intent, and never leaks model secrets', async () => {
     const modelDb = await createModelDb();
     const { url, ownerToken } = await startWithModel(modelDb);
@@ -518,7 +518,7 @@ describe('LAN full-model routes', { timeout: 30_000 }, () => {
   });
 });
 
-describe('LAN writable model store (decisions + evidence)', { timeout: 30_000 }, () => {
+describe('LAN writable model store (decisions + evidence)', () => {
   const contenders = [
     { id: 'D-NEW:opt-1', label: 'Option A', github_repo_id: 111, ref: 'main', ref_verified: true },
     { id: 'D-NEW:opt-2', label: 'Option B', github_repo_id: 222, ref: 'main', ref_verified: true },

@@ -76,10 +76,12 @@ type DeferredResponse = ReturnType<typeof deferred<Response>>;
 function stubFetch(options?: {
   recordNote?: DeferredResponse[];
   getConsoleState?: DeferredResponse[];
+  state?: typeof consoleState;
 }) {
   const recordNoteBodies: unknown[] = [];
   const recordNoteQueue = [...(options?.recordNote ?? [])];
   const consoleStateQueue = [...(options?.getConsoleState ?? [])];
+  const state = options?.state ?? consoleState;
   let consoleStateCalls = 0;
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -104,7 +106,7 @@ function stubFetch(options?: {
         const next = consoleStateQueue.shift();
         if (next) return next.promise;
       }
-      return json(consoleState);
+      return json(state);
     }
     if (url.includes('/v1/record_note')) {
       const body = init?.body ? JSON.parse(String(init.body)) : null;
@@ -201,7 +203,11 @@ describe('Owner request human proof', () => {
       first.reject(new Error('write failed'));
     });
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('write failed');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('write failed');
+    // A failed write was not saved, so the alert must not claim it was recorded.
+    expect(alert).not.toHaveTextContent('recorded');
+    expect(alert).not.toHaveTextContent('refresh failed');
     await waitFor(() => expect(button).toBeEnabled());
 
     // Retry: the second attempt should issue another write.
@@ -265,6 +271,124 @@ describe('Owner request human proof', () => {
 
     await waitFor(() => expect(recordNoteBodies).toHaveLength(2));
     expect(recordNoteBodies[1]).toMatchObject({
+      kind: 'blocker',
+      ref_id: 'D-2',
+      message: 'Request human proof for D-2',
+    });
+    expect(
+      recordNoteBodies.filter((body) => (body as { ref_id?: string }).ref_id === 'D-2'),
+    ).toHaveLength(1);
+  });
+});
+
+describe('Owner proof requests on settled decisions', () => {
+  function settledDecision(id: string, status: string) {
+    return {
+      id,
+      version: 2,
+      status,
+      question: 'Which live lip-sync tier?',
+      proof_attached: true,
+      settle_unlocked: false,
+      current_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      constraint_ids: ['CON-CLIN-03'],
+      contenders: [
+        {
+          id: `${id}:opt-1`,
+          label: 'Cached turns candidate',
+          proof_attached: true,
+          automated_runs: [],
+          human_verdict: null,
+        },
+      ],
+    };
+  }
+
+  it.each([
+    { status: 'certified', heading: 'D-1 · Certified', reason: /already sealed/ },
+    { status: 'retired', heading: 'D-1 · Retired', reason: /no longer takes proof/ },
+  ])(
+    'a console with only a $status Decision is not an open Cage Match and sends no note',
+    async ({ status, heading, reason }) => {
+      const { fetchMock, recordNoteBodies } = stubFetch({
+        state: { ...consoleState, decisions: [settledDecision('D-1', status)] },
+      });
+      const user = userEvent.setup();
+      openAdmin('/owner');
+
+      // The heading names the settled status instead of calling it open.
+      expect(await screen.findByRole('heading', { name: heading })).toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: /Open Cage Match/ })).toBeNull();
+
+      // The proof request is disabled with a short text reason.
+      const button = screen.getByTestId('request-human-proof');
+      expect(button).toBeDisabled();
+      expect(screen.getByText(reason)).toBeInTheDocument();
+
+      // Clicking sends no record_note.
+      await user.click(button);
+      expect(recordNoteBodies).toHaveLength(0);
+      expect(
+        fetchMock.mock.calls.filter(([url]) => String(url).includes('/v1/record_note')),
+      ).toHaveLength(0);
+    },
+  );
+
+  it('switching the picker back to an awaiting Decision restores the open heading and one note', async () => {
+    const { recordNoteBodies } = stubFetch({
+      state: {
+        ...consoleState,
+        decisions: [
+          settledDecision('D-1', 'certified'),
+          {
+            id: 'D-2',
+            version: 1,
+            status: 'awaiting_real_surface',
+            question: 'Which capture path?',
+            proof_attached: false,
+            settle_unlocked: false,
+            current_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            constraint_ids: ['CON-CLIN-03'],
+            contenders: [
+              {
+                id: 'D-2:opt-1',
+                label: 'Phone capture candidate',
+                proof_attached: false,
+                automated_runs: [],
+                human_verdict: null,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    // The awaiting Decision is the default selection, so the page starts open.
+    const picker = await screen.findByTestId('owner-decision-picker');
+    expect(picker).toHaveValue('D-2');
+    expect(screen.getByRole('heading', { name: 'D-2 · Open Cage Match' })).toBeInTheDocument();
+
+    // Pick the certified Decision: no open Cage Match, proof request blocked.
+    await user.selectOptions(picker, 'D-1');
+    expect(screen.getByRole('heading', { name: 'D-1 · Certified' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Open Cage Match/ })).toBeNull();
+    const button = screen.getByTestId('request-human-proof');
+    expect(button).toBeDisabled();
+    expect(screen.getByText(/already sealed/)).toBeInTheDocument();
+    await user.click(button);
+    expect(recordNoteBodies).toHaveLength(0);
+
+    // Switch back to the awaiting Decision: open again, and one proof note.
+    await user.selectOptions(picker, 'D-2');
+    expect(screen.getByRole('heading', { name: 'D-2 · Open Cage Match' })).toBeInTheDocument();
+    expect(screen.queryByText(/already sealed/)).toBeNull();
+    await waitFor(() => expect(button).toBeEnabled());
+
+    await user.click(button);
+    await waitFor(() => expect(recordNoteBodies).toHaveLength(1));
+    expect(recordNoteBodies[0]).toMatchObject({
       kind: 'blocker',
       ref_id: 'D-2',
       message: 'Request human proof for D-2',

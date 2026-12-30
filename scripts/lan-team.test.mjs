@@ -23,6 +23,7 @@ import {
   encodeCertDerBase64Url,
   pinnedFetch,
 } from '../packages/kernel/dist/index.js';
+import { fetchFresh } from './lan-test-server.mjs';
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.dirname(scriptsDir);
@@ -96,7 +97,7 @@ async function api(url, pathname, init = {}) {
     headers.set('content-type', 'application/json');
     body = JSON.stringify(init.body);
   }
-  const response = await fetch(`${url}${pathname}`, {
+  const response = await fetchFresh(`${url}${pathname}`, {
     method: init.method ?? 'GET',
     headers,
     body,
@@ -148,7 +149,7 @@ async function waitForHealth(handle, timeoutMs = 15000) {
       throw new Error(`LAN server exited early.\nOutput:\n${handle.output()}`);
     }
     try {
-      const response = await fetch(`${handle.url}/health`);
+      const response = await fetchFresh(`${handle.url}/health`);
       if (response.ok) {
         return;
       }
@@ -401,7 +402,7 @@ describe('lan CLI scripts', () => {
       assert.equal((await api(url, '/api/lan/nodes')).status, 401);
 
       // Minimal unauthenticated /health: no project IDs, counts, or seqs.
-      const healthResponse = await fetch(`${url}/health`);
+      const healthResponse = await fetchFresh(`${url}/health`);
       assert.equal(healthResponse.status, 200);
       assert.deepEqual(await healthResponse.json(), { ok: true, status: 'ok' });
 

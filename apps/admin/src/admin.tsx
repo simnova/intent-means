@@ -107,21 +107,25 @@ export function AdminPage({
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
 
+  const refreshProjects = useCallback(async () => {
+    const data = await fetchAdminProjects();
+    setProjects(data.projects);
+    setInvites(data.pending_invites);
+    setLoaded(true);
+  }, []);
+
   const load = useCallback(async () => {
     if (!session?.authenticated) return;
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchAdminProjects();
-      setProjects(data.projects);
-      setInvites(data.pending_invites);
-      setLoaded(true);
+      await refreshProjects();
     } catch (e) {
       setError(errorMessage(e));
     } finally {
       setLoading(false);
     }
-  }, [session?.authenticated]);
+  }, [refreshProjects, session?.authenticated]);
 
   useEffect(() => {
     void load();
@@ -184,10 +188,28 @@ export function AdminPage({
     setPendingInviteIds((ids) => new Set(ids).add(inviteId));
     setError(null);
     try {
-      await decide(inviteId);
-      await load();
-    } catch (e) {
-      setError(errorMessage(e));
+      try {
+        await decide(inviteId);
+      } catch (e) {
+        // The write failed, so the invite stays actionable for a retry.
+        setError(errorMessage(e));
+        return;
+      }
+      // The decision is saved: drop only this row locally so a failed
+      // refresh below cannot leave it actionable again. RETRY reloads
+      // inventory via load() without repeating the decision.
+      setInvites((current) => current.filter((inv) => inv.id !== inviteId));
+      setLoading(true);
+      try {
+        await refreshProjects();
+      } catch (e) {
+        setError(
+          `Your decision succeeded and was saved, but the list could not be refreshed (${errorMessage(e)}). ` +
+            'Use RETRY to refresh the list; your decision will not be repeated.',
+        );
+      } finally {
+        setLoading(false);
+      }
     } finally {
       setPendingInviteIds((ids) => {
         const next = new Set(ids);
@@ -275,7 +297,15 @@ export function AdminPage({
               <tbody>
                 {invites.map((inv) => (
                   <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
-                    <td>{inv.project_name}</td>
+                    <td>
+                      <div>{inv.project_name}</div>
+                      <div
+                        className="mono pending-invite-project-id"
+                        data-testid={`pending-invite-project-id-${inv.id}`}
+                      >
+                        {inv.project_id}
+                      </div>
+                    </td>
                     <td>
                       <RoleLabel role={inv.role} />
                     </td>
@@ -380,7 +410,11 @@ export function AdminProjectPage({
   const [error, setError] = useState<string | null>(null);
   const [invitesError, setInvitesError] = useState<string | null>(null);
   const [tokensError, setTokensError] = useState<string | null>(null);
-  const [issuedToken, setIssuedToken] = useState<{ token: string; warning: string } | null>(null);
+  const [issuedToken, setIssuedToken] = useState<{
+    token: string;
+    warning: string;
+    principalId: string;
+  } | null>(null);
   const [inviteLogin, setInviteLogin] = useState('');
   const [inviteRole, setInviteRole] = useState('worker');
   const [inviteConstraintIds, setInviteConstraintIds] = useState('');
@@ -497,6 +531,19 @@ export function AdminProjectPage({
     setError(null);
     try {
       await revokeProjectMember(projectId, principalId);
+      // The DELETE is confirmed: apply it locally before reloading so a
+      // failed refresh cannot resurrect the member for token issuance or
+      // a repeat revocation. load() retains current members on failure.
+      setMembers((current) =>
+        current.map((m) =>
+          m.principal_id === principalId
+            ? { ...m, status: 'revoked', revoked_at: m.revoked_at ?? new Date().toISOString() }
+            : m,
+        ),
+      );
+      if (issuePrincipalId === principalId) {
+        setIssuePrincipalId('');
+      }
       await load();
     } catch (e) {
       setError(errorMessage(e));
@@ -515,12 +562,17 @@ export function AdminProjectPage({
     if (issuingToken) return;
     const selectedMember = eligibleMembers.find((m) => m.principal_id === issuePrincipalId);
     if (!selectedMember) return;
+    const recipientPrincipalId = selectedMember.principal_id;
     setError(null);
     setIssuedToken(null);
     setIssuingToken(true);
     try {
-      const result = await issueProjectToken(projectId, selectedMember.principal_id);
-      setIssuedToken({ token: result.token, warning: result.warning });
+      const result = await issueProjectToken(projectId, recipientPrincipalId);
+      setIssuedToken({
+        token: result.token,
+        warning: result.warning,
+        principalId: recipientPrincipalId,
+      });
       setIssuePrincipalId('');
       await load();
     } catch (e) {
@@ -573,6 +625,7 @@ export function AdminProjectPage({
       await createProjectInvite(projectId, body);
       await load();
       setInviteLogin('');
+      setInviteRole('worker');
       setInviteConstraintIds('');
       setInviteSurfaces('');
     } catch (e) {
@@ -730,6 +783,9 @@ export function AdminProjectPage({
         {issuedToken ? (
           <div className="card amber" data-testid="issued-token-panel" style={{ marginBottom: 12 }}>
             <div className="kicker">TOKEN ISSUED (SHOWN ONCE)</div>
+            <p className="mono" data-testid="issued-token-recipient">
+              For principal {issuedToken.principalId}
+            </p>
             <p className="mono" data-testid="issued-token-value" style={{ wordBreak: 'break-all' }}>
               {issuedToken.token}
             </p>
