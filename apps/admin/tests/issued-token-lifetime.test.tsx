@@ -10,16 +10,50 @@ function json(data: unknown, status = 200) {
   });
 }
 
+const members = [
+  {
+    principal_id: 'mem_a',
+    project_id: 'prj_demo',
+    role: 'worker',
+    github_user_id: 2,
+    github_login: 'alice',
+    frozen_at: null,
+    revoked_at: null,
+    status: 'active',
+  },
+  {
+    principal_id: 'mem_b',
+    project_id: 'prj_demo',
+    role: 'worker',
+    github_user_id: 3,
+    github_login: 'bob',
+    frozen_at: null,
+    revoked_at: null,
+    status: 'active',
+  },
+];
+
 describe('issued token lifetime', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('dismisses a shown token and replaces secrets across issuance attempts', async () => {
+  it('labels each shown token with its recipient across picker changes, replacement, dismissal, and failure', async () => {
     const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
     let issueAttempts = 0;
-    let rejectThird: ((reason?: unknown) => void) | undefined;
-    const issuedTokens: string[] = [];
+    let deferNextIssue = false;
+    let rejectDeferredIssue: ((reason?: unknown) => void) | undefined;
+    const issuedRecords: Array<{
+      id: string;
+      principal_id: string;
+      github_login: string;
+    }> = [];
 
     vi.stubGlobal(
       'fetch',
@@ -57,6 +91,7 @@ describe('issued token lifetime', () => {
                 revoked_at: null,
                 status: 'active',
               },
+              ...members,
             ],
           });
         }
@@ -64,13 +99,11 @@ describe('issued token lifetime', () => {
           return json({
             project_id: 'prj_demo',
             viewer_role: 'owner',
-            tokens: issuedTokens.map((_value, index) => ({
-              id: `tok_${index + 1}`,
+            tokens: issuedRecords.map((record) => ({
+              ...record,
               project_id: 'prj_demo',
-              principal_id: 'own_1',
-              principal_role: 'owner',
-              github_login: 'owner',
-              github_user_id: 1,
+              principal_role: 'worker',
+              github_user_id: 2,
               expires_at: '2027-01-01T00:00:00Z',
               revoked_at: null,
               status: 'active',
@@ -79,22 +112,30 @@ describe('issued token lifetime', () => {
         }
         if (url.endsWith('/tokens') && method === 'POST') {
           issueAttempts += 1;
-          if (issueAttempts === 3) {
+          if (deferNextIssue) {
+            deferNextIssue = false;
             return await new Promise<Response>((_resolve, reject) => {
-              rejectThird = reject;
+              rejectDeferredIssue = reject;
             });
           }
+          const body = JSON.parse(String(init?.body ?? '{}')) as { principal_id?: string };
+          const principalId = body.principal_id ?? 'mem_a';
+          const member = members.find((m) => m.principal_id === principalId);
           const token = `SYNTHETIC_TOKEN_${issueAttempts}`;
-          issuedTokens.push(token);
+          issuedRecords.push({
+            id: `tok_${issueAttempts}`,
+            principal_id: principalId,
+            github_login: member?.github_login ?? 'unknown',
+          });
           return json({
             token,
             token_record: {
               id: `tok_${issueAttempts}`,
               project_id: 'prj_demo',
-              principal_id: 'own_1',
-              principal_role: 'owner',
-              github_login: 'owner',
-              github_user_id: 1,
+              principal_id: principalId,
+              principal_role: 'worker',
+              github_login: member?.github_login ?? 'unknown',
+              github_user_id: member?.github_user_id ?? 2,
               expires_at: '2027-01-01T00:00:00Z',
               revoked_at: null,
               status: 'active',
@@ -110,48 +151,84 @@ describe('issued token lifetime', () => {
     );
 
     openAdmin('/admin/projects/prj_demo');
-
     const principalSelect = await screen.findByTestId('issue-token-principal');
-    await user.selectOptions(principalSelect, 'own_1');
+
+    // Issue for A: the panel labels the secret with A's principal id.
+    await user.selectOptions(principalSelect, 'mem_a');
     await user.click(screen.getByTestId('issue-token-submit'));
 
     expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
-    expect(screen.getByTestId('copy-issued-token')).toBeInTheDocument();
-
-    await user.click(screen.getByTestId('dismiss-issued-token'));
-
-    expect(screen.queryByTestId('issued-token-value')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('copy-issued-token')).not.toBeInTheDocument();
-
-    await user.selectOptions(screen.getByTestId('issue-token-principal'), 'own_1');
-    await user.click(screen.getByTestId('issue-token-submit'));
-
-    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_2');
-
-    await user.selectOptions(screen.getByTestId('issue-token-principal'), 'own_1');
-    await user.click(screen.getByTestId('issue-token-submit'));
-
-    await waitFor(() => {
-      expect(issueAttempts).toBe(3);
-    });
-    expect(screen.queryByTestId('issued-token-value')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('copy-issued-token')).not.toBeInTheDocument();
-    expect(screen.queryByText('SYNTHETIC_TOKEN_2')).not.toBeInTheDocument();
-
-    rejectThird?.(new Error('issuance failed'));
-
-    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent('issuance failed');
-    expect(screen.queryByTestId('issued-token-value')).not.toBeInTheDocument();
-    expect(screen.queryByText('SYNTHETIC_TOKEN_2')).not.toBeInTheDocument();
-
-    await user.click(screen.getByTestId('issue-token-submit'));
-
-    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_4');
-    expect(screen.getAllByTestId('issued-token-value')).toHaveLength(1);
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
     expect(screen.getByTestId('issued-token-panel')).toHaveTextContent(
       'This token is shown only once. Copy it now.',
     );
+
+    // Selecting B in the picker leaves A's secret and label in the panel.
+    await user.selectOptions(principalSelect, 'mem_b');
+    expect(principalSelect).toHaveValue('mem_b');
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
+    expect(screen.getByTestId('issued-token-panel')).not.toHaveTextContent('mem_b');
+
+    // Clipboard still copies the secret that is shown (A's).
+    await user.click(screen.getByTestId('copy-issued-token'));
+    expect(writeText).toHaveBeenCalledWith('SYNTHETIC_TOKEN_1');
+
+    // A successful issuance for B replaces both the secret and the label.
+    await user.click(screen.getByTestId('issue-token-submit'));
+
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_2');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_b');
+    expect(screen.getByTestId('issued-token-panel')).not.toHaveTextContent('mem_a');
+    expect(screen.queryByText('SYNTHETIC_TOKEN_1')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('issued-token-value')).toHaveLength(1);
+    expect(screen.getAllByTestId('issued-token-recipient')).toHaveLength(1);
+
+    await user.click(screen.getByTestId('copy-issued-token'));
+    expect(writeText).toHaveBeenLastCalledWith('SYNTHETIC_TOKEN_2');
+
+    // Dismissal leaves neither the old label nor the secret in the panel.
+    await user.click(screen.getByTestId('dismiss-issued-token'));
+
+    expect(screen.queryByTestId('issued-token-panel')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('issued-token-recipient')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('issued-token-value')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('copy-issued-token')).not.toBeInTheDocument();
     expect(screen.queryByText('SYNTHETIC_TOKEN_2')).not.toBeInTheDocument();
+
+    // Issue for A again, so a failed replacement has an old panel to clear.
+    await user.selectOptions(principalSelect, 'mem_a');
+    await user.click(screen.getByTestId('issue-token-submit'));
+
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_3');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
+
+    // A failed replacement for B leaves neither the old label nor the secret.
+    await user.selectOptions(principalSelect, 'mem_b');
+    deferNextIssue = true;
+    await user.click(screen.getByTestId('issue-token-submit'));
+
+    await waitFor(() => {
+      expect(issueAttempts).toBe(4);
+    });
+    expect(screen.queryByTestId('issued-token-panel')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('issued-token-recipient')).not.toBeInTheDocument();
+    expect(screen.queryByText('SYNTHETIC_TOKEN_3')).not.toBeInTheDocument();
+
+    rejectDeferredIssue?.(new Error('issuance failed'));
+
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent('issuance failed');
+    expect(screen.queryByTestId('issued-token-panel')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('issued-token-recipient')).not.toBeInTheDocument();
+    expect(screen.queryByText('SYNTHETIC_TOKEN_3')).not.toBeInTheDocument();
+
+    // Retrying for B (still selected) succeeds with B's label and secret.
+    await user.click(screen.getByTestId('issue-token-submit'));
+
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_5');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_b');
+    expect(screen.getByTestId('issued-token-panel')).not.toHaveTextContent('mem_a');
+    expect(screen.queryByText('SYNTHETIC_TOKEN_3')).not.toBeInTheDocument();
     expect(screen.queryByTestId('admin-project-error')).not.toBeInTheDocument();
   });
 });
