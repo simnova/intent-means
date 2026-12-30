@@ -38,12 +38,12 @@ Commands:
       Link a task/work item to the exact agent session (agent secret required; loaded locally).
   send --project <p> --agent <id> --to <a,b> --body <text> [--thread <id>] [--reply-to <dmId>] [--json]
       Send a private DM from --agent to --to (1..8 recipients).
-  inbox --project <p> --agent <id> [--since <seq>] [--wait-ms <ms>] [--limit <n>] [--full] [--json]
+  inbox --project <p> --agent <id> [--since <seq>] [--wait-ms <ms>] [--limit <n>] [--full] [--include-self] [--json]
       Read private inbox for --agent (exclusive cursor; optional long poll).
       Persists the DM cursor per (node, agent identity, project) and advances it
       only after output is delivered (at-least-once). --full reads from 0 but
       still advances the cursor after delivery. Explicit --since overrides the
-      saved cursor.
+      saved cursor. Messages the agent sent itself are left out unless --include-self.
   thread --project <p> --agent <id> --thread <id> [--json]
       Read a private DM thread (only if the agent participates).
 
@@ -66,6 +66,7 @@ Options:
   --wait-ms <ms>       Inbox long-poll wait in ms (0..20000, default 0).
   --limit <n>          Max messages (inbox).
   --full               Ignore saved cursor and read from 0 (cursor still advances after delivery).
+  --include-self       Also return messages sent by --agent (inbox).
   --note <n>           Link note.
   --json               Emit raw JSON.
   -h, --help           Show this help.
@@ -107,7 +108,7 @@ const VALUE_FLAGS = new Set([
   'tls-cert',
   'tls-pin',
 ]);
-const BOOL_FLAGS = new Set(['json', 'help', 'full']);
+const BOOL_FLAGS = new Set(['json', 'help', 'full', 'include-self']);
 
 export function parseArgs(argv) {
   const opts = {};
@@ -284,6 +285,7 @@ async function main(argv, io = { out: console.log, err: console.error }) {
     const limit = optionalInt(opts, 'limit');
     const params = new URLSearchParams();
     params.set('since', String(since));
+    if (!opts['include-self']) params.set('excludeSelf', '1');
     if (waitMs) params.set('waitMs', String(waitMs));
     if (limit !== undefined) params.set('limit', String(limit));
     result = await client.request(

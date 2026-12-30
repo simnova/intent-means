@@ -85,6 +85,7 @@ interface Waiter {
   agentId: string;
   since: number;
   limit: number;
+  excludeSelf: boolean;
   res: ServerResponse;
   req: IncomingMessage;
   done: boolean;
@@ -694,16 +695,18 @@ export class LanAgentDmStore {
     agentId: string,
     since: number,
     limit: number,
+    excludeSelf: boolean,
   ): { messages: JsonRecord[]; nextSince: number; hasMore: boolean } {
     const p = this.project(projectId);
+    const isVisible = (m: AgentDmMessage): boolean =>
+      m.fromAgentId === agentId
+        ? !excludeSelf
+        : Array.isArray(m.toAgentIds) && m.toAgentIds.includes(agentId);
     const out: JsonRecord[] = [];
     for (const m of p.messages) {
       if (!m || typeof m !== 'object') continue;
       if (typeof m.seq !== 'number' || m.seq <= since) continue;
-      if (
-        m.fromAgentId === agentId ||
-        (Array.isArray(m.toAgentIds) && m.toAgentIds.includes(agentId))
-      ) {
+      if (isVisible(m)) {
         out.push(publicMessage(m));
         if (out.length >= limit) break;
       }
@@ -718,10 +721,7 @@ export class LanAgentDmStore {
     for (const m of p.messages) {
       if (!m || typeof m !== 'object') continue;
       if (typeof m.seq !== 'number' || m.seq <= nextSince) continue;
-      if (
-        m.fromAgentId === agentId ||
-        (Array.isArray(m.toAgentIds) && m.toAgentIds.includes(agentId))
-      ) {
+      if (isVisible(m)) {
         hasMore = true;
         break;
       }
@@ -739,7 +739,7 @@ export class LanAgentDmStore {
     projectId: string,
     agentId: string,
     secret: unknown,
-    options: { since: number; limit: number; waitMs: number },
+    options: { since: number; limit: number; waitMs: number; excludeSelf: boolean },
     req: IncomingMessage,
     res: ServerResponse,
   ): void {
@@ -752,8 +752,8 @@ export class LanAgentDmStore {
     auth.agent.lastSeenAt = nowIso();
     // don't persist on every poll read to avoid churn; not required.
 
-    const { since, limit, waitMs } = options;
-    const immediate = this.visibleMessages(projectId, agentId, since, limit);
+    const { since, limit, waitMs, excludeSelf } = options;
+    const immediate = this.visibleMessages(projectId, agentId, since, limit, excludeSelf);
     if (immediate.messages.length > 0 || waitMs <= 0) {
       sendJson(res, 200, { projectId, agentId, since, ...immediate });
       return;
@@ -764,6 +764,7 @@ export class LanAgentDmStore {
       agentId,
       since,
       limit,
+      excludeSelf,
       res,
       req,
       done: false,
@@ -792,7 +793,7 @@ export class LanAgentDmStore {
     };
 
     waiter.timer = setTimeout(() => {
-      finish(this.visibleMessages(projectId, agentId, since, limit));
+      finish(this.visibleMessages(projectId, agentId, since, limit, excludeSelf));
     }, waitMs);
     // Don't keep the process alive just for a waiter.
     if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
@@ -825,7 +826,13 @@ export class LanAgentDmStore {
       if (waiter.done) continue;
       if (!recipients.has(waiter.agentId)) continue;
       // Only wake if there is actually a visible message for this waiter.
-      const result = this.visibleMessages(projectId, waiter.agentId, waiter.since, waiter.limit);
+      const result = this.visibleMessages(
+        projectId,
+        waiter.agentId,
+        waiter.since,
+        waiter.limit,
+        waiter.excludeSelf,
+      );
       if (result.messages.length === 0) continue;
       waiter.done = true;
       if (waiter.timer) clearTimeout(waiter.timer);
@@ -890,7 +897,13 @@ export class LanAgentDmStore {
               projectId,
               agentId: waiter.agentId,
               since: waiter.since,
-              ...this.visibleMessages(projectId, waiter.agentId, waiter.since, waiter.limit),
+              ...this.visibleMessages(
+                projectId,
+                waiter.agentId,
+                waiter.since,
+                waiter.limit,
+                waiter.excludeSelf,
+              ),
             });
           } catch {
             try {

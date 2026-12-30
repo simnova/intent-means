@@ -9,8 +9,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { preassignSessionId } from './lan-coord.mjs';
-import { dmAuthHeaders, registerOrResumeAgent, sanitizeAgentId } from './lan-dm-shared.mjs';
-import { cursorScopeKey, cursorStatePath, getSavedCursor, readCursorState } from './lan-state.mjs';
+import { registerOrResumeAgent, sanitizeAgentId } from './lan-dm-shared.mjs';
 
 /** Agent CLIs whose buildAgentCommand can both preset and resume a session id. */
 const RESUMABLE_AGENTS = new Set(['opencode', 'claude']);
@@ -48,8 +47,8 @@ export async function registerTeamAgent(
   return agentId;
 }
 
-const inboxCommand = ({ dmScriptPath, configPath, project, agentId }) =>
-  `node ${dmScriptPath} --config ${configPath} inbox --project ${project} --agent ${agentId} --json`;
+const formatMessages = (messages) =>
+  messages.map((m) => `<message id="${m.id}" from="${m.from}">\n${m.body}\n</message>`).join('\n');
 
 const sendCommand = ({ dmScriptPath, configPath, project, agentId }, to) =>
   `node ${dmScriptPath} --config ${configPath} send --project ${project} --agent ${agentId} --to ${to}`;
@@ -61,8 +60,10 @@ const MESSAGE_RULE =
 export function buildMessagingSection(ctx) {
   return [
     '## Messages From Other Agents',
-    `Your agent id is ${ctx.agentId}. Read your messages before you start and again before you complete the task:`,
-    `   ${inboxCommand(ctx)}`,
+    ctx.messages.length > 0
+      ? `Your agent id is ${ctx.agentId}. These messages were waiting for you:\n${formatMessages(ctx.messages)}`
+      : `Your agent id is ${ctx.agentId}. No messages are waiting for you.`,
+    `The output of the progress command in step 5 includes new ones as "messages". Do not check for messages any other way${ctx.restartable ? ': one that arrives after you finish restarts this session' : ''}.`,
     `To reach the agent that worked on another task, find its id: node ${ctx.dmScriptPath} --config ${ctx.configPath} agents --project ${ctx.project} --task <taskId>`,
     `Then send: ${sendCommand(ctx, '<agentId>')} --body "<text>"`,
     'Send a message only to ask for or give something the other agent needs. Do not send thanks or confirmations: each message can restart an agent.',
@@ -75,10 +76,9 @@ export function buildWakePrompt(ctx) {
   return [
     `You have new messages about your earlier task ${ctx.taskId} ("${ctx.title}") in project "${ctx.project}".`,
     '',
-    `Your agent id is ${ctx.agentId}. Read the messages:`,
-    `   ${inboxCommand(ctx)}`,
+    formatMessages(ctx.messages),
     '',
-    `Your worktree ${ctx.worktreePath} is on your branch ${ctx.branchName}. The Safety & Environment Rules from your task still apply, and so does: start every shell command with cd ${ctx.worktreePath} || exit 1`,
+    `Your agent id is ${ctx.agentId}. Your worktree ${ctx.worktreePath} is on your branch ${ctx.branchName}. The Safety & Environment Rules from your task still apply, and so does: start every shell command with cd ${ctx.worktreePath} || exit 1`,
     MESSAGE_RULE,
     '',
     '1. If a message asks for a change to your PR, check first that the PR is still open: gh pr view <number> --json state',
@@ -152,26 +152,31 @@ function processIsAlive(pid) {
 }
 
 /**
- * Highest sequence number of a message to this agent that it has not read and was
- * not already restarted for, or null. Uses the cursor that `lan-dm.mjs inbox` saves
- * when the agent reads, and leaves that cursor alone.
+ * Finds finished agents with unread messages. While a project has no new message,
+ * one request settles it for all of its agents: the reply to any of them carries
+ * the project's newest sequence number.
  */
-export async function newestUnreadSeq(client, cfg, record) {
-  const auth = dmAuthHeaders(cfg, record.project, record.agentId);
-  if (!auth) return null;
-  const statePath = cursorStatePath(
-    cfg.configDir,
-    cfg.nodeId ?? 'node',
-    record.agentId,
-    cursorScopeKey(record.project, { command: 'dm-inbox' }),
-  );
-  const since = Math.max(getSavedCursor(readCursorState(statePath)) ?? 0, record.wokenForSeq ?? 0);
-  const inbox = await client.request(
-    `/api/lan/projects/${encodeURIComponent(record.project)}/dm/inbox?since=${since}&limit=200`,
-    { method: 'GET', headers: auth.headers },
-  );
-  const seqs = inbox.messages
-    .filter((message) => message.fromAgentId !== record.agentId)
-    .map((message) => message.seq);
-  return seqs.length > 0 ? Math.max(...seqs) : null;
+export class MessageWatch {
+  constructor(fetchUnread) {
+    this.fetchUnread = fetchUnread;
+    /** agentId -> sequence number up to which it has no unread message. */
+    this.clearUpTo = new Map();
+  }
+
+  /** Yields { record, messages, nextSince } for each of `records` with unread messages. */
+  async *unread(records) {
+    const newest = new Map();
+    for (const record of records) {
+      const clear = this.clearUpTo.get(record.agentId) ?? 0;
+      if (newest.has(record.project) && clear >= newest.get(record.project)) continue;
+      const after = Math.max(clear, record.wokenForSeq);
+      const { messages, nextSince } = await this.fetchUnread(record, after);
+      if (messages.length > 0) {
+        yield { record, messages, nextSince };
+      } else {
+        this.clearUpTo.set(record.agentId, nextSince);
+        newest.set(record.project, nextSince);
+      }
+    }
+  }
 }
