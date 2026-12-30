@@ -275,7 +275,15 @@ export function AdminPage({
               <tbody>
                 {invites.map((inv) => (
                   <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
-                    <td>{inv.project_name}</td>
+                    <td>
+                      <div>{inv.project_name}</div>
+                      <div
+                        className="mono pending-invite-project-id"
+                        data-testid={`pending-invite-project-id-${inv.id}`}
+                      >
+                        {inv.project_id}
+                      </div>
+                    </td>
                     <td>
                       <RoleLabel role={inv.role} />
                     </td>
