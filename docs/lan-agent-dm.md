@@ -298,6 +298,34 @@ launch proceeds). The local secret is stored in the same location/format as
 - The launch JSON result includes `identity`, `sessionId`, and `registration`
   status (never the secret).
 
+## Team supervisor integration (`lan-team.mjs supervise`)
+
+Every worker the supervisor starts gets the identity `<machine>-<harness>-<taskId>`,
+linked to its task. Its prompt says how to read messages, how to find the agent
+behind another task, and how to write to it. If registration fails, the worker
+runs without messaging and the supervisor log says so.
+
+When an OpenCode or Claude worker has finished, the supervisor looks for unread
+messages to it and restarts the same session in the same worktree path, on the
+same branch:
+
+- A message restarts an agent at most once. `--max-wakes <n>` limits the restarts
+  per agent (default 5, 0 turns them off), so two agents cannot keep each other busy.
+- Restarts use the normal worker slots of the task's tier and go before new tasks.
+- `--message-poll-ms <ms>` sets how often it looks (default 60000).
+- The 50 most recent workers of the last 3 days are reachable. They are kept in
+  `<base-dir>/agents.json`, so a supervisor restart does not lose them.
+- Codex and Cursor workers can exchange messages while they run. The supervisor
+  does not restart them, because it cannot preset their session.
+
+To send a message to the agent that worked on a task:
+
+```sh
+node scripts/lan-dm.mjs agents --project intent-means --task task_abc
+node scripts/lan-dm.mjs send --project intent-means --agent <your id> \
+  --to <agent id> --body "Please add a test for the empty list to your PR"
+```
+
 ## Env controls (launch)
 
 To handle inherited environment issues safely (for example an expired

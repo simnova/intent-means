@@ -165,6 +165,14 @@ function parseJson(text: string): unknown {
   }
 }
 
+function isJsonContentType(response: Response): boolean {
+  const media =
+    (response.headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return (
+    media === 'application/json' || (media.startsWith('application/') && media.endsWith('+json'))
+  );
+}
+
 /** A short plain-text error is worth showing; an HTML error page is not. */
 function plainErrorText(response: Response, text: string): string {
   const isHtml = /html/i.test(response.headers.get('content-type') ?? '') || text.startsWith('<');
@@ -186,7 +194,8 @@ async function parse(response: Response): Promise<unknown> {
   const body = parseJson(text);
   if (!response.ok) {
     const message = jsonErrorMessage(body);
-    const plain = body === undefined ? plainErrorText(response, text) : '';
+    const plain =
+      body === undefined && !isJsonContentType(response) ? plainErrorText(response, text) : '';
     throw new Error(message || plain || `HTTP ${response.status}`);
   }
   return body === undefined ? {} : body;
@@ -214,18 +223,29 @@ export async function fetchBootstrap(): Promise<Bootstrap | null> {
   return bootstrapPromise;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 function isSession(value: unknown): value is {
   authenticated: boolean;
   dogfood: boolean;
   oauth_configured: boolean;
   user?: { login: string; github_user_id: number };
 } {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
+  if (!isRecord(value)) return false;
   return (
-    typeof record.authenticated === 'boolean' &&
-    typeof record.dogfood === 'boolean' &&
-    typeof record.oauth_configured === 'boolean'
+    typeof value.authenticated === 'boolean' &&
+    typeof value.dogfood === 'boolean' &&
+    typeof value.oauth_configured === 'boolean' &&
+    (!('user' in value) ||
+      (isRecord(value.user) &&
+        isNonBlankString(value.user.login) &&
+        Number.isFinite(value.user.github_user_id)))
   );
 }
 
@@ -242,14 +262,23 @@ export async function fetchSession(): Promise<{
   return value;
 }
 
+function isConsoleState(value: unknown): value is ConsoleState {
+  if (!isRecord(value)) return false;
+  return isRecord(value.project) && isNonBlankString(value.project.id) && isRecord(value.intent);
+}
+
 export async function fetchConsole(token: string): Promise<ConsoleState> {
-  return (await parse(
+  const value = await parse(
     await fetch('/v1/get_console_state', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: '{}',
     }),
-  )) as ConsoleState;
+  );
+  if (!isConsoleState(value)) {
+    throw new Error('Invalid console response');
+  }
+  return value;
 }
 
 export async function callTool(token: string, name: string, body: unknown): Promise<unknown> {
@@ -325,11 +354,37 @@ async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
   )) as T;
 }
 
+function isAdminProject(value: unknown): value is AdminProject {
+  if (!isRecord(value)) return false;
+  return isNonBlankString(value.project_id);
+}
+
+function isPendingInvite(value: unknown): value is PendingInvite {
+  if (!isRecord(value)) return false;
+  return isNonBlankString(value.id) && isNonBlankString(value.project_id);
+}
+
+function isAdminProjectsResponse(
+  value: unknown,
+): value is { projects: AdminProject[]; pending_invites: PendingInvite[] } {
+  if (!isRecord(value)) return false;
+  return (
+    Array.isArray(value.projects) &&
+    value.projects.every(isAdminProject) &&
+    Array.isArray(value.pending_invites) &&
+    value.pending_invites.every(isPendingInvite)
+  );
+}
+
 export async function fetchAdminProjects(): Promise<{
   projects: AdminProject[];
   pending_invites: PendingInvite[];
 }> {
-  return adminRequest('/api/ui/admin/projects');
+  const value = await adminRequest<unknown>('/api/ui/admin/projects');
+  if (!isAdminProjectsResponse(value)) {
+    throw new Error('Invalid admin projects response');
+  }
+  return value;
 }
 
 const INVALID_INVENTORY_RESPONSE = 'Invalid project inventory response';
@@ -407,14 +462,16 @@ export async function issueProjectToken(
       body: JSON.stringify({ principal_id: principalId }),
     },
   );
-  const token =
-    body && typeof body === 'object' && 'token' in body
-      ? (body as { token?: unknown }).token
-      : undefined;
-  if (typeof token !== 'string' || token.trim().length === 0) {
+  if (!isRecord(body) || !isNonBlankString(body.token)) {
     throw new Error(UNUSABLE_TOKEN_ISSUANCE_MESSAGE);
   }
-  return body as { token: string; token_record: AdminToken; warning: string };
+  return {
+    token: body.token,
+    token_record: body.token_record as AdminToken,
+    warning: isNonBlankString(body.warning)
+      ? body.warning
+      : 'This token is shown once. Save it securely now.',
+  };
 }
 
 export async function revokeProjectToken(projectId: string, tokenId: string): Promise<unknown> {

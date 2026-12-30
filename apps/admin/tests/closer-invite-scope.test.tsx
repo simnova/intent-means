@@ -14,7 +14,7 @@ type InviteFixture = {
   id: string;
   github_login: string;
   role: string;
-  closer_scope: { constraint_ids: string[]; surfaces: string[] } | null;
+  closer_scope: unknown;
 };
 
 type RecordedCall = { url: string; method: string; body?: unknown };
@@ -285,6 +285,86 @@ describe('delegated closer invite scope', () => {
     }
 
     const workerRow = screen.getByText('worker1').closest('tr');
+    expect(workerRow).not.toBeNull();
+    expect(within(workerRow as HTMLTableRowElement).getByText('—')).toBeInTheDocument();
+  });
+
+  it('renders malformed partial closer scopes without breaking the table', async () => {
+    installFetch([
+      {
+        id: 'inv_valid',
+        github_login: 'valid-closer',
+        role: 'delegated_closer',
+        closer_scope: { constraint_ids: ['C-1'], surfaces: ['owner_review'] },
+      },
+      {
+        id: 'inv_missing_constraints',
+        github_login: 'missing-constraints',
+        role: 'delegated_closer',
+        closer_scope: { surfaces: ['owner_review', ' admin '] },
+      },
+      {
+        id: 'inv_missing_surfaces',
+        github_login: 'missing-surfaces',
+        role: 'delegated_closer',
+        closer_scope: { constraint_ids: [' C-2 ', '', '  '] },
+      },
+      {
+        id: 'inv_nonarray',
+        github_login: 'nonarray-scope',
+        role: 'delegated_closer',
+        closer_scope: { constraint_ids: 'C-1', surfaces: 42 },
+      },
+      {
+        id: 'inv_both_bad',
+        github_login: 'both-bad',
+        role: 'delegated_closer',
+        closer_scope: { constraint_ids: null, surfaces: {} },
+      },
+      {
+        id: 'inv_empty_obj',
+        github_login: 'empty-obj',
+        role: 'delegated_closer',
+        closer_scope: {},
+      },
+      {
+        id: 'inv_worker',
+        github_login: 'worker-still-dash',
+        role: 'worker',
+        closer_scope: { constraint_ids: ['C-1'], surfaces: ['owner_review'] },
+      },
+    ]);
+    await renderProjectPage();
+
+    const validRow = screen.getByText('valid-closer').closest('tr');
+    expect(validRow).not.toBeNull();
+    expect(
+      within(validRow as HTMLTableRowElement).getByText(
+        'Constraints: C-1 · Surfaces: owner_review',
+      ),
+    ).toBeInTheDocument();
+
+    const missingConstraintsRow = screen.getByText('missing-constraints').closest('tr');
+    expect(missingConstraintsRow).not.toBeNull();
+    expect(
+      within(missingConstraintsRow as HTMLTableRowElement).getByText(
+        'Surfaces: owner_review, admin',
+      ),
+    ).toBeInTheDocument();
+
+    const missingSurfacesRow = screen.getByText('missing-surfaces').closest('tr');
+    expect(missingSurfacesRow).not.toBeNull();
+    expect(
+      within(missingSurfacesRow as HTMLTableRowElement).getByText('Constraints: C-2'),
+    ).toBeInTheDocument();
+
+    for (const login of ['nonarray-scope', 'both-bad', 'empty-obj']) {
+      const row = screen.getByText(login).closest('tr');
+      expect(row).not.toBeNull();
+      expect(within(row as HTMLTableRowElement).getByText('No scope')).toBeInTheDocument();
+    }
+
+    const workerRow = screen.getByText('worker-still-dash').closest('tr');
     expect(workerRow).not.toBeNull();
     expect(within(workerRow as HTMLTableRowElement).getByText('—')).toBeInTheDocument();
   });
