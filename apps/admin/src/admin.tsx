@@ -107,21 +107,25 @@ export function AdminPage({
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
 
+  const refreshProjects = useCallback(async () => {
+    const data = await fetchAdminProjects();
+    setProjects(data.projects);
+    setInvites(data.pending_invites);
+    setLoaded(true);
+  }, []);
+
   const load = useCallback(async () => {
     if (!session?.authenticated) return;
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchAdminProjects();
-      setProjects(data.projects);
-      setInvites(data.pending_invites);
-      setLoaded(true);
+      await refreshProjects();
     } catch (e) {
       setError(errorMessage(e));
     } finally {
       setLoading(false);
     }
-  }, [session?.authenticated]);
+  }, [refreshProjects, session?.authenticated]);
 
   useEffect(() => {
     void load();
@@ -184,10 +188,28 @@ export function AdminPage({
     setPendingInviteIds((ids) => new Set(ids).add(inviteId));
     setError(null);
     try {
-      await decide(inviteId);
-      await load();
-    } catch (e) {
-      setError(errorMessage(e));
+      try {
+        await decide(inviteId);
+      } catch (e) {
+        // The write failed, so the invite stays actionable for a retry.
+        setError(errorMessage(e));
+        return;
+      }
+      // The decision is saved: drop only this row locally so a failed
+      // refresh below cannot leave it actionable again. RETRY reloads
+      // inventory via load() without repeating the decision.
+      setInvites((current) => current.filter((inv) => inv.id !== inviteId));
+      setLoading(true);
+      try {
+        await refreshProjects();
+      } catch (e) {
+        setError(
+          `Your decision succeeded and was saved, but the list could not be refreshed (${errorMessage(e)}). ` +
+            'Use RETRY to refresh the list; your decision will not be repeated.',
+        );
+      } finally {
+        setLoading(false);
+      }
     } finally {
       setPendingInviteIds((ids) => {
         const next = new Set(ids);
