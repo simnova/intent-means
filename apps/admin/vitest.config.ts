@@ -6,6 +6,8 @@ export default defineConfig({
   test: {
     coverage: { provider: 'v8' },
     environment: 'jsdom',
+    // Browser-flow tests take several seconds each on a busy machine. Every other package allows 60 s.
+    testTimeout: 60_000,
     setupFiles: ['./tests/setup.ts'],
     include: ['tests/**/*.test.ts', 'tests/**/*.test.tsx'],
   },
