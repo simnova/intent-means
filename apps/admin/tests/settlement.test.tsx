@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
@@ -170,6 +170,55 @@ describe('Cage Match settlement binding', () => {
 
   function renderAt(path: string) {
     openAdmin(path);
+  }
+
+  // Two settleable Decisions, D-A and D-B, for the late-completion tests.
+  // After A settles it is certified; B stays settleable.
+  function twoRecordableDecisions() {
+    const recordable = (id: string) =>
+      decisionWith(id, {
+        proof_attached: true,
+        settle_unlocked: true,
+        settleable_contender_id: `${id}:opt-2`,
+        verified_head_sha: PROVEN_SHA,
+        contenders: [contender(1, 'fail', false, id), contender(2, 'pass', true, id)],
+      });
+    return {
+      initial: { ...stateWith({}), decisions: [recordable('D-A'), recordable('D-B')] },
+      afterASettles: {
+        ...stateWith({}),
+        decisions: [
+          { ...recordable('D-A'), status: 'certified', settle_unlocked: false },
+          recordable('D-B'),
+        ],
+      },
+    };
+  }
+
+  function countConsoleRefreshes() {
+    let count = 0;
+    consoleStateImpl = async () => {
+      count += 1;
+      return json(consoleState);
+    };
+    return () => count;
+  }
+
+  // Pushes a same-route entry the way a navigation to /owner/settle would,
+  // keeping the route (and its mounted SettlePage) in place.
+  function pushSameRoute(path: string) {
+    act(() => {
+      window.history.pushState(null, '', path);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+  }
+
+  async function goBack() {
+    act(() => window.history.back());
+  }
+
+  async function goForward() {
+    act(() => window.history.forward());
   }
 
   it('submits the proven contender and its verdict SHA', async () => {
@@ -948,5 +997,181 @@ describe('Cage Match settlement binding', () => {
     });
     expect(new URLSearchParams(window.location.search).getAll('decision')).toEqual([opaqueId]);
     expect(new URLSearchParams(window.location.search).get('ref')).toBe('x');
+  });
+
+  it('keeps a late successful settlement scoped to A when Back returns to B', async () => {
+    const { initial, afterASettles } = twoRecordableDecisions();
+    consoleState = initial;
+    stateAfterSettle = afterASettles;
+    const gate = deferred<Response>();
+    selectWinnerImpl = async () => {
+      consoleState = stateAfterSettle;
+      return gate.promise;
+    };
+    const refreshCount = countConsoleRefreshes();
+    const user = userEvent.setup();
+
+    // Land on B first, then navigate (push) to A on the same route.
+    renderAt('/owner/settle?decision=D-B&ref=from-b&other=1');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('D-B');
+    pushSameRoute('/owner/settle?decision=D-A&ref=from-a&other=2');
+    await waitFor(() => expect(picker).toHaveValue('D-A'));
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-A');
+
+    // Submit A, then use browser Back to B while select_winner is pending.
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() =>
+      expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
+    );
+    expect(toolCalls[0]?.body.decision_id).toBe('D-A');
+    await goBack();
+    await waitFor(() => expect(picker).toHaveValue('D-B'));
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
+
+    const refreshesBeforeResolve = refreshCount();
+    gate.resolve(json({ ok: true }));
+    await waitFor(() => expect(picker).not.toBeDisabled());
+
+    // B and its query parameters survive the late success untouched, and the
+    // settled A is refreshed exactly once.
+    expect(refreshCount()).toBe(refreshesBeforeResolve + 1);
+    expect(picker).toHaveValue('D-B');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
+    expect(screen.queryByTestId('charter-recorded')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    const bParams = new URLSearchParams(window.location.search);
+    expect(bParams.getAll('decision')).toEqual(['D-B']);
+    expect(bParams.get('ref')).toBe('from-b');
+    expect(bParams.get('other')).toBe('1');
+
+    // Forward returns to the submitted A entry: the write stayed recorded.
+    await goForward();
+    await waitFor(() => expect(picker).toHaveValue('D-A'));
+    expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-A recorded');
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+    const aParams = new URLSearchParams(window.location.search);
+    expect(aParams.getAll('decision')).toEqual(['D-A']);
+    expect(aParams.get('ref')).toBe('from-a');
+    expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1);
+  });
+
+  it('keeps a late settlement failure scoped to A when Back returns to B', async () => {
+    const { initial } = twoRecordableDecisions();
+    consoleState = initial;
+    const gate = deferred<Response>();
+    selectWinnerImpl = () => gate.promise;
+    const refreshCount = countConsoleRefreshes();
+    const user = userEvent.setup();
+
+    renderAt('/owner/settle?decision=D-B&ref=from-b&other=1');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('D-B');
+    pushSameRoute('/owner/settle?decision=D-A&ref=from-a&other=2');
+    await waitFor(() => expect(picker).toHaveValue('D-A'));
+
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() =>
+      expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
+    );
+    expect(toolCalls[0]?.body.decision_id).toBe('D-A');
+    await goBack();
+    await waitFor(() => expect(picker).toHaveValue('D-B'));
+
+    const refreshesBeforeResolve = refreshCount();
+    gate.resolve(json({ message: 'conflict' }, 409));
+    await waitFor(() => expect(picker).not.toBeDisabled());
+
+    // B shows no error from A's submission, keeps its parameters, and is
+    // not refreshed by a write that never landed.
+    expect(refreshCount()).toBe(refreshesBeforeResolve);
+    expect(picker).toHaveValue('D-B');
+    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByTestId('charter-recorded')).toBeNull();
+    const bParams = new URLSearchParams(window.location.search);
+    expect(bParams.getAll('decision')).toEqual(['D-B']);
+    expect(bParams.get('ref')).toBe('from-b');
+    expect(bParams.get('other')).toBe('1');
+
+    // The failure is scoped to A: it surfaces when the owner returns there.
+    await goForward();
+    await waitFor(() => expect(picker).toHaveValue('D-A'));
+    expect(screen.getByRole('alert')).toHaveTextContent('conflict');
+    expect(screen.queryByTestId('charter-recorded')).toBeNull();
+    const aParams = new URLSearchParams(window.location.search);
+    expect(aParams.getAll('decision')).toEqual(['D-A']);
+    expect(aParams.get('ref')).toBe('from-a');
+    expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1);
+  });
+
+  it('pins the URL and refreshes once when a deferred success lands on the unchanged selection', async () => {
+    const { initial, afterASettles } = twoRecordableDecisions();
+    consoleState = initial;
+    stateAfterSettle = afterASettles;
+    const gate = deferred<Response>();
+    selectWinnerImpl = async () => {
+      consoleState = stateAfterSettle;
+      return gate.promise;
+    };
+    const refreshCount = countConsoleRefreshes();
+    const user = userEvent.setup();
+
+    renderAt('/owner/settle?decision=D-A&ref=keep%20this&other=1');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('D-A');
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() =>
+      expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
+    );
+
+    const refreshesBeforeResolve = refreshCount();
+    gate.resolve(json({ ok: true }));
+    await waitFor(() =>
+      expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-A recorded'),
+    );
+    await waitFor(() => expect(picker).not.toBeDisabled());
+
+    expect(refreshCount()).toBe(refreshesBeforeResolve + 1);
+    expect(picker).toHaveValue('D-A');
+    const params = new URLSearchParams(window.location.search);
+    expect(params.getAll('decision')).toEqual(['D-A']);
+    expect(params.get('ref')).toBe('keep this');
+    expect(params.get('other')).toBe('1');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows a deferred failure under its own selection when it lands unchanged', async () => {
+    const { initial } = twoRecordableDecisions();
+    consoleState = initial;
+    const gate = deferred<Response>();
+    selectWinnerImpl = () => gate.promise;
+    const refreshCount = countConsoleRefreshes();
+    const user = userEvent.setup();
+
+    renderAt('/owner/settle?decision=D-A&ref=keep%20this&other=1');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    expect(picker).toHaveValue('D-A');
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() =>
+      expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
+    );
+
+    const refreshesBeforeResolve = refreshCount();
+    gate.resolve(json({ message: 'conflict' }, 409));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('conflict'));
+    await waitFor(() => expect(picker).not.toBeDisabled());
+
+    expect(refreshCount()).toBe(refreshesBeforeResolve);
+    expect(picker).toHaveValue('D-A');
+    expect(screen.queryByTestId('charter-recorded')).toBeNull();
+    const params = new URLSearchParams(window.location.search);
+    expect(params.getAll('decision')).toEqual(['D-A']);
+    expect(params.get('ref')).toBe('keep this');
+    expect(params.get('other')).toBe('1');
   });
 });
