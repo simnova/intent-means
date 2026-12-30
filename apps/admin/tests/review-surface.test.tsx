@@ -10,6 +10,16 @@ function json(data: unknown, status = 200) {
   });
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 const confirmConsoleState = {
   project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
   viewer: {
@@ -149,6 +159,88 @@ describe('review-surface choice on the admin confirm screen (F3)', () => {
     });
     const recorded = toolCalls.find((call) => call.name === 'record_evidence');
     expect(recorded?.body.review_surface).toBe('headset_worn');
+  });
+
+  it('locks the review surface while a verdict write is pending and restores it after a failed write', async () => {
+    const user = userEvent.setup();
+    const pendingWrite = deferred<Response>();
+    const calls: Array<{ name: string; body: Record<string, unknown> }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return json({ authenticated: false, dogfood: true, oauth_configured: false });
+        }
+        if (url.includes('/api/dev/bootstrap')) {
+          return json({
+            enabled: true,
+            project_id: 'prj_openclinxr',
+            personas: {
+              engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng' },
+              closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
+              owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
+            },
+          });
+        }
+        if (url.includes('/v1/get_console_state')) {
+          return json({ ...confirmConsoleState, receipts: [] });
+        }
+        if (url.includes('/v1/')) {
+          const name = url.split('/v1/')[1] ?? '';
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          calls.push({ name, body });
+          if (name === 'record_evidence') return pendingWrite.promise;
+          return json({ ok: true });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    openAdmin('/closer');
+    await user.click(await screen.findByTestId('cover-CON-CLIN-03'));
+    await user.click(screen.getByTestId('verdict-pass'));
+    fireEvent.change(screen.getByTestId('verdict-notes'), {
+      target: { value: 'Observed readable charts during this browser review.' },
+    });
+    await user.click(screen.getByTestId('review-confirm-verdict'));
+
+    const webChoice = await screen.findByTestId('review-surface-choice-web-reviewed');
+    const wornChoice = screen.getByTestId('review-surface-choice-headset-worn');
+    await user.click(webChoice);
+    expect(webChoice).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(screen.getByTestId('confirm-strike-seal'));
+
+    // The verdict write is in flight: both choices stay disabled throughout the batch.
+    await waitFor(() => {
+      expect(webChoice).toBeDisabled();
+      expect(wornChoice).toBeDisabled();
+    });
+    // An opposite click leaves the captured surface untouched.
+    fireEvent.click(wornChoice);
+    expect(webChoice).toHaveAttribute('aria-pressed', 'true');
+    expect(wornChoice).toHaveAttribute('aria-pressed', 'false');
+
+    // The submitted write captured the web-reviewed surface.
+    const recorded = calls.find((call) => call.name === 'record_evidence');
+    expect(recorded?.body).toMatchObject({
+      review_surface: 'web_reviewed',
+      result: 'pass',
+      summary: 'Observed readable charts during this browser review.',
+    });
+
+    // A failed write restores selection controls for retry.
+    pendingWrite.resolve(json({ message: 'write failed' }, 500));
+
+    await waitFor(() => {
+      expect(webChoice).toBeEnabled();
+      expect(wornChoice).toBeEnabled();
+    });
+    expect(webChoice).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('confirm-strike-seal')).toBeEnabled();
+    expect(screen.getByTestId('seal-summary')).toHaveTextContent('Not recorded: CON-CLIN-03');
   });
 
   /** The badge shown beside a recorded verdict from this surface. */
