@@ -207,7 +207,7 @@ export function AdminPage({ session }: { session: SessionInfo | null }) {
           <p className="mono">No pending invites.</p>
         ) : (
           <div className="table-scroll">
-            <table className="fi-table">
+            <table className="fi-table" aria-label="Personal pending invites">
               <thead>
                 <tr>
                   <th>Project</th>
@@ -529,7 +529,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
       <div className="card" style={{ marginTop: 16 }}>
         <div className="kicker">MEMBERS</div>
         <div className="table-scroll">
-          <table className="fi-table" data-testid="members-table">
+          <table className="fi-table" data-testid="members-table" aria-label="Project members">
             <thead>
               <tr>
                 <th>Principal</th>
@@ -644,7 +644,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         ) : null}
         {!tokensError ? (
           <div className="table-scroll">
-            <table className="fi-table" data-testid="tokens-table">
+            <table className="fi-table" data-testid="tokens-table" aria-label="Project tokens">
               <thead>
                 <tr>
                   <th>Token</th>
@@ -795,7 +795,7 @@ export function AdminProjectPage({ session }: { session: SessionInfo | null }) {
         ) : null}
         {!invitesError ? (
           <div className="table-scroll">
-            <table className="fi-table" data-testid="invites-table">
+            <table className="fi-table" data-testid="invites-table" aria-label="Project invites">
               <thead>
                 <tr>
                   <th>ID</th>
