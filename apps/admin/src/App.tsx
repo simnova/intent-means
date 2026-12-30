@@ -1528,11 +1528,19 @@ function SettlePage({
       {(state?.settled_decisions ?? []).length > 0 ? (
         <div className="card" data-testid="settled-decisions" style={{ marginTop: 12 }}>
           <div className="kicker">SETTLED DECISIONS</div>
-          {(state?.settled_decisions ?? []).map((item) => (
-            <p key={item.id}>
-              <strong>{item.id}</strong> {item.settled_choice}
-            </p>
-          ))}
+          {(state?.settled_decisions ?? []).map((item) => {
+            const question = item.original_question?.trim();
+            const source = item.settled_by?.trim();
+            return (
+              <div key={item.id} data-testid={`settled-decision-${item.id}`}>
+                <p>
+                  <strong>{item.id}</strong> {item.settled_choice}
+                </p>
+                {question ? <p>Question: {question}</p> : null}
+                {source ? <p>Settlement source: {source}</p> : null}
+              </div>
+            );
+          })}
         </div>
       ) : null}
       <DecisionPicker
