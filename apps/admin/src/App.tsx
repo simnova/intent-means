@@ -98,6 +98,9 @@ function Shell({
   const location = useLocation();
   return (
     <div className="shell">
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
       <header className="topbar">
         <div className="brand">
           <CaliperMark />
@@ -157,7 +160,9 @@ function Shell({
             );
           })}
         </nav>
-        {children}
+        <main id="main-content" tabIndex={-1}>
+          {children}
+        </main>
       </div>
       <footer className="footer">
         Token spec · 14 bound color variants · Inter / PT Mono / PT Serif · Zero AI gradients or
