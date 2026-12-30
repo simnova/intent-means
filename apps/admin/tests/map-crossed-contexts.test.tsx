@@ -197,6 +197,29 @@ describe('state map crossed Bounded Contexts', () => {
     expect(rows[0]).not.toHaveTextContent('abc1234');
   });
 
+  it('labels an unnamed repo by GitHub repository ID in a crossed-context row', async () => {
+    renderMap([
+      makePr({
+        prNumber: 13,
+        githubRepoId: 5252,
+        repoFullName: '   ',
+        headShaShort: 'abc1234',
+        crossed: [
+          {
+            context_key: 'learner-xr-runtime',
+            name: 'Learner XR Runtime',
+            matched_paths: ['apps/ui-xr/src/main.ts'],
+          },
+        ],
+      }),
+    ]);
+
+    const card = await screen.findByTestId('crossed-contexts');
+    const row = within(card).getByTestId('crossed-context-row');
+    expect(row).toHaveTextContent('GitHub repository 5252');
+    expect(row).toHaveTextContent('PR #13');
+  });
+
   it('shows both PRs when two repos share the same PR number', async () => {
     renderMap([
       makePr({
