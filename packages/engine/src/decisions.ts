@@ -721,6 +721,12 @@ export async function selectWinner(
       github_repo_id: winner.github_repo_id,
       head_sha: resolved,
       certified_tree_sha: tree.sha,
+      certified_prefixes: prefixes.map((entry) => entry.prefix),
+      certified_prefixes_from:
+        decisionCertifiedPrefixes(decision, intent.constraints, winner.github_repo_id, null)
+          .length > 0
+          ? ('constraints' as const)
+          : ('scope' as const),
       result: 'pass' as const,
       rationale,
       assumptions,

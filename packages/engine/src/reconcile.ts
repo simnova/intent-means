@@ -2,7 +2,6 @@ import { recordReconcileSuccess } from '@intentmeans/db';
 import type { PullRequestFile } from '@intentmeans/github';
 import {
   type ChangedFile,
-  decisionCertifiedPrefixes,
   evaluateMergeGroupGate,
   evaluateScopeGate,
   filesFingerprintSha256,
@@ -10,6 +9,7 @@ import {
   type HardConstraint,
   pathTreeSha,
 } from '@intentmeans/kernel';
+import { certifiedDecisionTreeSha } from './certified-tree.js';
 import { blastRadiusForPaths } from './domain-model.js';
 import { enqueuePrincipalPrs, enqueueSiblingPrs } from './events.js';
 import {
@@ -391,27 +391,17 @@ async function evaluateLeasedPr(
     }
 
     for (const decision of decisions) {
-      const winning = await runtime.db.query(
-        `SELECT paths FROM branch_scopes
-       WHERE project_id = $1 AND decision_id = $2 AND closed_at IS NULL
-       ORDER BY id ASC LIMIT 1`,
-        [projectId, decision.id],
-      );
-      const prefixes = decisionCertifiedPrefixes(
+      const treeSha = await certifiedDecisionTreeSha(runtime, {
+        projectId,
         decision,
-        intent.constraints,
+        constraints: intent.constraints,
         githubRepoId,
-        winning[0]
-          ? asJson<string[]>(winning[0].paths)
-          : scopeRow
-            ? asJson<string[]>(scopeRow.paths)
-            : null,
-      );
-      if (prefixes.length === 0) {
-        continue;
+        headSha: asString(row.head_sha),
+        lookup,
+      });
+      if (treeSha) {
+        decisionTreeShaById[decision.id] = treeSha;
       }
-      const tree = await pathTreeSha(githubRepoId, asString(row.head_sha), prefixes, lookup);
-      decisionTreeShaById[decision.id] = tree.sha;
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'github unavailable';
@@ -981,12 +971,17 @@ async function evaluateLeasedMergeGroup(
       watchTreeShaByConstraint[constraint.id] = tree.sha;
     }
     for (const decision of decisions) {
-      const prefixes = decisionCertifiedPrefixes(decision, intent.constraints, githubRepoId, null);
-      if (prefixes.length === 0) {
-        continue;
+      const treeSha = await certifiedDecisionTreeSha(runtime, {
+        projectId,
+        decision,
+        constraints: intent.constraints,
+        githubRepoId,
+        headSha,
+        lookup,
+      });
+      if (treeSha) {
+        decisionTreeShaById[decision.id] = treeSha;
       }
-      const tree = await pathTreeSha(githubRepoId, headSha, prefixes, lookup);
-      decisionTreeShaById[decision.id] = tree.sha;
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'github unavailable';
