@@ -196,6 +196,12 @@ async function evaluateLeasedPr(
   }) => {
     const liveState = live.state === 'closed' || live.state === 'merged' ? live.state : 'open';
     const headChanged = live.head_sha !== asString(row.head_sha);
+    // The stored gate result belongs to the old head/base; never show it for the new one.
+    const gateChanged =
+      headChanged ||
+      (live.base_branch !== null &&
+        live.base_branch !== undefined &&
+        live.base_branch !== asString(row.base_branch));
     const updated = await runtime.db.query(
       `UPDATE pr_evaluations
        SET head_sha = $3,
@@ -207,6 +213,8 @@ async function evaluateLeasedPr(
            check_run_id = CASE WHEN $7 THEN NULL ELSE check_run_id END,
            check_run_head_sha = CASE WHEN $7 THEN NULL ELSE check_run_head_sha END,
            exception_id = CASE WHEN $7 THEN NULL ELSE exception_id END,
+           scope_status = CASE WHEN $10 THEN NULL ELSE scope_status END,
+           proof_status = CASE WHEN $10 THEN NULL ELSE proof_status END,
            needs_eval = CASE WHEN $5 = 'open' THEN true ELSE false END,
            publish_pending = CASE WHEN $5 = 'open' THEN publish_pending ELSE false END,
            eval_generation = eval_generation + 1,
@@ -226,6 +234,7 @@ async function evaluateLeasedPr(
         headChanged,
         generation,
         leaseOwner,
+        gateChanged,
       ],
     );
     if (updated.length === 0 || liveState === 'open') {
