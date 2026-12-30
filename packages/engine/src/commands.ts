@@ -4,11 +4,20 @@ import {
   IntentMeansError,
   imErrorReply,
   parseImCommand,
+  resolveContenderId,
   shaPrefixMatches,
 } from '@intentmeans/kernel';
 import type { AuthPrincipal } from './auth.js';
 import { selectWinner } from './decisions.js';
-import { asJson, asNumber, asString, rowDecision, rowProfile } from './json.js';
+import {
+  asJson,
+  asNumber,
+  asNumberOrNull,
+  asString,
+  asStringOrNull,
+  rowDecision,
+  rowProfile,
+} from './json.js';
 import type { Runtime } from './runtime.js';
 import { grantException, promotePr, recordEvidence, unfreezePrincipal } from './tools.js';
 
@@ -184,11 +193,56 @@ export async function handleIssueComment(
       if (!command.sha || !currentSha || !shaPrefixMatches(currentSha, command.sha)) {
         throw new IntentMeansError('SHA_MISMATCH', 'sha must match current pull request head');
       }
+      let winnerId = command.winnerId;
+      if (command.result === 'pass' && decision.contenders.length >= 2) {
+        // A cage-match pass must certify only the contender whose code this
+        // pull request carries. Resolve it the way the Scope Gate does; a
+        // fork PR may still match a contender by head SHA, never by branch
+        // name or branch scope.
+        const prRow = pr[0] ?? null;
+        const headBranch = prRow ? asString(prRow.head_branch) : '';
+        const isFork = !prRow || asNumberOrNull(prRow.head_repo_id) !== githubRepoId;
+        let scopeContenderId: string | null = null;
+        if (!isFork && headBranch) {
+          const scopes = await runtime.db.query(
+            `SELECT contender_id, decision_id FROM branch_scopes
+             WHERE project_id = $1 AND github_repo_id = $2 AND branch = $3 AND closed_at IS NULL`,
+            [projectId, githubRepoId, headBranch],
+          );
+          if (scopes[0] && asStringOrNull(scopes[0].decision_id) === decision.id) {
+            scopeContenderId = asStringOrNull(scopes[0].contender_id);
+          }
+        }
+        const resolvedId = resolveContenderId({
+          decision,
+          githubRepoId,
+          headBranch: isFork ? '' : headBranch,
+          headSha: currentSha,
+          scopeContenderId,
+        });
+        const resolved =
+          resolvedId && decision.contenders.some((contender) => contender.id === resolvedId)
+            ? resolvedId
+            : null;
+        if (!resolved) {
+          throw new IntentMeansError(
+            'VALIDATION_ERROR',
+            'winner does not resolve from this pull request; comment on the winning contender pull request',
+          );
+        }
+        if (winnerId && winnerId !== resolved) {
+          throw new IntentMeansError(
+            'VALIDATION_ERROR',
+            `winner ${winnerId} does not match contender ${resolved} for this pull request`,
+          );
+        }
+        winnerId = winnerId ?? resolved;
+      }
       await selectWinner(runtime, actor, {
         decision_id: decision.id,
         expected_version: decision.version,
         result: command.result,
-        winner_id: command.winnerId,
+        winner_id: winnerId,
         head_sha: currentSha,
         kind: command.kind,
         uri: commentUrl,
