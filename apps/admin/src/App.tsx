@@ -64,6 +64,14 @@ const NAV = [
   ['/admin', 'Admin'],
 ] as const;
 
+const NAV_TITLE = new Map<string, string>(NAV.map(([href, label]) => [href, label]));
+const DEFAULT_DOCUMENT_TITLE = 'IntentMeans · Field Instrument';
+
+function titleForPathname(pathname: string): string {
+  const label = NAV_TITLE.get(pathname);
+  return label ? `IntentMeans · ${label}` : DEFAULT_DOCUMENT_TITLE;
+}
+
 type DogfoodProject = 'openclinxr' | 'intentmeans';
 
 function Shell({
@@ -1521,6 +1529,11 @@ function SettlePage({
 
 export function App() {
   const location = useLocation();
+
+  useEffect(() => {
+    document.title = titleForPathname(location.pathname);
+  }, [location.pathname]);
+
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [persona, setPersona] = useState<PersonaKey>(() => {
     const stored = sessionStorage.getItem('im-persona');
