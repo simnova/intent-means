@@ -389,6 +389,27 @@ export function parsePrUrlFromOutput(text) {
   return matches[matches.length - 1];
 }
 
+function buildClaudeArgs({ prompt, model, sessionId, resume }) {
+  const args = [
+    '-p',
+    prompt,
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--permission-mode',
+    'bypassPermissions',
+    '--settings',
+    '{"autoMemoryEnabled": false}',
+  ];
+  if (sessionId) {
+    args.push(resume ? '--resume' : '--session-id', sessionId);
+  }
+  if (model) {
+    args.push('--model', model);
+  }
+  return args;
+}
+
 /**
  * Build the executable, arguments, and environment overrides for a CLI agent runner.
  * Supports: claude, codex, cursor, and opencode.
@@ -412,23 +433,7 @@ export function buildAgentCommand({
   if (kind === 'claude') {
     deleteEnv.push('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN');
     envOverrides.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
-    const args = [
-      '-p',
-      prompt,
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--permission-mode',
-      'bypassPermissions',
-      '--settings',
-      '{"autoMemoryEnabled": false}',
-    ];
-    if (sessionId) {
-      args.push(resume ? '--resume' : '--session-id', sessionId);
-    }
-    if (model) {
-      args.push('--model', model);
-    }
+    const args = buildClaudeArgs({ prompt, model, sessionId, resume });
     return {
       bin: path.join(homeDir, '.local', 'bin', 'claude'),
       args,
