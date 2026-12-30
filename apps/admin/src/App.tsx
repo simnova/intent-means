@@ -1166,6 +1166,13 @@ function OwnerPage({
       return;
     }
     setError((current) => (current?.decisionId === decisionId ? null : current));
+    if (!token) {
+      setError({
+        decisionId,
+        message: 'Owner credential unavailable for the selected project.',
+      });
+      return;
+    }
     setPendingDecisionId(decisionId);
     try {
       await callTool(token, 'record_note', {
@@ -1357,7 +1364,7 @@ function SettlePage({
     let submitted = false;
     try {
       if (!token) {
-        throw new Error('Owner session token missing');
+        throw new Error('Owner credential unavailable for the selected project.');
       }
       if (!decision || !target) {
         throw new Error('No contender holds a passing human verdict for its current head.');
@@ -1638,6 +1645,10 @@ export function App() {
         ? bootstrap.self_model.engineer.token
         : bootstrap.self_model.owner.token
       : (bootstrap?.personas[persona]?.token ?? '');
+  const ownerToken =
+    dogfoodProject === 'intentmeans'
+      ? (bootstrap?.self_model?.owner.token ?? '')
+      : (bootstrap?.personas.owner.token ?? '');
   const dogfood = Boolean(bootstrap);
 
   const body = useMemo(() => {
@@ -1680,21 +1691,13 @@ export function App() {
         <Route
           path="/owner"
           element={
-            <OwnerPage
-              state={consoleState}
-              token={bootstrap?.personas.owner.token ?? token}
-              onDone={() => reload('owner')}
-            />
+            <OwnerPage state={consoleState} token={ownerToken} onDone={() => reload('owner')} />
           }
         />
         <Route
           path="/owner/settle"
           element={
-            <SettlePage
-              state={consoleState}
-              token={bootstrap?.personas.owner.token ?? token}
-              onDone={() => reload('owner')}
-            />
+            <SettlePage state={consoleState} token={ownerToken} onDone={() => reload('owner')} />
           }
         />
       </Routes>
@@ -1709,6 +1712,7 @@ export function App() {
     reload,
     sessionInfo,
     token,
+    ownerToken,
   ]);
 
   return (
