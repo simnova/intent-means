@@ -222,6 +222,134 @@ describe('admin site engine', () => {
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
   });
 
+  it('keeps expired invites labeled expired after reissue; decline stays revoked after expiry; accepted stays accepted', async () => {
+    const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+
+    // Expired then reissue: old row must remain expired, new row pending.
+    const expired = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    await runtime.db.query(
+      `UPDATE project_invites SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1`,
+      [expired.id],
+    );
+
+    const reissued = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'worker',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+
+    const invitesAfterReissue = await listInvites(runtime.db, projectId);
+    const oldRow = invitesAfterReissue.find((i) => i.id === expired.id);
+    const newRow = invitesAfterReissue.find((i) => i.id === reissued.id);
+    expect(oldRow?.status).toBe('expired');
+    expect(newRow?.status).toBe('pending');
+    // Cleanup must preserve the historical expiry even though it revokes the row to free the unique index.
+    const oldDb = await runtime.db.query(
+      `SELECT revoked_at, expires_at FROM project_invites WHERE id = $1`,
+      [expired.id],
+    );
+    expect(oldDb[0]?.revoked_at).toBeTruthy();
+    expect(new Date(String(oldDb[0]?.expires_at)).getTime()).toBeLessThanOrEqual(
+      new Date(String(oldDb[0]?.revoked_at)).getTime(),
+    );
+
+    // Deterministic: expiration coincided with cleanup => expired.
+    github.seedUser('oauth-coin', { id: 8, login: 'coin' });
+    const coinInvite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'coin',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    await runtime.db.query(
+      `UPDATE project_invites
+       SET accepted_at = NULL, revoked_at = '2026-06-01T00:00:00.000Z', expires_at = '2026-06-01T00:00:00.000Z'
+       WHERE id = $1`,
+      [coinInvite.id],
+    );
+    const invitesAfterCoincide = await listInvites(runtime.db, projectId);
+    expect(invitesAfterCoincide.find((i) => i.id === coinInvite.id)?.status).toBe('expired');
+
+    // Decline/revocation before expiry must remain revoked after expiry passes.
+    github.seedUser('oauth-late2', { id: 6, login: 'late2' });
+    const declinedInvite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'late2',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    const declined = await declineInvite(
+      runtime.db,
+      { githubUserId: 6, login: 'late2', oauthToken: 'oauth-late2' },
+      declinedInvite.id,
+    );
+    expect(declined.status).toBe('revoked');
+    await runtime.db.query(
+      `UPDATE project_invites
+       SET revoked_at = '2026-01-01T00:00:00.000Z', expires_at = '2026-01-02T00:00:00.000Z'
+       WHERE id = $1`,
+      [declinedInvite.id],
+    );
+    const invitesAfterExpiry = await listInvites(runtime.db, projectId);
+    expect(invitesAfterExpiry.find((i) => i.id === declinedInvite.id)?.status).toBe('revoked');
+
+    // Owner revocation before expiry must also remain revoked after expiry.
+    github.seedUser('oauth-rev', { id: 9, login: 'rev' });
+    const revInvite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'rev',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    await revokeInvite(runtime.db, projectId, revInvite.id, owner.principalId);
+    await runtime.db.query(
+      `UPDATE project_invites
+       SET revoked_at = '2026-01-01T00:00:00.000Z', expires_at = '2026-01-02T00:00:00.000Z'
+       WHERE id = $1`,
+      [revInvite.id],
+    );
+    const invitesAfterRevoke = await listInvites(runtime.db, projectId);
+    expect(invitesAfterRevoke.find((i) => i.id === revInvite.id)?.status).toBe('revoked');
+
+    // Accepted rows must stay accepted (even if expiry is in the past).
+    github.seedUser('oauth-acc', { id: 7, login: 'acc' });
+    const acceptedInvite = await createInvite(runtime.db, {
+      projectId,
+      invitedBy: owner.principalId,
+      role: 'worker',
+      githubLogin: 'acc',
+      resolver: github,
+      oauthToken: ownerSession.oauthToken,
+    });
+    await acceptInvite(
+      runtime.db,
+      { githubUserId: 7, login: 'acc', oauthToken: 'oauth-acc' },
+      acceptedInvite.id,
+    );
+    await runtime.db.query(
+      `UPDATE project_invites SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1`,
+      [acceptedInvite.id],
+    );
+    const invitesFinal = await listInvites(runtime.db, projectId);
+    expect(invitesFinal.find((i) => i.id === acceptedInvite.id)?.status).toBe('accepted');
+  });
+
   it('requires owner for owner-only operations and forbids non-member/worker', async () => {
     const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
     await expect(requireProjectOwner(runtime.db, workerSession, projectId)).rejects.toMatchObject({
