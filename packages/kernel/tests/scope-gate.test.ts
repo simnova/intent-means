@@ -944,6 +944,199 @@ describe('evaluateMergeGroupGate', () => {
   });
 });
 
+describe('cross-repo decision matching', () => {
+  const REPO2 = 22;
+  const repo1OnlyConstraint: HardConstraint = {
+    ...constraint,
+    id: 'C-repo1',
+    watch_paths: [{ github_repo_id: REPO, prefix: 'src/' }],
+  };
+  const repo2Outcome: Outcome = {
+    ...outcome,
+    id: 'O-2',
+    watch_paths: [{ github_repo_id: REPO2, prefix: 'docs/' }],
+  };
+  const repo1Contender = (id: string, ref = 'feature') => ({
+    id,
+    label: id,
+    github_repo_id: REPO,
+    ref,
+    ref_verified: true,
+  });
+  const repo1OnlyDecision = (patch: Partial<DecisionRecord> = {}) =>
+    decision({
+      id: 'D-repo1',
+      outcome_id: 'O-2',
+      constraint_ids: ['C-repo1'],
+      contenders: [repo1Contender('D-repo1:a')],
+      verdict: {
+        winner_id: 'D-repo1:a',
+        certified_tree_sha: 'dtree',
+        result: 'pass',
+        rationale: 'ok',
+        assumptions: [],
+        tier: 'real_surface_verdict',
+        actor_id: 'own',
+        at: '2026-12-20T00:00:00Z',
+      },
+      ...patch,
+    });
+
+  const repo2Group = (patch: Partial<MergeInput> = {}) => ({
+    enforcementStatus: 'enforced' as const,
+    githubRepoId: REPO2,
+    headSha: HEAD,
+    changedFiles: modified('docs/x.md'),
+    profile,
+    constraints: [repo1OnlyConstraint],
+    evidence: [],
+    watchTreeShaByConstraint: {},
+    decisions: [] as DecisionRecord[],
+    decisionTreeShaById: {},
+    outcomes: [repo2Outcome],
+    ...patch,
+  });
+
+  const repo2ScopeGate = (patch: Partial<GateInput> = {}) =>
+    gate({
+      githubRepoId: REPO2,
+      headRepoId: REPO2,
+      headBranch: 'repo2-feature',
+      changedFiles: modified('docs/x.md'),
+      constraints: [repo1OnlyConstraint],
+      evidence: [],
+      watchTreeShaByConstraint: {},
+      outcomes: [repo2Outcome],
+      scope: {
+        holder_id: 'wrk',
+        holder_github_user_id: WORKER_GH,
+        outcome_id: 'O-2',
+        paths: ['docs/'],
+      },
+      decisions: [],
+      decisionTreeShaById: {},
+      ...patch,
+    });
+
+  it.each([
+    ['open', { status: 'open' as const, verdict: null }],
+    ['certified', {}],
+  ])(
+    'repo-1-only decision (%s, one contender) does not block repo 2 merge group or scoped PR',
+    (_label, patch) => {
+      const d = repo1OnlyDecision(patch);
+      const merge = evaluateMergeGroupGate(repo2Group({ decisions: [d] }));
+      expect(merge).toMatchObject({ conclusion: 'success', matchedDecisionIds: [] });
+
+      const pr = evaluateScopeGate(repo2ScopeGate({ decisions: [d] }));
+      expect(pr).toMatchObject({ conclusion: 'success', matchedDecisionIds: [] });
+    },
+  );
+
+  it.each([
+    ['open', { status: 'open' as const, verdict: null }],
+    ['certified', {}],
+  ])(
+    'repo-1-only decision (%s, two contenders) does not block repo 2 merge group or scoped PR',
+    (_label, patch) => {
+      const d = repo1OnlyDecision({
+        ...patch,
+        contenders: [repo1Contender('D-repo1:a'), repo1Contender('D-repo1:b', 'other')],
+      });
+      const merge = evaluateMergeGroupGate(repo2Group({ decisions: [d] }));
+      expect(merge).toMatchObject({ conclusion: 'success', matchedDecisionIds: [] });
+
+      const pr = evaluateScopeGate(repo2ScopeGate({ decisions: [d] }));
+      expect(pr).toMatchObject({ conclusion: 'success', matchedDecisionIds: [] });
+    },
+  );
+
+  it('same decision still blocks repo 1 when src/ changes and it is open', () => {
+    const d = repo1OnlyDecision({ status: 'open', verdict: null, outcome_id: 'O-1' });
+    const result = evaluateScopeGate(
+      gate({
+        decisions: [d],
+        decisionTreeShaById: {},
+        changedFiles: modified('src/a.ts'),
+      }),
+    );
+    expect(result.conclusion).toBe('failure');
+    expect(result.matchedDecisionIds).toEqual(['D-repo1']);
+    expect(result.diagnosis).toContain('PROOF pending Decision D-repo1 is open');
+  });
+
+  it('a decision with no constraint paths and a contender in repo 2 still blocks repo 2 while open', () => {
+    const d = decision({
+      id: 'D-nopath',
+      outcome_id: 'O-2',
+      constraint_ids: [],
+      status: 'open',
+      verdict: null,
+      contenders: [
+        {
+          id: 'D-nopath:a',
+          label: 'a',
+          github_repo_id: REPO2,
+          ref: 'repo2-feature',
+          ref_verified: true,
+        },
+      ],
+    });
+    const result = evaluateScopeGate(repo2ScopeGate({ decisions: [d] }));
+    expect(result.conclusion).toBe('failure');
+    expect(result.matchedDecisionIds).toEqual(['D-nopath']);
+    expect(result.diagnosis).toContain('PROOF pending Decision D-nopath is open');
+  });
+
+  it('a repo 2 branch scope bound to the decision still matches it', () => {
+    const d = repo1OnlyDecision({ status: 'open', verdict: null });
+    const result = evaluateScopeGate(
+      repo2ScopeGate({
+        decisions: [d],
+        scope: {
+          holder_id: 'wrk',
+          holder_github_user_id: WORKER_GH,
+          outcome_id: 'O-2',
+          paths: ['docs/'],
+          decision_id: 'D-repo1',
+        },
+      }),
+    );
+    expect(result.conclusion).toBe('failure');
+    expect(result.matchedDecisionIds).toEqual(['D-repo1']);
+    expect(result.diagnosis).toContain('PROOF pending Decision D-repo1 is open');
+  });
+
+  it('a decision whose contenders are all in repo 1 but whose constraint also watches a changed path in repo 2 still matches in repo 2', () => {
+    const sharedConstraint: HardConstraint = {
+      ...constraint,
+      id: 'C-shared',
+      watch_paths: [
+        { github_repo_id: REPO, prefix: 'src/' },
+        { github_repo_id: REPO2, prefix: 'docs/' },
+      ],
+    };
+    const d = repo1OnlyDecision({
+      status: 'open',
+      verdict: null,
+      constraint_ids: ['C-shared'],
+      contenders: [repo1Contender('D-repo1:a'), repo1Contender('D-repo1:b', 'other')],
+    });
+    const merge = evaluateMergeGroupGate(
+      repo2Group({ constraints: [sharedConstraint], decisions: [d] }),
+    );
+    expect(merge.conclusion).toBe('failure');
+    expect(merge.matchedDecisionIds).toEqual(['D-repo1']);
+    expect(merge.diagnosis).toContain('PROOF pending Decision D-repo1 is open');
+
+    const pr = evaluateScopeGate(
+      repo2ScopeGate({ constraints: [sharedConstraint], decisions: [d] }),
+    );
+    expect(pr.conclusion).toBe('failure');
+    expect(pr.matchedDecisionIds).toEqual(['D-repo1']);
+  });
+});
+
 describe('filesFingerprintSha256', () => {
   it('ignores file order but not blob, status, or rename source', () => {
     const [a, b] = modified('src/a.ts', 'src/b.ts') as [ChangedFile, ChangedFile];

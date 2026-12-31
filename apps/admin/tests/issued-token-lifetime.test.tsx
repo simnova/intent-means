@@ -437,4 +437,172 @@ describe('issued token lifetime', () => {
     // Clipboard was never used in this test but the handler is unchanged (sanity: copy still works when panel exists).
     expect(writeText).not.toHaveBeenCalled();
   });
+
+  it('clears the issued panel when its recipient member is removed, but not on failed or unrelated removal', async () => {
+    const user = userEvent.setup();
+
+    let issueAttempts = 0;
+    let failMembersRefreshAfterRemoval = false;
+    let rejectNextMemberRevoke = false;
+    const issuedRecords: Array<{
+      id: string;
+      principal_id: string;
+      github_login: string;
+      status: 'active' | 'revoked';
+    }> = [];
+    const removedMembers = new Set<string>();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'owner', github_user_id: 1 },
+          });
+        }
+        if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+        if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+          return json({
+            projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
+            pending_invites: [],
+          });
+        }
+        if (url.endsWith('/members') && method === 'GET') {
+          if (failMembersRefreshAfterRemoval) {
+            failMembersRefreshAfterRemoval = false;
+            return json({ message: 'members refresh failed' }, 500);
+          }
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            members: [
+              {
+                principal_id: 'own_1',
+                project_id: 'prj_demo',
+                role: 'owner',
+                github_user_id: 1,
+                github_login: 'owner',
+                frozen_at: null,
+                revoked_at: null,
+                status: 'active',
+              },
+              ...members.map((m) => ({
+                ...m,
+                status: removedMembers.has(m.principal_id) ? 'revoked' : 'active',
+                revoked_at: removedMembers.has(m.principal_id) ? '2026-01-02T00:00:00Z' : null,
+              })),
+            ],
+          });
+        }
+        if (url.endsWith('/tokens') && method === 'GET') {
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            tokens: issuedRecords.map((record) => ({
+              ...record,
+              project_id: 'prj_demo',
+              principal_role: 'worker',
+              github_user_id: record.principal_id === 'mem_b' ? 3 : 2,
+              expires_at: '2027-01-01T00:00:00Z',
+              revoked_at: record.status === 'revoked' ? '2026-01-02T00:00:00Z' : null,
+            })),
+          });
+        }
+        if (url.endsWith('/tokens') && method === 'POST') {
+          issueAttempts += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { principal_id?: string };
+          const principalId = body.principal_id ?? 'mem_a';
+          const member = members.find((m) => m.principal_id === principalId);
+          const token = `SYNTHETIC_TOKEN_${issueAttempts}`;
+          issuedRecords.push({
+            id: `tok_${issueAttempts}`,
+            principal_id: principalId,
+            github_login: member?.github_login ?? 'unknown',
+            status: 'active',
+          });
+          return json({
+            token,
+            token_record: {
+              id: `tok_${issueAttempts}`,
+              project_id: 'prj_demo',
+              principal_id: principalId,
+              principal_role: 'worker',
+              github_login: member?.github_login ?? 'unknown',
+              github_user_id: member?.github_user_id ?? 2,
+              expires_at: '2027-01-01T00:00:00Z',
+              revoked_at: null,
+              status: 'active',
+            },
+            warning: 'This token is shown only once. Copy it now.',
+          });
+        }
+        const memberDelete = url.match(/\/members\/(mem_[ab])$/);
+        if (memberDelete && method === 'DELETE') {
+          if (rejectNextMemberRevoke) {
+            rejectNextMemberRevoke = false;
+            return json({ message: 'revoke failed' }, 500);
+          }
+          const principalId = memberDelete[1] ?? '';
+          removedMembers.add(principalId);
+          // Server revokes the recipient's tokens when the member is removed.
+          for (const record of issuedRecords) {
+            if (record.principal_id === principalId) record.status = 'revoked';
+          }
+          return json({ ok: true });
+        }
+        if (url.endsWith('/invites') && method === 'GET') {
+          return json({ project_id: 'prj_demo', invites: [] });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    openAdmin('/admin/projects/prj_demo');
+    const principalSelect = await screen.findByTestId('issue-token-principal');
+
+    // Issue a token for member A.
+    await user.selectOptions(principalSelect, 'mem_a');
+    await user.click(screen.getByTestId('issue-token-submit'));
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
+
+    // Removing a different member must not hide A's token panel.
+    await user.click(screen.getByTestId('revoke-member-mem_b'));
+    await waitFor(() => {
+      expect(screen.getByText('mem_b').closest('tr')).toHaveTextContent('revoked');
+    });
+    expect(screen.getByTestId('issued-token-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
+
+    // A failed removal of the recipient must preserve the panel.
+    rejectNextMemberRevoke = true;
+    await user.click(screen.getByTestId('revoke-member-mem_a'));
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent('revoke failed');
+    expect(screen.getByTestId('issued-token-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
+
+    // Successful removal of the recipient clears the panel before refresh,
+    // even when the post-removal inventory refresh fails.
+    failMembersRefreshAfterRemoval = true;
+    await user.click(screen.getByTestId('revoke-member-mem_a'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('issued-token-panel')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('issued-token-recipient')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('issued-token-value')).not.toBeInTheDocument();
+    expect(screen.queryByText('SYNTHETIC_TOKEN_1')).not.toBeInTheDocument();
+    // The failed refresh surfaces an error but does not resurrect the panel.
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
+      'members refresh failed',
+    );
+  });
 });
