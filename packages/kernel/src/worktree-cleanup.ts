@@ -1415,7 +1415,7 @@ function expandGitPath(
       }
     }
   }
-  return files.sort();
+  return files.sort((a, b) => Number(a > b) - Number(a < b));
 }
 
 class GitInspectionError extends Error {}

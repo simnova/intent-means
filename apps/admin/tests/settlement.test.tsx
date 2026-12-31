@@ -1057,6 +1057,42 @@ describe('Cage Match settlement binding', () => {
     expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1);
   });
 
+  it('keeps the URL on B when A settles at the moment Back shows B', async () => {
+    const { initial, afterASettles } = twoRecordableDecisions();
+    consoleState = initial;
+    const gate = deferred<Response>();
+    selectWinnerImpl = async () => {
+      consoleState = afterASettles;
+      return gate.promise;
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle?decision=D-B');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    pushSameRoute('/owner/settle?decision=D-A');
+    await waitFor(() => expect(picker).toHaveValue('D-A'));
+    await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() =>
+      expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
+    );
+
+    // Finish the write as soon as B is in the document, before passive effects run.
+    const diff = screen.getByTestId('settlement-diff');
+    const observer = new MutationObserver(() => {
+      if (diff.textContent?.includes('(D-B)')) {
+        gate.resolve(json({ ok: true }));
+      }
+    });
+    observer.observe(diff, { characterData: true, childList: true, subtree: true });
+    window.history.back();
+    await waitFor(() => expect(picker).toHaveValue('D-B'));
+    await waitFor(() => expect(picker).not.toBeDisabled());
+    observer.disconnect();
+
+    expect(new URLSearchParams(window.location.search).getAll('decision')).toEqual(['D-B']);
+    expect(picker).toHaveValue('D-B');
+  });
+
   it('keeps a late settlement failure scoped to A when Back returns to B', async () => {
     const { initial } = twoRecordableDecisions();
     consoleState = initial;
