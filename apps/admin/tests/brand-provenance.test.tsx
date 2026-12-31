@@ -248,6 +248,69 @@ describe('Brand drawer technical provenance', () => {
     expect(screen.getByTestId('provenance-drawer')).not.toHaveAttribute('open');
   });
 
+  it('renders a repository-wide empty prefix as all paths in that repository', async () => {
+    state = consoleState([
+      pr({
+        triggered_constraints: [
+          {
+            id: 'C-UX-ENFORCEMENT-FLOOR',
+            invariant: 'Adopting IntentMeans never dilutes existing gates.',
+            touched: true,
+            surface: null,
+            requires_review_surface: null,
+            accepted_kinds: [],
+            watch_paths: [{ github_repo_id: 5252, prefix: '' }],
+            definition_sha256: 'cuxenforcementfloorsha256cuxenforcementfloorsha256cuxen',
+          },
+        ],
+      }),
+    ]);
+
+    openAdmin('/');
+
+    await screen.findAllByTestId('brand-provenance-pr');
+    const body = screen.getByTestId('provenance-drawer-body');
+    expect(screen.getByText('C-UX-ENFORCEMENT-FLOOR')).toBeInTheDocument();
+    expect(screen.getByText('watch path simnova/intent-means · all paths')).toBeInTheDocument();
+    expect(body.textContent ?? '').not.toContain('unreadable');
+    expect(body.textContent ?? '').not.toContain('project-wide');
+  });
+
+  it('keeps narrower entries when a repository-wide empty prefix is also present', async () => {
+    state = consoleState([
+      pr({
+        github_repo_id: 909,
+        repo_full_name: '',
+        triggered_constraints: [
+          {
+            id: 'C-MIXED-PATHS',
+            invariant: 'Mixed watch paths stay readable.',
+            touched: true,
+            surface: 'owner_review',
+            requires_review_surface: null,
+            accepted_kinds: ['trace'],
+            watch_paths: [
+              { github_repo_id: 909, prefix: '' },
+              { github_repo_id: 909, prefix: 'services/api/' },
+            ],
+            definition_sha256: 'mixedhash',
+          },
+        ],
+      }),
+    ]);
+
+    openAdmin('/');
+
+    await screen.findAllByTestId('brand-provenance-pr');
+    const body = screen.getByTestId('provenance-drawer-body');
+    expect(screen.getByText('watch path GitHub repository 909 · all paths')).toBeInTheDocument();
+    expect(
+      screen.getByText('watch path GitHub repository 909 · services/api/'),
+    ).toBeInTheDocument();
+    expect(body.textContent ?? '').not.toContain('unreadable');
+    expect(body.textContent ?? '').not.toContain('project-wide');
+  });
+
   it('states no triggered constraints explicitly without placeholder claims', async () => {
     state = consoleState([pr({ triggered_constraints: [] })]);
 

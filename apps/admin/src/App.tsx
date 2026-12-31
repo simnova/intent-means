@@ -206,12 +206,19 @@ function watchPathLabel(entry: unknown, repoNames: ReadonlyMap<number, string>):
     return null;
   }
   const row = entry as Record<string, unknown>;
-  const prefix = typeof row.prefix === 'string' ? row.prefix.trim() : '';
-  if (prefix.length === 0) {
+  const rawPrefix = row.prefix;
+  const prefix = typeof rawPrefix === 'string' ? rawPrefix.trim() : null;
+  const repoId = row.github_repo_id;
+  const hasRepoId = typeof repoId === 'number' && Number.isFinite(repoId);
+  if (prefix === '') {
+    return hasRepoId
+      ? `${repoNames.get(repoId) ?? `GitHub repository ${repoId}`} · all paths`
+      : null;
+  }
+  if (prefix === null) {
     return null;
   }
-  const repoId = row.github_repo_id;
-  if (typeof repoId === 'number' && Number.isFinite(repoId)) {
+  if (hasRepoId) {
     return `${repoNames.get(repoId) ?? `GitHub repository ${repoId}`} · ${prefix}`;
   }
   return prefix;
