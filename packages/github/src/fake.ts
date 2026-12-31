@@ -3,13 +3,12 @@ import type {
   BranchProtectionAudit,
   CheckRunInput,
   GithubClient,
-  GithubRepo,
-  GithubUser,
   OpenPullRequest,
   OpenPullRequestListing,
   PullRequestFile,
   PullRequestHead,
 } from './client.js';
+import type { GithubRepo, GithubUser } from './oauth-lookups.js';
 import type { DefaultBranchProtection, ProtectionStatus } from './protection.js';
 
 export class FakeGithubClient implements GithubClient, PathTreeLookup {

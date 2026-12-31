@@ -613,6 +613,9 @@ async function evaluateLeasedPr(
         conclusion: result.conclusion,
         blast_radius: blastRadius,
         changed_files: files.map((file) => ({ path: file.path })),
+        previous_paths: files
+          .filter((file) => file.status === 'renamed' && file.previous_path)
+          .map((file) => file.previous_path as string),
       }),
       leaseOwner,
       result.provenancePending,

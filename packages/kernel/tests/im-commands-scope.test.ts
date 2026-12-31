@@ -112,3 +112,24 @@ describe('unchanged verdict and promote parsing', () => {
     expectValidationError("/im promote sha:abcdef1 bogus 'ship it'", /bogus/);
   });
 });
+
+describe('/im apostrophe in note or reason', () => {
+  it('rejects verdict note containing an apostrophe with a clear message', () => {
+    expectValidationError(
+      "/im verdict C-1 fail sha:abcdef1 'button doesn't render'",
+      /single quote\/apostrophe/,
+    );
+  });
+
+  it('rejects except reason containing an apostrophe with a clear message', () => {
+    expectValidationError("/im except 4h outcome:O-1 'it's fine'", /single quote\/apostrophe/);
+  });
+
+  it('rejects promote reason containing an apostrophe with a clear message', () => {
+    expectValidationError("/im promote sha:abcdef1 'ship it's now'", /single quote\/apostrophe/);
+  });
+
+  it('rejects unfreeze reason containing an apostrophe with a clear message', () => {
+    expectValidationError("/im unfreeze principal:a 'can't do it'", /single quote\/apostrophe/);
+  });
+});

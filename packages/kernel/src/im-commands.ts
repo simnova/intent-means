@@ -75,6 +75,15 @@ function parseDurationHours(token: string, maxHours: number): number {
   return hours;
 }
 
+function rejectApostropheInNote(tokens: string[]): void {
+  if (tokens.some((token) => token.startsWith("'"))) {
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      "note or reason cannot contain a single quote/apostrophe; reword it without '",
+    );
+  }
+}
+
 export function parseImCommand(raw: string, maxExceptionTtlHours = 168): ImCommand {
   const trimmed = raw.trim();
   if (!trimmed.startsWith('/im ')) {
@@ -87,6 +96,8 @@ export function parseImCommand(raw: string, maxExceptionTtlHours = 168): ImComma
   if (!verb) {
     throw new IntentMeansError('VALIDATION_ERROR', 'missing /im verb');
   }
+
+  rejectApostropheInNote(tokens.slice(1));
 
   if (verb === 'verdict') {
     const targetId = tokens[1];
