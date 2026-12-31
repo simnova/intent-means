@@ -2136,7 +2136,19 @@ function SettlePage({
   const certifiedVerdictSha =
     decision?.status === 'certified' ? (decision.verdict?.head_sha?.trim() ?? '') : '';
   const hasCertifiedVerdictSha = certifiedVerdictSha.length > 0;
-  const sealed = target !== null || (decision?.status === 'certified' && hasCertifiedVerdictSha);
+  const certifiedWinnerContender =
+    decision?.status === 'certified'
+      ? (decision.contenders.find((contender) => contender.id === decision.verdict?.winner_id) ??
+        null)
+      : null;
+  const certifiedWinnerCurrentHeadSha = certifiedWinnerContender?.current_head_sha?.trim() ?? '';
+  const certifiedVerdictHeadDiffers =
+    hasCertifiedVerdictSha &&
+    certifiedWinnerCurrentHeadSha.length > 0 &&
+    certifiedWinnerCurrentHeadSha !== certifiedVerdictSha;
+  const sealed =
+    target !== null ||
+    (decision?.status === 'certified' && hasCertifiedVerdictSha && !certifiedVerdictHeadDiffers);
   const certifiedMissingSha = decision?.status === 'certified' && !hasCertifiedVerdictSha;
   const retired = retiredVerdict(decision);
   const verdictReviewSurface = target
@@ -2406,6 +2418,8 @@ function SettlePage({
                   </p>
                 ) : decision.status === 'retired' ? null : certifiedMissingSha ? (
                   <p>Reviewed SHA is unavailable.</p>
+                ) : certifiedVerdictHeadDiffers ? (
+                  <p>Human proof seal: covers the certified SHA only, not the current head.</p>
                 ) : (
                   <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
                 )}
@@ -2451,6 +2465,44 @@ function SettlePage({
                   <p data-testid="retired-entry">This Decision was retired.</p>
                 ) : certifiedMissingSha ? (
                   <p data-testid="verdict-sha-unavailable">Reviewed SHA is unavailable.</p>
+                ) : certifiedVerdictHeadDiffers ? (
+                  <div data-testid="certified-head-differs">
+                    <p>
+                      <strong>HUMAN VERDICT · CERTIFIED WINNER · CURRENT HEAD DIFFERS</strong>
+                    </p>
+                    <p className="serif">{rationale}</p>
+                    <div className="sealed-reviewed-sha-disclosure">
+                      <div className="kicker">Certified SHA (sealed)</div>
+                      <div
+                        className="mono sealed-reviewed-sha"
+                        data-testid="certified-verdict-sha"
+                        style={{ overflowWrap: 'anywhere', userSelect: 'all' }}
+                      >
+                        {certifiedVerdictSha}
+                      </div>
+                    </div>
+                    <div className="sealed-reviewed-sha-disclosure">
+                      <div className="kicker">Current head SHA</div>
+                      <div
+                        className="mono sealed-reviewed-sha"
+                        data-testid="certified-current-head-sha"
+                        style={{ overflowWrap: 'anywhere', userSelect: 'all' }}
+                      >
+                        {certifiedWinnerCurrentHeadSha}
+                      </div>
+                    </div>
+                    <ReviewSurfaceBadge
+                      reviewSurface={
+                        verdictReviewSurface as
+                          | 'web_reviewed'
+                          | 'headset_worn'
+                          | 'automated'
+                          | null
+                          | undefined
+                      }
+                      environmentTier={verdictEnvironmentTier}
+                    />
+                  </div>
                 ) : sealed ? (
                   <>
                     <StruckVerdictStamp title={verdictTitle} quote={rationale} meta={verdictMeta} />
