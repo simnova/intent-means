@@ -510,10 +510,11 @@ export async function handleWebhook(
          WHERE project_id = $1 AND github_repo_id = $2 AND pr_state = 'open'`,
         [asString(repo.project_id), githubRepoId],
       );
+      // Merge groups have no closed state: wake only unfinished rows, never old settled ones.
       await runtime.db.query(
         `UPDATE merge_group_evaluations
          SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
-         WHERE project_id = $1 AND github_repo_id = $2`,
+         WHERE project_id = $1 AND github_repo_id = $2 AND (needs_eval OR publish_pending)`,
         [asString(repo.project_id), githubRepoId],
       );
       repo.installation_id = newInstallationId;

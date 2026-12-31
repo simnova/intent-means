@@ -20,6 +20,7 @@ function auth(token: string): Headers {
 }
 
 const SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SETTLED_SHA = 'cccccccccccccccccccccccccccccccccccccccc';
 
 const PROFILE = {
   ...DEFAULT_PROFILE,
@@ -178,7 +179,7 @@ describe('webhook installation id repair', () => {
     )[0];
   }
 
-  it('stores a verified new installation id and re-queues open PRs and merge groups for reconcile', async () => {
+  it('stores a verified new installation id and re-queues open PRs and unfinished merge groups for reconcile', async () => {
     // Create an open PR row and back it off as if GitHub was unavailable.
     github.seedPr('simnova/demo', 7, {
       head_sha: SHA,
@@ -192,8 +193,9 @@ describe('webhook installation id repair', () => {
     await deliverPr({ installationId: 22, prNumber: 7, delivery: 'd-seed-pr' });
     await runtime.db.query(
       `INSERT INTO merge_group_evaluations (github_repo_id, head_sha, project_id, base_branch, needs_eval, eval_generation, next_run_at)
-       VALUES (11, $1, (SELECT project_id FROM project_repos WHERE github_repo_id = 11 AND archived_at IS NULL), 'main', false, 3, now() + interval '10 minutes')`,
-      [SHA],
+       VALUES (11, $1, (SELECT project_id FROM project_repos WHERE github_repo_id = 11 AND archived_at IS NULL), 'main', true, 3, now() + interval '10 minutes'),
+              (11, $2, (SELECT project_id FROM project_repos WHERE github_repo_id = 11 AND archived_at IS NULL), 'main', false, 3, now() + interval '10 minutes')`,
+      [SHA, SETTLED_SHA],
     );
     await runtime.db.query(
       `UPDATE pr_evaluations
@@ -231,6 +233,16 @@ describe('webhook installation id repair', () => {
     expect(mg.needs_eval).toBe(true);
     expect(Number(mg.eval_generation)).toBeGreaterThan(3);
     expect(new Date(String(mg.next_run_at)).getTime()).toBeLessThanOrEqual(Date.now() + 5000);
+
+    // A merge group that already has its result is left alone.
+    const settled = (
+      await runtime.db.query(
+        'SELECT * FROM merge_group_evaluations WHERE github_repo_id = 11 AND head_sha = $1',
+        [SETTLED_SHA],
+      )
+    )[0]!;
+    expect(settled.needs_eval).toBe(false);
+    expect(Number(settled.eval_generation)).toBe(3);
 
     // Next reconcile should evaluate using the new installation id.
     github.getPullRequestCalls.length = 0;
