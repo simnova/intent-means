@@ -46,7 +46,7 @@ function compareDecisionIds(a: { id: string }, b: { id: string }): number {
 
 export async function getConsoleState(
   runtime: Runtime,
-  principal: AuthPrincipal,
+  principal: Pick<AuthPrincipal, 'projectId' | 'principalId' | 'role' | 'closerScope'>,
   bodyUnknown: unknown,
 ): Promise<unknown> {
   requireRole(principal, ['owner', 'worker', 'delegated_closer']);
