@@ -794,15 +794,8 @@ async function createPrincipal(
         ],
       );
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const constraint =
-        error && typeof error === 'object' && 'constraint' in error
-          ? (error as { constraint?: unknown }).constraint
-          : undefined;
-      if (
-        constraint === 'principals_active_closer_gh' ||
-        message.includes('principals_active_closer_gh')
-      ) {
+      // The unique index decides, so two simultaneous requests cannot both pass.
+      if (String(error).includes('principals_active_closer_gh')) {
         throw new IntentMeansError(
           'VALIDATION_ERROR',
           'GitHub user already has an active owner or delegated_closer principal in this project',
