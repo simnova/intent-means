@@ -342,6 +342,7 @@ export async function mutateDecision(
       expectedVersion,
       {
         status: 'retired',
+        provisional_contender_id: null,
       },
     );
     await afterDecisionChange(runtime.db, principal, updated);
@@ -797,7 +798,7 @@ export async function selectWinner(
     const budget = decision.budget
       ? { max_rounds: decision.budget.max_rounds + 2 }
       : decision.budget;
-    patch = { status: 'open', verdict: null, budget };
+    patch = { status: 'open', provisional_contender_id: null, verdict: null, budget };
     evidenceArgs = {
       decision,
       targetType: 'decision',
@@ -825,6 +826,7 @@ export async function selectWinner(
           );
     patch = {
       status: 'retired',
+      provisional_contender_id: null,
       verdict: {
         winner_id: winnerId,
         result: 'fail',
