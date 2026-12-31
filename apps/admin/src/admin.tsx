@@ -42,6 +42,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// The project currently selected on the project console. A write that settles
+// after a project switch must refresh this selection, never the project the
+// write was clicked under (whose page may already have been remounted).
+const liveAdminProjectRef = { current: '' };
+
 function parseScopeInput(value: string): string[] {
   return value
     .split(',')
@@ -456,68 +461,99 @@ export function AdminProjectPage({
   const [busy, setBusy] = useState(false);
   const [pendingRevokes, setPendingRevokes] = useState<Partial<Record<string, true>>>({});
 
+  // Inventory reads are versioned: starting a read, or a confirmed write,
+  // retires every inventory read that started earlier. A snapshot taken before
+  // a write was confirmed can never restore a revoked row as active or
+  // actionable, no matter which response lands last.
+  const inventoryReadRef = useRef(0);
+
+  liveAdminProjectRef.current = projectId;
+  useEffect(() => {
+    liveAdminProjectRef.current = projectId;
+    return () => {
+      if (liveAdminProjectRef.current === projectId) liveAdminProjectRef.current = '';
+    };
+  }, [projectId]);
+
   function isRevokePending(kind: 'member' | 'token' | 'invite', id: string): boolean {
-    return pendingRevokes[`${kind}:${id}`] === true;
+    return pendingRevokes[`${projectId}:${kind}:${id}`] === true;
   }
 
-  const load = useCallback(async () => {
-    if (!session?.authenticated || !projectId) return;
-    setBusy(true);
-    setError(null);
-    setInvitesError(null);
-    setTokensError(null);
-    setInventoryRefreshFailed(false);
-    let refreshed = true;
-    try {
-      const [m, projectList] = await Promise.all([
-        fetchProjectMembers(projectId),
-        fetchAdminProjects().then(
-          (p) => ({ ok: true as const, projects: p.projects }),
-          (e: unknown) => ({ ok: false as const, error: errorMessage(e) }),
-        ),
-      ]);
-      setMembers(m.members);
-      setViewerRole(m.viewer_role);
-      if (projectList.ok) {
-        setProjects(projectList.projects);
-        setProjectListError(null);
-      } else {
-        refreshed = false;
-        setProjects([]);
-        setProjectListError(projectList.error);
-      }
-
+  // Refresh whichever project is selected now, not the project this callback
+  // was created under.
+  const load = useCallback(
+    async (selectedProjectId = liveAdminProjectRef.current) => {
+      if (!session?.authenticated || !selectedProjectId) return;
+      const readId = ++inventoryReadRef.current;
+      const isCurrent = () => readId === inventoryReadRef.current;
+      setBusy(true);
+      setError(null);
+      setInvitesError(null);
+      setTokensError(null);
+      setInventoryRefreshFailed(false);
+      let refreshed = true;
       try {
-        const t = await fetchProjectTokens(projectId);
-        setTokens(t.tokens);
-      } catch (e) {
-        // Token inventory is owner-only.
-        refreshed = false;
-        setTokens([]);
-        setTokensError(errorMessage(e));
-      }
+        const [m, projectList] = await Promise.all([
+          fetchProjectMembers(selectedProjectId),
+          fetchAdminProjects().then(
+            (p) => ({ ok: true as const, projects: p.projects }),
+            (e: unknown) => ({ ok: false as const, error: errorMessage(e) }),
+          ),
+        ]);
+        if (!isCurrent()) return;
+        setMembers(m.members);
+        setViewerRole(m.viewer_role);
+        if (projectList.ok) {
+          setProjects(projectList.projects);
+          setProjectListError(null);
+        } else {
+          refreshed = false;
+          setProjects([]);
+          setProjectListError(projectList.error);
+        }
 
-      try {
-        const inv = await fetchProjectInvites(projectId);
-        setInvites(inv.invites);
+        try {
+          const t = await fetchProjectTokens(selectedProjectId);
+          if (!isCurrent()) return;
+          setTokens(t.tokens);
+        } catch (e) {
+          // Token inventory is owner-only.
+          if (!isCurrent()) return;
+          refreshed = false;
+          setTokens([]);
+          setTokensError(errorMessage(e));
+        }
+
+        try {
+          const inv = await fetchProjectInvites(selectedProjectId);
+          if (!isCurrent()) return;
+          setInvites(inv.invites);
+        } catch (e) {
+          // Non-owners get 403; show clear message.
+          if (!isCurrent()) return;
+          refreshed = false;
+          setInvites([]);
+          setInvitesError(errorMessage(e));
+        }
       } catch (e) {
-        // Non-owners get 403; show clear message.
+        if (!isCurrent()) return;
         refreshed = false;
-        setInvites([]);
-        setInvitesError(errorMessage(e));
+        setError(errorMessage(e));
+      } finally {
+        // A retired read leaves results, errors, busy, and the refresh-failure
+        // flag to the newer read that retired it.
+        if (isCurrent()) {
+          setBusy(false);
+          setInventoryRefreshFailed(!refreshed);
+        }
       }
-    } catch (e) {
-      refreshed = false;
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-      setInventoryRefreshFailed(!refreshed);
-    }
-  }, [projectId, session?.authenticated]);
+    },
+    [session?.authenticated],
+  );
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(projectId);
+  }, [load, projectId]);
 
   const eligibleMembers = members.filter((m) => m.status !== 'revoked');
   const selectedMemberEligible = eligibleMembers.some((m) => m.principal_id === issuePrincipalId);
@@ -566,28 +602,34 @@ export function AdminProjectPage({
     (inviteConstraintIdList.length > 0 && inviteSurfaceList.length > 0);
 
   async function onRevokeMember(principalId: string) {
-    const key = `member:${principalId}`;
+    const key = `${projectId}:member:${principalId}`;
     if (pendingRevokes[key]) return;
+    const writeProjectId = projectId;
+    const stillSelected = () => liveAdminProjectRef.current === writeProjectId;
     setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
-      await revokeProjectMember(projectId, principalId);
-      // The DELETE is confirmed: apply it locally before reloading so a
-      // failed refresh cannot resurrect the member for token issuance or
-      // a repeat revocation. load() retains current members on failure.
-      setMembers((current) =>
-        current.map((m) =>
-          m.principal_id === principalId
-            ? { ...m, status: 'revoked', revoked_at: m.revoked_at ?? new Date().toISOString() }
-            : m,
-        ),
-      );
-      if (issuePrincipalId === principalId) {
-        setIssuePrincipalId('');
+      await revokeProjectMember(writeProjectId, principalId);
+      // The DELETE is confirmed: retire reads that started before it, apply
+      // it locally before reloading so a failed refresh cannot resurrect the
+      // member for token issuance or a repeat revocation, and refresh the
+      // project selected now.
+      inventoryReadRef.current += 1;
+      if (stillSelected()) {
+        setMembers((current) =>
+          current.map((m) =>
+            m.principal_id === principalId
+              ? { ...m, status: 'revoked', revoked_at: m.revoked_at ?? new Date().toISOString() }
+              : m,
+          ),
+        );
+        if (issuePrincipalId === principalId) {
+          setIssuePrincipalId('');
+        }
       }
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (stillSelected()) setError(errorMessage(e));
     } finally {
       setPendingRevokes((current) => {
         if (!current[key]) return current;
@@ -604,46 +646,56 @@ export function AdminProjectPage({
     const selectedMember = eligibleMembers.find((m) => m.principal_id === issuePrincipalId);
     if (!selectedMember) return;
     const recipientPrincipalId = selectedMember.principal_id;
+    const writeProjectId = projectId;
+    const stillSelected = () => liveAdminProjectRef.current === writeProjectId;
     setError(null);
     setIssuedToken(null);
     setIssuingToken(true);
     try {
-      const result = await issueProjectToken(projectId, recipientPrincipalId);
-      setIssuedToken({
-        token: result.token,
-        warning: result.warning,
-        principalId: recipientPrincipalId,
-      });
-      setIssuePrincipalId('');
+      const result = await issueProjectToken(writeProjectId, recipientPrincipalId);
+      inventoryReadRef.current += 1;
+      if (stillSelected()) {
+        setIssuedToken({
+          token: result.token,
+          warning: result.warning,
+          principalId: recipientPrincipalId,
+        });
+        setIssuePrincipalId('');
+      }
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (stillSelected()) setError(errorMessage(e));
     } finally {
       setIssuingToken(false);
     }
   }
 
   async function onRevokeToken(tokenId: string) {
-    const key = `token:${tokenId}`;
+    const key = `${projectId}:token:${tokenId}`;
     if (pendingRevokes[key]) return;
+    const writeProjectId = projectId;
+    const stillSelected = () => liveAdminProjectRef.current === writeProjectId;
     setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
-      await revokeProjectToken(projectId, tokenId);
-      setTokens((current) =>
-        current.map((t) =>
-          t.id === tokenId
-            ? {
-                ...t,
-                status: 'revoked' as const,
-                revoked_at: t.revoked_at ?? new Date().toISOString(),
-              }
-            : t,
-        ),
-      );
+      await revokeProjectToken(writeProjectId, tokenId);
+      inventoryReadRef.current += 1;
+      if (stillSelected()) {
+        setTokens((current) =>
+          current.map((t) =>
+            t.id === tokenId
+              ? {
+                  ...t,
+                  status: 'revoked' as const,
+                  revoked_at: t.revoked_at ?? new Date().toISOString(),
+                }
+              : t,
+          ),
+        );
+      }
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (stillSelected()) setError(errorMessage(e));
     } finally {
       setPendingRevokes((current) => {
         if (!current[key]) return current;
@@ -661,6 +713,8 @@ export function AdminProjectPage({
     if (!githubLogin) return;
     setError(null);
     if (!closerScopeComplete) return;
+    const writeProjectId = projectId;
+    const stillSelected = () => liveAdminProjectRef.current === writeProjectId;
     // The next submission supersedes any earlier confirmation: nothing is
     // confirmed again until this POST succeeds.
     setInviteConfirmation(null);
@@ -677,47 +731,55 @@ export function AdminProjectPage({
           surfaces: inviteSurfaceList,
         };
       }
-      await createProjectInvite(projectId, body);
-      // The POST is confirmed: name the login and role before the refresh
-      // below, so a failed read cannot be mistaken for a failed create.
-      setInviteConfirmation({ projectId, login: githubLogin, role: inviteRole });
-      // The invite is saved, so the form clears even when the refresh below
-      // fails; the confirmation and RETRY keep the outcome unambiguous.
-      setInviteLogin('');
-      setInviteRole('worker');
-      setInviteConstraintIds('');
-      setInviteSurfaces('');
+      await createProjectInvite(writeProjectId, body);
+      inventoryReadRef.current += 1;
+      if (stillSelected()) {
+        // The POST is confirmed: name the login and role before the refresh
+        // below, so a failed read cannot be mistaken for a failed create.
+        setInviteConfirmation({ projectId: writeProjectId, login: githubLogin, role: inviteRole });
+        // The invite is saved, so the form clears even when the refresh below
+        // fails; the confirmation and RETRY keep the outcome unambiguous.
+        setInviteLogin('');
+        setInviteRole('worker');
+        setInviteConstraintIds('');
+        setInviteSurfaces('');
+      }
       await load();
     } catch (e) {
       // The POST failed: keep the draft for a corrected retry and show no
       // success confirmation.
-      setError(errorMessage(e));
+      if (stillSelected()) setError(errorMessage(e));
     } finally {
       setInviteSubmitting(false);
     }
   }
 
   async function onRevokeInvite(inviteId: string) {
-    const key = `invite:${inviteId}`;
+    const key = `${projectId}:invite:${inviteId}`;
     if (pendingRevokes[key]) return;
+    const writeProjectId = projectId;
+    const stillSelected = () => liveAdminProjectRef.current === writeProjectId;
     setPendingRevokes((current) => ({ ...current, [key]: true }));
     setError(null);
     try {
-      await revokeProjectInvite(projectId, inviteId);
-      setInvites((current) =>
-        current.map((inv) =>
-          inv.id === inviteId
-            ? {
-                ...inv,
-                status: 'revoked' as const,
-                revoked_at: inv.revoked_at ?? new Date().toISOString(),
-              }
-            : inv,
-        ),
-      );
+      await revokeProjectInvite(writeProjectId, inviteId);
+      inventoryReadRef.current += 1;
+      if (stillSelected()) {
+        setInvites((current) =>
+          current.map((inv) =>
+            inv.id === inviteId
+              ? {
+                  ...inv,
+                  status: 'revoked' as const,
+                  revoked_at: inv.revoked_at ?? new Date().toISOString(),
+                }
+              : inv,
+          ),
+        );
+      }
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      if (stillSelected()) setError(errorMessage(e));
     } finally {
       setPendingRevokes((current) => {
         if (!current[key]) return current;
