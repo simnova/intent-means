@@ -263,6 +263,15 @@ export function reviewSurfaceSatisfies(
   return actual === required;
 }
 
+export function verdictMeetsReviewSurface(
+  result: string,
+  required: string | null | undefined,
+  actual: string | null | undefined,
+  options?: { legacyNull?: boolean },
+): boolean {
+  return result !== 'pass' || reviewSurfaceSatisfies(required, actual, options);
+}
+
 export function constraintSatisfied(
   constraint: HardConstraint,
   input: {
@@ -292,9 +301,14 @@ export function constraintSatisfied(
         return false;
       }
       if (
-        !reviewSurfaceSatisfies(constraint.requires_review_surface, row.review_surface, {
-          legacyNull: row.review_surface_legacy === true,
-        })
+        !verdictMeetsReviewSurface(
+          row.result,
+          constraint.requires_review_surface,
+          row.review_surface,
+          {
+            legacyNull: row.review_surface_legacy === true,
+          },
+        )
       ) {
         return false;
       }

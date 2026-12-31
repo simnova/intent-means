@@ -1,6 +1,7 @@
 import {
   constraintSatisfied,
   DEFAULT_PROFILE,
+  evaluateMergeGroupGate,
   evaluateScopeGate,
   type HardConstraint,
   parseConstraints,
@@ -111,7 +112,7 @@ describe('review_surface separation (A5)', () => {
     ).toBe(true);
   });
 
-  it('scope gate proof stays pending on web_reviewed-only worn proof', () => {
+  it('applies the latest eligible verdict to PR and merge-group proof', () => {
     const gateProfile = {
       ...DEFAULT_PROFILE,
       surfaces: profile.surfaces,
@@ -181,6 +182,37 @@ describe('review_surface separation (A5)', () => {
     expect(legacy.proofStatus).toBe('verified');
     const worn = evaluateScopeGate({ ...base, evidence: [verdict('headset_worn')] });
     expect(worn.proofStatus).toBe('verified');
+
+    for (const surface of ['web_reviewed', null]) {
+      for (const result of ['fail', 'partial']) {
+        const evidence = [
+          verdict('headset_worn'),
+          { ...verdict(surface, 2), result: 'info' },
+          { ...verdict(surface, 3), result, watch_tree_sha: 'other' },
+          { ...verdict(surface, 4), result, definition_sha256: 'other' },
+          verdict(surface, 5),
+        ];
+        const input = {
+          ...base,
+          evidence,
+          headSha: 'b'.repeat(40),
+          decisions: [],
+          decisionTreeShaById: {},
+        };
+        const check = (status: 'verified' | 'pending') => {
+          expect(constraintSatisfied(wornConstraint, input)).toBe(status === 'verified');
+          expect(evaluateScopeGate(input).proofStatus).toBe(status);
+          expect(evaluateMergeGroupGate(input).proofStatus).toBe(status);
+        };
+        check('verified');
+        evidence.push({ ...verdict(surface, 6), result });
+        check('pending');
+        evidence.push(verdict(surface, 7));
+        check('pending');
+        evidence.push(verdict('headset_worn', 8));
+        check('verified');
+      }
+    }
   });
 
   it('parses requires_review_surface and rejects invalid values', () => {

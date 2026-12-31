@@ -2,7 +2,7 @@ import {
   IntentMeansError,
   pathGroupFor,
   publicDecision,
-  reviewSurfaceSatisfies,
+  verdictMeetsReviewSurface,
 } from '@intentmeans/kernel';
 import { type AuthPrincipal, requireRole } from './auth.js';
 import { blastRadiusForPaths, loadBoundedContexts, loadGlossaryTerms } from './domain-model.js';
@@ -209,7 +209,8 @@ export async function getConsoleState(
           asString(row.tier) === 'real_surface_verdict' &&
           asString(row.result) !== 'info' &&
           asStringOrNull(row.definition_sha256) === constraint.definition_sha256 &&
-          reviewSurfaceSatisfies(
+          verdictMeetsReviewSurface(
+            asString(row.result),
             constraint.requires_review_surface,
             asStringOrNull(row.review_surface),
             { legacyNull: rowLegacyNull(row) },

@@ -271,6 +271,26 @@ describe('console human_verdict_attached covers touched constraints', () => {
     expect(await humanVerdictAttached()).toBe(false);
   });
 
+  it.each([
+    ['fail', 'headset_worn'],
+    ['partial', null],
+  ] as const)(
+    'clears proof after %s on %s until a qualifying pass',
+    async (result, reviewSurface) => {
+      await insertPr(['C-1']);
+      const pass = { targetId: 'C-1', result: 'pass' };
+      await insertVerdict(pass);
+      await insertVerdict({ ...pass, reviewSurface });
+      expect(await humanVerdictAttached()).toBe(true);
+      await insertVerdict({ ...pass, result, reviewSurface });
+      expect(await humanVerdictAttached()).toBe(false);
+      await insertVerdict({ ...pass, reviewSurface });
+      expect(await humanVerdictAttached()).toBe(false);
+      await insertVerdict(pass);
+      expect(await humanVerdictAttached()).toBe(true);
+    },
+  );
+
   it('is true when a fail is followed by a pass on the same head', async () => {
     await insertPr(['C-1']);
     await insertVerdict({ targetId: 'C-1', result: 'fail' });

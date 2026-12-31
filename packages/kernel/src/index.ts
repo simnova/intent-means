@@ -54,6 +54,7 @@ export {
   evaluateScopeGate,
   filesFingerprintSha256,
   reviewSurfaceSatisfies,
+  verdictMeetsReviewSurface,
 } from './scope-gate.js';
 export {
   detectCrossLaneVocabularyDrift,

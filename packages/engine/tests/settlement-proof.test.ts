@@ -147,6 +147,16 @@ describe('settlement is bound to the proven contender and its verdict SHA', () =
     expect(decision.contenders.map((item) => item.proof_attached)).toEqual([true, false]);
   });
 
+  it('locks constraint-only settlement after a web fail until another worn pass', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(true);
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE, 'fail', 'web_reviewed');
+    expect((await view(id)).settle_unlocked).toBe(false);
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(true);
+  });
+
   it('attributes a pass on contender 2 to contender 2 only, and it settles', async () => {
     const id = await openDecision();
     await verdict('constraint', 'CON-CLIN-03', SHA_TWO);
