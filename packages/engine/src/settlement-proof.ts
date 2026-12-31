@@ -8,6 +8,7 @@ import {
   type IntentSnapshot,
   pathTreeSha,
   reviewSurfaceSatisfies,
+  verdictMeetsReviewSurface,
 } from '@intentmeans/kernel';
 import { asNumber, asNumberOrNull, asString, asStringOrNull } from './json.js';
 import { isLegacyNullReviewSurface } from './review-surface.js';
@@ -135,9 +136,14 @@ export function createSettlementProver(input: ProofInput) {
         (item) => item.id === decision.outcome_id,
       )?.requires_review_surface;
       const meetsOutcomeSurface = (row: Row): boolean =>
-        reviewSurfaceSatisfies(outcomeSurface, asStringOrNull(row.review_surface), {
-          legacyNull: isLegacyNullReviewSurface(row.at, legacyCutoff),
-        });
+        verdictMeetsReviewSurface(
+          asString(row.result),
+          outcomeSurface,
+          asStringOrNull(row.review_surface),
+          {
+            legacyNull: isLegacyNullReviewSurface(row.at, legacyCutoff),
+          },
+        );
 
       const watchTreeShaByConstraint: Record<string, string> = {};
       for (const constraint of known) {
