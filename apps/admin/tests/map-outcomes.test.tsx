@@ -7,7 +7,7 @@ function makeState({
   outcomes,
 }: {
   purpose?: string;
-  outcomes?: Array<{ id: string; observable: string; proof?: string }>;
+  outcomes?: Array<{ id: string; observable: string; proof?: string; status?: string }>;
 }) {
   return {
     project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
@@ -206,5 +206,99 @@ describe('state map outcomes', () => {
     expect(within(card).queryByTestId('struck-verdict-stamp')).toBeNull();
     expect(proof.className).not.toMatch(/green|stamp|unsealed|sealed/);
     expect(within(proof).queryByTestId('unsealed-socket')).toBeNull();
+  });
+
+  it('shows each supplied outcome status beside its own outcome and treats achieved and retired proof as historical criteria', async () => {
+    renderMap(
+      makeState({
+        outcomes: [
+          {
+            id: 'O-ACTIVE',
+            observable: 'Active outcome needs fresh proof.',
+            proof: 'Active proof must be demonstrated before settlement.',
+            status: 'active',
+          },
+          {
+            id: 'O-ACHIEVED',
+            observable: 'Achieved outcome was already demonstrated.',
+            proof: 'Achieved proof recorded when the outcome was met.',
+            status: 'achieved',
+          },
+          {
+            id: 'O-RETIRED',
+            observable: 'Retired outcome no longer applies.',
+            proof: 'Retired proof kept for historical context only.',
+            status: 'retired',
+          },
+          {
+            id: 'O-LEGACY',
+            observable: 'Legacy outcome has no status field.',
+            proof: 'Legacy proof still reads as required.',
+          },
+        ],
+      }),
+    );
+
+    const card = await screen.findByTestId('state-map-outcomes');
+    const items = within(card).getAllByTestId('state-map-outcome');
+    expect(items).toHaveLength(4);
+    const [active, achieved, retired, legacy] = items as [
+      HTMLElement,
+      HTMLElement,
+      HTMLElement,
+      HTMLElement,
+    ];
+
+    // Each supplied status is plain text scoped to its own outcome.
+    expect(within(active).getByTestId('state-map-outcome-status')).toHaveTextContent(
+      'Status: active',
+    );
+    expect(within(achieved).getByTestId('state-map-outcome-status')).toHaveTextContent(
+      'Status: achieved',
+    );
+    expect(within(retired).getByTestId('state-map-outcome-status')).toHaveTextContent(
+      'Status: retired',
+    );
+    expect(within(legacy).queryByTestId('state-map-outcome-status')).toBeNull();
+    expect(achieved).not.toHaveTextContent('Status: active');
+    expect(retired).not.toHaveTextContent('Status: achieved');
+    expect(active).not.toHaveTextContent('Status: retired');
+
+    // Active keeps required proof; legacy missing status keeps that display.
+    const activeProof = within(active).getByTestId('state-map-outcome-proof');
+    expect(activeProof).toHaveTextContent('REQUIRED PROOF');
+    expect(activeProof).not.toHaveTextContent('HISTORICAL CRITERIA');
+    const legacyProof = within(legacy).getByTestId('state-map-outcome-proof');
+    expect(legacyProof).toHaveTextContent('REQUIRED PROOF');
+    expect(legacyProof).not.toHaveTextContent('HISTORICAL CRITERIA');
+
+    // Achieved and retired proof is historical criteria, never outstanding work.
+    for (const [item, proofText] of [
+      [achieved, 'Achieved proof recorded when the outcome was met.'],
+      [retired, 'Retired proof kept for historical context only.'],
+    ] as const) {
+      const proof = within(item).getByTestId('state-map-outcome-proof');
+      expect(proof).toHaveTextContent('HISTORICAL CRITERIA');
+      expect(proof).toHaveTextContent(proofText);
+      expect(proof).not.toHaveTextContent('REQUIRED PROOF');
+    }
+
+    // Status sits beside its outcome and proof sits beneath both.
+    const achievedText = achieved.textContent ?? '';
+    expect(achievedText.indexOf('O-ACHIEVED')).toBeLessThan(
+      achievedText.indexOf('Status: achieved'),
+    );
+    expect(achievedText.indexOf('Status: achieved')).toBeLessThan(
+      achievedText.indexOf('HISTORICAL CRITERIA'),
+    );
+
+    // Historical proof stays plain text: no green, stamp, seal, or socket chrome.
+    expect(card.className).not.toContain('green');
+    expect(within(card).queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(within(achieved).queryByTestId('unsealed-socket')).toBeNull();
+    expect(within(retired).queryByTestId('unsealed-socket')).toBeNull();
+    for (const proof of within(card).getAllByTestId('state-map-outcome-proof')) {
+      expect(proof.className).not.toMatch(/green|stamp|unsealed|sealed/);
+    }
   });
 });
