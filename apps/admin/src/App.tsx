@@ -551,24 +551,36 @@ function MapPage({ state }: { state: ConsoleState | null }) {
         <div className="card" data-testid="co-change-warnings" style={{ marginTop: 12 }}>
           <div className="kicker">PR SCOPE · CO-CHANGE ADVISORY</div>
           {warningPrs.flatMap((pr) =>
-            (pr.blast_radius?.co_change_warnings ?? []).map((warning) => (
-              <div
-                key={`${pr.github_repo_id}-${pr.pr_number}-${warning.pair_id}`}
-                data-testid="co-change-warning-row"
-                style={{ marginTop: 8 }}
-              >
-                <p>
-                  <strong>PR #{pr.pr_number}</strong>{' '}
-                  <span className="mono">{pullRequestRepoLabel(pr)}</span>{' '}
-                  <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
-                </p>
-                <p className="mono">Pair: {warning.label}</p>
-                <p className="mono">Touched: {warning.touched_paths.join(' · ')}</p>
-                <p className="mono">
-                  Missing counterparts: {warning.missing_counterparts.join(' · ')}
-                </p>
-              </div>
-            )),
+            (pr.blast_radius?.co_change_warnings ?? []).map((warning) => {
+              const rationale = warning.rationale.trim();
+              const parityTestPaths = warning.parity_test_paths.filter(
+                (path) => path.trim().length > 0,
+              );
+              return (
+                <div
+                  key={`${pr.github_repo_id}-${pr.pr_number}-${warning.pair_id}`}
+                  data-testid="co-change-warning-row"
+                  style={{ marginTop: 8 }}
+                >
+                  <p>
+                    <strong>PR #{pr.pr_number}</strong>{' '}
+                    <span className="mono">{pullRequestRepoLabel(pr)}</span>{' '}
+                    <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
+                  </p>
+                  <p className="mono">Pair: {warning.label}</p>
+                  <p className="mono">Touched: {warning.touched_paths.join(' · ')}</p>
+                  <p className="mono">
+                    Missing counterparts: {warning.missing_counterparts.join(' · ')}
+                  </p>
+                  {rationale ? <p className="mono">Rationale: {rationale}</p> : null}
+                  {parityTestPaths.map((path) => (
+                    <p key={path} className="mono">
+                      Parity test: {path}
+                    </p>
+                  ))}
+                </div>
+              );
+            }),
           )}
         </div>
       ) : null}
