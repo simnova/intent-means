@@ -842,8 +842,12 @@ async function createPrincipal(
     role === 'owner' ? 'own' : role === 'delegated_closer' ? 'cls' : 'wrk',
   );
   return runtime.db.transaction(async (tx) => {
-    await tx.query(
-      `INSERT INTO principals (project_id, id, role, github_user_id, closer_scope) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+    // The unique index decides, so two simultaneous requests cannot both pass.
+    const inserted = await tx.query(
+      `INSERT INTO principals (project_id, id, role, github_user_id, closer_scope) VALUES ($1, $2, $3, $4, $5::jsonb)
+       ON CONFLICT (project_id, github_user_id)
+         WHERE role IN ('owner', 'delegated_closer') AND revoked_at IS NULL
+       DO NOTHING RETURNING id`,
       [
         principal.projectId,
         principalId,
@@ -852,6 +856,12 @@ async function createPrincipal(
         closerScope ? JSON.stringify(closerScope) : null,
       ],
     );
+    if (inserted.length === 0) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'GitHub user already has an active owner or delegated_closer principal in this project',
+      );
+    }
     const issued =
       body.issue_token === false
         ? null
