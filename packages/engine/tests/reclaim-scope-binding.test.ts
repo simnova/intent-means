@@ -460,4 +460,67 @@ describe('re-claim keeps a branch scope bound to its original outcome and decisi
     expect(closed?.outcome_id).toBe('O-1');
     expect(closed?.holder_id).toBe(workerId);
   });
+
+  it('stores external_ref on a same-holder re-claim and keeps it when omitted or null', async () => {
+    const first = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/external-ref',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+      external_ref: 'PC-1',
+    });
+    expect(first.status).toBe(200);
+    await seedOpenPr('wt/external-ref');
+
+    // Update external_ref; this is informational and must not re-queue PR eval.
+    const updated = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/external-ref',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+      external_ref: 'PC-2',
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.updated).toBe(true);
+
+    const row = await openScope('wt/external-ref');
+    expect(row.external_ref).toBe('PC-2');
+
+    const pr = await prRow();
+    expect(pr.needs_eval).toBe(false);
+    expect(Number(pr.eval_generation)).toBe(7);
+
+    // A peer sees the new ref in active_work.
+    const capsule = await call(
+      'get_intent_context',
+      { github_repo_id: 11, paths: ['src/a/file.ts'] },
+      worker2Token,
+    );
+    expect(capsule.status).toBe(200);
+    const active = capsule.body.active_work as Array<Record<string, unknown>>;
+    const peer = active.find((entry) => entry.branch === 'wt/external-ref');
+    expect(peer?.external_ref).toBe('PC-2');
+    expect(peer?.mine).toBe(false);
+
+    // Omitting external_ref keeps the stored value.
+    const omitted = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/external-ref',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+    });
+    expect(omitted.status).toBe(200);
+    expect((await openScope('wt/external-ref')).external_ref).toBe('PC-2');
+
+    // Explicit null also keeps the stored value.
+    const nulled = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/external-ref',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+      external_ref: null,
+    });
+    expect(nulled.status).toBe(200);
+    expect((await openScope('wt/external-ref')).external_ref).toBe('PC-2');
+  });
 });
