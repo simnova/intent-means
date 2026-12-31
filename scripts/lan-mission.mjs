@@ -231,17 +231,30 @@ function hierarchyPath(dataDir) {
 
 function loadHierarchy(dataDir) {
   const raw = readJsonFile(hierarchyPath(dataDir), null);
-  const base = { version: HIERARCHY_VERSION, nodes: {}, taskLinks: {}, snapshots: {} };
+  const base = {
+    version: HIERARCHY_VERSION,
+    approvals: [],
+    nodes: {},
+    taskLinks: {},
+    snapshots: {},
+  };
   if (!isRecord(raw)) return base;
   const nodes = isRecord(raw.nodes) ? raw.nodes : {};
   const taskLinks = isRecord(raw.taskLinks) ? raw.taskLinks : {};
   const snapshots = isRecord(raw.snapshots) ? raw.snapshots : {};
-  return { version: HIERARCHY_VERSION, nodes, taskLinks, snapshots };
+  return {
+    version: HIERARCHY_VERSION,
+    nodes,
+    taskLinks,
+    snapshots,
+    approvals: Array.isArray(raw.approvals) ? raw.approvals : [],
+  };
 }
 
 function saveHierarchy(dataDir, hierarchy) {
   writeJsonAtomic(hierarchyPath(dataDir), {
     version: HIERARCHY_VERSION,
+    approvals: hierarchy.approvals,
     nodes: hierarchy.nodes ?? {},
     taskLinks: hierarchy.taskLinks ?? {},
     snapshots: hierarchy.snapshots ?? {},
@@ -260,7 +273,10 @@ function normalizeStoredNode(raw, idHint) {
   const parentId =
     typeof parentIdRaw === 'string' && parentIdRaw.trim() !== '' ? parentIdRaw.trim() : null;
   const status =
-    raw.status === 'proposed' || raw.status === 'retired' || raw.status === 'recorded'
+    raw.status === 'approved' ||
+    raw.status === 'proposed' ||
+    raw.status === 'retired' ||
+    raw.status === 'recorded'
       ? raw.status
       : 'proposed';
   const sources = Array.isArray(raw.sources)
@@ -286,6 +302,9 @@ function normalizeStoredNode(raw, idHint) {
     projects: asStringArray(raw.projects).slice(0, 100),
     sources,
     status,
+    ...(status === 'approved'
+      ? { approvedAt: asString(raw.approvedAt), approvedBy: asString(raw.approvedBy) }
+      : {}),
     createdAt: asString(raw.createdAt) ?? nowIso(),
     updatedAt: asString(raw.updatedAt) ?? nowIso(),
   };
@@ -311,7 +330,7 @@ function authenticate(dataDir, req) {
   const presentedHash = sha256Hex(match[1].trim());
   const { ownerTokenHash, nodes } = getAuthInfo(dataDir);
   if (ownerTokenHash && safeEqual(presentedHash, ownerTokenHash)) {
-    return { role: 'owner', nodeId: 'owner' };
+    return { role: 'owner', nodeId: 'owner', isOwner: true };
   }
   for (const node of nodes) {
     if (!isRecord(node)) continue;
@@ -954,12 +973,12 @@ function collectSuccessCriteria(node) {
 }
 
 function formatChainItem(node) {
-  const proposed = !node.derived && (node.status ?? 'proposed') !== 'recorded';
+  const showStatus = !node.derived && (node.status ?? 'proposed') !== 'recorded';
   return {
     id: node.id,
     level: node.level,
     title: nodeOneLine(node),
-    ...(proposed ? { status: node.status ?? 'proposed' } : {}),
+    ...(showStatus ? { status: node.status ?? 'proposed' } : {}),
     ...(node.parentOverlay ? { parentOverlayStatus: node.parentOverlayStatus ?? 'proposed' } : {}),
   };
 }
@@ -967,8 +986,8 @@ function formatChainItem(node) {
 function chainItemSuffix(item) {
   const parts = [];
   if (item.status) parts.push(item.status);
-  if (item.parentOverlayStatus) parts.push('parent link ' + item.parentOverlayStatus);
-  return parts.length ? ' (' + parts.join(', ') + ')' : '';
+  if (item.parentOverlayStatus) parts.push(`parent link ${item.parentOverlayStatus}`);
+  return parts.length ? ` (${parts.join(', ')})` : '';
 }
 
 function buildBrief({ projectId, task, resolution, mergedNodes }) {
@@ -1163,6 +1182,9 @@ function nodeToApi(node) {
     projects: Array.isArray(node.projects) ? node.projects : [],
     sources: Array.isArray(node.sources) ? node.sources : [],
     status: node.status ?? (node.derived ? 'recorded' : 'proposed'),
+    ...(node.status === 'approved'
+      ? { approvedBy: node.approvedBy, approvedAt: node.approvedAt }
+      : {}),
     derived: node.derived === true,
     ...(node.modelProjectId ? { modelProjectId: node.modelProjectId } : {}),
     ...(node.intentVersion !== undefined ? { intentVersion: node.intentVersion } : {}),
@@ -1209,6 +1231,15 @@ function matchRoute(method, segments) {
     rest[3] === 'hierarchy'
   ) {
     return { kind: 'hierarchy', projectId: decodeURIComponent(rest[1]) };
+  }
+  if (
+    method === 'POST' &&
+    rest.length === 4 &&
+    rest[0] === 'intents' &&
+    rest[1] === 'nodes' &&
+    rest[3] === 'approve'
+  ) {
+    return { kind: 'approve-node', nodeId: decodeURIComponent(rest[2]) };
   }
   // PUT /api/lan/intents/nodes/:id
   if (
@@ -1276,7 +1307,7 @@ function matchTaskCreate(method, segments) {
   return null;
 }
 
-async function handleHierarchy(server, req, res, dataDir, projectId) {
+async function handleHierarchy(server, req, res, dataDir, projectId, principal) {
   const summaries = await loadModelSummariesForProjects(server, req, [projectId], dataDir);
   const { hierarchy, merged } = mergeHierarchy(dataDir, summaries);
   // Ensure no cycle is exposed: if any node's parent chain cycles, break it in the response (defensive)
@@ -1293,6 +1324,7 @@ async function handleHierarchy(server, req, res, dataDir, projectId) {
   sendJson(res, 200, {
     projectId,
     nodes,
+    canApprove: principal.isOwner === true,
     taskLinks: hierarchy.taskLinks ?? {},
   });
 }
@@ -1330,7 +1362,7 @@ function validateNodePayload(body, nodeId) {
   }
   const id = asString(body.id) ?? nodeId;
   if (!id?.trim()) return { error: 'node id is required' };
-  if (id !== nodeId) return { error: 'node id in body must match path' };
+  if (id !== nodeId || id !== id.trim()) return { error: 'node id in body must match path' };
   const sources = Array.isArray(body.sources) ? body.sources : undefined;
   if (sources !== undefined) {
     for (const s of sources) {
@@ -1358,6 +1390,34 @@ function validateNodePayload(body, nodeId) {
         .slice(0, 50),
     },
   };
+}
+
+function handleApproveNode(req, res, dataDir, nodeId, principal) {
+  req.resume();
+  if (!principal.isOwner) return sendJson(res, 403, { error: 'OWNER_REQUIRED' });
+  // Commit the transition and its audit record in one atomic hierarchy write.
+  const hierarchy = loadHierarchy(dataDir);
+  const raw = hierarchy.nodes[nodeId];
+  const node = normalizeStoredNode(raw, nodeId);
+  if (!node) return sendJson(res, 404, { error: 'UNKNOWN_NODE' });
+  if (node.level !== 'nested' || raw.status !== 'proposed' || raw.parentOverlayOnly) {
+    return sendJson(res, 409, { error: 'NOT_PROPOSED_NESTED_NODE' });
+  }
+  const expected = req.headers['if-match'];
+  if (expected && expected !== JSON.stringify(node.updatedAt)) {
+    return sendJson(res, 412, { error: 'PROPOSAL_CHANGED' });
+  }
+  const approval = { approvedBy: principal.nodeId, approvedAt: nowIso() };
+  const approved = { ...raw, ...approval, status: 'approved', updatedAt: approval.approvedAt };
+  hierarchy.nodes[nodeId] = approved;
+  hierarchy.approvals.push({
+    nodeId,
+    previousStatus: node.status,
+    newStatus: approved.status,
+    ...approval,
+  });
+  saveHierarchy(dataDir, hierarchy);
+  sendJson(res, 200, { ok: true, node: nodeToApi(normalizeStoredNode(approved, nodeId)) });
 }
 
 async function handlePutNode(server, req, res, dataDir, nodeId, principal) {
@@ -1450,10 +1510,13 @@ async function handlePutNode(server, req, res, dataDir, nodeId, principal) {
         proposedRole: principal?.role ?? null,
       };
 
-  const next = loadHierarchy(dataDir); // reload fresh
   // re-check cycle on fresh graph
   const freshSummaries = await loadModelSummariesForProjects(server, req, projectIds, dataDir);
-  const { merged: freshMerged } = mergeHierarchy(dataDir, freshSummaries);
+  const { hierarchy: next, merged: freshMerged } = mergeHierarchy(dataDir, freshSummaries);
+  if (next.nodes[nodeId]?.status === 'approved') {
+    sendJson(res, 409, { error: 'APPROVED_NODE' });
+    return { bodyConsumed: true };
+  }
   const prospective2 = { ...freshMerged, [nodeId]: { ...(freshMerged[nodeId] ?? {}), ...node } };
   if (freshMerged[nodeId]?.derived && !overlayOnly) {
     sendJson(res, 409, {
@@ -1739,7 +1802,8 @@ async function handleNotifyChanges(server, req, res, dataDir, projectId) {
   next.snapshots.__initialized = true;
   next.snapshots.__lastProject = projectId;
   next.snapshots.__lastRunAt = nowIso();
-  saveHierarchy(dataDir, next);
+  // Directive delivery yielded to concurrent approvals and links.
+  saveHierarchy(dataDir, { ...loadHierarchy(dataDir), snapshots: next.snapshots });
 
   sendJson(res, 200, {
     ok: true,
@@ -2105,6 +2169,17 @@ export function attachMissionBriefs(server, { dataDir }) {
       const method = (req.method ?? 'GET').toUpperCase();
       const segments = getPathSegments(url);
 
+      if (method === 'GET' && url.pathname === '/admin/intents') {
+        const page = readFileSync(new URL('./lan-mission-admin.html', import.meta.url));
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy':
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'",
+        });
+        res.end(page);
+        return;
+      }
+
       // Our explicit routes
       const route = matchRoute(method, segments);
       if (route) {
@@ -2116,7 +2191,10 @@ export function attachMissionBriefs(server, { dataDir }) {
               await handleTaskBrief(server, req, res, dataDir, route.projectId, route.taskId, url);
               return;
             case 'hierarchy':
-              await handleHierarchy(server, req, res, dataDir, route.projectId);
+              await handleHierarchy(server, req, res, dataDir, route.projectId, principal);
+              return;
+            case 'approve-node':
+              handleApproveNode(req, res, dataDir, route.nodeId, principal);
               return;
             case 'put-node':
               await handlePutNode(server, req, res, dataDir, route.nodeId, principal);

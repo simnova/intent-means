@@ -763,6 +763,8 @@ describe('machine slot coordination', () => {
   });
 
   it('supports reentrant nested slots and propagates held env to child processes', async () => {
+    // The pre-commit heavy slot can already have set a concurrency limit.
+    const initialConcurrency = process.env.TURBO_CONCURRENCY ?? 'unset';
     const root = path.join(makeTmpRoot(), 'locks');
     const options = {
       lockRoot: root,
@@ -798,7 +800,7 @@ describe('machine slot coordination', () => {
           "process.stdout.write([process.env.INTENTMEANS_SLOT_HELD_HEAVY, process.env.OPENCLINXR_HEAVY_SLOT_HELD, process.env.TURBO_CONCURRENCY ?? 'unset'].join('|'))",
           process.env,
         );
-        expect(output).toBe('1|1|unset');
+        expect(output).toBe(`1|1|${initialConcurrency}`);
       },
       options,
     );
