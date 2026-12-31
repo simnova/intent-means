@@ -125,7 +125,13 @@ export type ConsoleState = {
     // The one contender settlement may name, and the SHA its human proof covers.
     settleable_contender_id: string | null;
     verified_head_sha: string | null;
-    verdict?: { winner_id?: string; rationale?: string } | null;
+    verdict?: {
+      winner_id?: string;
+      rationale?: string;
+      head_sha?: string | null;
+      review_surface?: string | null;
+      environment_tier?: string | null;
+    } | null;
     current_head_sha: string | null;
     constraint_ids: string[];
     contenders: Array<{

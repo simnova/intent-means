@@ -1947,8 +1947,25 @@ function SettlePage({
     (hasExplicitDecisionParam ? undefined : (pinnedDecision ?? defaultDecision(decisions)));
   const target = settlementTarget(decision);
   const kind = settlementKind(state, decision);
-  const sealed = decision?.status === 'certified' || target !== null;
+  const certifiedVerdictSha =
+    decision?.status === 'certified' ? (decision.verdict?.head_sha?.trim() ?? '') : '';
+  const hasCertifiedVerdictSha = certifiedVerdictSha.length > 0;
+  const sealed = target !== null || (decision?.status === 'certified' && hasCertifiedVerdictSha);
+  const certifiedMissingSha = decision?.status === 'certified' && !hasCertifiedVerdictSha;
   const retired = retiredVerdict(decision);
+  const verdictReviewSurface = target
+    ? target.contender.human_verdict?.review_surface
+    : decision?.verdict?.review_surface;
+  const verdictEnvironmentTier = target
+    ? target.contender.human_verdict?.environment_tier
+    : decision?.verdict?.environment_tier;
+  const verdictTitle =
+    verdictReviewSurface === 'web_reviewed'
+      ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+      : 'SEALED · HUMAN VERDICT';
+  const verdictMeta = target
+    ? `${target.contender.id} · SHA ${target.headSha.slice(0, 7)}`
+    : `${decision?.verdict?.winner_id ?? decision?.id ?? ''} · SHA ${certifiedVerdictSha.slice(0, 7)}`;
   const rationale = target
     ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
     : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
@@ -2178,7 +2195,9 @@ function SettlePage({
               <p>
                 Human verdict: {retired.result.toUpperCase()} · {retired.rationale}
               </p>
-            ) : decision.status === 'retired' ? null : (
+            ) : decision.status === 'retired' ? null : certifiedMissingSha ? (
+              <p>Reviewed SHA is unavailable.</p>
+            ) : (
               <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
             )}
             <p>Durable Intent: Unchanged · Locked in Carbon</p>
@@ -2220,12 +2239,23 @@ function SettlePage({
               </div>
             ) : decision.status === 'retired' ? (
               <p data-testid="retired-entry">This Decision was retired.</p>
+            ) : certifiedMissingSha ? (
+              <p data-testid="verdict-sha-unavailable">Reviewed SHA is unavailable.</p>
             ) : sealed ? (
-              <StruckVerdictStamp
-                title="SEALED · HUMAN VERDICT"
-                quote={rationale}
-                meta={target?.contender.id ?? decision.verdict?.winner_id ?? decision.id}
-              />
+              <>
+                <StruckVerdictStamp title={verdictTitle} quote={rationale} meta={verdictMeta} />
+                <ReviewSurfaceBadge
+                  reviewSurface={
+                    verdictReviewSurface as
+                      | 'web_reviewed'
+                      | 'headset_worn'
+                      | 'automated'
+                      | null
+                      | undefined
+                  }
+                  environmentTier={verdictEnvironmentTier}
+                />
+              </>
             ) : (
               <UnsealedSocket>
                 Charter entry stays unsealed until human proof is attached.
