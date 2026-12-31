@@ -1700,8 +1700,17 @@ function OwnerPage({
   const decision = selectedDecision(decisions, selectedId);
   const target = settlementTarget(decision);
   const [pendingDecisionId, setPendingDecisionId] = useState<string | null>(null);
-  const [error, setError] = useState<{ decisionId: string; message: string } | null>(null);
-  const activeError = error && error.decisionId === decision?.id ? error.message : null;
+  // Scoped by project and Decision: a late failure belongs to the submitted
+  // project's Decision, never to a same-numbered Decision in another project.
+  const [error, setError] = useState<{
+    projectId: string;
+    decisionId: string;
+    message: string;
+  } | null>(null);
+  const activeError =
+    error && error.projectId === state?.project.id && error.decisionId === decision?.id
+      ? error.message
+      : null;
   const proofBlockedReason = proofRequestBlockedReason(decision);
   // A saved proof request is confirmed only against the project and Decision it
   // was recorded for; any other selection, project, or settled Decision shows
@@ -1724,11 +1733,16 @@ function OwnerPage({
     if (!decisionId || !projectId || pendingDecisionId || proofBlockedReason !== null) {
       return;
     }
-    setError((current) => (current?.decisionId === decisionId ? null : current));
+    setError((current) =>
+      current?.projectId === projectId && current?.decisionId === decisionId ? null : current,
+    );
     // A retry supersedes the earlier confirmation until both operations succeed again.
-    setConfirmedRequest((current) => (current?.decisionId === decisionId ? null : current));
+    setConfirmedRequest((current) =>
+      current?.projectId === projectId && current?.decisionId === decisionId ? null : current,
+    );
     if (!token) {
       setError({
+        projectId,
         decisionId,
         message: 'Owner credential unavailable for the selected project.',
       });
@@ -1749,6 +1763,7 @@ function OwnerPage({
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Request human proof failed';
       setError({
+        projectId,
         decisionId,
         message: recorded
           ? `Human proof request for ${decisionId} was recorded, but only the refresh failed: ${message}`
@@ -2061,6 +2076,10 @@ function settlementProvenance(state: ConsoleState | null): string {
   return parts.join(' · ');
 }
 
+function decisionKey(projectId: string, decisionId: string) {
+  return `${projectId}\0${decisionId}`;
+}
+
 function SettlePage({
   state,
   token,
@@ -2085,12 +2104,15 @@ function SettlePage({
   // Holds a just-recorded decision until its ?decision= navigation lands, so
   // the post-submit reload cannot briefly default to another Decision.
   // Explicit picker selections clear it and write the URL instead.
-  const [pinnedId, setPinnedId] = useState<string | null>(null);
+  // Scoped by project and Decision: IDs are per-project, so a pin from one
+  // project must not select or style the other project's same-numbered Decision.
+  const [pinnedId, setPinnedId] = useState<{ projectId: string; decisionId: string } | null>(null);
   const decisions = state?.decisions ?? [];
+  const projectId = state?.project.id ?? null;
   const matchedDecision = decisions.find((item) => item.id === selectedId) ?? null;
   const pinnedDecision =
-    !hasExplicitDecisionParam && pinnedId
-      ? (decisions.find((item) => item.id === pinnedId) ?? null)
+    !hasExplicitDecisionParam && pinnedId && pinnedId.projectId === projectId
+      ? (decisions.find((item) => item.id === pinnedId.decisionId) ?? null)
       : null;
   const explicitSelectionUnavailable =
     hasExplicitDecisionParam && decisions.length > 0 && matchedDecision === null;
@@ -2121,9 +2143,14 @@ function SettlePage({
   const rationale = target
     ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
     : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
-  // Scoped by Decision: a late failure belongs to the submitted Decision,
-  // never to whatever the owner has since navigated to.
-  const [error, setError] = useState<{ decisionId: string; message: string } | null>(null);
+  // Scoped by project and Decision: IDs are per-project, so a late failure or
+  // recorded state belongs to the submitted project's Decision, never to a
+  // same-numbered Decision in another project.
+  const [error, setError] = useState<{
+    projectId: string;
+    decisionId: string;
+    message: string;
+  } | null>(null);
   // A failed console refresh must not erase earlier successful writes: the
   // mounted view remembers every recorded Decision, not just the latest one.
   const [recordedIds, setRecordedIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -2143,9 +2170,20 @@ function SettlePage({
   }, []);
 
   const currentDecisionId = decision?.id ?? null;
-  const activeError = error && decision && error.decisionId === decision.id ? error.message : null;
-  const previousDecisionIdRef = useRef<string | null>(null);
+  const activeError =
+    error &&
+    decision &&
+    projectId &&
+    error.projectId === projectId &&
+    error.decisionId === decision.id
+      ? error.message
+      : null;
+  const previousSelectionRef = useRef<{ projectId: string | null; decisionId: string | null }>({
+    projectId: null,
+    decisionId: null,
+  });
   const currentDecisionIdRef = useRef<string | null>(null);
+  const currentProjectIdRef = useRef<string | null>(null);
   // A picker pick clears the review choice synchronously; this also covers
   // selection changes from back/forward navigation or another shared link.
   // The scoped error is kept: it reappears under its own Decision, not B's.
@@ -2153,14 +2191,16 @@ function SettlePage({
   // gap after Back in which a finishing settlement rewrote the URL to A.
   useLayoutEffect(() => {
     currentDecisionIdRef.current = currentDecisionId;
-  }, [currentDecisionId]);
+    currentProjectIdRef.current = projectId;
+  }, [currentDecisionId, projectId]);
   useEffect(() => {
-    if (previousDecisionIdRef.current === currentDecisionId) {
+    const previous = previousSelectionRef.current;
+    if (previous.projectId === projectId && previous.decisionId === currentDecisionId) {
       return;
     }
-    previousDecisionIdRef.current = currentDecisionId;
+    previousSelectionRef.current = { projectId, decisionId: currentDecisionId };
     setReviewSurfaceChoice(null);
-  }, [currentDecisionId]);
+  }, [currentDecisionId, projectId]);
 
   function pickDecision(decisionId: string) {
     if (submittingRef.current) {
@@ -2184,16 +2224,23 @@ function SettlePage({
 
   async function recordCharter() {
     const decisionId = decision?.id;
+    const projectIdForSubmit = state?.project.id;
+    const submitKey =
+      decisionId && projectIdForSubmit ? decisionKey(projectIdForSubmit, decisionId) : null;
     if (
       submittingRef.current ||
-      (decisionId != null && submittedDecisionIdsRef.current.has(decisionId))
+      (submitKey != null && submittedDecisionIdsRef.current.has(submitKey))
     ) {
       return;
     }
     submittingRef.current = true;
     setSubmitting(true);
-    if (decisionId) {
-      setError((current) => (current?.decisionId === decisionId ? null : current));
+    if (decisionId && projectIdForSubmit) {
+      setError((current) =>
+        current?.projectId === projectIdForSubmit && current?.decisionId === decisionId
+          ? null
+          : current,
+      );
     }
     let submitted = false;
     try {
@@ -2202,6 +2249,9 @@ function SettlePage({
       }
       if (!decision || !target) {
         throw new Error('No contender holds a passing human verdict for its current head.');
+      }
+      if (!projectIdForSubmit) {
+        throw new Error('Project unavailable for the selected Decision.');
       }
       if (!reviewSurfaceChoice) {
         throw new Error(
@@ -2227,15 +2277,22 @@ function SettlePage({
         review_surface: reviewSurfaceChoice,
       });
       submitted = true;
-      submittedDecisionIdsRef.current.add(decision.id);
-      setRecordedIds((current) => new Set(current).add(decision.id));
+      submittedDecisionIdsRef.current.add(decisionKey(projectIdForSubmit, decision.id));
+      setRecordedIds((current) =>
+        new Set(current).add(decisionKey(projectIdForSubmit, decision.id)),
+      );
       // Without ?decision= the reload would otherwise move to another Decision.
       // But a late completion must not rewrite a selection the owner has since
-      // moved to (e.g. Back to an earlier ?decision=): only pin the URL and
-      // clear the review choice while the submitted Decision is still shown.
+      // moved to (e.g. Back to an earlier ?decision=, or a project switch to a
+      // same-numbered Decision): only pin the URL and clear the review choice
+      // while the submitted project's Decision is still shown.
       // Writing the URL after the owner left would pull them back to this page.
-      if (mountedRef.current && currentDecisionIdRef.current === decision.id) {
-        setPinnedId(decision.id);
+      if (
+        mountedRef.current &&
+        currentProjectIdRef.current === projectIdForSubmit &&
+        currentDecisionIdRef.current === decision.id
+      ) {
+        setPinnedId({ projectId: projectIdForSubmit, decisionId: decision.id });
         setSearchParams(
           (previousParams) => {
             const nextParams = new URLSearchParams(previousParams);
@@ -2249,8 +2306,9 @@ function SettlePage({
       await onDone();
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Charter record failed';
-      if (decisionId) {
+      if (decisionId && projectIdForSubmit) {
         setError({
+          projectId: projectIdForSubmit,
           decisionId,
           message: submitted ? `Charter recorded, but refresh failed: ${message}` : message,
         });
@@ -2349,7 +2407,7 @@ function SettlePage({
                   tone="go"
                   disabled={
                     submitting ||
-                    recordedIds.has(decision.id) ||
+                    (projectId != null && recordedIds.has(decisionKey(projectId, decision.id))) ||
                     !target ||
                     !kind ||
                     !reviewSurfaceChoice
@@ -2358,7 +2416,8 @@ function SettlePage({
                 >
                   CONFIRM & RECORD IN CHARTER
                 </ThrowSwitch>
-                {recordedIds.has(decision.id) || decision.status === 'certified' ? (
+                {(projectId != null && recordedIds.has(decisionKey(projectId, decision.id))) ||
+                decision.status === 'certified' ? (
                   <p data-testid="charter-recorded" role="status">
                     {decision.id} recorded in the Living Charter.
                   </p>
