@@ -637,7 +637,15 @@ export async function selectWinner(
     throw new IntentMeansError('VALIDATION_ERROR', 'kind must be in surface.accepted_kinds');
   }
 
-  const winnerId = optionalString(body, 'winner_id') ?? defaultWinnerId(decision);
+  const suppliedWinnerId = optionalString(body, 'winner_id');
+  if (suppliedWinnerId === undefined && decision.contenders.length >= 2) {
+    const valid = decision.contenders.map((contender) => contender.id).join(', ');
+    throw new IntentMeansError(
+      'VALIDATION_ERROR',
+      `winner_id is required when a Decision has multiple contenders (valid: ${valid})`,
+    );
+  }
+  const winnerId = suppliedWinnerId ?? defaultWinnerId(decision);
   const winner = findContender(decision, winnerId);
   if (!winner) {
     throw new IntentMeansError('VALIDATION_ERROR', 'unknown winner_id');
