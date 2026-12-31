@@ -194,6 +194,22 @@ describe('closer review binds to the selected PR', () => {
     expect(screen.getByTestId('cover-C-ONE')).not.toBeChecked();
   });
 
+  it('names each coverage control by constraint so screen readers can distinguish them', async () => {
+    const user = renderAt('/closer');
+    await user.click(await screen.findByTestId('closer-pr-2-7'));
+
+    const one = screen.getByRole('checkbox', { name: 'I checked this constraint C-ONE' });
+    const two = screen.getByRole('checkbox', { name: 'I checked this constraint C-TWO' });
+    expect(one).not.toBeChecked();
+    expect(two).not.toBeChecked();
+
+    await user.click(one);
+    expect(one).toBeChecked();
+    expect(two).not.toBeChecked();
+
+    expect(screen.getByRole('combobox', { name: 'Evidence kind C-TWO' })).toBeInTheDocument();
+  });
+
   it('needs a ticked constraint and a named kind when several kinds are accepted', async () => {
     const user = renderAt('/closer');
     await user.click(await screen.findByTestId('closer-pr-2-7'));

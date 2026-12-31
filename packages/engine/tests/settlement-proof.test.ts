@@ -28,6 +28,7 @@ type ConsoleDecision = {
   contenders: Array<{
     id: string;
     proof_attached: boolean;
+    current_head_sha: string | null;
     human_verdict: { result: string; head_sha: string | null } | null;
   }>;
 };
@@ -380,6 +381,129 @@ describe('settlement is bound to the proven contender and its verdict SHA', () =
       settle_unlocked: true,
       settleable_contender_id: `${id}:opt-1`,
       verified_head_sha: SHA_ONE,
+    });
+  });
+
+  describe('certified winner head is reported without contender/constraint verdicts', () => {
+    async function certify(refs: string[], winnerIndex: number, headSha: string): Promise<string> {
+      const id = await openDecision(refs);
+      const before = await view(id);
+      await call('select_winner', {
+        decision_id: id,
+        expected_version: before.version,
+        result: 'pass',
+        winner_id: `${id}:opt-${winnerIndex + 1}`,
+        head_sha: headSha,
+        kind: 'trace',
+        rationale: 'Worn session.',
+        review_surface: 'headset_worn',
+      });
+      return id;
+    }
+
+    it("reports the winner's moved PR head and keeps settle locked", async () => {
+      const id = await certify([REF_ONE, REF_TWO], 0, SHA_ONE);
+      await runtime.db.query(
+        `UPDATE pr_evaluations SET head_sha = $1 WHERE project_id = $2 AND pr_number = 13`,
+        [SHA_NEW, OPENCLINXR_PROJECT_ID],
+      );
+      const decision = await view(id);
+      const winner = decision.contenders[0];
+      const loser = decision.contenders[1];
+      expect(winner?.current_head_sha).toBe(SHA_NEW);
+      expect(winner?.current_head_sha).not.toBe(SHA_ONE);
+      expect(loser?.current_head_sha).toBeNull();
+      expect(decision).toMatchObject({ ...locked, proof_attached: true });
+    });
+
+    it('reports the moved head from resolveRef when there is no open PR', async () => {
+      const id = await certify([REF_TWO, REF_ONE], 0, SHA_TWO);
+      github.refs.set(`${REPO}:${REF_TWO}`, SHA_NEW);
+      const decision = await view(id);
+      expect(decision.contenders[0]?.current_head_sha).toBe(SHA_NEW);
+      expect(decision.contenders[1]?.current_head_sha).toBeNull();
+      expect(decision).toMatchObject({ ...locked, proof_attached: true });
+    });
+
+    it('reports an unchanged head equal to the certified verdict head', async () => {
+      const id = await certify([REF_ONE, REF_TWO], 0, SHA_ONE);
+      const decision = await view(id);
+      expect(decision.contenders[0]?.current_head_sha).toBe(SHA_ONE);
+      expect(decision.contenders[1]?.current_head_sha).toBeNull();
+      expect(decision).toMatchObject({ ...locked, proof_attached: true });
+    });
+
+    it('returns null current head and still loads when resolveRef fails or is missing', async () => {
+      const id = await certify([REF_TWO, REF_ONE], 0, SHA_TWO);
+      github.failResolveRef = true;
+      const decision = await view(id);
+      expect(decision.contenders[0]?.current_head_sha).toBeNull();
+      expect(decision).toMatchObject({ ...locked, proof_attached: true });
+    });
+
+    it('looks up the winners of several Decisions at the same time', async () => {
+      const refThree = 'feat/contender-three';
+      github.refs.set(`${REPO}:${refThree}`, SHA_NEW);
+      const first = await certify([REF_TWO, REF_ONE], 0, SHA_TWO);
+      const second = await certify([refThree, REF_ONE], 0, SHA_NEW);
+      const original = github.resolveRef.bind(github);
+      const waiting = new Set([REF_TWO, refThree]);
+      let release = () => {};
+      const bothStarted = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      // Each lookup finishes only once the other has started.
+      github.resolveRef = (async (...args: Parameters<typeof original>) => {
+        waiting.delete(String(args[2]));
+        if (waiting.size === 0) {
+          release();
+        }
+        await bothStarted;
+        return original(...args);
+      }) as typeof github.resolveRef;
+      const state = (await call('get_console_state', {})) as { decisions: ConsoleDecision[] };
+      const headOf = (id: string) =>
+        state.decisions.find((item) => item.id === id)?.contenders[0]?.current_head_sha;
+      expect(headOf(first)).toBe(SHA_TWO);
+      expect(headOf(second)).toBe(SHA_NEW);
+    });
+
+    it('makes no resolveRef call for an open/awaiting Decision with no human verdict', async () => {
+      const id = await openDecision([REF_TWO, REF_ONE]);
+      const calls: string[] = [];
+      const original = github.resolveRef.bind(github);
+      github.resolveRef = (async (...args: Parameters<typeof original>) => {
+        calls.push(String(args[2]));
+        return original(...args);
+      }) as typeof github.resolveRef;
+      const before = calls.length;
+      await view(id);
+      const forThisDecision = calls
+        .slice(before)
+        .filter((ref) => ref === REF_TWO || ref === REF_ONE);
+      expect(forThisDecision).toHaveLength(0);
+      const awaiting = await view(id);
+      expect(awaiting.contenders[0]?.current_head_sha).toBeNull();
+      const forThisDecisionAfter = calls
+        .slice(before)
+        .filter((ref) => ref === REF_TWO || ref === REF_ONE);
+      expect(forThisDecisionAfter).toHaveLength(0);
+    });
+
+    it('keeps settle_unlocked false for the certified Decision in every case', async () => {
+      const id = await certify([REF_ONE, REF_TWO], 0, SHA_ONE);
+      await runtime.db.query(
+        `UPDATE pr_evaluations SET head_sha = $1 WHERE project_id = $2 AND pr_number = 13`,
+        [SHA_NEW, OPENCLINXR_PROJECT_ID],
+      );
+      const moved = await view(id);
+      expect(moved.settle_unlocked).toBe(false);
+
+      const id2 = await certify([REF_TWO, REF_ONE], 0, SHA_TWO);
+      github.refs.delete(`${REPO}:${REF_TWO}`);
+      const missing = await view(id2);
+      expect(missing.settle_unlocked).toBe(false);
+      expect(missing.contenders[0]?.current_head_sha).toBeNull();
     });
   });
 });

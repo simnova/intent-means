@@ -77,7 +77,7 @@ export function closerAllowsSurface(principal: AuthPrincipal, surface: string): 
   return principal.closerScope.surfaces.includes(surface);
 }
 
-export function requireRole(principal: AuthPrincipal, roles: PrincipalRole[]): void {
+export function requireRole(principal: Pick<AuthPrincipal, 'role'>, roles: PrincipalRole[]): void {
   if (!roles.includes(principal.role)) {
     throw new IntentMeansError(
       'FORBIDDEN_ROLE',

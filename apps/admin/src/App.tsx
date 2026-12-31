@@ -10,11 +10,14 @@ import {
 } from 'react-router-dom';
 import { AdminPage, AdminProjectPage } from './admin';
 import {
+  type AdminProject,
   type Bootstrap,
   type ConsoleState,
   callTool,
+  fetchAdminProjects,
   fetchBootstrap,
   fetchConsole,
+  fetchMemberConsole,
   fetchSession,
   type PersonaKey,
 } from './api';
@@ -407,6 +410,71 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
       <ProvenanceDrawer>
         <BrandProvenance state={state} />
       </ProvenanceDrawer>
+    </section>
+  );
+}
+
+function AdminLink({ login }: { login: string | undefined }) {
+  return (
+    <p>
+      You are signed in as {login ?? 'GitHub user'}.{' '}
+      <Link to="/admin" data-testid="admin-projects-link">
+        Open Admin
+      </Link>{' '}
+      for your projects.
+    </p>
+  );
+}
+
+function MemberMap({ project, login }: { project: string | null; login: string | undefined }) {
+  const [result, setResult] = useState<ConsoleState | AdminProject[] | 'failed' | null>(null);
+
+  useEffect(() => {
+    if (result !== null) return;
+    let active = true;
+    async function load() {
+      if (project !== null) return fetchMemberConsole(project);
+      const { projects } = await fetchAdminProjects();
+      if (!active) return projects;
+      const only = projects.length === 1 ? projects[0] : undefined;
+      return only ? fetchMemberConsole(only.project_id) : projects;
+    }
+    void load().then(
+      (value) => {
+        if (active) setResult(value);
+      },
+      () => {
+        if (active) setResult('failed');
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [project, result]);
+
+  if (!result) return <p>Loading State Map…</p>;
+  if (result === 'failed') {
+    return (
+      <p role="alert">
+        Could not load the State Map.{' '}
+        <button type="button" onClick={() => setResult(null)}>
+          Retry
+        </button>
+      </p>
+    );
+  }
+  if (!Array.isArray(result)) return <MapPage state={result} />;
+  if (!result.length) return <AdminLink login={login} />;
+  return (
+    <section>
+      <h1>Choose a project for the State Map</h1>
+      <ul>
+        {result.map((item) => (
+          <li key={item.project_id}>
+            <Link to={`/map?project=${encodeURIComponent(item.project_id)}`}>{item.name}</Link>
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }
@@ -1133,6 +1201,7 @@ function CloserPage(props: CloserPageProps) {
                       <input
                         type="checkbox"
                         data-testid={`cover-${constraint.id}`}
+                        aria-label={`I checked this constraint ${constraint.id}`}
                         checked={ticked}
                         onChange={() =>
                           update((draft) => ({
@@ -1151,6 +1220,7 @@ function CloserPage(props: CloserPageProps) {
                           Evidence kind{' '}
                           <select
                             data-testid={`kind-${constraint.id}`}
+                            aria-label={`Evidence kind ${constraint.id}`}
                             value={evidenceKind(constraint, kinds) ?? ''}
                             onChange={(event) => {
                               const kind = event.target.value;
@@ -2136,7 +2206,19 @@ function SettlePage({
   const certifiedVerdictSha =
     decision?.status === 'certified' ? (decision.verdict?.head_sha?.trim() ?? '') : '';
   const hasCertifiedVerdictSha = certifiedVerdictSha.length > 0;
-  const sealed = target !== null || (decision?.status === 'certified' && hasCertifiedVerdictSha);
+  const certifiedWinnerContender =
+    decision?.status === 'certified'
+      ? (decision.contenders.find((contender) => contender.id === decision.verdict?.winner_id) ??
+        null)
+      : null;
+  const certifiedWinnerCurrentHeadSha = certifiedWinnerContender?.current_head_sha?.trim() ?? '';
+  const certifiedVerdictHeadDiffers =
+    hasCertifiedVerdictSha &&
+    certifiedWinnerCurrentHeadSha.length > 0 &&
+    certifiedWinnerCurrentHeadSha !== certifiedVerdictSha;
+  const sealed =
+    target !== null ||
+    (decision?.status === 'certified' && hasCertifiedVerdictSha && !certifiedVerdictHeadDiffers);
   const certifiedMissingSha = decision?.status === 'certified' && !hasCertifiedVerdictSha;
   const retired = retiredVerdict(decision);
   const verdictReviewSurface = target
@@ -2406,6 +2488,8 @@ function SettlePage({
                   </p>
                 ) : decision.status === 'retired' ? null : certifiedMissingSha ? (
                   <p>Reviewed SHA is unavailable.</p>
+                ) : certifiedVerdictHeadDiffers ? (
+                  <p>Human proof seal: covers the certified SHA only, not the current head.</p>
                 ) : (
                   <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
                 )}
@@ -2451,6 +2535,44 @@ function SettlePage({
                   <p data-testid="retired-entry">This Decision was retired.</p>
                 ) : certifiedMissingSha ? (
                   <p data-testid="verdict-sha-unavailable">Reviewed SHA is unavailable.</p>
+                ) : certifiedVerdictHeadDiffers ? (
+                  <div data-testid="certified-head-differs">
+                    <p>
+                      <strong>HUMAN VERDICT · CERTIFIED WINNER · CURRENT HEAD DIFFERS</strong>
+                    </p>
+                    <p className="serif">{rationale}</p>
+                    <div className="sealed-reviewed-sha-disclosure">
+                      <div className="kicker">Certified SHA (sealed)</div>
+                      <div
+                        className="mono sealed-reviewed-sha"
+                        data-testid="certified-verdict-sha"
+                        style={{ overflowWrap: 'anywhere', userSelect: 'all' }}
+                      >
+                        {certifiedVerdictSha}
+                      </div>
+                    </div>
+                    <div className="sealed-reviewed-sha-disclosure">
+                      <div className="kicker">Current head SHA</div>
+                      <div
+                        className="mono sealed-reviewed-sha"
+                        data-testid="certified-current-head-sha"
+                        style={{ overflowWrap: 'anywhere', userSelect: 'all' }}
+                      >
+                        {certifiedWinnerCurrentHeadSha}
+                      </div>
+                    </div>
+                    <ReviewSurfaceBadge
+                      reviewSurface={
+                        verdictReviewSurface as
+                          | 'web_reviewed'
+                          | 'headset_worn'
+                          | 'automated'
+                          | null
+                          | undefined
+                      }
+                      environmentTier={verdictEnvironmentTier}
+                    />
+                  </div>
                 ) : sealed ? (
                   <>
                     <StruckVerdictStamp title={verdictTitle} quote={rationale} meta={verdictMeta} />
@@ -2525,6 +2647,7 @@ export function App() {
   const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [draft, setDraft] = useState<CloserDraft | null>(null);
+  const [bootstrapPending, setBootstrapPending] = useState(true);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [dogfoodProject, setDogfoodProject] = useState<DogfoodProject>(() => {
     try {
@@ -2606,6 +2729,7 @@ export function App() {
       try {
         const boot = await fetchBootstrap();
         setBootstrap(boot);
+        setBootstrapPending(false);
         if (boot) {
           setSessionNote('Local dogfood mode');
           let stored: string | null = null;
@@ -2656,6 +2780,7 @@ export function App() {
           setSessionNote('Configure GitHub OAuth or local dogfood mode');
         }
       } catch (error) {
+        setBootstrapPending(false);
         // Session lookup already succeeded; this is a later bootstrap/console error.
         setSessionNote(error instanceof Error ? error.message : 'Failed to load');
       }
@@ -2674,19 +2799,27 @@ export function App() {
   const dogfood = Boolean(bootstrap);
 
   const body = useMemo(() => {
+    const onMap = /^\/map\/?$/.test(location.pathname);
+    if (onMap && sessionError && !sessionInfo) {
+      return (
+        <p role="alert">
+          Could not load your session.{' '}
+          <Link reloadDocument to={location.pathname + location.search}>
+            Retry
+          </Link>
+        </p>
+      );
+    }
+    if (onMap && bootstrapPending) return <p>Loading State Map…</p>;
+    if (onMap && !bootstrap && sessionInfo?.authenticated) {
+      const project = new URLSearchParams(location.search).get('project');
+      return <MemberMap key={location.search} project={project} login={sessionInfo.user?.login} />;
+    }
     if (!bootstrap && oauthConfigured && !location.pathname.startsWith('/admin')) {
       // A signed-in visitor already holds the GitHub identity the OAuth start
       // link asks for; point them at their working surface instead.
       if (sessionInfo?.authenticated) {
-        return (
-          <p>
-            You are signed in as {sessionInfo.user?.login ?? 'GitHub user'}.{' '}
-            <Link to="/admin" data-testid="admin-projects-link">
-              Open Admin
-            </Link>{' '}
-            for your projects.
-          </p>
-        );
+        return <AdminLink login={sessionInfo.user?.login} />;
       }
       return (
         <p>
@@ -2746,6 +2879,8 @@ export function App() {
     consoleState,
     dogfood,
     location.pathname,
+    location.search,
+    bootstrapPending,
     draft,
     oauthConfigured,
     reload,

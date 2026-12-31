@@ -7,8 +7,10 @@ import {
   randomToken,
 } from '@intentmeans/kernel';
 import { assertCloserScopeKnown, type CloserScope } from './closer-scope.js';
+import { getConsoleState } from './console.js';
 import { enqueuePrincipalPrs, enqueuePrsForClosedScopes, recordEvent } from './events.js';
 import { asIso, asIsoOrNull, asNumber, asNumberOrNull, asString, asStringOrNull } from './json.js';
+import type { Runtime } from './runtime.js';
 
 type UiSessionUser = {
   githubUserId: number;
@@ -240,9 +242,9 @@ export async function requireProjectMember(
   db: SqlClient,
   session: UiSessionUser,
   projectId: string,
-): Promise<{ principalId: string; role: PrincipalRole }> {
+): Promise<{ principalId: string; role: PrincipalRole; closerScope: CloserScope | null }> {
   const rows = await db.query(
-    `SELECT id, role FROM principals
+    `SELECT id, role, closer_scope FROM principals
      WHERE project_id = $1 AND github_user_id = $2 AND revoked_at IS NULL
      ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'delegated_closer' THEN 1 ELSE 2 END
      LIMIT 1`,
@@ -252,7 +254,20 @@ export async function requireProjectMember(
   if (!row) {
     throw new IntentMeansError('FORBIDDEN_ROLE', 'You are not a member of this project');
   }
-  return { principalId: asString(row.id), role: asString(row.role) as PrincipalRole };
+  return {
+    principalId: asString(row.id),
+    role: asString(row.role) as PrincipalRole,
+    closerScope: asCloserScopeOrNull(row.closer_scope),
+  };
+}
+
+export async function getMemberConsole(
+  runtime: Runtime,
+  session: UiSessionUser,
+  projectId: string,
+) {
+  const member = await requireProjectMember(runtime.db, session, projectId);
+  return getConsoleState(runtime, { ...member, projectId }, {});
 }
 
 export async function requireProjectOwner(

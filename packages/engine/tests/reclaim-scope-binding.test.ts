@@ -523,4 +523,121 @@ describe('re-claim keeps a branch scope bound to its original outcome and decisi
     expect(nulled.status).toBe(200);
     expect((await openScope('wt/external-ref')).external_ref).toBe('PC-2');
   });
+
+  it('rejects a new claim with contender_id but no decision_id', async () => {
+    await seedOpenPr('wt/contender-no-decision', 70);
+
+    const refused = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/contender-no-decision',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+      contender_id: 'D-1:opt-1',
+    });
+    expect(refused.status).not.toBe(200);
+    expect(refused.body.error).toBe('VALIDATION_ERROR');
+    expect(String(refused.body.message)).toContain(
+      'decision_id is required when contender_id is set',
+    );
+
+    const rows = await runtime.db.query(`SELECT * FROM branch_scopes WHERE branch = $1`, [
+      'wt/contender-no-decision',
+    ]);
+    expect(rows).toHaveLength(0);
+    const events = await runtime.db.query(
+      `SELECT * FROM events WHERE kind = 'scope_claimed' AND ref_id IN (
+         SELECT id FROM branch_scopes WHERE branch = $1
+       )`,
+      ['wt/contender-no-decision'],
+    );
+    expect(events).toHaveLength(0);
+    const pr = await prRow(70);
+    expect(pr.needs_eval).toBe(false);
+    expect(Number(pr.eval_generation)).toBe(7);
+  });
+
+  it('rejects a new claim with a nonexistent contender_id but no decision_id', async () => {
+    await seedOpenPr('wt/bogus-contender-no-decision', 71);
+
+    const refused = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/bogus-contender-no-decision',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+      contender_id: 'D-999:nope',
+    });
+    expect(refused.status).not.toBe(200);
+    expect(refused.body.error).toBe('VALIDATION_ERROR');
+    expect(String(refused.body.message)).toContain(
+      'decision_id is required when contender_id is set',
+    );
+
+    const rows = await runtime.db.query(`SELECT * FROM branch_scopes WHERE branch = $1`, [
+      'wt/bogus-contender-no-decision',
+    ]);
+    expect(rows).toHaveLength(0);
+    const pr = await prRow(71);
+    expect(pr.needs_eval).toBe(false);
+    expect(Number(pr.eval_generation)).toBe(7);
+  });
+
+  it('accepts a new claim with both ids and a new claim with neither', async () => {
+    const both = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/both-ids',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+      decision_id: 'D-1',
+      contender_id: 'D-1:opt-1',
+    });
+    expect(both.status).toBe(200);
+    expect(both.body.updated).toBe(false);
+    const bothRow = await openScope('wt/both-ids');
+    expect(bothRow.decision_id).toBe('D-1');
+    expect(bothRow.contender_id).toBe('D-1:opt-1');
+
+    const neither = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/neither-id',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+    });
+    expect(neither.status).toBe(200);
+    expect(neither.body.updated).toBe(false);
+    const neitherRow = await openScope('wt/neither-id');
+    expect(neitherRow.decision_id).toBeNull();
+    expect(neitherRow.contender_id).toBeNull();
+  });
+
+  it('allows a same-holder re-claim that omits decision_id but repeats the matching contender_id', async () => {
+    const first = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/omit-decision-keep-contender',
+      outcome_id: 'O-1',
+      paths: ['src/a/'],
+      decision_id: 'D-1',
+      contender_id: 'D-1:opt-1',
+    });
+    expect(first.status).toBe(200);
+    await seedOpenPr('wt/omit-decision-keep-contender', 72);
+
+    const updated = await claim(workerToken, {
+      github_repo_id: 11,
+      branch: 'wt/omit-decision-keep-contender',
+      outcome_id: 'O-1',
+      paths: ['src/b/'],
+      contender_id: 'D-1:opt-1',
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.updated).toBe(true);
+
+    const row = await openScope('wt/omit-decision-keep-contender');
+    expect(row.decision_id).toBe('D-1');
+    expect(row.contender_id).toBe('D-1:opt-1');
+    expect(row.paths).toEqual(['src/b/']);
+
+    const pr = await prRow(72);
+    expect(pr.needs_eval).toBe(true);
+    expect(Number(pr.eval_generation)).toBe(8);
+  });
 });

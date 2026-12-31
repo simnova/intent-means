@@ -1,5 +1,6 @@
 import { getRuntime } from '@intentmeans/api';
 import { POST as acceptInviteRoute } from '@intentmeans/api/routes/ui-admin-invite-accept';
+import { GET as getConsole } from '@intentmeans/api/routes/ui-admin-project-console';
 import { POST as postInvite } from '@intentmeans/api/routes/ui-admin-project-invites';
 import { GET as getMembers } from '@intentmeans/api/routes/ui-admin-project-members';
 import {
@@ -10,7 +11,7 @@ import { GET as getProjects } from '@intentmeans/api/routes/ui-admin-projects';
 import { DELETE as deleteSession } from '@intentmeans/api/routes/ui-session';
 import { createUiSession, handleHttpTool } from '@intentmeans/engine';
 import type { FakeGithubClient } from '@intentmeans/github';
-import { DEFAULT_PROFILE } from '@intentmeans/kernel';
+import { DEFAULT_PROFILE, hashToken } from '@intentmeans/kernel';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 function cookieHeader(sessionId: string): Headers {
@@ -71,6 +72,56 @@ describe('admin API routes', () => {
       workerSessionId: workerSession.sessionId,
     };
   }
+
+  it('reads console state only for an active session and project principal', async () => {
+    const { runtime, projectId, ownerSessionId, workerSessionId } = await load();
+    const read = (id?: string) =>
+      getConsole(
+        new Request(`http://localhost/api/ui/admin/projects/${projectId}/console`, {
+          headers: id ? cookieHeader(id) : new Headers(),
+        }),
+        { params: Promise.resolve({ projectId }) },
+      );
+    expect((await read()).status).toBe(401);
+    const denied = await read(workerSessionId);
+    expect(denied.status).toBe(403);
+    const forbidden = await denied.json();
+    expect(forbidden).toEqual({
+      error: 'FORBIDDEN_ROLE',
+      message: 'You are not a member of this project',
+    });
+    const owner = await read(ownerSessionId);
+    expect(owner.status).toBe(200);
+    expect(owner.headers.get('cache-control')).toContain('no-store');
+    expect(await owner.json()).toMatchObject({
+      project: { id: projectId },
+      viewer: { role: 'owner' },
+    });
+
+    const scope = { constraint_ids: ['C1'], surfaces: ['web'] };
+    await runtime.db.query(
+      `INSERT INTO principals (project_id, id, role, github_user_id, github_login, closer_scope)
+       VALUES ($1, 'closer', 'delegated_closer', 2, 'worker', $2)`,
+      [projectId, JSON.stringify(scope)],
+    );
+    const closer = await read(workerSessionId);
+    expect(closer.status).toBe(200);
+    expect(await closer.json()).toMatchObject({
+      viewer: { principal_id: 'closer', role: 'delegated_closer', closer_scope: scope },
+    });
+    await runtime.db.query(
+      "UPDATE principals SET revoked_at = now() WHERE project_id = $1 AND id = 'closer'",
+      [projectId],
+    );
+    const revoked = await read(workerSessionId);
+    expect(revoked.status).toBe(403);
+    expect(await revoked.json()).toEqual(forbidden);
+    await runtime.db.query(
+      "UPDATE ui_sessions SET expires_at = now() - interval '1 minute' WHERE id = $1",
+      [hashToken(ownerSessionId)],
+    );
+    expect((await read(ownerSessionId)).status).toBe(401);
+  });
 
   it('returns 401 for unauthenticated admin requests', async () => {
     await load();
