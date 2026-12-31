@@ -31,7 +31,16 @@ test('mise branch runs pnpm via corepack (avoids mise pnpm shim)', () => {
 
 test('hook keeps gate order unchanged', () => {
   const names = [...hook.matchAll(/run_step "([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(names, ['lint (biome)', 'knip', 'e18e', 'audit', 'typecheck', 'test', 'build']);
+  assert.deepEqual(names, [
+    'lint (biome)',
+    'secrets (sonar)',
+    'knip',
+    'e18e',
+    'audit',
+    'typecheck',
+    'test',
+    'build',
+  ]);
 });
 
 test('mise exec corepack pnpm resolves (shim-safe path)', (t) => {
