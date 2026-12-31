@@ -22,6 +22,15 @@ export function createRuntime(db: SqlClient, github: GithubClient, config: Runti
   return { db, github, config };
 }
 
+/** Local development has no real GitHub trees, so a wholly missing path set is tolerated there. */
+export function toleratesMissingWatchPaths(): boolean {
+  return (
+    process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1' ||
+    process.env.INTENTMEANS_USE_PGLITE === '1' ||
+    process.env.INTENTMEANS_DEV_UI === '1'
+  );
+}
+
 export function pathLookupFor(
   github: GithubClient,
   installationId: number,
