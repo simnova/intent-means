@@ -23,6 +23,7 @@ import {
   requireRole,
 } from './auth.js';
 import { enqueueProjectPrs, recordEvent } from './events.js';
+import { loadRepoByGithubId, resolveHumanVerdictHeadSha } from './human-verdict-sha.js';
 import {
   asJson,
   asNumber,
@@ -628,22 +629,13 @@ export async function selectWinner(
 
   if (result === 'pass') {
     const headSha = requireString(body, 'head_sha');
-    const repos = await runtime.db.query(
-      `SELECT * FROM project_repos WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
-      [principal.projectId, winner.github_repo_id],
-    );
-    const repo = repos[0];
-    if (!repo) {
-      throw new IntentMeansError('NOT_FOUND', 'Unknown winner repo');
-    }
-    const resolved = await runtime.github.resolveRef(
-      asNumber(repo.installation_id),
-      asString(repo.repo_full_name),
+    const resolved = await resolveHumanVerdictHeadSha(
+      runtime,
+      principal.projectId,
+      winner.github_repo_id,
       headSha,
     );
-    if (!resolved) {
-      throw new IntentMeansError('SHA_MISMATCH', 'head_sha is not valid on the winner repo');
-    }
+    const repo = await loadRepoByGithubId(runtime.db, principal.projectId, winner.github_repo_id);
     if (principal.role === 'delegated_closer') {
       const evidence = await runtime.db.query(`SELECT * FROM evidence WHERE project_id = $1`, [
         principal.projectId,
@@ -754,6 +746,16 @@ export async function selectWinner(
       environmentTier,
     };
   } else if (result === 'tweak') {
+    const suppliedHeadSha = optionalString(body, 'head_sha') ?? null;
+    const headSha =
+      suppliedHeadSha === null
+        ? null
+        : await resolveHumanVerdictHeadSha(
+            runtime,
+            principal.projectId,
+            winner.github_repo_id,
+            suppliedHeadSha,
+          );
     const budget = decision.budget
       ? { max_rounds: decision.budget.max_rounds + 2 }
       : decision.budget;
@@ -763,7 +765,7 @@ export async function selectWinner(
       targetType: 'decision',
       targetId: decision.id,
       githubRepoId: winner.github_repo_id,
-      headSha: optionalString(body, 'head_sha') ?? null,
+      headSha,
       watchTreeSha: null,
       kind,
       uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
@@ -773,6 +775,16 @@ export async function selectWinner(
       environmentTier,
     };
   } else {
+    const suppliedHeadSha = optionalString(body, 'head_sha') ?? null;
+    const headSha =
+      suppliedHeadSha === null
+        ? null
+        : await resolveHumanVerdictHeadSha(
+            runtime,
+            principal.projectId,
+            winner.github_repo_id,
+            suppliedHeadSha,
+          );
     patch = {
       status: 'retired',
       verdict: {
@@ -794,7 +806,7 @@ export async function selectWinner(
       targetType: 'decision',
       targetId: decision.id,
       githubRepoId: winner.github_repo_id,
-      headSha: optionalString(body, 'head_sha') ?? null,
+      headSha,
       watchTreeSha: null,
       kind,
       uri: optionalString(body, 'uri') ?? `decision://${decision.id}/v${decision.version}`,
