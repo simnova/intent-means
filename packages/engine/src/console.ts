@@ -111,9 +111,15 @@ export async function getConsoleState(
             String(file.path ?? file),
           )
         : null;
+    const storedPreviousPaths =
+      storedChangedFiles !== null && Array.isArray(details.previous_paths)
+        ? (details.previous_paths as unknown[]).map((path) => String(path))
+        : [];
     let changedFiles: string[];
+    let groupingPaths: string[];
     if (storedChangedFiles !== null) {
       changedFiles = storedChangedFiles;
+      groupingPaths = [...new Set([...changedFiles, ...storedPreviousPaths])];
     } else if (repo) {
       try {
         const files = await runtime.github.listPullRequestFiles(
@@ -122,14 +128,25 @@ export async function getConsoleState(
           asNumber(pr.pr_number),
         );
         changedFiles = files.map((file) => file.filename);
+        groupingPaths = [
+          ...new Set(
+            files.flatMap((file) =>
+              file.status === 'renamed' && file.previous_filename
+                ? [file.filename, file.previous_filename]
+                : [file.filename],
+            ),
+          ),
+        ];
       } catch {
         changedFiles = [];
+        groupingPaths = [];
       }
     } else {
       changedFiles = [];
+      groupingPaths = [];
     }
     const groups = new Map<string, string[]>();
-    for (const path of changedFiles) {
+    for (const path of groupingPaths) {
       const group = pathGroupFor(path, profile.scope_gate.path_groups);
       const list = groups.get(group) ?? [];
       list.push(path);
