@@ -734,8 +734,10 @@ export async function selectWinner(
 
     const scopes = await runtime.db.query(
       `SELECT paths FROM branch_scopes
-       WHERE project_id = $1 AND decision_id = $2 AND contender_id = $3 AND closed_at IS NULL`,
-      [principal.projectId, decision.id, winnerId],
+       WHERE project_id = $1 AND decision_id = $2 AND contender_id = $3
+         AND github_repo_id = $4 AND closed_at IS NULL
+       ORDER BY CASE WHEN branch = $5 THEN 0 ELSE 1 END, id`,
+      [principal.projectId, decision.id, winnerId, winner.github_repo_id, winner.ref],
     );
     const winningPaths = scopes[0] ? asJson<string[]>(scopes[0].paths) : null;
     const prefixes = decisionCertifiedPrefixes(

@@ -213,6 +213,163 @@ describe('certified Decision paths', () => {
     }
   });
 
+  it('certifies the winner scope in the winner repo when scopes exist in two repos (lower wrong repo id)', async () => {
+    // Wrong repo has the LOWER id so row order does not hide the bug.
+    github.seedRepo({
+      id: 5,
+      full_name: 'simnova/other',
+      default_branch: 'main',
+      archived: false,
+      adminUsers: [1],
+      installationId: 22,
+    });
+    await call('register_repo', {
+      github_repo_id: 5,
+      installation_id: 22,
+      github_oauth_token: 'oauth-owner',
+    });
+    // Outcome must allow the wrong-repo prefix so claim_branch_scope accepts it.
+    await call('upsert_intent', {
+      expected_intent_version: intentVersion,
+      purpose: 'Ship',
+      end_state: 'Shipped',
+      outcomes: [
+        {
+          id: 'O-1',
+          observable: 'Works',
+          proof: 'Seen working',
+          watch_paths: [
+            { github_repo_id: 5, prefix: 'services/api/' },
+            { github_repo_id: 11, prefix: 'packages/' },
+          ],
+          status: 'active',
+        },
+      ],
+      constraints: [],
+      forbidden: [],
+      unlocked: [],
+    });
+    intentVersion += 1;
+
+    const id = await openDecision();
+    // Claim the wrong-repo scope first (lower repo id) so buggy row order picks it up.
+    await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 5,
+        branch: 'opt-2',
+        outcome_id: 'O-1',
+        decision_id: id,
+        contender_id: `${id}:opt-2`,
+        paths: ['services/api/'],
+      },
+      workerToken,
+    );
+    await claim(id, 2, WINNER_PATH);
+
+    const verdict = await certify(id);
+    expect(verdict.certified_prefixes).toEqual([WINNER_PATH]);
+
+    setTree(EDITED_SHA, 'packages/beta', '9');
+    const pr = await evaluatePr(2, 'opt-2', EDITED_SHA, 'packages/beta/x.ts');
+    expect(pr.diagnosis).toContain('CONTENDER_DRIFTED');
+    expect(pr.proof_status).toBe('pending');
+  });
+
+  it('returns no certified prefixes when the only scope is in another repo', async () => {
+    github.seedRepo({
+      id: 5,
+      full_name: 'simnova/other',
+      default_branch: 'main',
+      archived: false,
+      adminUsers: [1],
+      installationId: 22,
+    });
+    await call('register_repo', {
+      github_repo_id: 5,
+      installation_id: 22,
+      github_oauth_token: 'oauth-owner',
+    });
+    await call('upsert_intent', {
+      expected_intent_version: intentVersion,
+      purpose: 'Ship',
+      end_state: 'Shipped',
+      outcomes: [
+        {
+          id: 'O-1',
+          observable: 'Works',
+          proof: 'Seen working',
+          watch_paths: [
+            { github_repo_id: 5, prefix: 'services/api/' },
+            { github_repo_id: 11, prefix: 'packages/' },
+          ],
+          status: 'active',
+        },
+      ],
+      constraints: [],
+      forbidden: [],
+      unlocked: [],
+    });
+    intentVersion += 1;
+
+    const id = await openDecision();
+    await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 5,
+        branch: 'opt-2',
+        outcome_id: 'O-1',
+        decision_id: id,
+        contender_id: `${id}:opt-2`,
+        paths: ['services/api/'],
+      },
+      workerToken,
+    );
+
+    const verdict = await certify(id);
+    expect(verdict.certified_prefixes).toEqual([]);
+  });
+
+  it('prefers the scope on winner.ref when two open scopes exist in the winner repo', async () => {
+    const id = await openDecision();
+    // Wrong-branch scope first/lower id so buggy selection would pick it.
+    const wrong = (await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'other-branch',
+        outcome_id: 'O-1',
+        decision_id: id,
+        contender_id: `${id}:opt-2`,
+        paths: ['packages/alpha/'],
+      },
+      workerToken,
+    )) as { scope_id: string };
+    await runtime.db.query(`UPDATE branch_scopes SET id = $2 WHERE id = $1`, [
+      wrong.scope_id,
+      'scp_a',
+    ]);
+    const right = (await call(
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch: 'opt-2',
+        outcome_id: 'O-1',
+        decision_id: id,
+        contender_id: `${id}:opt-2`,
+        paths: [WINNER_PATH],
+      },
+      workerToken,
+    )) as { scope_id: string };
+    await runtime.db.query(`UPDATE branch_scopes SET id = $2 WHERE id = $1`, [
+      right.scope_id,
+      'scp_b',
+    ]);
+
+    const verdict = await certify(id);
+    expect(verdict.certified_prefixes).toEqual([WINNER_PATH]);
+  });
+
   describe('older verdicts without certified_prefixes', () => {
     it("resolves the winner's scope, open or closed", async () => {
       const id = await openDecision();
