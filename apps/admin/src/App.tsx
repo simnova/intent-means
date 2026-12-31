@@ -2349,7 +2349,7 @@ function SettlePage({
       <div className="card" data-testid={selfModel ? 'self-model-charter' : 'openclinxr-charter'}>
         <div className="kicker">PURPOSE</div>
         <p>{state?.intent.purpose}</p>
-        {!selfModel && state?.intent.end_state ? (
+        {state?.intent.end_state?.trim() ? (
           <>
             <div className="kicker">END STATE</div>
             <p>{state.intent.end_state}</p>
