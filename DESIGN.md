@@ -500,6 +500,8 @@ The existing M1 branch-protection audit (Scope Gate `app_id` pin, up-to-date bra
 ### 11.2 Advisory default-branch CI health (non-gating)
 Each `project_repos` row persists advisory default-branch CI health: `status` (`green`|`red`|`unknown`), `last_green_sha`, `last_checked_sha`, `consecutive_red_count`, `failing_checks` (`[{name, url?}]`), and `updated_at`. The webhook receiver ingests completed `check_suite` and `workflow_run` events on the default branch, updates health idempotently, ignores a late result whose commit is older than the last checked commit (unless that commit is the current branch tip), and records a `ci_health_alert` event when `main` flips red or stays red across consecutive commits. Capsule, `get_repo_status`, and MCP/HTTP status responses surface this health.
 
+The first check on a new SHA saves the previous last green SHA and red streak. A passing check can make the current SHA temporarily green. If any check then fails, health restores the previous green SHA and counts this commit once toward the saved streak. A successful rerun clears that check’s failure. When all failures clear, the current SHA becomes green and the streak resets. A red commit triggers `flipped_red` at the start of a streak or `consecutive_red` thereafter, at most once per alert kind, repository, default branch and SHA. If earlier history is unavailable, a failed SHA cannot serve as its own last green.
+
 CI health is **advisory only**. A red default branch never changes `scope_status`, `proof_status`, Check Run conclusion, or merge gating. Merge authority remains the Scope Gate plus native-OID `real_surface_verdict` proof.
 
 ### 11.3 Parked M2 backlog from the OpenCloudXR audit

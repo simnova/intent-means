@@ -55,7 +55,10 @@ function repoHealthFromRow(row: Record<string, unknown>): RepoHealth {
     },
     default_branch_ci: {
       status: ciStatus === 'green' || ciStatus === 'red' ? ciStatus : 'unknown',
-      last_green_sha: asStringOrNull(row.ci_last_green_sha),
+      last_green_sha:
+        ciStatus === 'red' && row.ci_last_green_sha === row.ci_last_checked_sha
+          ? null
+          : asStringOrNull(row.ci_last_green_sha),
       last_checked_sha: asStringOrNull(row.ci_last_checked_sha),
       consecutive_red_count: asNumber(row.ci_consecutive_red_count ?? 0),
       failing_checks: asJson<FailingCheck[]>(row.ci_failing_checks ?? []),
@@ -202,20 +205,20 @@ export async function applyDefaultBranchCiEvent(
       failing = removeFailingCheck(failing, event.checkName);
     }
     const nextStatus: CiHealthStatus = failing.length > 0 || observed === 'red' ? 'red' : 'green';
-    let consecutive = current.default_branch_ci.consecutive_red_count;
-    if (nextStatus === 'green') {
-      consecutive = 0;
-    } else if (!sameSha) {
-      consecutive =
-        current.default_branch_ci.status === 'red' && current.default_branch_ci.last_checked_sha
-          ? consecutive + 1
-          : 1;
-    } else if (current.default_branch_ci.status !== 'red') {
-      consecutive = Math.max(consecutive, 1);
-    }
-
-    const lastGreen =
-      nextStatus === 'green' ? event.headSha : current.default_branch_ci.last_green_sha;
+    // A fast pass is provisional. Every rerun uses the same pre-commit history.
+    // For legacy rows, subtract the current red once and discard a self-green SHA.
+    const ci = current.default_branch_ci;
+    const hasBaseline = sameSha && freshRepo.ci_prior_red_count != null;
+    const priorGreen = hasBaseline
+      ? asStringOrNull(freshRepo.ci_prior_green_sha)
+      : ci.last_green_sha === event.headSha
+        ? null
+        : ci.last_green_sha;
+    const priorRed = hasBaseline
+      ? asNumber(freshRepo.ci_prior_red_count)
+      : Math.max(0, ci.consecutive_red_count - (sameSha ? 1 : 0));
+    const consecutive = nextStatus === 'red' ? priorRed + 1 : 0;
+    const lastGreen = nextStatus === 'green' ? event.headSha : priorGreen;
     await tx.query(
       `UPDATE project_repos
        SET ci_health_status = $2,
@@ -224,6 +227,8 @@ export async function applyDefaultBranchCiEvent(
            ci_consecutive_red_count = $5,
            ci_failing_checks = $6::jsonb,
            ci_last_checked_commit_at = $7,
+           ci_prior_green_sha = $8,
+           ci_prior_red_count = $9,
            ci_health_updated_at = now()
        WHERE id = $1`,
       [
@@ -234,6 +239,8 @@ export async function applyDefaultBranchCiEvent(
         consecutive,
         JSON.stringify(failing),
         commitTime === null ? null : new Date(commitTime).toISOString(),
+        priorGreen,
+        priorRed,
       ],
     );
 
@@ -241,34 +248,35 @@ export async function applyDefaultBranchCiEvent(
       asString(freshRepo.id),
     ]);
     const health = repoHealthFromRow(updatedRows[0] ?? freshRepo);
-    let alert: 'flipped_red' | 'consecutive_red' | null = null;
-    if (nextStatus === 'red' && current.default_branch_ci.status !== 'red') {
-      alert = 'flipped_red';
-    } else if (
-      nextStatus === 'red' &&
-      !sameSha &&
-      health.default_branch_ci.consecutive_red_count >= 2
-    ) {
-      alert = 'consecutive_red';
+    if (nextStatus === 'green' || (sameSha && ci.status === 'red')) {
+      return { alert: null, health };
     }
-    if (alert) {
-      await tx.query(
-        `INSERT INTO events (project_id, kind, ref_id, payload) VALUES ($1, 'ci_health_alert', $2, $3::jsonb)`,
-        [
-          asString(freshRepo.project_id),
-          event.headSha,
-          JSON.stringify({
-            github_repo_id: asNumber(freshRepo.github_repo_id),
-            default_branch: current.default_branch,
-            alert,
-            status: nextStatus,
-            consecutive_red_count: health.default_branch_ci.consecutive_red_count,
-            failing_checks: health.default_branch_ci.failing_checks,
-            last_checked_sha: event.headSha,
-          }),
-        ],
-      );
-    }
-    return { alert, health };
+    const alert = consecutive > 1 ? 'consecutive_red' : 'flipped_red';
+    // The repository lock serializes this check across fail/pass/fail reruns.
+    const inserted = await tx.query(
+      `INSERT INTO events (project_id, kind, ref_id, payload)
+         SELECT $1, 'ci_health_alert', $2, $3::jsonb
+         WHERE NOT EXISTS (
+           SELECT 1 FROM events
+           WHERE project_id = $1 AND kind = 'ci_health_alert' AND ref_id = $2
+             AND payload->'github_repo_id' = $3::jsonb->'github_repo_id'
+             AND payload->'default_branch' = $3::jsonb->'default_branch'
+             AND payload->'alert' = $3::jsonb->'alert'
+         ) RETURNING id`,
+      [
+        asString(freshRepo.project_id),
+        event.headSha,
+        JSON.stringify({
+          github_repo_id: asNumber(freshRepo.github_repo_id),
+          default_branch: current.default_branch,
+          alert,
+          status: nextStatus,
+          consecutive_red_count: health.default_branch_ci.consecutive_red_count,
+          failing_checks: health.default_branch_ci.failing_checks,
+          last_checked_sha: event.headSha,
+        }),
+      ],
+    );
+    return { alert: inserted.length ? alert : null, health };
   });
 }

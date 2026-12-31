@@ -391,6 +391,8 @@ async function handleRepoMetadata(
                default_branch_tip_sha = NULL,
                ci_health_updated_at = NULL,
                ci_consecutive_red_count = 0,
+               ci_prior_green_sha = NULL,
+               ci_prior_red_count = NULL,
                ci_failing_checks = '[]'::jsonb,
                default_branch_protection = 'unknown',
                default_branch_protection_checked_at = NULL
