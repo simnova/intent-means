@@ -2039,6 +2039,7 @@ function SettlePage({
     );
   }
   const selfModel = state?.project.id === 'prj_intentmeans';
+  const showSettlement = !selfModel || decisions.length > 0 || hasExplicitDecisionParam;
 
   async function recordCharter() {
     const decisionId = decision?.id;
@@ -2118,53 +2119,8 @@ function SettlePage({
       setSubmitting(false);
     }
   }
-  if (selfModel) {
-    return (
-      <section>
-        <div className="kicker">INTENTMEANS SELF-MODEL · LIVING CHARTER</div>
-        <h1>Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository</h1>
-        <LockedIntentBar
-          intentVersion={state?.project.intent_version}
-          constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
-        />
-        <div className="card" data-testid="self-model-charter">
-          <div className="kicker">PURPOSE</div>
-          <p>{state?.intent.purpose}</p>
-          {(state?.locked_constraints ?? []).map((constraint) => (
-            <p key={constraint.id}>
-              <strong>{constraint.id}</strong> {constraint.invariant}
-            </p>
-          ))}
-        </div>
-        <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
-        <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-        <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
-      </section>
-    );
-  }
-  return (
-    <section>
-      <div className="kicker">OPENCLINXR · LIVING CHARTER</div>
-      <h1>Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches</h1>
-      <LockedIntentBar
-        intentVersion={state?.project.intent_version}
-        constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
-      />
-      <div className="card" data-testid="openclinxr-charter">
-        <div className="kicker">PURPOSE</div>
-        <p>{state?.intent.purpose}</p>
-        {state?.intent.end_state ? (
-          <>
-            <div className="kicker">END STATE</div>
-            <p>{state.intent.end_state}</p>
-          </>
-        ) : null}
-        {(state?.locked_constraints ?? []).map((constraint) => (
-          <p key={constraint.id}>
-            <strong>{constraint.id}</strong> {constraint.invariant}
-          </p>
-        ))}
-      </div>
+  const settlementSection = showSettlement ? (
+    <>
       {(state?.settled_decisions ?? []).length > 0 ? (
         <div className="card" data-testid="settled-decisions" style={{ marginTop: 12 }}>
           <div className="kicker">SETTLED DECISIONS</div>
@@ -2275,6 +2231,58 @@ function SettlePage({
           </div>
         </div>
       ) : null}
+    </>
+  ) : null;
+
+  if (selfModel) {
+    return (
+      <section>
+        <div className="kicker">INTENTMEANS SELF-MODEL · LIVING CHARTER</div>
+        <h1>Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository</h1>
+        <LockedIntentBar
+          intentVersion={state?.project.intent_version}
+          constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+        />
+        <div className="card" data-testid="self-model-charter">
+          <div className="kicker">PURPOSE</div>
+          <p>{state?.intent.purpose}</p>
+          {(state?.locked_constraints ?? []).map((constraint) => (
+            <p key={constraint.id}>
+              <strong>{constraint.id}</strong> {constraint.invariant}
+            </p>
+          ))}
+        </div>
+        {settlementSection}
+        <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
+        <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
+        <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
+      </section>
+    );
+  }
+  return (
+    <section>
+      <div className="kicker">OPENCLINXR · LIVING CHARTER</div>
+      <h1>Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches</h1>
+      <LockedIntentBar
+        intentVersion={state?.project.intent_version}
+        constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
+      />
+      <div className="card" data-testid="openclinxr-charter">
+        <div className="kicker">PURPOSE</div>
+        <p>{state?.intent.purpose}</p>
+        {state?.intent.end_state ? (
+          <>
+            <div className="kicker">END STATE</div>
+            <p>{state.intent.end_state}</p>
+          </>
+        ) : null}
+        {(state?.locked_constraints ?? []).map((constraint) => (
+          <p key={constraint.id}>
+            <strong>{constraint.id}</strong> {constraint.invariant}
+          </p>
+        ))}
+      </div>
+      {settlementSection}
       <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
       <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
       <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
