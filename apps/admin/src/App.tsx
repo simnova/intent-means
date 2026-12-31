@@ -2133,6 +2133,7 @@ function SettlePage({
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
             <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
+            <p data-testid="settlement-decision-question">{decision.question}</p>
             <p>Decision status: {settleStatusText(decision)}</p>
             {retired ? (
               <p>
