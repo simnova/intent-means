@@ -296,38 +296,93 @@ async function upsertProfile(
   if (hasClaimsFlag && typeof body.branch_claims_enabled !== 'boolean') {
     throw new IntentMeansError('VALIDATION_ERROR', 'branch_claims_enabled must be a boolean');
   }
-  let profile: unknown;
-  if (hasProfile) {
-    profile = validateProfile(body.profile);
-    await runtime.db.query('UPDATE projects SET profile = $2::jsonb WHERE id = $1', [
+  const validatedProfile = hasProfile ? validateProfile(body.profile) : undefined;
+
+  return runtime.db.transaction(async (tx) => {
+    const locked = await tx.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
       principal.projectId,
-      JSON.stringify(profile),
     ]);
-  }
-  if (hasClaimsFlag) {
-    // Owner-only (requireOwner above). Note: re-seeding a project resets
-    // branch_claims_enabled to the seed default; enable claims again after
-    // any re-seed that should keep them on.
-    await runtime.db.query('UPDATE projects SET branch_claims_enabled = $2 WHERE id = $1', [
+    const project = locked[0];
+    if (!project) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown project');
+    }
+
+    if (validatedProfile !== undefined) {
+      const nextSurfaceIds = new Set(validatedProfile.surfaces.map((surface) => surface.id));
+      const intentVersion = asNumber(project.intent_version);
+      const missing = new Map<string, string[]>();
+
+      const addMissing = (surfaceId: string, usedBy: string) => {
+        if (nextSurfaceIds.has(surfaceId)) return;
+        const users = missing.get(surfaceId) ?? [];
+        users.push(usedBy);
+        missing.set(surfaceId, users);
+      };
+
+      if (intentVersion > 0) {
+        const intent = await loadCurrentIntent(tx, principal.projectId, intentVersion);
+        for (const outcome of intent.outcomes) {
+          if (typeof outcome.surface === 'string' && outcome.surface.length > 0) {
+            addMissing(outcome.surface, `outcome ${outcome.id}`);
+          }
+        }
+        for (const constraint of intent.constraints) {
+          if (typeof constraint.surface === 'string' && constraint.surface.length > 0) {
+            addMissing(constraint.surface, `constraint ${constraint.id}`);
+          }
+        }
+      }
+
+      const blockingDecisions = await tx.query(
+        `SELECT id, surface FROM decisions
+         WHERE project_id = $1 AND status IN ('open', 'awaiting_real_surface', 'revisit_flagged')`,
+        [principal.projectId],
+      );
+      for (const row of blockingDecisions) {
+        addMissing(asString(row.surface), `decision ${asString(row.id)}`);
+      }
+
+      if (missing.size > 0) {
+        const details = [...missing.entries()]
+          .map(([surfaceId, users]) => `${surfaceId} (used by ${users.join(', ')})`)
+          .join('; ');
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `profile removes surface(s) still in use: ${details}`,
+        );
+      }
+
+      await tx.query('UPDATE projects SET profile = $2::jsonb WHERE id = $1', [
+        principal.projectId,
+        JSON.stringify(validatedProfile),
+      ]);
+    }
+
+    if (hasClaimsFlag) {
+      // Owner-only (requireOwner above). Note: re-seeding a project resets
+      // branch_claims_enabled to the seed default; enable claims again after
+      // any re-seed that should keep them on.
+      await tx.query('UPDATE projects SET branch_claims_enabled = $2 WHERE id = $1', [
+        principal.projectId,
+        body.branch_claims_enabled,
+      ]);
+    }
+    if (validatedProfile !== undefined) {
+      await enqueueProjectPrs(tx, principal.projectId);
+    }
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'profile_updated',
+      principalId: principal.principalId,
+    });
+    const rows = await tx.query('SELECT branch_claims_enabled FROM projects WHERE id = $1', [
       principal.projectId,
-      body.branch_claims_enabled,
     ]);
-  }
-  if (hasProfile) {
-    await enqueueProjectPrs(runtime.db, principal.projectId);
-  }
-  await recordEvent(runtime.db, {
-    projectId: principal.projectId,
-    kind: 'profile_updated',
-    principalId: principal.principalId,
+    return {
+      ...(validatedProfile !== undefined ? { profile: validatedProfile } : {}),
+      branch_claims_enabled: rows[0]?.branch_claims_enabled !== false,
+    };
   });
-  const rows = await runtime.db.query('SELECT branch_claims_enabled FROM projects WHERE id = $1', [
-    principal.projectId,
-  ]);
-  return {
-    ...(hasProfile ? { profile } : {}),
-    branch_claims_enabled: rows[0]?.branch_claims_enabled !== false,
-  };
 }
 
 async function registerRepo(
