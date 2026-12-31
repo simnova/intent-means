@@ -572,6 +572,10 @@ export function AdminProjectPage({
 
   const eligibleMembers = members.filter((m) => m.status !== 'revoked');
   const selectedMemberEligible = eligibleMembers.some((m) => m.principal_id === issuePrincipalId);
+  // Mirror engine: active owners are non-revoked owners (including frozen). Recomputed from current members.
+  const activeOwnerCount = members.filter(
+    (m) => m.role === 'owner' && m.status !== 'revoked',
+  ).length;
 
   useEffect(() => {
     if (issuePrincipalId && !selectedMemberEligible) {
@@ -930,16 +934,25 @@ export function AdminProjectPage({
                   </td>
                   <td>
                     {isOwner && m.status !== 'revoked' ? (
-                      <button
-                        className="switch"
-                        type="button"
-                        aria-label={`REVOKE member ${m.principal_id}`}
-                        onClick={() => void onRevokeMember(m.principal_id)}
-                        disabled={isRevokePending('member', m.principal_id)}
-                        data-testid={`revoke-member-${m.principal_id}`}
-                      >
-                        REVOKE
-                      </button>
+                      m.role === 'owner' && activeOwnerCount <= 1 ? (
+                        <span
+                          className="mono"
+                          data-testid={`revoke-member-blocked-${m.principal_id}`}
+                        >
+                          Another owner required
+                        </span>
+                      ) : (
+                        <button
+                          className="switch"
+                          type="button"
+                          aria-label={`REVOKE member ${m.principal_id}`}
+                          onClick={() => void onRevokeMember(m.principal_id)}
+                          disabled={isRevokePending('member', m.principal_id)}
+                          data-testid={`revoke-member-${m.principal_id}`}
+                        >
+                          REVOKE
+                        </button>
+                      )
                     ) : (
                       <span className="mono">—</span>
                     )}

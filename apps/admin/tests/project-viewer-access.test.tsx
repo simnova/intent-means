@@ -188,7 +188,11 @@ describe('project viewer access', () => {
     expect(screen.getByTestId('invite-login')).toBeInTheDocument();
     expect(screen.getByTestId('invite-role')).toBeInTheDocument();
     expect(screen.getByTestId('invite-submit')).toBeInTheDocument();
-    expect(screen.getByTestId('revoke-member-own_1')).toBeInTheDocument();
+    // Sole owner cannot be revoked: explanation is shown instead of a REVOKE button.
+    expect(screen.getByTestId('revoke-member-blocked-own_1')).toHaveTextContent(
+      'Another owner required',
+    );
+    expect(screen.queryByTestId('revoke-member-own_1')).not.toBeInTheDocument();
     expect(screen.getByTestId('revoke-token-tok_1')).toBeInTheDocument();
     expect(screen.getByTestId('revoke-invite-inv_1')).toBeInTheDocument();
 

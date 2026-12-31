@@ -451,6 +451,16 @@ describe('admin pages', () => {
                 status: 'active',
               },
               {
+                principal_id: 'own_2',
+                project_id: 'prj_demo',
+                role: 'owner',
+                github_user_id: 3,
+                github_login: 'owner2',
+                frozen_at: null,
+                revoked_at: null,
+                status: 'active',
+              },
+              {
                 principal_id: 'mem_2',
                 project_id: 'prj_demo',
                 role: 'member',
