@@ -30,6 +30,7 @@ type Contender = {
   github_repo_id: number;
   ref: string;
   ref_verified: boolean;
+  launch_handle?: string | null;
 };
 type MergeGroupView = {
   github_repo_id: number;
@@ -432,5 +433,312 @@ describe('get_tasting_flight surfaces pending PRs by touched constraint surface'
     const views = byId(await tastingSurfaces(ownerToken));
     expect(mergeGroupShas(views.alpha!)).toEqual([sha]);
     expect(mergeGroupShas(views.beta!)).toEqual([sha]);
+  });
+});
+
+describe('get_tasting_flight contender trade-off cards', () => {
+  let runtime: Runtime;
+  let projectId: string;
+  let ownerToken: string;
+  let ownerPrincipalId: string;
+
+  const METRIC_PROFILE = {
+    ...DEFAULT_PROFILE,
+    surfaces: [
+      {
+        id: 'alpha',
+        accepted_kinds: ['alpha_review'],
+        metrics_schema: ['latency_ms', 'cost_usd', 'accuracy'],
+      },
+    ],
+    scope_gate: {
+      ...DEFAULT_PROFILE.scope_gate,
+      path_groups: ['packages/**', 'apps/**'],
+      amber_max_files: 2,
+      amber_max_path_groups: 2,
+      red_max_files: 5,
+      protected_deletions: ['packages/auth/index.ts'],
+    },
+    attention_budget: {
+      max_open_real_surface: 5,
+      max_pending_prs_per_surface: 2,
+    },
+  };
+
+  beforeEach(async () => {
+    const db = await openTestDb();
+    const github = new FakeGithubClient();
+    github.seedUser('oauth-owner', { id: 1, login: 'owner' });
+    github.seedRepo({
+      id: 11,
+      full_name: 'simnova/demo',
+      default_branch: 'main',
+      archived: false,
+      adminUsers: [1],
+      installationId: 22,
+    });
+    runtime = createRuntime(db, github, {
+      webhookSecret: 'webhook-secret',
+      githubAppId: '99',
+      autoReconcile: false,
+      directPushRetryMs: 0,
+    });
+
+    const created = await handleHttpTool(
+      runtime,
+      'create_project',
+      { name: 'Tasting', profile: METRIC_PROFILE, github_oauth_token: 'oauth-owner' },
+      new Headers(),
+    );
+    expect(created.status).toBe(200);
+    ownerToken = (created.body as { token: string }).token;
+    const projects = await runtime.db.query(`SELECT id FROM projects`);
+    projectId = String(projects[0]?.id);
+    const principals = await runtime.db.query<{ id: string }>(
+      `SELECT id FROM principals WHERE project_id = $1 AND role = 'owner'`,
+      [projectId],
+    );
+    ownerPrincipalId = principals[0]!.id;
+
+    await handleHttpTool(
+      runtime,
+      'register_repo',
+      { github_repo_id: 11, installation_id: 22, github_oauth_token: 'oauth-owner' },
+      auth(ownerToken),
+    );
+    const intent = await handleHttpTool(
+      runtime,
+      'upsert_intent',
+      {
+        expected_intent_version: 0,
+        purpose: 'Ship auth',
+        end_state: 'Users sign in',
+        outcomes: [
+          {
+            id: 'O-1',
+            observable: 'Users can sign in',
+            proof: 'Login works',
+            watch_paths: [{ github_repo_id: 11, prefix: 'packages/auth/' }],
+            status: 'active',
+          },
+        ],
+        constraints: [
+          {
+            id: 'C-ALPHA-1',
+            invariant: 'Alpha reviewed',
+            watch_paths: [{ github_repo_id: 11, prefix: 'packages/auth/' }],
+            surface: 'alpha',
+            blocks_merge: true,
+            status: 'active',
+          },
+        ],
+        forbidden: [],
+        unlocked: [],
+      },
+      auth(ownerToken),
+    );
+    expect(intent.status).toBe(200);
+  });
+
+  afterEach(async () => {
+    await runtime.db.close();
+  });
+
+  async function insertDecision(contenders: Contender[]): Promise<void> {
+    await runtime.db.query(
+      `INSERT INTO decisions (project_id, id, outcome_id, surface, constraint_ids, status, question, contenders)
+       VALUES ($1, 'D-1', 'O-1', 'alpha', $2::jsonb, 'awaiting_real_surface', 'Which?', $3::jsonb)`,
+      [projectId, JSON.stringify(['C-ALPHA-1']), JSON.stringify(contenders)],
+    );
+  }
+
+  let evidenceSeq = 0;
+  async function insertEvidence(input: {
+    contenderId: string;
+    headSha: string | null;
+    metrics: Record<string, unknown>;
+  }): Promise<void> {
+    evidenceSeq += 1;
+    await runtime.db.query(
+      `INSERT INTO evidence (
+         project_id, id, github_repo_id, head_sha,
+         target_type, target_id, tier, kind, uri, result, actor_id, metrics
+       ) VALUES ($1, $2, $3, $4, 'contender', $5, 'agent_harness', 'measure', $6, 'info', $7, $8::jsonb)`,
+      [
+        projectId,
+        `ev_${evidenceSeq}`,
+        11,
+        input.headSha,
+        input.contenderId,
+        `https://example.test/evidence/${evidenceSeq}`,
+        ownerPrincipalId,
+        JSON.stringify(input.metrics),
+      ],
+    );
+  }
+
+  type TradeoffCard = { key: string; value: unknown }[];
+  type ContenderCard = {
+    contender_id: string;
+    label: string;
+    launch_handle: string | null;
+    head_sha: string | null;
+    tradeoff_card: TradeoffCard;
+  };
+  type DecisionView = {
+    launch_handle: string | null;
+    tradeoff_card: TradeoffCard;
+    contender_cards: ContenderCard[];
+  };
+
+  async function flight(): Promise<DecisionView> {
+    const res = await handleHttpTool(runtime, 'get_tasting_flight', {}, auth(ownerToken));
+    expect(res.status).toBe(200);
+    const surfaces = (res.body as { surfaces: Array<{ decisions: DecisionView[] }> }).surfaces;
+    return surfaces[0]!.decisions[0]!;
+  }
+
+  it('gives each contender its own card and keeps top-level on the first contender', async () => {
+    await insertDecision([
+      {
+        id: 'D-1:opt-1',
+        label: 'Option 1',
+        github_repo_id: 11,
+        ref: 'opt-1',
+        ref_verified: true,
+        launch_handle: 'https://preview/1',
+      },
+      {
+        id: 'D-1:opt-2',
+        label: 'Option 2',
+        github_repo_id: 11,
+        ref: 'opt-2',
+        ref_verified: true,
+        launch_handle: 'https://preview/2',
+      },
+    ]);
+    // opt-1 measured first, opt-2 measured last
+    await insertEvidence({
+      contenderId: 'D-1:opt-1',
+      headSha: '1111111111111111111111111111111111111111',
+      metrics: { latency_ms: 120, cost_usd: 0.5, accuracy: 0.91 },
+    });
+    await insertEvidence({
+      contenderId: 'D-1:opt-2',
+      headSha: '2222222222222222222222222222222222222222',
+      metrics: { latency_ms: 80, cost_usd: 0.9, accuracy: 0.95 },
+    });
+
+    const decision = await flight();
+    expect(decision.contender_cards).toHaveLength(2);
+
+    expect(decision.contender_cards[0]!).toEqual({
+      contender_id: 'D-1:opt-1',
+      label: 'Option 1',
+      launch_handle: 'https://preview/1',
+      head_sha: '1111111111111111111111111111111111111111',
+      tradeoff_card: [
+        { key: 'latency_ms', value: 120 },
+        { key: 'cost_usd', value: 0.5 },
+        { key: 'accuracy', value: 0.91 },
+      ],
+    });
+    expect(decision.contender_cards[1]!).toEqual({
+      contender_id: 'D-1:opt-2',
+      label: 'Option 2',
+      launch_handle: 'https://preview/2',
+      head_sha: '2222222222222222222222222222222222222222',
+      tradeoff_card: [
+        { key: 'latency_ms', value: 80 },
+        { key: 'cost_usd', value: 0.9 },
+        { key: 'accuracy', value: 0.95 },
+      ],
+    });
+
+    // top-level describes the first contender
+    expect(decision.launch_handle).toBe('https://preview/1');
+    expect(decision.tradeoff_card).toEqual(decision.contender_cards[0]!.tradeoff_card);
+  });
+
+  it('does not blank earlier numbers when a newer contender row has no displayed metrics', async () => {
+    await insertDecision([
+      {
+        id: 'D-1:opt-1',
+        label: 'Option 1',
+        github_repo_id: 11,
+        ref: 'opt-1',
+        ref_verified: true,
+        launch_handle: 'https://preview/1',
+      },
+    ]);
+    await insertEvidence({
+      contenderId: 'D-1:opt-1',
+      headSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      metrics: { latency_ms: 120, cost_usd: 0.5, accuracy: 0.91 },
+    });
+    // newer row (e.g. human verdict / note) without displayed metric keys
+    await insertEvidence({
+      contenderId: 'D-1:opt-1',
+      headSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      metrics: { note: 'looks good' },
+    });
+
+    const decision = await flight();
+    expect(decision.contender_cards[0]!.head_sha).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    expect(decision.contender_cards[0]!.tradeoff_card).toEqual([
+      { key: 'latency_ms', value: 120 },
+      { key: 'cost_usd', value: 0.5 },
+      { key: 'accuracy', value: 0.91 },
+    ]);
+  });
+
+  it('returns null values for a contender with no evidence, not its rival numbers', async () => {
+    await insertDecision([
+      {
+        id: 'D-1:opt-1',
+        label: 'Option 1',
+        github_repo_id: 11,
+        ref: 'opt-1',
+        ref_verified: true,
+        launch_handle: 'https://preview/1',
+      },
+      {
+        id: 'D-1:opt-2',
+        label: 'Option 2',
+        github_repo_id: 11,
+        ref: 'opt-2',
+        ref_verified: true,
+        launch_handle: 'https://preview/2',
+      },
+    ]);
+    await insertEvidence({
+      contenderId: 'D-1:opt-2',
+      headSha: '2222222222222222222222222222222222222222',
+      metrics: { latency_ms: 80, cost_usd: 0.9, accuracy: 0.95 },
+    });
+    // opt-1 has no evidence
+
+    const decision = await flight();
+    expect(decision.contender_cards[0]!).toEqual({
+      contender_id: 'D-1:opt-1',
+      label: 'Option 1',
+      launch_handle: 'https://preview/1',
+      head_sha: null,
+      tradeoff_card: [
+        { key: 'latency_ms', value: null },
+        { key: 'cost_usd', value: null },
+        { key: 'accuracy', value: null },
+      ],
+    });
+    // opt-2 keeps its own numbers
+    expect(decision.contender_cards[1]!.head_sha).toBe('2222222222222222222222222222222222222222');
+    expect(decision.contender_cards[1]!.tradeoff_card[0]!).toEqual({
+      key: 'latency_ms',
+      value: 80,
+    });
+
+    // top-level describes first contender (opt-1) even when it has no evidence
+    expect(decision.launch_handle).toBe('https://preview/1');
+    expect(decision.tradeoff_card).toEqual(decision.contender_cards[0]!.tradeoff_card);
   });
 });

@@ -157,22 +157,39 @@ export async function getTastingFlight(
       const surfaceDecisions = decisions
         .filter((decision) => decision.surface === surface.id)
         .map((decision) => {
-          const latest = evidence.find(
-            (row) =>
-              asString(row.target_type) === 'contender' &&
-              decision.contenders.some((contender) => contender.id === asString(row.target_id)),
-          );
-          const metrics =
-            latest?.metrics && typeof latest.metrics === 'object'
-              ? asJson<Record<string, unknown>>(latest.metrics)
-              : {};
+          const displayKeys = surface.metrics_schema.slice(0, 3);
+          const contender_cards = decision.contenders.map((contender) => {
+            const latest = evidence.find((row) => {
+              if (asString(row.target_type) !== 'contender') return false;
+              if (asString(row.target_id) !== contender.id) return false;
+              const metrics =
+                row.metrics && typeof row.metrics === 'object'
+                  ? asJson<Record<string, unknown>>(row.metrics)
+                  : null;
+              if (!metrics) return false;
+              return displayKeys.some((key) => key in metrics);
+            });
+            const metrics =
+              latest?.metrics && typeof latest.metrics === 'object'
+                ? asJson<Record<string, unknown>>(latest.metrics)
+                : {};
+            return {
+              contender_id: contender.id,
+              label: contender.label,
+              launch_handle: contender.launch_handle ?? null,
+              head_sha: latest ? asString(latest.head_sha) || null : null,
+              tradeoff_card: displayKeys.map((key) => ({
+                key,
+                value: metrics[key] ?? null,
+              })),
+            };
+          });
+          const first = contender_cards[0];
           return {
             ...publicDecision(decision),
-            launch_handle: decision.contenders[0]?.launch_handle ?? null,
-            tradeoff_card: surface.metrics_schema.slice(0, 3).map((key) => ({
-              key,
-              value: metrics[key] ?? null,
-            })),
+            launch_handle: first?.launch_handle ?? null,
+            tradeoff_card: first?.tradeoff_card ?? displayKeys.map((key) => ({ key, value: null })),
+            contender_cards,
           };
         });
       const matchingPrs = pendingPrs.filter((_, index) => prSurfaces[index]?.has(surface.id));

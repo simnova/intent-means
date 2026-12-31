@@ -365,7 +365,7 @@ CREATE INDEX events_project_at ON events(project_id, at DESC);
 | `revisit_flagged` | `decision(reopen)` | `owner`, `worker` | Reopens to `open`; increments `version` | `open` |
 | any | `decision(retire)` | `owner` | Retires Decision (`expected_version` CAS); increments `version`; linked PRs fault without freeze | `retired` |
 
-Tasting Flights (`get_tasting_flight(surface?)`) return `awaiting_real_surface` Decisions (including `version`), open `pr_evaluations` with `scope_status = 'ok' AND proof_status = 'pending'` (ordered by `created_at ASC`, capped at `max_pending_prs_per_surface` with `total_pending_prs` returned), and pending `merge_group_evaluations`, grouped by `projects.profile.surfaces[].id`. Each item carries its `launch_handle` (or PR URL + `head_sha`) and a 3-line trade-off card rendering the ordered keys from `surface.metrics_schema` off the latest contender evidence by `seq DESC`.
+Tasting Flights (`get_tasting_flight(surface?)`) return `awaiting_real_surface` Decisions (including `version`), open `pr_evaluations` with `scope_status = 'ok' AND proof_status = 'pending'` (ordered by `created_at ASC`, capped at `max_pending_prs_per_surface` with `total_pending_prs` returned), and pending `merge_group_evaluations`, grouped by `projects.profile.surfaces[].id`. Each decision carries `contender_cards` in contender order (each with `contender_id`, `label`, `launch_handle`, the `head_sha` of the evidence used, and a 3-line `tradeoff_card` rendering the first three `surface.metrics_schema` keys from that contender's newest evidence by `seq DESC` that has a displayed metric key, or null values when none exists); the top-level `launch_handle` and `tradeoff_card` describe the first contender for existing callers.
 
 ---
 
