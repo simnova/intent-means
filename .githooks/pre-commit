@@ -72,6 +72,7 @@ run_step "secrets (sonar)" scripts/sonar-staged.sh
 run_step "knip" $PNPM knip
 run_step "e18e" $PNPM run e18e
 run_step "audit" $PNPM run audit
+run_step "snyk" scripts/snyk-staged.sh
 run_step "typecheck" $PNPM typecheck
 run_step "test" $PNPM test
 run_step "build" $PNPM build
