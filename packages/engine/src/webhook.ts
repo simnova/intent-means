@@ -346,6 +346,15 @@ async function handleDefaultBranchCi(
     return;
   }
   const run = asRecord(payload.workflow_run);
+  if (run && Object.hasOwn(run, 'head_repository')) {
+    // A PR from a fork's own default branch (e.g. "main") arrives with the
+    // base repo as the event target but the fork's head_repository and SHA.
+    // Ignore it so fork runs are not recorded as this repo's CI health.
+    const headRepo = asRecord(run.head_repository);
+    if (!headRepo || headRepo.id !== asNumber(repo.github_repo_id)) {
+      return;
+    }
+  }
   await applyDefaultBranchCiEvent(runtime.db, repo, {
     headBranch: typeof run?.head_branch === 'string' ? run.head_branch : null,
     headSha: typeof run?.head_sha === 'string' ? run.head_sha : null,
