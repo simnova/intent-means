@@ -104,6 +104,14 @@ export type ConsoleState = {
         name: string;
         matched_paths: string[];
       }>;
+      co_change_warnings?: Array<{
+        pair_id: string;
+        label: string;
+        touched_paths: string[];
+        missing_counterparts: string[];
+        parity_test_paths: string[];
+        rationale: string;
+      }>;
     };
   }>;
   decisions: Array<{
