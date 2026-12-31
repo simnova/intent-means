@@ -500,7 +500,7 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           </ul>
         </div>
       ) : null}
-      <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
+      <BoundedContextMap contexts={state ? (state.bounded_contexts ?? []) : null} />
       {crossingPrs.length > 0 ? (
         <div className="card" data-testid="crossed-contexts" style={{ marginTop: 12 }}>
           <div className="kicker">PR SCOPE · CROSSED BOUNDED CONTEXTS</div>
@@ -1532,7 +1532,10 @@ function selectedDecision(decisions: ConsoleDecision[], selectedId: string | nul
 
 // Only open and awaiting_real_surface Decisions are open Cage Matches.
 // Settled ones must be named by their real status, never called open.
-function ownerHeading(decision: ConsoleDecision | undefined) {
+function ownerHeading(decision: ConsoleDecision | undefined, stateLoaded: boolean) {
+  if (!stateLoaded) {
+    return 'Cage Match decisions';
+  }
   if (!decision) {
     return 'No open Cage Match decisions';
   }
@@ -1736,7 +1739,8 @@ function OwnerPage({
   return (
     <section>
       <div className="kicker">PROJECT OWNER CONSOLE · CAGE MATCH</div>
-      <h1>{ownerHeading(decision)}</h1>
+      <h1>{ownerHeading(decision, state !== null)}</h1>
+      {state === null ? <p>Console state has not loaded yet.</p> : null}
       <p>
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
@@ -1846,7 +1850,9 @@ function OwnerPage({
                   )}
                   {contender.automated_runs.map((run) => (
                     <UnsealedSocket key={run.id}>
-                      AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'}
+                      AUTOMATED · UNSEALED
+                      {run.environment_tier?.trim() ? ` · ${run.environment_tier.trim()}` : ''} ·{' '}
+                      {run.persona?.display_name ?? 'agent'}
                       {run.summary ? ` · ${run.summary}` : ''} · reported result:{' '}
                       {run.result?.trim() ? run.result.trim() : 'unavailable'}
                     </UnsealedSocket>
@@ -2119,158 +2125,24 @@ function SettlePage({
       setSubmitting(false);
     }
   }
-  const settlementSection = showSettlement ? (
-    <>
-      {(state?.settled_decisions ?? []).length > 0 ? (
-        <div className="card" data-testid="settled-decisions" style={{ marginTop: 12 }}>
-          <div className="kicker">SETTLED DECISIONS</div>
-          {(state?.settled_decisions ?? []).map((item) => {
-            const question = item.original_question?.trim();
-            const source = item.settled_by?.trim();
-            return (
-              <div key={item.id} data-testid={`settled-decision-${item.id}`}>
-                <p>
-                  <strong>{item.id}</strong> {item.settled_choice}
-                </p>
-                {question ? <p>Question: {question}</p> : null}
-                {source ? <p>Settlement source: {source}</p> : null}
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-      <DecisionPicker
-        decisions={decisions}
-        value={explicitSelectionUnavailable ? (selectedId ?? '') : (decision?.id ?? '')}
-        onChange={pickDecision}
-        testId="settle-decision-picker"
-        disabled={submitting}
-        unavailable={explicitSelectionUnavailable}
-      />
-      {explicitSelectionUnavailable ? (
-        <p data-testid="settle-decision-unavailable">
-          The requested decision is unavailable. Choose a valid decision to continue.
-        </p>
-      ) : null}
-      {decision ? (
-        <div className="grid-2" style={{ marginTop: 12 }}>
-          <div className="card" data-testid="settlement-diff">
-            <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
-            <p data-testid="settlement-decision-question">{decision.question}</p>
-            <p>Decision status: {settleStatusText(decision)}</p>
-            {retired ? (
-              <p>
-                Human verdict: {retired.result.toUpperCase()} · {retired.rationale}
-              </p>
-            ) : decision.status === 'retired' ? null : certifiedMissingSha ? (
-              <p>Reviewed SHA is unavailable.</p>
-            ) : (
-              <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
-            )}
-            <p>Durable Intent: Unchanged · Locked in Carbon</p>
-            <ReviewSurfaceChoice
-              value={reviewSurfaceChoice}
-              onChange={setReviewSurfaceChoice}
-              testIdPrefix="settle-review-surface-choice"
-              disabled={submitting}
-            />
-            <ThrowSwitch
-              testId="confirm-record-charter"
-              tone="go"
-              disabled={
-                submitting ||
-                recordedIds.has(decision.id) ||
-                !target ||
-                !kind ||
-                !reviewSurfaceChoice
-              }
-              onClick={() => void recordCharter()}
-            >
-              CONFIRM & RECORD IN CHARTER
-            </ThrowSwitch>
-            {recordedIds.has(decision.id) || decision.status === 'certified' ? (
-              <p data-testid="charter-recorded" role="status">
-                {decision.id} recorded in the Living Charter.
-              </p>
-            ) : null}
-            {activeError ? <p role="alert">{activeError}</p> : null}
-          </div>
-          <div className="card" data-testid="charter-entry">
-            <div className="kicker">CHARTER ENTRY · {decision.id}</div>
-            {retired ? (
-              <div data-testid="retired-verdict">
-                <p>
-                  <strong>HUMAN VERDICT · {retired.result.toUpperCase()}</strong>
-                </p>
-                <p className="serif">{retired.rationale}</p>
-              </div>
-            ) : decision.status === 'retired' ? (
-              <p data-testid="retired-entry">This Decision was retired.</p>
-            ) : certifiedMissingSha ? (
-              <p data-testid="verdict-sha-unavailable">Reviewed SHA is unavailable.</p>
-            ) : sealed ? (
-              <>
-                <StruckVerdictStamp title={verdictTitle} quote={rationale} meta={verdictMeta} />
-                <ReviewSurfaceBadge
-                  reviewSurface={
-                    verdictReviewSurface as
-                      | 'web_reviewed'
-                      | 'headset_worn'
-                      | 'automated'
-                      | null
-                      | undefined
-                  }
-                  environmentTier={verdictEnvironmentTier}
-                />
-              </>
-            ) : (
-              <UnsealedSocket>
-                Charter entry stays unsealed until human proof is attached.
-              </UnsealedSocket>
-            )}
-          </div>
-        </div>
-      ) : null}
-    </>
-  ) : null;
-
-  if (selfModel) {
-    return (
-      <section>
-        <div className="kicker">INTENTMEANS SELF-MODEL · LIVING CHARTER</div>
-        <h1>Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository</h1>
-        <LockedIntentBar
-          intentVersion={state?.project.intent_version}
-          constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
-        />
-        <div className="card" data-testid="self-model-charter">
-          <div className="kicker">PURPOSE</div>
-          <p>{state?.intent.purpose}</p>
-          {(state?.locked_constraints ?? []).map((constraint) => (
-            <p key={constraint.id}>
-              <strong>{constraint.id}</strong> {constraint.invariant}
-            </p>
-          ))}
-        </div>
-        {settlementSection}
-        <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
-        <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-        <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
-      </section>
-    );
-  }
   return (
     <section>
-      <div className="kicker">OPENCLINXR · LIVING CHARTER</div>
-      <h1>Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches</h1>
+      <div className="kicker">
+        {selfModel ? 'INTENTMEANS SELF-MODEL' : 'OPENCLINXR'} · LIVING CHARTER
+      </div>
+      <h1>
+        {selfModel
+          ? 'Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository'
+          : 'Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches'}
+      </h1>
       <LockedIntentBar
         intentVersion={state?.project.intent_version}
         constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
       />
-      <div className="card" data-testid="openclinxr-charter">
+      <div className="card" data-testid={selfModel ? 'self-model-charter' : 'openclinxr-charter'}>
         <div className="kicker">PURPOSE</div>
         <p>{state?.intent.purpose}</p>
-        {state?.intent.end_state ? (
+        {!selfModel && state?.intent.end_state ? (
           <>
             <div className="kicker">END STATE</div>
             <p>{state.intent.end_state}</p>
@@ -2282,9 +2154,122 @@ function SettlePage({
           </p>
         ))}
       </div>
-      {settlementSection}
-      <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
-      <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
+      {showSettlement ? (
+        <>
+          {(state?.settled_decisions ?? []).length > 0 ? (
+            <div className="card" data-testid="settled-decisions" style={{ marginTop: 12 }}>
+              <div className="kicker">SETTLED DECISIONS</div>
+              {(state?.settled_decisions ?? []).map((item) => {
+                const question = item.original_question?.trim();
+                const source = item.settled_by?.trim();
+                return (
+                  <div key={item.id} data-testid={`settled-decision-${item.id}`}>
+                    <p>
+                      <strong>{item.id}</strong> {item.settled_choice}
+                    </p>
+                    {question ? <p>Question: {question}</p> : null}
+                    {source ? <p>Settlement source: {source}</p> : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+          <DecisionPicker
+            decisions={decisions}
+            value={explicitSelectionUnavailable ? (selectedId ?? '') : (decision?.id ?? '')}
+            onChange={pickDecision}
+            testId="settle-decision-picker"
+            disabled={submitting}
+            unavailable={explicitSelectionUnavailable}
+          />
+          {explicitSelectionUnavailable ? (
+            <p data-testid="settle-decision-unavailable">
+              The requested decision is unavailable. Choose a valid decision to continue.
+            </p>
+          ) : null}
+          {decision ? (
+            <div className="grid-2" style={{ marginTop: 12 }}>
+              <div className="card" data-testid="settlement-diff">
+                <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
+                <p data-testid="settlement-decision-question">{decision.question}</p>
+                <p>Decision status: {settleStatusText(decision)}</p>
+                {retired ? (
+                  <p>
+                    Human verdict: {retired.result.toUpperCase()} · {retired.rationale}
+                  </p>
+                ) : decision.status === 'retired' ? null : certifiedMissingSha ? (
+                  <p>Reviewed SHA is unavailable.</p>
+                ) : (
+                  <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
+                )}
+                <p>Durable Intent: Unchanged · Locked in Carbon</p>
+                <ReviewSurfaceChoice
+                  value={reviewSurfaceChoice}
+                  onChange={setReviewSurfaceChoice}
+                  testIdPrefix="settle-review-surface-choice"
+                  disabled={submitting}
+                />
+                <ThrowSwitch
+                  testId="confirm-record-charter"
+                  tone="go"
+                  disabled={
+                    submitting ||
+                    recordedIds.has(decision.id) ||
+                    !target ||
+                    !kind ||
+                    !reviewSurfaceChoice
+                  }
+                  onClick={() => void recordCharter()}
+                >
+                  CONFIRM & RECORD IN CHARTER
+                </ThrowSwitch>
+                {recordedIds.has(decision.id) || decision.status === 'certified' ? (
+                  <p data-testid="charter-recorded" role="status">
+                    {decision.id} recorded in the Living Charter.
+                  </p>
+                ) : null}
+                {activeError ? <p role="alert">{activeError}</p> : null}
+              </div>
+              <div className="card" data-testid="charter-entry">
+                <div className="kicker">CHARTER ENTRY · {decision.id}</div>
+                {retired ? (
+                  <div data-testid="retired-verdict">
+                    <p>
+                      <strong>HUMAN VERDICT · {retired.result.toUpperCase()}</strong>
+                    </p>
+                    <p className="serif">{retired.rationale}</p>
+                  </div>
+                ) : decision.status === 'retired' ? (
+                  <p data-testid="retired-entry">This Decision was retired.</p>
+                ) : certifiedMissingSha ? (
+                  <p data-testid="verdict-sha-unavailable">Reviewed SHA is unavailable.</p>
+                ) : sealed ? (
+                  <>
+                    <StruckVerdictStamp title={verdictTitle} quote={rationale} meta={verdictMeta} />
+                    <ReviewSurfaceBadge
+                      reviewSurface={
+                        verdictReviewSurface as
+                          | 'web_reviewed'
+                          | 'headset_worn'
+                          | 'automated'
+                          | null
+                          | undefined
+                      }
+                      environmentTier={verdictEnvironmentTier}
+                    />
+                  </>
+                ) : (
+                  <UnsealedSocket>
+                    Charter entry stays unsealed until human proof is attached.
+                  </UnsealedSocket>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+      <UbiquitousLanguageList terms={state ? (state.ubiquitous_language ?? []) : null} />
+      <BoundedContextMap contexts={state ? (state.bounded_contexts ?? []) : null} />
       <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
     </section>
   );

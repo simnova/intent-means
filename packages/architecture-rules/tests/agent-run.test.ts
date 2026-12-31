@@ -31,9 +31,9 @@ function cleanEnv(): Record<string, string> {
 function runWrapper(
   env: Record<string, string>,
   tool: string,
-  _extra: string[] = [],
+  extra: string[] = [],
 ): { stdout: string; status: number | null } {
-  const args = [WRAPPER, tool, '--', 'sh', '-c', 'echo "$*"', '_'];
+  const args = [WRAPPER, tool, '--', 'sh', '-c', 'echo "$*"', '_', ...extra];
   const result = spawnSync(NODE, args, { env, encoding: 'utf8' });
   return { stdout: result.stdout || '', status: result.status };
 }
@@ -95,11 +95,19 @@ describe('agent-run wrapper flag selection', () => {
     expect(stdout).toContain('--output-logs=errors-only');
   });
 
-  it('biome gets summary reporter', () => {
+  it('turbo flags stay before the arguments meant for the tasks', () => {
+    const env = cleanEnv();
+    env.CURSOR_AGENT = '1';
+    const { stdout } = runWrapper(env, 'turbo', ['--', '--coverage']);
+    expect(stdout).toContain('--output-logs=errors-only -- --coverage');
+  });
+
+  it('biome gets one line per error', () => {
     const env = cleanEnv();
     env.CURSOR_AGENT = '1';
     const { stdout } = runWrapper(env, 'biome');
-    expect(stdout).toContain('--reporter=summary');
+    expect(stdout).toContain('--reporter=concise');
+    expect(stdout).toContain('--diagnostic-level=error');
   });
 
   it('knip gets no-progress + compact', () => {

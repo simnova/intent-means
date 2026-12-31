@@ -55,7 +55,7 @@
     },
     "test": {
       "dependsOn": ["build"],
-      "outputs": []
+      "outputs": ["coverage/**"]
     },
     "@intentmeans/kernel#test": {
       "dependsOn": ["build"],
@@ -103,7 +103,7 @@
         "$TURBO_ROOT$/scripts/sync-parallel.mjs",
         "$TURBO_ROOT$/scripts/sync-parallel.test.mjs"
       ],
-      "outputs": []
+      "outputs": ["coverage/**"]
     },
     "lint": {
       "outputs": []

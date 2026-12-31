@@ -6,6 +6,7 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     include: ['tests/**/*.test.ts'],
-    testTimeout: 60000,
+    // Collecting coverage makes the whole-repository scans several times slower.
+    testTimeout: 180000,
   },
 });

@@ -170,6 +170,38 @@ describe('admin site engine', () => {
       [secondId, { constraint_ids: ['C-3'], surfaces: ['device', 'lab'] }],
     ] as const) {
       const owner = await requireProjectOwner(runtime.db, ownerSession, id);
+      await runtime.db.query(`UPDATE projects SET profile = $2::jsonb WHERE id = $1`, [
+        id,
+        JSON.stringify({
+          ...DEFAULT_PROFILE,
+          surfaces: scope.surfaces.map((surface) => ({
+            id: surface,
+            accepted_kinds: ['report'],
+            metrics_schema: [],
+          })),
+        }),
+      ]);
+      await runtime.db.query(
+        `INSERT INTO intent_versions (
+          project_id, version, purpose, end_state, outcomes, constraints, forbidden, unlocked, actor_id, at
+        ) VALUES ($1, 1, 'p', 'e', '[]'::jsonb, $2::jsonb, '[]'::jsonb, '[]'::jsonb, $3, now())`,
+        [
+          id,
+          JSON.stringify(
+            scope.constraint_ids.map((constraintId) => ({
+              id: constraintId,
+              definition_sha256: `sha256:${constraintId}`,
+              invariant: constraintId,
+              watch_paths: ['**'],
+              surface: scope.surfaces[0] ?? null,
+              blocks_merge: true,
+              status: 'active',
+            })),
+          ),
+          owner.principalId,
+        ],
+      );
+      await runtime.db.query(`UPDATE projects SET intent_version = 1 WHERE id = $1`, [id]);
       const invite = await createInvite(runtime.db, {
         projectId: id,
         invitedBy: owner.principalId,
