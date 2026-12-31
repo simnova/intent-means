@@ -1640,6 +1640,12 @@ async function claimBranchScope(
         return { scope_id: asString(existing[0].id), updated: true, overlaps, warnings: overlaps };
       }
     }
+    if (contenderId && !decisionId) {
+      throw new IntentMeansError(
+        'VALIDATION_ERROR',
+        'decision_id is required when contender_id is set',
+      );
+    }
     if (openCount.length >= profile.scope_gate.max_open_scopes_per_principal) {
       throw new IntentMeansError('SCOPE_LIMIT_EXCEEDED', 'max_open_scopes_per_principal exceeded');
     }
