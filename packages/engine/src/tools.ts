@@ -2058,6 +2058,12 @@ export async function recordEvidence(
         cappedDecisionId = decision.id;
       }
     }
+    if (tier === 'real_surface_verdict') {
+      const surface = profile.surfaces.find((item) => item.id === decision.surface);
+      if (!surface?.accepted_kinds.includes(kind)) {
+        throw new IntentMeansError('VALIDATION_ERROR', 'kind must be in surface.accepted_kinds');
+      }
+    }
     if (tier === 'real_surface_verdict' && headSha !== null) {
       headSha = await resolveHumanVerdictHeadSha(
         runtime,
