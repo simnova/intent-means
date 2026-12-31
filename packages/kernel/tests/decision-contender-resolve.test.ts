@@ -35,9 +35,9 @@ function contender(
   return { id, label: id, github_repo_id: REPO, ref, ref_verified: true, ...patch };
 }
 
-function decision(contenders: DecisionContender[], winnerId: string): DecisionRecord {
+function decision(contenders: DecisionContender[], winnerId: string, id = 'D-1'): DecisionRecord {
   return {
-    id: 'D-1',
+    id,
     outcome_id: 'O-1',
     surface: 'review',
     constraint_ids: [],
@@ -63,12 +63,23 @@ function decision(contenders: DecisionContender[], winnerId: string): DecisionRe
   };
 }
 
+function rulingDecision(id: string, treeSha: string): DecisionRecord {
+  const base = decision([contender(`${id}:opt-1`, 'ruling-ref')], `${id}:opt-1`, id);
+  return {
+    ...base,
+    verdict: { ...base.verdict!, certified_tree_sha: treeSha },
+  };
+}
+
 function run(args: {
   contenders: DecisionContender[];
   winnerId?: string;
   headBranch: string;
   headSha: string;
   scopeContenderId?: string | null;
+  decisions?: DecisionRecord[];
+  scopeDecisionId?: string | null;
+  decisionTreeShaById?: Record<string, string>;
 }): ReturnType<typeof evaluateScopeGate> {
   const input: GateInput = {
     enforcementStatus: 'enforced',
@@ -86,6 +97,7 @@ function run(args: {
       holder_github_user_id: WORKER_GH,
       outcome_id: 'O-1',
       paths: ['src/'],
+      decision_id: args.scopeDecisionId ?? null,
       contender_id: args.scopeContenderId ?? null,
     },
     principals: [
@@ -113,8 +125,8 @@ function run(args: {
     constraints: [],
     evidence: [],
     watchTreeShaByConstraint: {},
-    decisions: [decision(args.contenders, args.winnerId ?? WINNER)],
-    decisionTreeShaById: { 'D-1': 'dtree' },
+    decisions: args.decisions ?? [decision(args.contenders, args.winnerId ?? WINNER)],
+    decisionTreeShaById: args.decisionTreeShaById ?? { 'D-1': 'dtree' },
     now: NOW,
     headPushedAt: new Date('2026-12-20T00:00:00Z'),
   };
@@ -270,5 +282,73 @@ describe('decision contender resolution', () => {
         headSha: HEAD_SHA,
       }),
     );
+  });
+
+  it('ignores a scope contender bound to another certified Decision', () => {
+    const d1 = rulingDecision('D-1', 'tree-1');
+    const d2 = rulingDecision('D-2', 'tree-2');
+    const result = run({
+      contenders: [],
+      headBranch: 'feature',
+      headSha: HEAD_SHA,
+      decisions: [d1, d2],
+      scopeDecisionId: 'D-2',
+      scopeContenderId: 'D-2:opt-1',
+      decisionTreeShaById: { 'D-1': 'tree-1', 'D-2': 'tree-2' },
+    });
+    expect(result.matchedDecisionIds).toEqual(['D-1', 'D-2']);
+    expect(result).toMatchObject({
+      scopeStatus: 'ok',
+      proofStatus: 'verified',
+      conclusion: 'success',
+    });
+    expect(result.diagnosis.join('\n')).not.toContain('FAULT');
+  });
+
+  it('reports tree drift on another Decision without a winner fault for the scope Decision', () => {
+    const d1 = rulingDecision('D-1', 'tree-1');
+    const d2 = rulingDecision('D-2', 'tree-2');
+    const result = run({
+      contenders: [],
+      headBranch: 'feature',
+      headSha: HEAD_SHA,
+      decisions: [d1, d2],
+      scopeDecisionId: 'D-2',
+      scopeContenderId: 'D-2:opt-1',
+      decisionTreeShaById: { 'D-1': 'drifted', 'D-2': 'tree-2' },
+    });
+    expect(result.matchedDecisionIds).toEqual(['D-1', 'D-2']);
+    expect(result).toMatchObject({ scopeStatus: 'ok', proofStatus: 'pending' });
+    expect(result.diagnosis).toContain('PROOF pending CONTENDER_DRIFTED D-1');
+    expect(result.diagnosis.join('\n')).not.toContain('FAULT');
+  });
+
+  it('still faults when the scope is bound to a certified Decision losing contender', () => {
+    const result = run({
+      contenders: [contender(WINNER, 'feature'), contender(LOSER, 'other')],
+      headBranch: 'feature',
+      headSha: HEAD_SHA,
+      scopeContenderId: LOSER,
+    });
+    expect(result.matchedDecisionIds).toEqual(['D-1']);
+    expect(result).toMatchObject({ scopeStatus: 'fault', conclusion: 'failure' });
+    expect(result.diagnosis).toContain(`FAULT Decision D-1 winner is ${WINNER}`);
+  });
+
+  it('leaves a two-contender Decision unresolved when the scope is bound to another Decision', () => {
+    const d1 = decision([contender(WINNER, 'branch-one'), contender(LOSER, 'branch-two')], WINNER);
+    const d2 = rulingDecision('D-2', 'tree-2');
+    const result = run({
+      contenders: [],
+      headBranch: 'unrelated',
+      headSha: HEAD_SHA,
+      decisions: [d1, d2],
+      scopeDecisionId: 'D-2',
+      scopeContenderId: 'D-2:opt-1',
+      decisionTreeShaById: { 'D-1': 'dtree', 'D-2': 'tree-2' },
+    });
+    expect(result.matchedDecisionIds).toEqual(['D-1', 'D-2']);
+    expect(result).toMatchObject({ scopeStatus: 'fault', conclusion: 'failure' });
+    expect(result.diagnosis).toContain('FAULT Decision D-1 contender unresolved');
   });
 });
