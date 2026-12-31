@@ -308,6 +308,7 @@ export async function mutateDecision(
       await assertOpenDecisionCapacity(tx, principal.projectId, profile);
       const next = await casDecision(tx, principal.projectId, decisionId, expectedVersion, {
         status: 'open',
+        verdict: null,
       });
       await afterDecisionChange(tx, principal, next);
       return next;
