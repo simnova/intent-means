@@ -316,51 +316,58 @@ export function AdminPage({
                   <th>Project</th>
                   <th>Role</th>
                   <th>Invited as</th>
+                  <th>Invited by</th>
                   <th>Expires</th>
                   <th>Action</th>
                 </tr>
               </thead>
               <tbody>
-                {invites.map((inv) => (
-                  <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
-                    <td>
-                      <div>{inv.project_name}</div>
-                      <div
-                        className="mono pending-invite-project-id"
-                        data-testid={`pending-invite-project-id-${inv.id}`}
-                      >
-                        {inv.project_id}
-                      </div>
-                    </td>
-                    <td>
-                      <RoleLabel role={inv.role} />
-                    </td>
-                    <td className="mono">{inv.github_login}</td>
-                    <td className="mono">{inv.expires_at}</td>
-                    <td>
-                      <button
-                        className="switch"
-                        type="button"
-                        onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
-                        disabled={pendingInviteIds.has(inv.id)}
-                        data-testid={`accept-invite-${inv.id}`}
-                        aria-label={`ACCEPT ${inv.project_name} (${inv.role}, ${inv.id})`}
-                      >
-                        ACCEPT
-                      </button>{' '}
-                      <button
-                        className="switch"
-                        type="button"
-                        onClick={() => void decideInvite(inv.id, declineAdminInvite)}
-                        disabled={pendingInviteIds.has(inv.id)}
-                        data-testid={`decline-invite-${inv.id}`}
-                        aria-label={`DECLINE ${inv.project_name} (${inv.role}, ${inv.id})`}
-                      >
-                        DECLINE
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {invites.map((inv) => {
+                  const invitedBy = typeof inv.invited_by === 'string' ? inv.invited_by.trim() : '';
+                  return (
+                    <tr key={inv.id} data-testid={`pending-invite-${inv.id}`}>
+                      <td>
+                        <div>{inv.project_name}</div>
+                        <div
+                          className="mono pending-invite-project-id"
+                          data-testid={`pending-invite-project-id-${inv.id}`}
+                        >
+                          {inv.project_id}
+                        </div>
+                      </td>
+                      <td>
+                        <RoleLabel role={inv.role} />
+                      </td>
+                      <td className="mono">{inv.github_login}</td>
+                      <td className="mono" data-testid={`pending-invite-invited-by-${inv.id}`}>
+                        {invitedBy || 'Unavailable'}
+                      </td>
+                      <td className="mono">{inv.expires_at}</td>
+                      <td>
+                        <button
+                          className="switch"
+                          type="button"
+                          onClick={() => void decideInvite(inv.id, acceptAdminInvite)}
+                          disabled={pendingInviteIds.has(inv.id)}
+                          data-testid={`accept-invite-${inv.id}`}
+                          aria-label={`ACCEPT ${inv.project_name} (${inv.role}, ${inv.id})`}
+                        >
+                          ACCEPT
+                        </button>{' '}
+                        <button
+                          className="switch"
+                          type="button"
+                          onClick={() => void decideInvite(inv.id, declineAdminInvite)}
+                          disabled={pendingInviteIds.has(inv.id)}
+                          data-testid={`decline-invite-${inv.id}`}
+                          aria-label={`DECLINE ${inv.project_name} (${inv.role}, ${inv.id})`}
+                        >
+                          DECLINE
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
