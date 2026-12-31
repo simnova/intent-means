@@ -14,16 +14,51 @@ const profile: DomainProfile = {
 const outcome = { id: 'O-1', observable: 'works', proof: 'seen' };
 const constraint = { id: 'C-1', invariant: 'holds', watch_paths: [], blocks_merge: false };
 
-describe('parseOutcomes', () => {
-  it('pins definition_sha256 for valid outcome and constraint inputs', () => {
-    expect(parseOutcomes([outcome], profile)[0]?.definition_sha256).toBe(
-      '9c027b993d4de076b54f516d9cede5aadf8f4fe06d32e067709087dba4a839f5',
-    );
-    expect(parseConstraints([constraint], profile)[0]?.definition_sha256).toBe(
-      'e6a697000bf72dfa65671dfb43770ca864dd8be320e3babdb8abd3b36f2826a9',
+describe('requires_review_surface', () => {
+  it.each([
+    ['outcomes', parseOutcomes, outcome],
+    ['constraints', parseConstraints, constraint],
+  ] as const)('rejects automated review on %s', (field, parse, input) => {
+    expect(() => parse([{ ...input, requires_review_surface: 'automated' }], profile)).toThrow(
+      expect.objectContaining({
+        code: 'VALIDATION_ERROR',
+        message: `${field}[0].requires_review_surface must be one of web_reviewed, headset_worn`,
+      }),
     );
   });
 
+  it.each([
+    [
+      'web_reviewed',
+      '3547d489bf63570634234184b9e78413ea7eecd74b6b726f39b04b36c1f8074e',
+      '54a5a78958022556ea62426ba8dc42d80e86a17fb7fa9ba98cd78033b42f0504',
+    ],
+    [
+      'headset_worn',
+      '0f995adc8bc6985f2eb36f05a0a453c32b3e44bac47dcab2fc6b9732d7acf53f',
+      '79838bf9e2fc49e39ab16ff795c5f437a2861fc3d155cc1bfdcfa489b419841a',
+    ],
+    [
+      null,
+      '9c027b993d4de076b54f516d9cede5aadf8f4fe06d32e067709087dba4a839f5',
+      'e6a697000bf72dfa65671dfb43770ca864dd8be320e3babdb8abd3b36f2826a9',
+    ],
+  ])('preserves definition hashes for %s', (surface, outcomeHash, constraintHash) => {
+    const requirement = { requires_review_surface: surface };
+    expect(parseOutcomes([{ ...outcome, ...requirement }], profile)[0]?.definition_sha256).toBe(
+      outcomeHash,
+    );
+    expect(
+      parseConstraints([{ ...constraint, ...requirement }], profile)[0]?.definition_sha256,
+    ).toBe(constraintHash);
+    if (surface === null) {
+      expect(parseOutcomes([outcome], profile)[0]?.definition_sha256).toBe(outcomeHash);
+      expect(parseConstraints([constraint], profile)[0]?.definition_sha256).toBe(constraintHash);
+    }
+  });
+});
+
+describe('parseOutcomes', () => {
   it('accepts null surface and rationale as not set and preserves valid ids verbatim', () => {
     const [parsed] = parseOutcomes(
       [{ ...outcome, id: ' O-1 ', surface: null, rationale: null }],

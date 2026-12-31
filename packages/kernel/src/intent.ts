@@ -3,19 +3,17 @@ import { normalizePrefix, type RepoPath, sortRepoPaths } from './paths.js';
 import { rfc8785Sha256 } from './rfc8785.js';
 import type { DomainProfile, HardConstraint, Outcome, ReviewSurface } from './types.js';
 
-const REVIEW_SURFACES: ReviewSurface[] = ['web_reviewed', 'headset_worn', 'automated'];
-
 function parseRequiresReviewSurface(value: unknown, field: string): ReviewSurface | undefined {
   if (value === undefined || value === null) {
     return undefined;
   }
-  if (typeof value !== 'string' || !(REVIEW_SURFACES as string[]).includes(value)) {
+  if (value !== 'web_reviewed' && value !== 'headset_worn') {
     throw new IntentMeansError(
       'VALIDATION_ERROR',
-      `${field} must be one of web_reviewed, headset_worn, automated`,
+      `${field} must be one of web_reviewed, headset_worn`,
     );
   }
-  return value as ReviewSurface;
+  return value;
 }
 
 function parseOptionalString(value: unknown, field: string): string | undefined {
