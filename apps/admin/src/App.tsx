@@ -1769,8 +1769,24 @@ function OwnerPage({
               const hasPinnedVerdictSha = verdictSha.length > 0;
               const currentHeadSha = contender.current_head_sha?.trim() ?? '';
               const sealed = contender.proof_attached && hasPinnedVerdictSha;
+              const certifiedWinner =
+                !sealed && item.status === 'certified' && item.verdict?.winner_id === contender.id;
+              const certifiedVerdictSha = certifiedWinner
+                ? (item.verdict?.head_sha?.trim() ?? '')
+                : '';
+              const certifiedVerdictHasSha = certifiedVerdictSha.length > 0;
+              const certifiedVerdictHeadDiffers =
+                certifiedVerdictHasSha &&
+                currentHeadSha.length > 0 &&
+                currentHeadSha !== certifiedVerdictSha;
+              const certifiedVerdictSealed = certifiedVerdictHasSha && !certifiedVerdictHeadDiffers;
+              const cardGreen = sealed || certifiedVerdictSealed;
+              const certifiedVerdictTitle =
+                item.verdict?.review_surface === 'web_reviewed'
+                  ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+                  : 'SEALED · HUMAN VERDICT';
               return (
-                <div key={contender.id} className={`card ${sealed ? 'green' : ''}`}>
+                <div key={contender.id} className={`card ${cardGreen ? 'green' : ''}`}>
                   <div className="kicker">CONTENDER 0{index + 1}</div>
                   <h2>{contender.label}</h2>
                   {sealed ? (
@@ -1798,6 +1814,77 @@ function OwnerPage({
                         environmentTier={contender.human_verdict?.environment_tier}
                       />
                     </>
+                  ) : certifiedWinner ? (
+                    certifiedVerdictSealed ? (
+                      <>
+                        <StruckVerdictStamp
+                          title={certifiedVerdictTitle}
+                          quote={item.verdict?.rationale ?? 'Certified by human verdict.'}
+                          meta={`${contender.id} · SHA ${certifiedVerdictSha.slice(0, 7)}`}
+                        />
+                        <ReviewSurfaceBadge
+                          reviewSurface={
+                            item.verdict?.review_surface as
+                              | 'web_reviewed'
+                              | 'headset_worn'
+                              | 'automated'
+                              | null
+                              | undefined
+                          }
+                          environmentTier={item.verdict?.environment_tier}
+                        />
+                      </>
+                    ) : certifiedVerdictHasSha ? (
+                      <div data-testid="certified-winner-head-mismatch">
+                        <p>
+                          <strong>HUMAN VERDICT · CERTIFIED WINNER · CURRENT HEAD DIFFERS</strong>
+                        </p>
+                        <p className="serif">
+                          {item.verdict?.rationale ?? 'Certified by human verdict.'}
+                        </p>
+                        <ReviewSurfaceBadge
+                          reviewSurface={
+                            item.verdict?.review_surface as
+                              | 'web_reviewed'
+                              | 'headset_worn'
+                              | 'automated'
+                              | null
+                              | undefined
+                          }
+                          environmentTier={item.verdict?.environment_tier}
+                        />
+                        <p className="mono" data-testid="certified-winner-reviewed-sha">
+                          Certified SHA{' '}
+                          <span title={certifiedVerdictSha}>{certifiedVerdictSha}</span>
+                        </p>
+                        <p className="mono" data-testid="certified-winner-current-sha">
+                          Current SHA <span title={currentHeadSha}>{currentHeadSha}</span>
+                        </p>
+                      </div>
+                    ) : (
+                      <div data-testid="certified-winner-sha-unavailable">
+                        <p>
+                          <strong>HUMAN VERDICT · CERTIFIED WINNER · SHA UNAVAILABLE</strong>
+                        </p>
+                        <p className="serif">
+                          {item.verdict?.rationale ?? 'Certified by human verdict.'}
+                        </p>
+                        <ReviewSurfaceBadge
+                          reviewSurface={
+                            item.verdict?.review_surface as
+                              | 'web_reviewed'
+                              | 'headset_worn'
+                              | 'automated'
+                              | null
+                              | undefined
+                          }
+                          environmentTier={item.verdict?.environment_tier}
+                        />
+                        <p className="mono">
+                          Reviewed SHA unavailable; verdict cannot be pinned to a head.
+                        </p>
+                      </div>
+                    )
                   ) : contender.human_verdict ? (
                     hasPinnedVerdictSha ? (
                       <div data-testid="unproven-human-verdict">
