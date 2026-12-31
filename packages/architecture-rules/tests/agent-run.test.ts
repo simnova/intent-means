@@ -95,11 +95,12 @@ describe('agent-run wrapper flag selection', () => {
     expect(stdout).toContain('--output-logs=errors-only');
   });
 
-  it('biome gets summary reporter', () => {
+  it('biome gets one line per error', () => {
     const env = cleanEnv();
     env.CURSOR_AGENT = '1';
     const { stdout } = runWrapper(env, 'biome');
-    expect(stdout).toContain('--reporter=summary');
+    expect(stdout).toContain('--reporter=concise');
+    expect(stdout).toContain('--diagnostic-level=error');
   });
 
   it('knip gets no-progress + compact', () => {
