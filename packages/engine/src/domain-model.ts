@@ -90,7 +90,15 @@ export async function loadGlossaryTerms(
   const rows = await db.query(
     includeArchived
       ? `SELECT * FROM glossary_terms WHERE project_id = $1 ORDER BY term_key ASC`
-      : `SELECT * FROM glossary_terms WHERE project_id = $1 AND status = 'active' ORDER BY term_key ASC`,
+      : `SELECT gt.*
+         FROM glossary_terms gt
+         LEFT JOIN bounded_contexts bc
+           ON bc.project_id = gt.project_id
+          AND bc.context_key = gt.bounded_context_key
+         WHERE gt.project_id = $1
+           AND gt.status = 'active'
+           AND (gt.bounded_context_key IS NULL OR bc.status = 'active')
+         ORDER BY gt.term_key ASC`,
     [projectId],
   );
   return rows.map((row) => rowGlossaryTerm(row));

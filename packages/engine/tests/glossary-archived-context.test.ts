@@ -253,4 +253,157 @@ describe('glossary terms on archived bounded contexts', () => {
       status: 'active',
     });
   });
+
+  it('hides scoped terms from default reads when context is archived, keeps shared terms/history, ignores other projects, restores on reactivation', async () => {
+    const tokens = await seedDevConsole(runtime);
+
+    const upsert = await handleHttpTool(
+      runtime,
+      'upsert_bounded_context',
+      {
+        context_key: 'checkout',
+        name: 'Checkout',
+        purpose: 'Checkout flow',
+        watch_paths: ['src/checkout/**'],
+      },
+      auth(tokens.owner),
+    );
+    expect(upsert.status).toBe(200);
+
+    expect(
+      (
+        await handleHttpTool(
+          runtime,
+          'upsert_glossary_term',
+          {
+            term_key: 'cart',
+            canonical_term: 'Cart',
+            definition: 'A buyer cart.',
+            bounded_context_key: 'checkout',
+            status: 'active',
+          },
+          auth(tokens.owner),
+        )
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await handleHttpTool(
+          runtime,
+          'upsert_glossary_term',
+          {
+            term_key: 'money',
+            canonical_term: 'Money',
+            definition: 'Shared monetary concept.',
+            bounded_context_key: null,
+            status: 'active',
+          },
+          auth(tokens.owner),
+        )
+      ).status,
+    ).toBe(200);
+
+    const list = async (includeArchived = false) => {
+      const res = await handleHttpTool(
+        runtime,
+        'list_glossary_terms',
+        { include_archived: includeArchived },
+        auth(tokens.owner),
+      );
+      expect(res.status).toBe(200);
+      return (
+        res.body as {
+          glossary_terms: Array<{
+            term_key: string;
+            status: string;
+            bounded_context_key: string | null;
+          }>;
+        }
+      ).glossary_terms;
+    };
+    const consoleTerms = async () => {
+      const res = await handleHttpTool(runtime, 'get_console_state', {}, auth(tokens.owner));
+      expect(res.status).toBe(200);
+      return (
+        res.body as {
+          ubiquitous_language: Array<{
+            term_key: string;
+            status: string;
+            bounded_context_key: string | null;
+          }>;
+        }
+      ).ubiquitous_language;
+    };
+    const keys = (terms: Array<{ term_key: string }>) => terms.map((t) => t.term_key);
+
+    expect(keys(await list())).toEqual(expect.arrayContaining(['cart', 'money']));
+    expect(keys(await consoleTerms())).toEqual(expect.arrayContaining(['cart', 'money']));
+
+    const archived = await handleHttpTool(
+      runtime,
+      'archive_bounded_context',
+      { context_key: 'checkout' },
+      auth(tokens.owner),
+    );
+    expect(archived.status).toBe(200);
+
+    // Default reads (and admin/console glossary) hide the scoped term; shared remains.
+    const afterArchive = await list();
+    expect(keys(afterArchive)).toEqual(expect.arrayContaining(['money']));
+    expect(keys(afterArchive)).not.toContain('cart');
+    const afterArchiveConsole = await consoleTerms();
+    expect(keys(afterArchiveConsole)).toEqual(expect.arrayContaining(['money']));
+    expect(keys(afterArchiveConsole)).not.toContain('cart');
+
+    // include_archived=true preserves history; term row was not mutated.
+    const history = await list(true);
+    expect(keys(history)).toEqual(expect.arrayContaining(['cart', 'money']));
+    expect(history.find((t) => t.term_key === 'cart')).toMatchObject({
+      status: 'active',
+      bounded_context_key: 'checkout',
+    });
+
+    // Another project with the same active context key cannot restore visibility.
+    await runtime.db.query(
+      `INSERT INTO projects (id, name, intent_version, profile)
+       VALUES ($1, $2, 0, $3::jsonb)`,
+      ['proj_other_same_key', 'Other', JSON.stringify({ rules: [], surfaces: [] })],
+    );
+    await runtime.db.query(
+      `INSERT INTO bounded_contexts (
+         project_id, context_key, name, purpose, watch_paths, owned_concepts,
+         upstream_contexts, downstream_contexts, status, created_at, updated_at
+       ) VALUES ($1, 'checkout', 'Checkout', 'Other', '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'active', now(), now())`,
+      ['proj_other_same_key'],
+    );
+
+    const afterOtherProject = await list();
+    expect(keys(afterOtherProject)).toEqual(expect.arrayContaining(['money']));
+    expect(keys(afterOtherProject)).not.toContain('cart');
+    expect(keys(await consoleTerms())).not.toContain('cart');
+
+    // Reactivation restores the term without mutating the term row.
+    const reactivated = await handleHttpTool(
+      runtime,
+      'upsert_bounded_context',
+      {
+        context_key: 'checkout',
+        name: 'Checkout',
+        purpose: 'Checkout flow',
+        watch_paths: ['src/checkout/**'],
+        status: 'active',
+      },
+      auth(tokens.owner),
+    );
+    expect(reactivated.status).toBe(200);
+
+    const afterReactivate = await list();
+    expect(keys(afterReactivate)).toEqual(expect.arrayContaining(['cart', 'money']));
+    expect(keys(await consoleTerms())).toEqual(expect.arrayContaining(['cart', 'money']));
+    expect(await termRow('cart')).toMatchObject({
+      status: 'active',
+      bounded_context_key: 'checkout',
+    });
+  });
 });
