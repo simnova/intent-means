@@ -829,16 +829,14 @@ describe('API friction fixes (PR #13)', () => {
     const beforeBody = before.body as {
       constraints: Array<{ id: string; definition_sha256: string }>;
     };
-    const beforeSha = beforeBody.constraints.find(
-      (item) => item.id === 'C-CLIN-1',
-    )?.definition_sha256;
+    const beforeSha = beforeBody.constraints.find((item) => item.id === 'C-1')?.definition_sha256;
 
     const added = await handleHttpTool(
       runtime,
       'add_watch_paths',
       {
         target_type: 'constraint',
-        target_id: 'C-CLIN-1',
+        target_id: 'C-1',
         watch_paths: [{ github_repo_id: 11, prefix: 'apps/clinic/' }],
       },
       auth(ownerToken),
@@ -852,8 +850,64 @@ describe('API friction fixes (PR #13)', () => {
     };
     expect(addedBody.intent_version).toBe(2);
     expect(addedBody.added_count).toBe(1);
-    expect(addedBody.watch_paths).toEqual([{ github_repo_id: 11, prefix: 'apps/clinic/' }]);
+    expect(addedBody.watch_paths).toEqual([
+      { github_repo_id: 11, prefix: 'packages/auth/' },
+      { github_repo_id: 11, prefix: 'apps/clinic/' },
+    ]);
     expect(addedBody.definition_sha256).not.toBe(beforeSha);
+  });
+
+  it('add_watch_paths refuses to narrow a merge-blocking constraint that applies to every PR', async () => {
+    const snapshot = async () => ({
+      project: await runtime.db.query('SELECT intent_version FROM projects'),
+      versions: await runtime.db.query(
+        'SELECT version, constraints FROM intent_versions ORDER BY version',
+      ),
+      events: await runtime.db.query("SELECT id FROM events WHERE kind = 'intent_updated'"),
+    });
+    const before = await snapshot();
+
+    const refused = await handleHttpTool(
+      runtime,
+      'add_watch_paths',
+      {
+        target_type: 'constraint',
+        target_id: 'C-CLIN-1',
+        watch_paths: [{ github_repo_id: 11, prefix: 'apps/clinic/' }],
+      },
+      auth(ownerToken),
+    );
+
+    expect(refused.status).toBe(422);
+    expect(refused.body).toMatchObject({
+      error: 'VALIDATION_ERROR',
+      message: expect.stringContaining('applies to every PR'),
+    });
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('add_watch_paths can add the first path to a constraint that does not block merges', async () => {
+    await runtime.db.query(
+      `UPDATE intent_versions SET constraints = (
+         SELECT jsonb_agg(CASE WHEN c->>'id' = 'C-CLIN-1' THEN jsonb_set(c, '{blocks_merge}', 'false') ELSE c END)
+         FROM jsonb_array_elements(constraints) c
+       )`,
+    );
+    const added = await handleHttpTool(
+      runtime,
+      'add_watch_paths',
+      {
+        target_type: 'constraint',
+        target_id: 'C-CLIN-1',
+        watch_paths: [{ github_repo_id: 11, prefix: 'apps/clinic/' }],
+      },
+      auth(ownerToken),
+    );
+    expect(added.status).toBe(200);
+    expect(added.body).toMatchObject({
+      added_count: 1,
+      watch_paths: [{ github_repo_id: 11, prefix: 'apps/clinic/' }],
+    });
   });
 
   it('add_watch_paths rejects globs, invalid paths, unknown targets/repos, empty lists, and non-owner roles', async () => {

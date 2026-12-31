@@ -2373,6 +2373,12 @@ async function addWatchPaths(
         throw new IntentMeansError('NOT_FOUND', 'Unknown constraint');
       }
       const existing = target.watch_paths ?? [];
+      if (existing.length === 0 && target.blocks_merge) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `Constraint ${targetId} has no watch paths, so it applies to every PR. Adding a path would narrow it to that path. To narrow it on purpose, use upsert_intent.`,
+        );
+      }
       const seen = new Set(existing.map((entry) => `${entry.github_repo_id}\0${entry.prefix}`));
       const additions = validated.filter((entry) => {
         const key = `${entry.github_repo_id}\0${entry.prefix}`;
