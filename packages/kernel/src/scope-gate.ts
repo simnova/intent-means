@@ -356,6 +356,9 @@ function applyDecisionGate(args: {
     changedPaths: args.changed,
     scopePaths: args.scope?.paths ?? null,
     scopeDecisionId: args.scope?.decision_id ?? null,
+    scopeContenderId: args.scope?.contender_id ?? null,
+    headBranch: args.headBranch,
+    headSha: args.headSha,
     constraints: args.constraints,
     githubRepoId: args.githubRepoId,
   });
