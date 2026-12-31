@@ -18,6 +18,7 @@ const USAGE = `Usage:
   node scripts/lan-mission-cli.mjs --config <node-config.json> link --project <p> --task <id> --intent <id> [--reason <r>]
   node scripts/lan-mission-cli.mjs --config <node-config.json> backfill --project <p> [--apply]
   node scripts/lan-mission-cli.mjs --config <node-config.json> notify-changes --project <p>
+  node scripts/lan-mission-cli.mjs --config <owner-config.json> approve-node --id <id>
   node scripts/lan-mission-cli.mjs --config <node-config.json> propose-node --id <id> --level <company|project|nested> --title <t> [--purpose <p>] [--end-state <s>] [--parent <id>] [--projects <a,b>]
 
 Options:
@@ -532,6 +533,16 @@ async function main(argv = process.argv.slice(2)) {
     case 'notify-changes':
       await cmdNotifyChanges(values);
       return 0;
+    case 'approve-node': {
+      const { client } = await buildClient(values);
+      const id = requireValue(values, 'id');
+      printJson(
+        await client.request(`/api/lan/intents/nodes/${encodeURIComponent(id)}/approve`, {
+          method: 'POST',
+        }),
+      );
+      return 0;
+    }
     case 'propose-node':
       await cmdProposeNode(values);
       return 0;

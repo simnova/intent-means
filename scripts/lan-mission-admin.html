@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nested intent review · IntentMeans LAN</title>
+<style>
+  body { max-width: 48rem; margin: 3rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui; color: #182f38; background: #f3f6f6 }
+  form, article { background: white; padding: 1.25rem; border: 1px solid #cedbdc; border-radius: .6rem; margin-bottom: 1rem }
+  form { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end }
+  input, button { display: block; padding: .6rem; font: inherit; border: 1px solid #758a90; border-radius: .3rem }
+  button { background: #075f54; color: white; cursor: pointer }
+  button:disabled { opacity: .6 }
+  h2 { margin: 0; font-size: 1.2rem }
+  article { overflow-wrap: anywhere; white-space: pre-line }
+</style>
+<main>
+  IntentMeans / LAN administration
+  <h1>Nested intent review</h1>
+  <form autocomplete="off">
+    <label>Project ID<input id="project" required></label>
+    <label>LAN token<input id="token" type="password" required></label>
+    <button type="submit">Review</button>
+  </form>
+  <p role="status"></p>
+  <section></section>
+</main>
+<script type="module">
+  const form = document.querySelector('form');
+  const message = document.querySelector('[role=status]');
+  const list = document.querySelector('section');
+  let revision = 0;
+  form.oninput = () => {
+    revision++;
+    list.replaceChildren();
+    message.textContent = '';
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    form.oninput();
+    const current = revision;
+    const project = form.querySelector('#project').value.trim();
+    const authorization = `Bearer ${form.querySelector('#token').value.trim()}`;
+    message.textContent = 'Loading…';
+    try {
+      const response = await fetch(`/api/lan/projects/${encodeURIComponent(project)}/intents/hierarchy`, {
+        headers: {authorization}, redirect: 'error'
+      });
+      if (!response.ok) throw new Error();
+      const {nodes, canApprove} = await response.json();
+      if (current !== revision) return;
+      for (const node of Object.values(nodes)) {
+        if (node.derived || node.level !== 'nested' || (node.projects.length && !node.projects.includes(project))) continue;
+        const card = document.createElement('article');
+        const heading = document.createElement('h2');
+        heading.textContent = `${node.id} · ${node.title}`;
+        const details = document.createElement('p');
+        details.textContent = [
+          `Parent: ${node.parentId || 'None'}`,
+          `Projects: ${node.projects.join(', ') || 'Unscoped'}`,
+          node.purpose, node.endState && `End state: ${node.endState}`,
+          ...node.constraints.map(value => `Constraint: ${value}`),
+          ...node.successCriteria.map(value => `Success: ${value}`),
+          ...node.sources.map(source => [source.kind, source.ref, source.note].join(' '))
+        ].filter(Boolean).join('\n');
+        const state = document.createElement('p');
+        state.textContent = node.status === 'approved' ? `Approved by ${node.approvedBy} · ${node.approvedAt}` : node.status;
+        card.append(heading, details, state);
+        list.append(card);
+        if (!canApprove || node.status !== 'proposed') continue;
+        const button = document.createElement('button');
+        button.textContent = `Approve ${node.id}`;
+        button.onclick = async () => {
+          button.disabled = true;
+          try {
+            const result = await fetch(`/api/lan/intents/nodes/${encodeURIComponent(node.id)}/approve`, {
+              method: 'POST', headers: {authorization, 'If-Match': JSON.stringify(node.updatedAt)}, redirect: 'error'
+            });
+            if (!result.ok) throw new Error();
+            const {node: approved} = await result.json();
+            state.textContent = `Approved by ${approved.approvedBy} · ${approved.approvedAt}`;
+            button.remove();
+          } catch {
+            state.textContent = 'Approval unconfirmed. Reload with Review and check the latest proposal.';
+          }
+        };
+        card.append(button);
+      }
+      message.textContent = list.children.length ? (canApprove ? 'Owner review' : 'Read only') : 'No nested intents found.';
+    } catch {
+      if (current === revision) message.textContent = 'Unable to load intents. Check your project and token.';
+    }
+  };
+</script>
+</html>
