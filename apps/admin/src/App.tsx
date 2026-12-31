@@ -465,13 +465,20 @@ function MemberMap({ project, login }: { project: string | null; login: string |
   }
   if (!Array.isArray(result)) return <MapPage state={result} />;
   if (!result.length) return <AdminLink login={login} />;
+  const nameCounts = new Map<string, number>();
+  for (const { name } of result) {
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
   return (
     <section>
       <h1>Choose a project for the State Map</h1>
       <ul>
         {result.map((item) => (
           <li key={item.project_id}>
-            <Link to={`/map?project=${encodeURIComponent(item.project_id)}`}>{item.name}</Link>
+            <Link to={`/map?project=${encodeURIComponent(item.project_id)}`}>
+              {item.name}
+              {(nameCounts.get(item.name) ?? 0) > 1 && ` (${item.project_id})`}
+            </Link>
           </li>
         ))}
       </ul>
