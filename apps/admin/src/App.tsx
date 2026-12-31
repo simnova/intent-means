@@ -1850,7 +1850,9 @@ function OwnerPage({
                   )}
                   {contender.automated_runs.map((run) => (
                     <UnsealedSocket key={run.id}>
-                      AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'}
+                      AUTOMATED · UNSEALED
+                      {run.environment_tier?.trim() ? ` · ${run.environment_tier.trim()}` : ''} ·{' '}
+                      {run.persona?.display_name ?? 'agent'}
                       {run.summary ? ` · ${run.summary}` : ''} · reported result:{' '}
                       {run.result?.trim() ? run.result.trim() : 'unavailable'}
                     </UnsealedSocket>
