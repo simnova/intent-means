@@ -656,6 +656,7 @@ export function AdminProjectPage({
         if (issuePrincipalId === principalId) {
           setIssuePrincipalId('');
         }
+        setIssuedToken((current) => (current?.principalId === principalId ? null : current));
       }
       await load();
     } catch (e) {
