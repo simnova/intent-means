@@ -73,7 +73,10 @@ const NAV_TITLE = new Map<string, string>(NAV.map(([href, label]) => [href, labe
 const DEFAULT_DOCUMENT_TITLE = 'IntentMeans · Field Instrument';
 
 function sectionPath(pathname: string): string {
-  return pathname.startsWith('/admin/projects/') ? '/admin' : pathname;
+  if (pathname.startsWith('/admin/projects/')) return '/admin';
+  let end = pathname.length;
+  while (end > 1 && pathname.endsWith('/', end)) end -= 1;
+  return pathname.slice(0, end) || '/';
 }
 
 function titleForPathname(pathname: string): string {

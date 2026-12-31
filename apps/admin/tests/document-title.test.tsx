@@ -68,6 +68,15 @@ describe('document title', () => {
     await waitFor(() => expect(document.title).toBe('IntentMeans · State map'));
   });
 
+  it.each([
+    ['/map/?project=prj_intentmeans', 'State map'],
+    ['/', 'Brand'],
+    ['/unknown/', 'Field Instrument'],
+  ])('sets the title for %s', async (path, label) => {
+    openAdmin(path);
+    await waitFor(() => expect(document.title).toBe(`IntentMeans · ${label}`));
+  });
+
   it('uses the Admin title for project details', async () => {
     openAdmin('/admin/projects/prj_demo');
     await waitFor(() => expect(document.title).toBe('IntentMeans · Admin'));
