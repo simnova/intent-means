@@ -420,7 +420,12 @@ describe('new owner re-evaluates open PRs', () => {
       { role: 'owner', github_user_id: 2 },
       auth(ownerToken),
     );
-    expect(duplicate.status).not.toBe(200);
+    expect(duplicate.status).toBe(422);
+    expect(duplicate.body).toMatchObject({
+      error: 'VALIDATION_ERROR',
+      message:
+        'GitHub user already has an active owner or delegated_closer principal in this project',
+    });
     row = await loadPr(11, 50);
     expect(row.needs_eval).toBe(false);
     expect(row.eval_generation).toBe(8);
@@ -435,6 +440,160 @@ describe('new owner re-evaluates open PRs', () => {
       [projectId, principals[0]?.id],
     );
     expect(tokens).toHaveLength(1);
+  });
+
+  it('duplicate delegated_closer and closer-for-an-existing-owner return a clear 422', async () => {
+    await insertPr({ prNumber: 51, author: 4, sender: 4 });
+
+    const closer = await handleHttpTool(
+      runtime,
+      'create_principal',
+      {
+        role: 'delegated_closer',
+        github_user_id: 4,
+        closer_scope: { constraint_ids: [], surfaces: [] },
+      },
+      auth(ownerToken),
+    );
+    expect(closer.status).toBe(200);
+    let row = await loadPr(11, 51);
+    expect(row.needs_eval).toBe(false);
+    expect(row.eval_generation).toBe(7);
+
+    const duplicateCloser = await handleHttpTool(
+      runtime,
+      'create_principal',
+      {
+        role: 'delegated_closer',
+        github_user_id: 4,
+        closer_scope: { constraint_ids: [], surfaces: [] },
+      },
+      auth(ownerToken),
+    );
+    expect(duplicateCloser.status).toBe(422);
+    expect(duplicateCloser.body).toMatchObject({
+      error: 'VALIDATION_ERROR',
+      message:
+        'GitHub user already has an active owner or delegated_closer principal in this project',
+    });
+    row = await loadPr(11, 51);
+    expect(row.needs_eval).toBe(false);
+    expect(row.eval_generation).toBe(7);
+
+    const closerPrincipals = await runtime.db.query(
+      `SELECT id FROM principals WHERE project_id = $1 AND github_user_id = 4 AND role = 'delegated_closer' AND revoked_at IS NULL`,
+      [projectId],
+    );
+    expect(closerPrincipals).toHaveLength(1);
+    const closerTokens = await runtime.db.query(
+      `SELECT id FROM tokens WHERE project_id = $1 AND principal_id = $2`,
+      [projectId, closerPrincipals[0]?.id],
+    );
+    expect(closerTokens).toHaveLength(1);
+
+    // closer-for-an-existing-owner: user 1 is already the active owner
+    await insertPr({ prNumber: 52, author: 1, sender: 1 });
+    const closerForOwner = await handleHttpTool(
+      runtime,
+      'create_principal',
+      {
+        role: 'delegated_closer',
+        github_user_id: 1,
+        closer_scope: { constraint_ids: [], surfaces: [] },
+      },
+      auth(ownerToken),
+    );
+    expect(closerForOwner.status).toBe(422);
+    expect(closerForOwner.body).toMatchObject({
+      error: 'VALIDATION_ERROR',
+      message:
+        'GitHub user already has an active owner or delegated_closer principal in this project',
+    });
+    row = await loadPr(11, 52);
+    expect(row.needs_eval).toBe(false);
+    expect(row.eval_generation).toBe(7);
+
+    const ownerAsCloser = await runtime.db.query(
+      `SELECT id FROM principals WHERE project_id = $1 AND github_user_id = 1 AND role = 'delegated_closer' AND revoked_at IS NULL`,
+      [projectId],
+    );
+    expect(ownerAsCloser).toHaveLength(0);
+  });
+
+  it('allows multiple workers for one GitHub user and re-creating owner/closer after revocation', async () => {
+    const worker1 = await handleHttpTool(
+      runtime,
+      'create_principal',
+      { role: 'worker', github_user_id: 3 },
+      auth(ownerToken),
+    );
+    expect(worker1.status).toBe(200);
+    const worker2 = await handleHttpTool(
+      runtime,
+      'create_principal',
+      { role: 'worker', github_user_id: 3 },
+      auth(ownerToken),
+    );
+    expect(worker2.status).toBe(200);
+    const workers = await runtime.db.query(
+      `SELECT id FROM principals WHERE project_id = $1 AND github_user_id = 3 AND role = 'worker' AND revoked_at IS NULL`,
+      [projectId],
+    );
+    expect(workers).toHaveLength(2);
+
+    const owner = await handleHttpTool(
+      runtime,
+      'create_principal',
+      { role: 'owner', github_user_id: 2 },
+      auth(ownerToken),
+    );
+    expect(owner.status).toBe(200);
+    const ownerId = (owner.body as { principal_id: string }).principal_id;
+    const revokedOwner = await handleHttpTool(
+      runtime,
+      'revoke_principal',
+      { principal_id: ownerId },
+      auth(ownerToken),
+    );
+    expect(revokedOwner.status).toBe(200);
+    const recreatedOwner = await handleHttpTool(
+      runtime,
+      'create_principal',
+      { role: 'owner', github_user_id: 2 },
+      auth(ownerToken),
+    );
+    expect(recreatedOwner.status).toBe(200);
+
+    const closer = await handleHttpTool(
+      runtime,
+      'create_principal',
+      {
+        role: 'delegated_closer',
+        github_user_id: 4,
+        closer_scope: { constraint_ids: [], surfaces: [] },
+      },
+      auth(ownerToken),
+    );
+    expect(closer.status).toBe(200);
+    const closerId = (closer.body as { principal_id: string }).principal_id;
+    const revokedCloser = await handleHttpTool(
+      runtime,
+      'revoke_principal',
+      { principal_id: closerId },
+      auth(ownerToken),
+    );
+    expect(revokedCloser.status).toBe(200);
+    const recreatedCloser = await handleHttpTool(
+      runtime,
+      'create_principal',
+      {
+        role: 'delegated_closer',
+        github_user_id: 4,
+        closer_scope: { constraint_ids: [], surfaces: [] },
+      },
+      auth(ownerToken),
+    );
+    expect(recreatedCloser.status).toBe(200);
   });
 
   it('after reconcileOnce, a PR that failed only for provenance/identity passes once its author becomes owner', async () => {

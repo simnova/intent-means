@@ -782,16 +782,34 @@ async function createPrincipal(
     role === 'owner' ? 'own' : role === 'delegated_closer' ? 'cls' : 'wrk',
   );
   return runtime.db.transaction(async (tx) => {
-    await tx.query(
-      `INSERT INTO principals (project_id, id, role, github_user_id, closer_scope) VALUES ($1, $2, $3, $4, $5::jsonb)`,
-      [
-        principal.projectId,
-        principalId,
-        role,
-        githubUserId,
-        closerScope ? JSON.stringify(closerScope) : null,
-      ],
-    );
+    try {
+      await tx.query(
+        `INSERT INTO principals (project_id, id, role, github_user_id, closer_scope) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        [
+          principal.projectId,
+          principalId,
+          role,
+          githubUserId,
+          closerScope ? JSON.stringify(closerScope) : null,
+        ],
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const constraint =
+        error && typeof error === 'object' && 'constraint' in error
+          ? (error as { constraint?: unknown }).constraint
+          : undefined;
+      if (
+        constraint === 'principals_active_closer_gh' ||
+        message.includes('principals_active_closer_gh')
+      ) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          'GitHub user already has an active owner or delegated_closer principal in this project',
+        );
+      }
+      throw error;
+    }
     const issued =
       body.issue_token === false
         ? null
