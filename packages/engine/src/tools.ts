@@ -1638,9 +1638,11 @@ async function claimBranchScope(
       throw new IntentMeansError('SCOPE_LIMIT_EXCEEDED', 'max_open_scopes_per_principal exceeded');
     }
     const scopeId = randomId('scp');
-    await tx.query(
+    const inserted = await tx.query(
       `INSERT INTO branch_scopes (project_id, id, github_repo_id, branch, holder_id, outcome_id, decision_id, contender_id, external_ref, paths, advisory_paths, claimed_at, expires_at, base_sha, host)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,now(),$12,$13,$14)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,now(),$12,$13,$14)
+       ON CONFLICT (project_id, github_repo_id, branch) WHERE closed_at IS NULL DO NOTHING
+       RETURNING id`,
       [
         principal.projectId,
         scopeId,
@@ -1658,6 +1660,9 @@ async function claimBranchScope(
         host,
       ],
     );
+    if (!inserted[0]) {
+      throw new IntentMeansError('SCOPE_HELD', 'Branch scope is held by another principal');
+    }
     await recordEvent(tx, {
       projectId: principal.projectId,
       kind: 'scope_claimed',
