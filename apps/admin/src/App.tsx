@@ -1133,6 +1133,7 @@ function CloserPage(props: CloserPageProps) {
                       <input
                         type="checkbox"
                         data-testid={`cover-${constraint.id}`}
+                        aria-label={`I checked this constraint ${constraint.id}`}
                         checked={ticked}
                         onChange={() =>
                           update((draft) => ({
@@ -1151,6 +1152,7 @@ function CloserPage(props: CloserPageProps) {
                           Evidence kind{' '}
                           <select
                             data-testid={`kind-${constraint.id}`}
+                            aria-label={`Evidence kind ${constraint.id}`}
                             value={evidenceKind(constraint, kinds) ?? ''}
                             onChange={(event) => {
                               const kind = event.target.value;
