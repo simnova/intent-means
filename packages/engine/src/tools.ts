@@ -75,7 +75,7 @@ import {
   registerAgentPersona,
 } from './personas.js';
 import { loadProjectRepoHealth, refreshDefaultBranchProtection } from './repo-health.js';
-import { pathLookupFor, type Runtime } from './runtime.js';
+import { pathLookupFor, type Runtime, toleratesMissingWatchPaths } from './runtime.js';
 import { getTastingFlight } from './tasting.js';
 
 const TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -1938,11 +1938,7 @@ export async function recordEvidence(
       try {
         const tree = await pathTreeSha(githubRepoId, headSha, constraint.watch_paths, lookup);
         if (tree.allMissing) {
-          if (
-            process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1' ||
-            process.env.INTENTMEANS_USE_PGLITE === '1' ||
-            process.env.INTENTMEANS_DEV_UI === '1'
-          ) {
+          if (toleratesMissingWatchPaths()) {
             watchTreeSha = null;
           } else {
             throw new IntentMeansError(
@@ -2056,6 +2052,12 @@ export async function recordEvidence(
         // repeats this check under a lock, and that one is authoritative.
         await assertContenderBudget(runtime.db, principal.projectId, targetId, decision.budget);
         cappedDecisionId = decision.id;
+      }
+    }
+    if (tier === 'real_surface_verdict') {
+      const surface = profile.surfaces.find((item) => item.id === decision.surface);
+      if (!surface?.accepted_kinds.includes(kind)) {
+        throw new IntentMeansError('VALIDATION_ERROR', 'kind must be in surface.accepted_kinds');
       }
     }
     if (tier === 'real_surface_verdict' && headSha !== null) {

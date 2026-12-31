@@ -202,6 +202,7 @@ describe('owner project token routing', () => {
     const confirm = await screen.findByTestId('confirm-record-charter');
     await waitFor(() => expect(confirm).toBeDisabled());
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await waitFor(() => expect(confirm).toBeEnabled());
     await user.click(confirm);
 
@@ -240,6 +241,7 @@ describe('owner project token routing', () => {
     await user.click(screen.getByRole('link', { name: 'Charter' }));
     const confirm = await screen.findByTestId('confirm-record-charter');
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await waitFor(() => expect(confirm).toBeEnabled());
     await user.click(confirm);
 

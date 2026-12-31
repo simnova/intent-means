@@ -86,7 +86,7 @@ async function enqueuePullRequest(
   const updatedAt = typeof pull.updated_at === 'string' ? pull.updated_at : null;
   const isPush = action === 'opened' || action === 'synchronize';
   const existing = await runtime.db.query(
-    `SELECT head_sha, head_repo_id, pr_updated_at FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
+    `SELECT head_sha, head_repo_id, pr_state, pr_updated_at FROM pr_evaluations WHERE github_repo_id = $1 AND pr_number = $2`,
     [githubRepoId, prNumber],
   );
   const existingHeadRepoId = existing[0] ? asNumber(existing[0].head_repo_id) : null;
@@ -180,7 +180,14 @@ async function enqueuePullRequest(
     existingHead,
   );
 
-  if ((action === 'closed' || state !== 'open') && headRepoId === githubRepoId) {
+  // GitHub also sends labeled, edited and similar events for closed PRs. Only
+  // the event that closes this PR may close the branch's scope: a later scope on
+  // the same branch belongs to new work. A row still stored as open means the
+  // closed event was missed, so any event reporting the PR closed counts.
+  const closesPr =
+    state !== 'open' &&
+    (existing[0] ? asString(existing[0].pr_state) === 'open' : action === 'closed');
+  if (closesPr && headRepoId === githubRepoId) {
     const others = await runtime.db.query(
       `SELECT pr_number FROM pr_evaluations
        WHERE github_repo_id = $1 AND head_branch = $2 AND pr_state = 'open' AND head_repo_id = github_repo_id AND pr_number <> $3`,

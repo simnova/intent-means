@@ -320,6 +320,12 @@ describe('record_evidence closer_scope on decision and outcome verdicts', () => 
     );
   });
 
+  it('reports the scope error first when the kind is also not accepted', async () => {
+    await expectForbiddenScopeNoSideEffects(() =>
+      record(closerToken, decisionVerdict(outOfScopeSurfaceDecisionId, 'clinical_signoff')),
+    );
+  });
+
   it('allows an in-scope closer decision verdict', async () => {
     const before = await snapshot();
     const res = await record(closerToken, decisionVerdict(inScopeDecisionId));

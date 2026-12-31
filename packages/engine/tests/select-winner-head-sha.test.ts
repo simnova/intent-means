@@ -1,11 +1,12 @@
 import { createRuntime, handleHttpTool, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openTestDb } from './helpers/db.js';
 
 const REPO_ID = 11;
 const FULL_SHA = `2a5c992${'a'.repeat(33)}`;
+const NO_AUTH_SHA = 'b'.repeat(40);
 const SHORT_SHA = FULL_SHA.slice(0, 7);
 const UPPER_SHORT_SHA = SHORT_SHA.toUpperCase();
 const UPPER_FULL_SHA = FULL_SHA.toUpperCase();
@@ -220,6 +221,51 @@ describe('select_winner verifies head_sha on every verdict', () => {
     );
     return rows.map((row) => (typeof row.head_sha === 'string' ? row.head_sha : null));
   }
+
+  describe('outside local development', () => {
+    beforeEach(() => {
+      vi.stubEnv('INTENTMEANS_LOCAL_GITHUB_FAKE', '');
+      vi.stubEnv('INTENTMEANS_USE_PGLITE', '');
+      vi.stubEnv('INTENTMEANS_DEV_UI', '');
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('refuses to certify a commit where every certified path is missing', async () => {
+      const decisionId = await openAwaitingDecision();
+      github.refs.set(`simnova/demo:${NO_AUTH_SHA}`, NO_AUTH_SHA);
+      const before = await snapshot(decisionId);
+      const events = async () =>
+        (await runtime.db.query(`SELECT id FROM events WHERE kind = 'decision_changed'`)).length;
+      const eventsBefore = await events();
+
+      const refused = await selectWinner(decisionId, { result: 'pass', head_sha: NO_AUTH_SHA });
+
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body).toMatchObject({
+        error: 'ALL_WATCH_PATHS_MISSING',
+        message: expect.stringContaining('packages/auth'),
+      });
+      expect(await snapshot(decisionId)).toEqual(before);
+      expect(await events()).toBe(eventsBefore);
+    });
+
+    it('still certifies a commit where a certified path exists', async () => {
+      const decisionId = await openAwaitingDecision();
+      const res = await selectWinner(decisionId, { result: 'pass', head_sha: FULL_SHA });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect((await snapshot(decisionId)).status).toBe('certified');
+    });
+
+    it.each(['fail', 'tweak'])('still records %s when the paths are missing', async (result) => {
+      const decisionId = await openAwaitingDecision();
+      github.refs.set(`simnova/demo:${NO_AUTH_SHA}`, NO_AUTH_SHA);
+      const res = await selectWinner(decisionId, { result, head_sha: NO_AUTH_SHA });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    });
+  });
 
   it('stores the full lowercase SHA for pass, fail and tweak from short or uppercase input', async () => {
     const inputs = [SHORT_SHA, UPPER_SHORT_SHA, UPPER_FULL_SHA];
