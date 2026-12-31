@@ -62,6 +62,35 @@ export async function enqueuePrincipalPrs(
   );
 }
 
+/**
+ * Re-queue open PRs on branches whose scopes were just closed.
+ * Used by revoke paths so a PR authored by someone else is still re-evaluated
+ * when the scope that made it legitimate disappears.
+ */
+export async function enqueuePrsForClosedScopes(
+  db: SqlClient,
+  projectId: string,
+  scopes: Array<{ github_repo_id: number | string; branch: string }>,
+): Promise<void> {
+  const seen = new Set<string>();
+  for (const scope of scopes) {
+    const key = `${String(scope.github_repo_id)}\u0000${scope.branch}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    await db.query(
+      `UPDATE pr_evaluations
+       SET needs_eval = true,
+           eval_generation = eval_generation + 1,
+           next_run_at = now()
+       WHERE project_id = $1
+         AND github_repo_id = $2
+         AND head_branch = $3
+         AND pr_state = 'open'`,
+      [projectId, scope.github_repo_id, scope.branch],
+    );
+  }
+}
+
 /** Refresh shared checks on both heads. A base-only change matches each sibling once. */
 export async function enqueueSiblingPrs(
   db: SqlClient,

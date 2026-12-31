@@ -46,7 +46,12 @@ import {
   upsertBoundedContext,
   upsertGlossaryTerm,
 } from './domain-model.js';
-import { enqueuePrincipalPrs, enqueueProjectPrs, recordEvent } from './events.js';
+import {
+  enqueuePrincipalPrs,
+  enqueueProjectPrs,
+  enqueuePrsForClosedScopes,
+  recordEvent,
+} from './events.js';
 import { loadRepoByGithubId, resolveHumanVerdictHeadSha } from './human-verdict-sha.js';
 import {
   asIso,
@@ -927,10 +932,19 @@ async function revokePrincipal(
        WHERE project_id = $1 AND invited_by = $2 AND accepted_at IS NULL AND revoked_at IS NULL`,
       [principal.projectId, principalId],
     );
-    await tx.query(
+    const closedScopes = await tx.query(
       `UPDATE branch_scopes SET closed_at = now(), closed_by_pr = NULL
-       WHERE project_id = $1 AND holder_id = $2 AND closed_at IS NULL`,
+       WHERE project_id = $1 AND holder_id = $2 AND closed_at IS NULL
+       RETURNING github_repo_id, branch`,
       [principal.projectId, principalId],
+    );
+    await enqueuePrsForClosedScopes(
+      tx,
+      principal.projectId,
+      closedScopes.map((scope) => ({
+        github_repo_id: scope.github_repo_id as number | string,
+        branch: asString(scope.branch),
+      })),
     );
     const revokedGithubUserId = asNumberOrNull(row.github_user_id);
     if (revokedGithubUserId !== null) {
