@@ -1032,13 +1032,15 @@ describe('Cage Match settlement binding', () => {
 
     const refreshesBeforeResolve = refreshCount();
     gate.resolve(json({ ok: true }));
-    await waitFor(() => expect(picker).not.toBeDisabled());
 
     // B and its query parameters survive the late success untouched, and the
     // settled A is refreshed exactly once.
+    await waitFor(() => {
+      expect(picker).not.toBeDisabled();
+      expect(picker).toHaveValue('D-B');
+      expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
+    });
     expect(refreshCount()).toBe(refreshesBeforeResolve + 1);
-    expect(picker).toHaveValue('D-B');
-    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
     expect(screen.queryByTestId('charter-recorded')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
     const bParams = new URLSearchParams(window.location.search);
