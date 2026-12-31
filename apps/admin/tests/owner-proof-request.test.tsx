@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
 
+const PROVEN_SHA = '6ffe6eeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
 const consoleState = {
   project: { id: 'prj_openclinxr', name: 'OpenClinXR', intent_version: 9 },
   viewer: { principal_id: 'own_patrick', role: 'owner' },
@@ -349,6 +351,81 @@ describe('Owner proof request confirmation', () => {
 
     // The confirmation keeps intentional repeat requests available.
     await waitFor(() => expect(button).toBeEnabled());
+  });
+
+  it('confirms the saved request alongside enabled settlement when the reload gains a verified passing target', async () => {
+    const note = deferred<Response>();
+    const refresh = deferred<Response>();
+    const { recordNoteBodies } = stubFetch({ recordNote: [note], getConsoleState: [refresh] });
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    const button = await screen.findByTestId('request-human-proof');
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(screen.getByTestId('settle-decision-locked')).toBeDisabled();
+
+    await user.click(button);
+    expect(recordNoteBodies).toHaveLength(1);
+    expect(recordNoteBodies[0]).toMatchObject({
+      kind: 'blocker',
+      ref_id: 'D-1',
+      message: 'Request human proof for D-1',
+    });
+
+    await act(async () => {
+      note.resolve(json({ ok: true }));
+    });
+    expect(screen.queryByTestId('proof-request-confirmation')).toBeNull();
+
+    // The reload returns D-1 with a verified passing verdict pinned for settlement.
+    const verifiedState = {
+      ...consoleState,
+      decisions: consoleState.decisions.map((item) =>
+        item.id === 'D-1'
+          ? {
+              ...item,
+              proof_attached: true,
+              settle_unlocked: true,
+              settleable_contender_id: 'D-1:opt-1',
+              verified_head_sha: PROVEN_SHA,
+              contenders: item.contenders.map((contender) => ({
+                ...contender,
+                proof_attached: true,
+                human_verdict: {
+                  result: 'pass',
+                  head_sha: PROVEN_SHA,
+                  summary: 'Verified on headset.',
+                  review_surface: 'headset_worn',
+                },
+              })),
+            }
+          : item,
+      ),
+    };
+    await act(async () => {
+      refresh.resolve(json(verifiedState));
+    });
+
+    const status = await screen.findByTestId('proof-request-confirmation');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveTextContent('Human proof requested for D-1');
+    expect(status).toHaveTextContent(/request note is saved/i);
+    expect(status).toHaveTextContent(/verified passing human verdict is already pinned/i);
+    expect(status).toHaveTextContent(/settlement is enabled/i);
+    // The refreshed passing target makes the missing-verdict claim false.
+    expect(status).not.toHaveTextContent(/unsealed/i);
+    expect(status).not.toHaveTextContent(/until a human verdict is pinned/i);
+
+    // The saved request and enabled settlement coexist.
+    const settle = screen.getByTestId('settle-decision');
+    expect(settle).toBeEnabled();
+    expect(settle).toHaveTextContent('SETTLE D-1 ON CONTENDER 1');
+    expect(screen.queryByTestId('settle-decision-locked')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Intentional repeat requests remain available beside the confirmation.
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(screen.getByTestId('proof-request-confirmation')).toBeInTheDocument();
   });
 
   it('shows the confirmation only on the Decision the request was recorded for', async () => {

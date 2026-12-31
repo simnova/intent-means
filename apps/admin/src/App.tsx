@@ -1763,8 +1763,10 @@ function OwnerPage({
       </div>
       {activeConfirmation ? (
         <p role="status" data-testid="proof-request-confirmation">
-          Human proof requested for {activeConfirmation.decisionId}. The request note is saved; the
-          Decision stays unsealed until a human verdict is pinned, so ask again any time.
+          Human proof requested for {activeConfirmation.decisionId}. The request note is saved;{' '}
+          {target
+            ? 'a verified passing human verdict is already pinned for this Decision, so settlement is enabled and the request can still be repeated any time.'
+            : 'the Decision stays unsealed until a human verdict is pinned, so ask again any time.'}
         </p>
       ) : null}
       {activeError ? <p role="alert">{activeError}</p> : null}
