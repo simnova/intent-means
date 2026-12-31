@@ -115,12 +115,59 @@ function pathsOverlapAny(left: string[], right: string[]): boolean {
   return left.some((a) => right.some((b) => prefixesOverlap(a, b)));
 }
 
+/** Every Decision this one supersedes, directly or through a chain. Safe on cycles. */
+function supersededIds(
+  decision: DecisionRecord,
+  decisionById: Map<string, DecisionRecord>,
+): Set<string> {
+  const ids = new Set<string>();
+  let next = decision.supersedes_id;
+  while (next && !ids.has(next)) {
+    ids.add(next);
+    next = decisionById.get(next)?.supersedes_id ?? null;
+  }
+  return ids;
+}
+
+/**
+ * Drops retired Decisions that another matched Decision supersedes, unless the
+ * pull request is bound to them. Retired Decisions that supersede each other in
+ * a cycle do not replace one another, so they all stay.
+ */
+function withoutReplacedDecisions(
+  matched: DecisionRecord[],
+  decisions: DecisionRecord[],
+  isBound: (decision: DecisionRecord) => boolean,
+): DecisionRecord[] {
+  if (!matched.some((decision) => decision.status === 'retired')) {
+    return matched;
+  }
+  const decisionById = new Map(decisions.map((decision) => [decision.id, decision]));
+  const superseded = new Map(
+    matched.map((decision) => [decision.id, supersededIds(decision, decisionById)]),
+  );
+  return matched.filter(
+    (decision) =>
+      decision.status !== 'retired' ||
+      isBound(decision) ||
+      !matched.some(
+        (other) =>
+          other.id !== decision.id &&
+          superseded.get(other.id)?.has(decision.id) &&
+          (other.status !== 'retired' || !superseded.get(decision.id)?.has(other.id)),
+      ),
+  );
+}
+
 export function matchDecisionsForPull(args: {
   decisions: DecisionRecord[];
   outcomeId: string | null;
   changedPaths: string[];
   scopePaths: string[] | null;
   scopeDecisionId: string | null;
+  scopeContenderId: string | null;
+  headBranch: string;
+  headSha: string;
   constraints: HardConstraint[];
   githubRepoId: number;
 }): DecisionRecord[] {
@@ -141,24 +188,33 @@ export function matchDecisionsForPull(args: {
       matched.push(decision);
     }
   }
-  return matched;
+  return withoutReplacedDecisions(
+    matched,
+    args.decisions,
+    (decision) =>
+      decision.id === args.scopeDecisionId ||
+      matchingContenderIds({ ...args, decision }).length > 0,
+  );
 }
 
 const HEX_REF = /^[0-9a-f]+$/i;
 const ABBREVIATED_SHA_REF = /^[0-9a-f]{7,40}$/i;
 
-export function resolveContenderId(args: {
+type ContenderQuery = {
   decision: DecisionRecord;
   githubRepoId: number;
   headBranch: string;
   headSha: string;
   scopeContenderId: string | null;
-}): string | null {
+};
+
+/** Contenders the scope or head points at. More than one means an ambiguous abbreviated SHA. */
+function matchingContenderIds(args: ContenderQuery): string[] {
   if (
     args.scopeContenderId &&
     args.decision.contenders.some((contender) => contender.id === args.scopeContenderId)
   ) {
-    return args.scopeContenderId;
+    return [args.scopeContenderId];
   }
   const repoContenders = args.decision.contenders.filter(
     (contender) => contender.github_repo_id === args.githubRepoId,
@@ -175,18 +231,21 @@ export function resolveContenderId(args: {
           contender.ref.toLowerCase() === args.headSha.toLowerCase())),
   );
   if (exact) {
-    return exact.id;
+    return [exact.id];
   }
   const headSha = args.headSha.toLowerCase();
-  const abbreviated = repoContenders.filter(
-    (contender) =>
-      ABBREVIATED_SHA_REF.test(contender.ref) && headSha.startsWith(contender.ref.toLowerCase()),
-  );
-  if (abbreviated.length === 1) {
-    return abbreviated[0]?.id ?? null;
-  }
-  if (abbreviated.length > 1) {
-    return null;
+  return repoContenders
+    .filter(
+      (contender) =>
+        ABBREVIATED_SHA_REF.test(contender.ref) && headSha.startsWith(contender.ref.toLowerCase()),
+    )
+    .map((contender) => contender.id);
+}
+
+export function resolveContenderId(args: ContenderQuery): string | null {
+  const matches = matchingContenderIds(args);
+  if (matches.length > 0) {
+    return matches.length === 1 ? (matches[0] ?? null) : null;
   }
   if (isRuling(args.decision)) {
     return defaultWinnerId(args.decision);

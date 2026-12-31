@@ -517,6 +517,131 @@ describe('evaluateScopeGate decisions and proof', () => {
     expect(result.proofStatus).toBe(ok ? 'verified' : 'pending');
   });
 
+  describe('when a retired decision has a replacement', () => {
+    const contender = (id: string, ref: string) => ({
+      id,
+      label: id,
+      github_repo_id: REPO,
+      ref,
+      ref_verified: true,
+    });
+    // One contender, so resolveContenderId falls back to it for any branch.
+    const old = (patch: Partial<DecisionRecord> = {}) =>
+      decision({
+        status: 'retired',
+        verdict: null,
+        contenders: [contender('D-1:a', 'old-branch')],
+        ...patch,
+      });
+    const next = (id: string, supersedesId: string, patch: Partial<DecisionRecord> = {}) =>
+      decision({ id, supersedes_id: supersedesId, ...patch });
+    const run = (decisions: DecisionRecord[], patch: Partial<GateInput> = {}) => {
+      const input = {
+        decisionTreeShaById: Object.fromEntries(decisions.map(({ id }) => [id, 'dtree'])),
+        ...patch,
+      };
+      const result = evaluateScopeGate(gate({ ...input, decisions }));
+      const reversed = evaluateScopeGate(gate({ ...input, decisions: [...decisions].reverse() }));
+      expect(reversed.scopeStatus).toBe(result.scopeStatus);
+      expect(new Set(reversed.diagnosis)).toEqual(new Set(result.diagnosis));
+      return result;
+    };
+    const scoped = (patch: Partial<NonNullable<GateInput['scope']>>) => ({
+      scope: { ...gate().scope, ...patch } as NonNullable<GateInput['scope']>,
+    });
+
+    it('lets the certified replacement decide', () => {
+      const decisions = [old(), next('D-2', 'D-1')];
+      expect(run(decisions)).toMatchObject({
+        scopeStatus: 'ok',
+        proofStatus: 'verified',
+        conclusion: 'success',
+        matchedDecisionIds: ['D-2'],
+      });
+      const loser = run(decisions, { headBranch: 'other' });
+      expect(loser.conclusion).toBe('failure');
+      expect(loser.diagnosis).toContain('FAULT Decision D-2 winner is D-1:a');
+      expect(loser.diagnosis).not.toContain('FAULT Decision D-1 retired');
+    });
+
+    it.each<[string, Partial<DecisionRecord>]>([
+      ['a matched retired link', {}],
+      ['an unmatched link', { outcome_id: 'O-9' }],
+    ])('follows a chain through %s', (_label, patch) => {
+      const middle = next('D-2', 'D-1', { status: 'retired', contenders: [], ...patch });
+      expect(run([old(), middle, next('D-3', 'D-2')])).toMatchObject({
+        conclusion: 'success',
+        matchedDecisionIds: ['D-3'],
+      });
+    });
+
+    it.each<[string, Partial<DecisionRecord>, Partial<GateInput>]>([
+      ['the scope names it', {}, scoped({ decision_id: 'D-1' })],
+      ['the scope names its contender', {}, scoped({ contender_id: 'D-1:a' })],
+      ['the head branch is its contender', { contenders: [contender('D-1:a', 'feature')] }, {}],
+      ['the head SHA is its contender', { contenders: [contender('D-1:a', HEAD)] }, {}],
+      [
+        'the head SHA matches several of its contenders',
+        { contenders: [contender('D-1:a', 'a'.repeat(7)), contender('D-1:b', 'a'.repeat(8))] },
+        {},
+      ],
+    ])('still faults when %s', (_label, patch, input) => {
+      const result = run([old(patch), next('D-2', 'D-1')], input);
+      expect(result).toMatchObject({ scopeStatus: 'fault', conclusion: 'failure' });
+      expect(result.diagnosis).toContain('FAULT Decision D-1 retired');
+    });
+
+    it.each<[string, DecisionRecord]>([
+      ['nothing supersedes it', decision({ id: 'D-2' })],
+      ['its replacement is for another outcome', next('D-2', 'D-1', { outcome_id: 'O-9' })],
+      ['its replacement watches other paths', next('D-2', 'D-1', { constraint_ids: ['C-docs'] })],
+    ])('still faults when %s', (_label, other) => {
+      const docs = {
+        ...constraint,
+        id: 'C-docs',
+        watch_paths: [{ github_repo_id: REPO, prefix: 'docs/' }],
+      };
+      const result = run([old(), other], { constraints: [constraint, docs] });
+      expect(result).toMatchObject({ scopeStatus: 'fault', conclusion: 'failure' });
+      expect(result.diagnosis).toContain('FAULT Decision D-1 retired');
+    });
+
+    it.each(['open', 'awaiting_real_surface'] as const)(
+      'waits for proof while the replacement is %s',
+      (status) => {
+        const result = run([old(), next('D-2', 'D-1', { status })]);
+        expect(result).toMatchObject({
+          scopeStatus: 'ok',
+          proofStatus: 'pending',
+          conclusion: 'failure',
+        });
+        expect(result.diagnosis).toContain(`PROOF pending Decision D-2 is ${status}`);
+      },
+    );
+
+    it('faults on the replacement when it is retired too', () => {
+      const result = run([old(), next('D-2', 'D-1', { status: 'retired' })]);
+      expect(result).toMatchObject({ scopeStatus: 'fault', matchedDecisionIds: ['D-2'] });
+      expect(result.diagnosis).toContain('FAULT Decision D-2 retired');
+    });
+
+    it('ends on a supersedes_id cycle, which clears nothing by itself', () => {
+      const cycle = [
+        old({ supersedes_id: 'D-2' }),
+        next('D-2', 'D-1', { status: 'retired', contenders: [] }),
+      ];
+      expect(run([old({ supersedes_id: 'D-1' })]).scopeStatus).toBe('fault');
+      expect(run(cycle)).toMatchObject({
+        scopeStatus: 'fault',
+        matchedDecisionIds: ['D-1', 'D-2'],
+      });
+      expect(run([...cycle, next('D-3', 'D-2')])).toMatchObject({
+        conclusion: 'success',
+        matchedDecisionIds: ['D-3'],
+      });
+    });
+  });
+
   it('waives missing proof only through a waiving override', () => {
     const files = modified('src/a.ts');
     const pending = evaluateScopeGate(gate({ evidence: [], exceptions: [override(files)] }));
