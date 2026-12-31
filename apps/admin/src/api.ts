@@ -119,6 +119,8 @@ export type ConsoleState = {
       label: string;
       proof_attached: boolean;
       automated_runs: Array<{
+        id: string;
+        result: string;
         summary: string | null;
         review_surface?: string | null;
         environment_tier?: string | null;
