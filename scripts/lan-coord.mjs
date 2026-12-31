@@ -32,6 +32,7 @@ import {
   loadLocalSecret,
   markMessagesRead,
   registerOrResumeAgent,
+  resolveLanConfig,
   sanitizeAgentId,
 } from './lan-dm-shared.mjs';
 import {
@@ -42,6 +43,7 @@ import {
   getSavedCacheToken,
   getSavedCursor,
   readCursorState,
+  readSeqCursorState,
   resolveConfigDir,
   withSavedCacheToken,
   writeCursorState,
@@ -49,11 +51,11 @@ import {
 
 // Values interpolated into human-readable log lines, and cursor metadata
 // emitted in JSON output, originate from the LAN server or from local
-// cursor-state files (whose cache tokens are credential data). Normalize
+// cursor-state files (whose cache tokens are version tags, not credentials). Normalize
 // them before they reach an output sink: sequence numbers must be
 // non-negative integers, and free text must be a single line with terminal
 // control characters removed, so a malformed or compromised value cannot
-// forge extra log lines or leak tokens into logs.
+// forge extra log lines.
 function safeSeqNumber(value) {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
 }
@@ -178,10 +180,8 @@ const VALUE_FLAGS = new Set([
   'since',
   'task-ids',
   'tasks',
-  'kind',
   'kinds',
   'limit',
-  'exclude-self',
   'exclude-node',
   'exclude-agent',
   'agent-id',
@@ -253,41 +253,6 @@ export function parseArgs(argv) {
     }
   }
   return { command, opts };
-}
-
-function defaultConfigPath() {
-  return path.join(homedir(), '.intentmeans', 'lan-node.json');
-}
-
-function resolveClientConfig(opts) {
-  const configPath = opts.config || defaultConfigPath();
-  let fileCfg = {};
-  if (existsSync(configPath)) {
-    fileCfg = JSON.parse(readFileSync(configPath, 'utf8'));
-  }
-  const baseUrl = opts.server || fileCfg.serverUrl || fileCfg.baseUrl || fileCfg.url;
-  const token = opts.token || fileCfg.token;
-  if (!baseUrl || !token) {
-    throw new Error(
-      `Missing LAN server URL or token. Provide --config <path> (checked ${configPath}) or --server and --token.`,
-    );
-  }
-  return {
-    configPath,
-    configDir: path.dirname(configPath),
-    // The config file also carries the credential token, so values read
-    // from it are treated as untrusted: only a plain identifier-shaped
-    // nodeId is accepted, everything else falls back to no node id.
-    nodeId:
-      typeof fileCfg.nodeId === 'string' &&
-      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(fileCfg.nodeId)
-        ? fileCfg.nodeId
-        : null,
-    baseUrl,
-    token,
-    tlsCertPem: opts['tls-cert'] || fileCfg.tlsCertPem || fileCfg.tlsCert,
-    tlsPinSha256: opts['tls-pin'] || fileCfg.tlsPinSha256 || fileCfg.tlsPin,
-  };
 }
 
 const MAX_COORD_SUMMARY_LENGTH = 2000;
@@ -684,19 +649,8 @@ export function buildLaunchSpec({
 }
 
 async function lanFetch(cfg, kernel, urlPath, { method = 'GET', headers = {}, body, signal } = {}) {
-  let parsedBase;
-  try {
-    parsedBase = new URL(String(cfg.baseUrl));
-  } catch {
-    throw new Error('Invalid LAN server URL in configuration');
-  }
-  if (parsedBase.username || parsedBase.password) {
-    // Credentials in a URL leak into logs and proxies; the token belongs in
-    // the Authorization header below, never in the request URL.
-    throw new Error('LAN server URL must not contain credentials');
-  }
-  const basePrefix = parsedBase.pathname.replace(/\/+$/, '');
-  const url = new URL(`${parsedBase.origin}${basePrefix}${urlPath}`).href;
+  // cfg.baseUrl was checked by resolveLanConfig; the token travels only in the header.
+  const url = `${cfg.baseUrl}${urlPath}`;
   const h = { authorization: `Bearer ${cfg.token}`, ...headers };
   let payload;
   if (body !== undefined) {
@@ -824,7 +778,7 @@ function dmCursorStatePath(cfg, project, agentId) {
 
 function readDmCursor(cfg, project, agentId) {
   const statePath = dmCursorStatePath(cfg, project, agentId);
-  const state = readCursorState(statePath) ?? {};
+  const state = readSeqCursorState(statePath) ?? {};
   return { statePath, state, savedSince: getSavedCursor(state) };
 }
 
@@ -981,7 +935,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
   }
 
   const kernel = await loadKernel();
-  const cfg = resolveClientConfig(opts);
+  const cfg = resolveLanConfig(opts);
   const client = new kernel.LanTeamClient(cfg);
 
   let result;
@@ -1188,7 +1142,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     const statePath = opts['cursor-state']
       ? path.resolve(String(opts['cursor-state']))
       : cursorStatePath(resolveConfigDir(cfg.configPath), cfg.nodeId ?? 'node', agentName, scope);
-    const state = readCursorState(statePath) ?? {};
+    const state = readSeqCursorState(statePath) ?? {};
     const savedSince = getSavedCursor(state);
     const explicitSince = optionalInt(opts, 'since');
     const full = Boolean(opts.full);
@@ -1286,7 +1240,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
           );
           for (const event of result.events) {
             io.out(
-              `#${event.seq} type=${event.type ?? 'unknown'} ${event.summary ?? ''}`.trimEnd(),
+              `#${event.seq} type=${oneLineText(event.type ?? 'unknown')} ${oneLineText(event.summary)}`.trimEnd(),
             );
           }
           if (dmAgent && dmResult) {
@@ -1296,7 +1250,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
             );
             for (const msg of dmMsgs) {
               io.out(
-                `  dm#${msg.seq} from=${msg.fromAgentId ?? ''} thread=${msg.threadId ?? ''} ${(msg.body ?? '').slice(0, 120)}`.trimEnd(),
+                `  dm#${msg.seq} from=${oneLineText(msg.fromAgentId)} thread=${oneLineText(msg.threadId)} ${oneLineText(msg.body).slice(0, 120)}`.trimEnd(),
               );
             }
             if (dmResult.error) io.out(`  dm error: ${oneLineText(dmResult.error)}`);
@@ -1378,7 +1332,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
         message: 'watch already running for this scope',
       };
       if (opts.json) io.out(JSON.stringify(result, null, 2));
-      else io.out(`watch: already running (${lockPath})`);
+      else io.out(`watch: already running (${oneLineText(lockPath)})`);
       return 0;
     }
     const cleanupLock = () => {
@@ -1398,7 +1352,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       process.exit(143);
     });
 
-    let state = readCursorState(statePath) ?? {};
+    let state = readSeqCursorState(statePath) ?? {};
     const savedSince = getSavedCursor(state);
     const explicitSince = optionalInt(opts, 'since');
     const full = Boolean(opts.full);
@@ -1569,7 +1523,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
                 );
                 for (const msg of dmMessages) {
                   io.out(
-                    `  dm#${msg.seq} from=${msg.fromAgentId ?? ''} ${(msg.body ?? '').slice(0, 120)}`.trimEnd(),
+                    `  dm#${msg.seq} from=${oneLineText(msg.fromAgentId)} ${oneLineText(msg.body).slice(0, 120)}`.trimEnd(),
                   );
                 }
               }
@@ -1581,7 +1535,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
           }
         },
       });
-      state = readCursorState(statePath) ?? state;
+      state = readSeqCursorState(statePath) ?? state;
       since = nextSince;
       // Advance DM cursor only after delivery (at-least-once), separate state file.
       if (dmAgent && dmCursor && dmResult && dmResult.ok !== false) {

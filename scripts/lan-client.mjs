@@ -20,7 +20,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { sanitizeTerminal } from './lan-shared.mjs';
+import { normalizeLanBaseUrl, sanitizeTerminal } from './lan-shared.mjs';
 import {
   cursorScopeKey,
   cursorStatePath,
@@ -927,7 +927,7 @@ function loadConfig(values) {
         : undefined;
   return {
     configPath,
-    serverUrl: serverUrlRaw.trim().replace(/\/+$/g, ''),
+    serverUrl: normalizeLanBaseUrl(serverUrlRaw.trim()),
     token: nodeToken,
     nodeId: typeof parsed.nodeId === 'string' ? parsed.nodeId : undefined,
     role: parsed.role === 'owner' || parsed.role === 'agent-worker' ? parsed.role : undefined,

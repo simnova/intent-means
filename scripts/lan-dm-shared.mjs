@@ -8,11 +8,12 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import path from 'node:path';
+import { normalizeLanBaseUrl } from './lan-shared.mjs';
 import {
   cursorScopeKey,
   cursorStatePath,
   getSavedCursor,
-  readCursorState,
+  readSeqCursorState,
   writeCursorState,
 } from './lan-state.mjs';
 
@@ -36,8 +37,14 @@ export function resolveLanConfig(opts = {}) {
   return {
     configPath,
     configDir: path.dirname(configPath),
-    nodeId: typeof fileCfg.nodeId === 'string' ? fileCfg.nodeId : null,
-    baseUrl,
+    // nodeId becomes part of file names and output, so only a plain identifier
+    // is accepted; anything else counts as no node id.
+    nodeId:
+      typeof fileCfg.nodeId === 'string' &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(fileCfg.nodeId)
+        ? fileCfg.nodeId
+        : null,
+    baseUrl: normalizeLanBaseUrl(baseUrl),
     token,
     tlsCertPem: opts['tls-cert'] || fileCfg.tlsCertPem || fileCfg.tlsCert,
     tlsPinSha256: opts['tls-pin'] || fileCfg.tlsPinSha256 || fileCfg.tlsPin,
@@ -155,7 +162,7 @@ function inboxStatePath(cfg, project, agentId) {
 export async function fetchUnreadMessages(request, cfg, { project, agentId, after = 0 }) {
   const auth = dmAuthHeaders(cfg, project, agentId);
   if (!auth) throw new Error(`No local agent secret found for ${agentId}. Register first.`);
-  const saved = getSavedCursor(readCursorState(inboxStatePath(cfg, project, agentId))) ?? 0;
+  const saved = getSavedCursor(readSeqCursorState(inboxStatePath(cfg, project, agentId))) ?? 0;
   const inbox = await request(
     `/api/lan/projects/${encodeURIComponent(project)}/dm/inbox?since=${Math.max(saved, after)}&limit=20&excludeSelf=1`,
     { method: 'GET', headers: auth.headers },
@@ -172,5 +179,5 @@ export async function fetchUnreadMessages(request, cfg, { project, agentId, afte
 
 export function markMessagesRead(cfg, { project, agentId, nextSince }) {
   const statePath = inboxStatePath(cfg, project, agentId);
-  writeCursorState(statePath, { ...readCursorState(statePath), sinceSeq: nextSince });
+  writeCursorState(statePath, { ...readSeqCursorState(statePath), sinceSeq: nextSince });
 }

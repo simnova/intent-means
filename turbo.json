@@ -71,6 +71,7 @@
         "$TURBO_ROOT$/scripts/lan-cli-ergonomics.test.mjs",
         "$TURBO_ROOT$/scripts/lan-client.mjs",
         "$TURBO_ROOT$/scripts/lan-client-tasks-stalled.test.mjs",
+        "$TURBO_ROOT$/scripts/lan-config.test.mjs",
         "$TURBO_ROOT$/scripts/lan-coord.mjs",
         "$TURBO_ROOT$/scripts/lan-coord.test.mjs",
         "$TURBO_ROOT$/scripts/lan-dm-context.test.mjs",

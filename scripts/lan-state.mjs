@@ -102,6 +102,17 @@ export function readCursorState(filePath) {
   }
 }
 
+/** Reads a cursor file that holds only a sequence number, and nothing else from it. */
+export function readSeqCursorState(filePath) {
+  if (!existsSync(filePath)) return null;
+  try {
+    const { sinceSeq, seededAt, updatedAt } = JSON.parse(readFileSync(filePath, 'utf8'));
+    return { sinceSeq, seededAt, updatedAt };
+  } catch {
+    return null;
+  }
+}
+
 export function writeCursorState(filePath, state) {
   mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
