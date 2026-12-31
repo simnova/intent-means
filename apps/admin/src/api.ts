@@ -118,6 +118,7 @@ export type ConsoleState = {
       id: string;
       label: string;
       proof_attached: boolean;
+      current_head_sha: string | null;
       automated_runs: Array<{
         id: string;
         result: string;

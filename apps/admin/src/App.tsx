@@ -1710,6 +1710,7 @@ function OwnerPage({
             {item.contenders.map((contender, index) => {
               const verdictSha = contender.human_verdict?.head_sha?.trim() ?? '';
               const hasPinnedVerdictSha = verdictSha.length > 0;
+              const currentHeadSha = contender.current_head_sha?.trim() ?? '';
               const sealed = contender.proof_attached && hasPinnedVerdictSha;
               return (
                 <div key={contender.id} className={`card ${sealed ? 'green' : ''}`}>
@@ -1752,7 +1753,17 @@ function OwnerPage({
                           </strong>
                         </p>
                         <p className="serif">{contender.human_verdict.summary}</p>
-                        <p className="mono">SHA {verdictSha.slice(0, 7)}</p>
+                        <p className="mono" data-testid="unproven-reviewed-sha">
+                          Reviewed SHA <span title={verdictSha}>{verdictSha}</span>
+                        </p>
+                        <p className="mono" data-testid="unproven-current-sha">
+                          Current SHA{' '}
+                          {currentHeadSha ? (
+                            <span title={currentHeadSha}>{currentHeadSha}</span>
+                          ) : (
+                            'unavailable'
+                          )}
+                        </p>
                       </div>
                     ) : (
                       <div data-testid="verdict-sha-unavailable">
