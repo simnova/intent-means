@@ -404,6 +404,24 @@ function applyDecisionGate(args: {
   return { matched, supersededFault, proofPending, diagnosis };
 }
 
+/**
+ * The active principals a GitHub user ID can stand for on this PR. Workers may share one
+ * ID, so an owner wins, then the scope's holder. More than one result means the ID is ambiguous.
+ */
+function principalsForGithubUser(
+  principals: ScopeGatePrincipal[],
+  scope: ScopeGateScope | null,
+  githubUserId: number,
+): ScopeGatePrincipal[] {
+  const active = principals.filter(
+    (principal) => principal.github_user_id === githubUserId && !principal.revoked_at,
+  );
+  const resolved =
+    active.find((principal) => principal.role === 'owner') ??
+    active.find((principal) => principal.id === scope?.holder_id);
+  return resolved ? [resolved] : active;
+}
+
 export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
   // Ignore scopes held by revoked principals.
   if (input.scope) {
@@ -478,15 +496,15 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     !ownerExempt &&
     (!authorizedActors.has(input.prAuthorGhId) || !authorizedActors.has(input.lastSenderGhId));
 
-  const senderPrincipal = input.principals.find(
-    (principal) => principal.github_user_id === input.lastSenderGhId && !principal.revoked_at,
-  );
-  const authorPrincipal = input.principals.find(
-    (principal) => principal.github_user_id === input.prAuthorGhId && !principal.revoked_at,
-  );
-  const frozenPrincipal = [senderPrincipal, authorPrincipal].find(
-    (principal) => Boolean(principal?.frozen_at) && principal?.role !== 'owner',
-  );
+  const senders = principalsForGithubUser(input.principals, input.scope, input.lastSenderGhId);
+  const authors = principalsForGithubUser(input.principals, input.scope, input.prAuthorGhId);
+  // An ambiguous ID counts as frozen only when every principal it can stand for is frozen.
+  const frozenPrincipals =
+    [senders, authors].find(
+      (candidates) =>
+        candidates.length > 0 &&
+        candidates.every((principal) => principal.frozen_at && principal.role !== 'owner'),
+    ) ?? [];
 
   if (fileCount > input.profile.scope_gate.red_max_files) {
     const overrideClears = matchingOverride !== undefined;
@@ -543,10 +561,12 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     diagnosis.push('FAULT missing provenance');
   }
 
-  if (frozenPrincipal) {
+  if (frozenPrincipals.length > 0) {
     scopeStatus = 'fault';
     workerFault = true;
-    diagnosis.push(`FAULT principal frozen (${frozenPrincipal.id})`);
+    diagnosis.push(
+      `FAULT principal frozen (${frozenPrincipals.map((principal) => principal.id).join(', ')})`,
+    );
   }
 
   if (
@@ -692,12 +712,10 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
       unattributedFault = true;
       diagnosis.push('UNATTRIBUTED_FAULT');
     } else {
+      // An ambiguous sender must not shift the blame to the author.
+      const suspects = senders.some((principal) => principal.role !== 'owner') ? senders : authors;
       const offender =
-        senderPrincipal && senderPrincipal.role !== 'owner'
-          ? senderPrincipal
-          : authorPrincipal && authorPrincipal.role !== 'owner'
-            ? authorPrincipal
-            : undefined;
+        suspects.length === 1 && suspects[0]?.role !== 'owner' ? suspects[0] : undefined;
       if (offender) {
         const unfrozenAt = offender.unfrozen_at ? new Date(offender.unfrozen_at).getTime() : 0;
         if (input.headPushedAt.getTime() > unfrozenAt) {

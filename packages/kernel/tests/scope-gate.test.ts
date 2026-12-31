@@ -436,6 +436,135 @@ describe('evaluateScopeGate identity and freezing', () => {
     expect(result).toMatchObject({ freezePrincipalId: null, unattributedFault: true });
   });
 
+  describe('when principals share a GitHub user', () => {
+    const frozen = { frozen_at: '2026-12-01T00:00:00Z' };
+    const heldByB = { ...gate().scope, holder_id: 'B' } as NonNullable<GateInput['scope']>;
+    type Patch = Partial<GateInput['principals'][number]>;
+
+    function bothOrders(
+      a: Patch,
+      b: Patch,
+      patch: Partial<GateInput>,
+    ): ReturnType<typeof evaluateScopeGate>[] {
+      const rows = [
+        principal('A', 'worker', WORKER_GH, a),
+        principal('B', 'worker', WORKER_GH, b),
+        principal('own', 'owner', OWNER_GH),
+      ];
+      return [rows, [...rows].reverse()].map((principals) =>
+        evaluateScopeGate(gate({ scope: heldByB, ...patch, principals })),
+      );
+    }
+
+    it('freezes only the scope holder, as sender or as author', () => {
+      for (const lastSenderGhId of [WORKER_GH, OWNER_GH]) {
+        for (const result of bothOrders({}, {}, { changedFiles: manyFiles, lastSenderGhId })) {
+          expect(result).toMatchObject({ freezePrincipalId: 'B', unattributedFault: false });
+        }
+      }
+    });
+
+    it('checks only the scope holder for an existing freeze', () => {
+      for (const result of bothOrders(frozen, {}, {})) {
+        expect(result).toMatchObject({ scopeStatus: 'ok', freezePrincipalId: null });
+      }
+      for (const result of bothOrders({}, frozen, {})) {
+        expect(result).toMatchObject({ scopeStatus: 'fault', conclusion: 'failure' });
+        expect(result.diagnosis).toContain('FAULT principal frozen (B)');
+      }
+    });
+
+    it("uses the scope holder's own unfreeze time", () => {
+      const unfrozen = { unfrozen_at: '2026-12-20T12:00:00Z' };
+      for (const result of bothOrders(unfrozen, {}, { changedFiles: manyFiles })) {
+        expect(result.freezePrincipalId).toBe('B');
+      }
+      for (const result of bothOrders({}, unfrozen, { changedFiles: manyFiles })) {
+        expect(result).toMatchObject({ freezePrincipalId: null, unattributedFault: true });
+      }
+    });
+
+    it('resolves to an owner before a worker, even one that holds the scope', () => {
+      const rows = [
+        principal('A', 'worker', WORKER_GH, frozen),
+        principal('own', 'owner', WORKER_GH),
+      ];
+      for (const principals of [rows, [...rows].reverse()]) {
+        for (const scope of [null, { ...heldByB, holder_id: 'A' }]) {
+          expect(evaluateScopeGate(gate({ principals, scope })).scopeStatus).toBe('ok');
+          expect(
+            evaluateScopeGate(gate({ principals, scope, changedFiles: manyFiles })),
+          ).toMatchObject({
+            scopeStatus: 'fault',
+            conclusion: 'failure',
+            freezePrincipalId: null,
+            unattributedFault: true,
+          });
+        }
+      }
+    });
+
+    it('keeps the fault but freezes nobody when no scope tells the workers apart', () => {
+      for (const result of bothOrders({}, {}, { scope: null })) {
+        expect(result).toMatchObject({
+          scopeStatus: 'fault',
+          conclusion: 'failure',
+          freezePrincipalId: null,
+          unattributedFault: true,
+        });
+        expect(result.diagnosis).toEqual(
+          expect.arrayContaining(['FAULT missing provenance', 'UNATTRIBUTED_FAULT']),
+        );
+      }
+    });
+
+    it('resolves to the only active principal when the others are revoked', () => {
+      const revoked = { revoked_at: '2026-12-01T00:00:00Z' };
+      for (const result of bothOrders({}, revoked, { scope: null })) {
+        expect(result.freezePrincipalId).toBe('A');
+      }
+    });
+
+    it('does not blame the author when the sender is ambiguous', () => {
+      const rows = [
+        principal('A', 'worker', WORKER_GH),
+        principal('B', 'worker', WORKER_GH),
+        principal('C', 'worker', 43),
+      ];
+      const scope = { ...heldByB, holder_id: 'C', holder_github_user_id: 43 };
+      for (const principals of [rows, [...rows].reverse()]) {
+        expect(evaluateScopeGate(gate({ principals, scope, prAuthorGhId: 43 }))).toMatchObject({
+          scopeStatus: 'fault',
+          freezePrincipalId: null,
+          unattributedFault: true,
+        });
+      }
+    });
+
+    it('faults an ambiguous bot account only when every worker on it is frozen', () => {
+      const bot = {
+        scope: null,
+        prAuthorGhId: BOT_GH,
+        lastSenderGhId: BOT_GH,
+      };
+      for (const [other, scopeStatus] of [
+        [{}, 'ok'],
+        [frozen, 'fault'],
+      ] as const) {
+        const rows = [
+          principal('A', 'worker', BOT_GH, frozen),
+          principal('B', 'worker', BOT_GH, other),
+        ];
+        for (const principals of [rows, [...rows].reverse()]) {
+          expect(evaluateScopeGate(gate({ ...bot, principals }))).toMatchObject({
+            scopeStatus,
+            freezePrincipalId: null,
+          });
+        }
+      }
+    });
+  });
+
   it('stays advisory off the default branch and in notify_only', () => {
     for (const patch of [{ baseBranch: 'dev' }, { enforcementStatus: 'notify_only' as const }]) {
       expect(evaluateScopeGate(gate({ changedFiles: manyFiles, ...patch }))).toMatchObject({
