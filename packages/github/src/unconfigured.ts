@@ -5,6 +5,7 @@ import type {
   GithubClient,
   GithubRepo,
   GithubUser,
+  OpenPullRequestListing,
   PullRequestFile,
   PullRequestHead,
 } from './client.js';
@@ -172,6 +173,10 @@ export class UnconfiguredGithubClient implements GithubClient, PathTreeLookup {
   }
 
   async getPullRequest(): Promise<PullRequestHead | null> {
+    unconfigured();
+  }
+
+  async listOpenPullRequests(): Promise<OpenPullRequestListing> {
     unconfigured();
   }
 

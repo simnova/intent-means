@@ -60,6 +60,7 @@ import {
   rowProfile,
 } from './json.js';
 import { loadOperatingMeans, recordNote } from './notes.js';
+import { loadOpenPullRequests } from './open-prs.js';
 import {
   applyAgentPersona,
   listAgentPersonas,
@@ -489,11 +490,13 @@ async function registerRepo(
         payload: { github_repo_id: githubRepoId, from: currentWorkflowMode, to: nextWorkflowMode },
       });
     }
+    const openPrs = await loadOpenPullRequests(runtime, refreshed[0]!);
     const health = (await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId))[0];
     return {
       github_repo_id: githubRepoId,
       repo_full_name: repo.full_name,
       default_branch: repo.default_branch,
+      open_prs: openPrs,
       enforcement_status: asString(existing[0].enforcement_status),
       workflow_mode: health?.workflow_mode ?? nextWorkflowMode,
       default_branch_protection: health?.default_branch_protection,
@@ -596,11 +599,13 @@ async function registerRepo(
   if (stored[0]) {
     await refreshDefaultBranchProtection(runtime.db, runtime.github, stored[0]);
   }
+  const openPrs = stored[0] ? await loadOpenPullRequests(runtime, stored[0]) : undefined;
   const health = (await loadProjectRepoHealth(runtime.db, principal.projectId, githubRepoId))[0];
   return {
     github_repo_id: githubRepoId,
     repo_full_name: repo.full_name,
     default_branch: repo.default_branch,
+    open_prs: openPrs,
     enforcement_status: 'notify_only',
     workflow_mode: health?.workflow_mode ?? attachWorkflowMode,
     default_branch_protection: health?.default_branch_protection,
