@@ -146,6 +146,7 @@ describe('Settle page decision status', () => {
     const confirm = screen.getByTestId('confirm-record-charter');
     expect(confirm).toBeDisabled();
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     expect(confirm).toBeEnabled();
     await user.click(confirm);
     await waitFor(() => expect(toolCalls).toHaveLength(1));

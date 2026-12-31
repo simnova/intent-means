@@ -183,6 +183,7 @@ describe('project-scoped settlement and proof-request state', () => {
 
   async function settleCurrentDecision(user: ReturnType<typeof userEvent.setup>) {
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
   }
 
@@ -210,6 +211,7 @@ describe('project-scoped settlement and proof-request state', () => {
     );
 
     // No borrowed legitimacy from OpenClinXR's D-1.
+    expect(screen.getByLabelText('Evidence kind')).toHaveValue('');
     expect(screen.queryByTestId('charter-recorded')).not.toBeInTheDocument();
     expect(screen.getByTestId('settle-review-surface-choice-headset-worn')).toHaveAttribute(
       'aria-pressed',
