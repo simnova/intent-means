@@ -8,19 +8,38 @@ type CrossedContext = {
   matched_paths: string[];
 };
 
+type CoChangeWarning = {
+  pair_id: string;
+  label: string;
+  touched_paths: string[];
+  missing_counterparts: string[];
+  parity_test_paths: string[];
+  rationale: string;
+};
+
 function makePr({
   prNumber = 13,
   githubRepoId = 111,
   repoFullName,
   headShaShort = 'abc1234',
   crossed,
+  coChangeWarnings,
 }: {
   prNumber?: number;
   githubRepoId?: number;
   repoFullName?: string;
   headShaShort?: string;
   crossed?: CrossedContext[];
+  coChangeWarnings?: CoChangeWarning[];
 } = {}) {
+  const blastRadius =
+    crossed || coChangeWarnings
+      ? {
+          crossed_context_count: (crossed ?? []).length,
+          crossed_bounded_contexts: crossed ?? [],
+          ...(coChangeWarnings ? { co_change_warnings: coChangeWarnings } : {}),
+        }
+      : undefined;
   return {
     pr_number: prNumber,
     head_sha: `${headShaShort}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`,
@@ -34,15 +53,8 @@ function makePr({
     path_groups: [],
     triggered_constraints: [],
     changed_files: [],
-    // Omitting `crossed` leaves blast_radius absent, as the API may do.
-    ...(crossed
-      ? {
-          blast_radius: {
-            crossed_context_count: crossed.length,
-            crossed_bounded_contexts: crossed,
-          },
-        }
-      : {}),
+    // Omitting blast_radius fields leaves blast_radius absent, as the API may do.
+    ...(blastRadius ? { blast_radius: blastRadius } : {}),
   };
 }
 
@@ -349,5 +361,50 @@ describe('state map crossed Bounded Contexts', () => {
 
     expect(await screen.findByTestId('state-map-purpose')).toBeInTheDocument();
     expect(screen.queryByTestId('crossed-contexts')).not.toBeInTheDocument();
+  });
+
+  it('shows a co-change warning for a PR with no crossings alongside an unaffected PR', async () => {
+    renderMap([
+      makePr({
+        prNumber: 88,
+        githubRepoId: 5252,
+        repoFullName: 'simnova/opencloudxr',
+        headShaShort: 'deadbee',
+        crossed: [],
+        coChangeWarnings: [
+          {
+            pair_id: 'unity_runtime_pair',
+            label: 'Unity runtime / browser client pair',
+            touched_paths: ['apps/unity-runtime/Assets/Foo.cs'],
+            missing_counterparts: ['apps/web-client/src/foo.ts'],
+            parity_test_paths: [],
+            rationale: 'Keep runtime and client in sync.',
+          },
+        ],
+      }),
+      makePr({
+        prNumber: 99,
+        githubRepoId: 5252,
+        repoFullName: 'simnova/opencloudxr',
+        headShaShort: 'cafebad',
+        crossed: [],
+      }),
+    ]);
+
+    expect(await screen.findByTestId('state-map-purpose')).toBeInTheDocument();
+    // No crossings means the crossed-contexts card stays hidden.
+    expect(screen.queryByTestId('crossed-contexts')).not.toBeInTheDocument();
+
+    const card = screen.getByTestId('co-change-warnings');
+    const rows = within(card).getAllByTestId('co-change-warning-row');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent('PR #88');
+    expect(rows[0]).toHaveTextContent('simnova/opencloudxr');
+    expect(rows[0]).toHaveTextContent('deadbee');
+    expect(rows[0]).toHaveTextContent('Unity runtime / browser client pair');
+    expect(rows[0]).toHaveTextContent('apps/unity-runtime/Assets/Foo.cs');
+    expect(rows[0]).toHaveTextContent('apps/web-client/src/foo.ts');
+    expect(rows[0]).not.toHaveTextContent('PR #99');
+    expect(rows[0]).not.toHaveTextContent('cafebad');
   });
 });
