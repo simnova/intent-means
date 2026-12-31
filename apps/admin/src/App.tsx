@@ -1806,6 +1806,17 @@ function OwnerPage({
                           </strong>
                         </p>
                         <p className="serif">{contender.human_verdict.summary}</p>
+                        <ReviewSurfaceBadge
+                          reviewSurface={
+                            contender.human_verdict.review_surface as
+                              | 'web_reviewed'
+                              | 'headset_worn'
+                              | 'automated'
+                              | null
+                              | undefined
+                          }
+                          environmentTier={contender.human_verdict.environment_tier}
+                        />
                         <p className="mono" data-testid="unproven-reviewed-sha">
                           Reviewed SHA <span title={verdictSha}>{verdictSha}</span>
                         </p>
