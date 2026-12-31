@@ -316,6 +316,7 @@ export type PendingInvite = {
   github_login: string;
   github_user_id: number;
   role: string;
+  closer_scope: AdminInvite['closer_scope'];
   invited_by: string;
   created_at: string;
   expires_at: string;

@@ -28,6 +28,7 @@ type PendingInvite = {
   github_login: string;
   github_user_id: number;
   role: PrincipalRole;
+  closer_scope: CloserScope | null;
   invited_by: string;
   created_at: string;
   expires_at: string;
@@ -196,7 +197,7 @@ export async function listAdminProjects(
 
   const inviteRows = await db.query(
     `SELECT i.id, i.project_id, p.name AS project_name, i.github_login, i.github_user_id, i.role,
-            i.invited_by, i.created_at, i.expires_at
+            i.closer_scope, i.invited_by, i.created_at, i.expires_at
      FROM project_invites i
      JOIN projects p ON p.id = i.project_id
      WHERE i.github_user_id = $1
@@ -213,6 +214,7 @@ export async function listAdminProjects(
     github_login: asString(row.github_login),
     github_user_id: asNumber(row.github_user_id),
     role: asString(row.role) as PrincipalRole,
+    closer_scope: asCloserScopeOrNull(row.closer_scope),
     invited_by: asString(row.invited_by),
     created_at: asIso(row.created_at),
     expires_at: asIso(row.expires_at),
