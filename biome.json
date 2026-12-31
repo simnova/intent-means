@@ -31,10 +31,20 @@
         "noNonNullAssertion": "off"
       },
       "suspicious": {
-        "noExplicitAny": "error"
+        "noExplicitAny": "error",
+        "useArraySortCompare": "error"
+      },
+      "nursery": {
+        "noFloatingPromises": "error"
       }
     }
   },
+  "overrides": [
+    {
+      "includes": ["**/tests/**", "**/*.test.*"],
+      "linter": { "rules": { "suspicious": { "useArraySortCompare": "off" } } }
+    }
+  ],
   "javascript": {
     "formatter": {
       "quoteStyle": "single",
