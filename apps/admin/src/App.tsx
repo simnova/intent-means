@@ -2221,6 +2221,9 @@ function SettlePage({
     );
   }
   const selfModel = state?.project.id === 'prj_intentmeans';
+  const projectLabel = selfModel
+    ? 'INTENTMEANS SELF-MODEL'
+    : state?.project.name?.trim() || state?.project.id || 'PROJECT';
   const showSettlement = !selfModel || decisions.length > 0 || hasExplicitDecisionParam;
 
   async function recordCharter() {
@@ -2321,9 +2324,7 @@ function SettlePage({
   }
   return (
     <section>
-      <div className="kicker">
-        {selfModel ? 'INTENTMEANS SELF-MODEL' : 'OPENCLINXR'} · LIVING CHARTER
-      </div>
+      <div className="kicker">{projectLabel} · LIVING CHARTER</div>
       <h1>
         {selfModel
           ? 'Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository'
