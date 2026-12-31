@@ -381,6 +381,7 @@ textarea:focus-visible {
   font-family: "PT Mono", monospace;
   font-size: 12px;
   color: var(--fi-graphite);
+  overflow-wrap: anywhere;
 }
 .footer {
   margin-top: auto;
