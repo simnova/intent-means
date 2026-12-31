@@ -35,6 +35,15 @@ function shortSha(sha: string | null): string | null {
   return sha ? sha.slice(0, 7) : null;
 }
 
+function compareDecisionIds(a: { id: string }, b: { id: string }): number {
+  const ma = /^D-(\d+)$/.exec(a.id);
+  const mb = /^D-(\d+)$/.exec(b.id);
+  if (ma && mb) return Number(ma[1]) - Number(mb[1]);
+  if (ma) return -1;
+  if (mb) return 1;
+  return a.id.localeCompare(b.id);
+}
+
 export async function getConsoleState(
   runtime: Runtime,
   principal: AuthPrincipal,
@@ -87,10 +96,10 @@ export async function getConsoleState(
     [principal.projectId],
   );
   const decisions = (
-    await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1 ORDER BY id ASC`, [
-      principal.projectId,
-    ])
-  ).map((row) => rowDecision(row));
+    await runtime.db.query(`SELECT * FROM decisions WHERE project_id = $1`, [principal.projectId])
+  )
+    .map((row) => rowDecision(row))
+    .sort(compareDecisionIds);
   const evidence = await runtime.db.query(
     `SELECT * FROM evidence WHERE project_id = $1 ORDER BY seq DESC`,
     [principal.projectId],
