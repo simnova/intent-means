@@ -1,5 +1,6 @@
 import { createPrivateKey, createSign } from 'node:crypto';
 import { IntentMeansError, type PathTreeLookup } from '@intentmeans/kernel';
+import { type GithubRepo, type GithubUser, githubFetch, OauthLookups } from './oauth-lookups.js';
 import {
   type BranchRule,
   type ClassicBranchProtection,
@@ -12,19 +13,6 @@ import {
   type RepositoryRuleset,
   requiredCheckPinned,
 } from './protection.js';
-
-export type GithubUser = {
-  id: number;
-  login: string;
-  type?: string;
-};
-
-export type GithubRepo = {
-  id: number;
-  full_name: string;
-  default_branch: string;
-  archived: boolean;
-};
 
 export type PullRequestFile = {
   filename: string;
@@ -159,46 +147,13 @@ function createGithubAppJwt(
   return `${header}.${payload}.${base64url(signature)}`;
 }
 
-async function githubFetch(url: string, token: string, init?: RequestInit): Promise<Response> {
-  return fetch(url, {
-    ...init,
-    signal: init?.signal ?? AbortSignal.timeout(30_000),
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(init?.headers ?? {}),
-    },
-  });
-}
-
-function isGithubOutageResponse(response: Response): boolean {
-  if (response.status === 429 || (response.status >= 500 && response.status <= 599)) {
-    return true;
-  }
-  if (response.status !== 403) {
-    return false;
-  }
-  if (response.headers?.get('retry-after')?.trim()) {
-    return true;
-  }
-  return response.headers?.get('x-ratelimit-remaining')?.trim() === '0';
-}
-
-function githubUnavailable(status?: number): IntentMeansError {
-  return new IntentMeansError(
-    'SERVICE_UNAVAILABLE',
-    status === undefined
-      ? 'GitHub repo lookup failed: network error'
-      : `GitHub repo lookup failed: ${status}`,
-  );
-}
-
-export class LiveGithubClient implements GithubClient {
+export class LiveGithubClient extends OauthLookups implements GithubClient {
   constructor(
     private readonly appId: string,
     private readonly privateKeyPem: string,
-  ) {}
+  ) {
+    super();
+  }
 
   private jwt(): string {
     return createGithubAppJwt(this.appId, this.privateKeyPem);
@@ -215,90 +170,6 @@ export class LiveGithubClient implements GithubClient {
     }
     const body = (await response.json()) as { token: string };
     return body.token;
-  }
-
-  async getAuthenticatedUser(oauthToken: string): Promise<GithubUser> {
-    const response = await githubFetch('https://api.github.com/user', oauthToken);
-    if (!response.ok) {
-      throw new Error(`GitHub OAuth user lookup failed: ${response.status}`);
-    }
-    const body = (await response.json()) as { id: number; login: string; type?: string };
-    return { id: body.id, login: body.login, type: body.type };
-  }
-
-  async getUserByLogin(oauthToken: string, login: string): Promise<GithubUser | null> {
-    const response = await githubFetch(
-      `https://api.github.com/users/${encodeURIComponent(login)}`,
-      oauthToken,
-    );
-    if (response.status === 404) {
-      return null;
-    }
-    if (!response.ok) {
-      throw new Error(`GitHub user lookup failed: ${response.status}`);
-    }
-    const body = (await response.json()) as { id: number; login: string; type?: string };
-    return { id: body.id, login: body.login, type: body.type };
-  }
-
-  async getRepo(oauthToken: string, githubRepoId: number): Promise<GithubRepo> {
-    let response: Response;
-    try {
-      response = await githubFetch(
-        `https://api.github.com/repositories/${githubRepoId}`,
-        oauthToken,
-      );
-    } catch {
-      throw githubUnavailable();
-    }
-    if (!response.ok) {
-      if (isGithubOutageResponse(response)) {
-        throw githubUnavailable(response.status);
-      }
-      throw new Error(`GitHub repo lookup failed: ${response.status}`);
-    }
-    const body = (await response.json()) as {
-      id: number;
-      full_name: string;
-      default_branch: string;
-      archived: boolean;
-    };
-    return {
-      id: body.id,
-      full_name: body.full_name,
-      default_branch: body.default_branch,
-      archived: body.archived,
-    };
-  }
-
-  async userIsAdmin(oauthToken: string, githubRepoId: number): Promise<boolean> {
-    const repo = await this.getRepo(oauthToken, githubRepoId);
-    let response: Response;
-    try {
-      response = await githubFetch(`https://api.github.com/repos/${repo.full_name}`, oauthToken);
-    } catch {
-      throw githubUnavailable();
-    }
-    if (!response.ok) {
-      if (isGithubOutageResponse(response)) {
-        throw githubUnavailable(response.status);
-      }
-      return false;
-    }
-    const body = (await response.json()) as { permissions?: { admin?: boolean } };
-    return body.permissions?.admin === true;
-  }
-
-  async userCanReadRepo(oauthToken: string, githubRepoId: number): Promise<boolean> {
-    try {
-      await this.getRepo(oauthToken, githubRepoId);
-      return true;
-    } catch (error) {
-      if (error instanceof IntentMeansError && error.code === 'SERVICE_UNAVAILABLE') {
-        throw error;
-      }
-      return false;
-    }
   }
 
   async installationOwnsRepo(installationId: number, githubRepoId: number): Promise<boolean> {

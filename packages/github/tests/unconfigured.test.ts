@@ -55,10 +55,71 @@ describe('UnconfiguredGithubClient', () => {
     await expect(client.getUserByLogin('token', 'ghost')).resolves.toBeNull();
     await expect(client.userCanReadRepo('token', 42)).resolves.toBe(false);
 
+    vi.stubGlobal('fetch', async () => jsonResponse({}, 401));
+    await expect(client.getUserByLogin('token', 'hubot')).rejects.toThrow(
+      'GitHub user lookup failed: 401',
+    );
+    await expect(client.getAuthenticatedUser('token')).rejects.toThrow('401');
+    await expect(client.getRepo('token', 42)).rejects.toThrow('401');
+  });
+
+  it('reports GitHub outages during user lookup as SERVICE_UNAVAILABLE', async () => {
+    const client: GithubClient = new UnconfiguredGithubClient();
+
+    vi.stubGlobal('fetch', async () => {
+      throw new Error('network down');
+    });
+    await expect(client.getUserByLogin('token', 'hubot')).rejects.toMatchObject({
+      name: 'IntentMeansError',
+      code: 'SERVICE_UNAVAILABLE',
+      message: 'GitHub user lookup failed: network error',
+    });
+
+    vi.stubGlobal('fetch', async () => jsonResponse({}, 429));
+    await expect(client.getUserByLogin('token', 'hubot')).rejects.toMatchObject({
+      code: 'SERVICE_UNAVAILABLE',
+      message: 'GitHub user lookup failed: 429',
+    });
+
     vi.stubGlobal('fetch', async () => jsonResponse({}, 500));
-    await expect(client.getUserByLogin('token', 'hubot')).rejects.toThrow('500');
-    await expect(client.getAuthenticatedUser('token')).rejects.toThrow('500');
-    await expect(client.getRepo('token', 42)).rejects.toThrow('500');
+    await expect(client.getUserByLogin('token', 'hubot')).rejects.toMatchObject({
+      code: 'SERVICE_UNAVAILABLE',
+      message: 'GitHub user lookup failed: 500',
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response('{}', { status: 403, headers: { 'retry-after': '60' } }),
+    );
+    await expect(client.getUserByLogin('token', 'hubot')).rejects.toMatchObject({
+      code: 'SERVICE_UNAVAILABLE',
+      message: 'GitHub user lookup failed: 403',
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response('{}', { status: 403, headers: { 'x-ratelimit-remaining': '0' } }),
+    );
+    await expect(client.getUserByLogin('token', 'hubot')).rejects.toMatchObject({
+      code: 'SERVICE_UNAVAILABLE',
+      message: 'GitHub user lookup failed: 403',
+    });
+  });
+
+  it('keeps non-outage user lookup failures as plain errors', async () => {
+    const client: GithubClient = new UnconfiguredGithubClient();
+
+    vi.stubGlobal('fetch', async () => jsonResponse({}, 401));
+    const err401 = await client.getUserByLogin('token', 'hubot').catch((e: unknown) => e);
+    expect(err401).toBeInstanceOf(Error);
+    expect((err401 as Error).name).toBe('Error');
+    expect((err401 as Error).message).toBe('GitHub user lookup failed: 401');
+
+    vi.stubGlobal('fetch', async () => jsonResponse({}, 403));
+    const err403 = await client.getUserByLogin('token', 'hubot').catch((e: unknown) => e);
+    expect(err403).toBeInstanceOf(Error);
+    expect((err403 as Error).name).toBe('Error');
+    expect((err403 as Error).message).toBe('GitHub user lookup failed: 403');
   });
 
   it('reports non-admins when permissions deny admin', async () => {
