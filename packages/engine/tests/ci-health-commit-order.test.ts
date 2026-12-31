@@ -87,6 +87,41 @@ describe('default-branch CI health follows commit order', () => {
     });
   });
 
+  it('counts red commits even when lint passes first and reruns briefly recover', async () => {
+    await ci('workflow_run', A, 'Build', 'success');
+    for (const [commit, count] of [
+      [B, 1],
+      [C, 2],
+    ] as const) {
+      await ci('check_suite', commit, 'Lint', 'success');
+      expect(await health()).toMatchObject({ status: 'green', last_green_sha: commit.sha });
+      const red = { status: 'red', last_green_sha: A.sha, consecutive_red_count: count };
+      await ci('workflow_run', commit, 'Build', 'failure');
+      expect(await health()).toMatchObject(red);
+      await ci('workflow_run', commit, 'Build', 'success');
+      expect(await health()).toMatchObject({
+        status: 'green',
+        last_green_sha: commit.sha,
+        consecutive_red_count: 0,
+      });
+      await ci('workflow_run', commit, 'Build', 'failure');
+      expect(await health()).toMatchObject(red);
+    }
+    expect(await alerts()).toEqual(['flipped_red', 'consecutive_red']);
+  });
+
+  it('discards a legacy red SHA recorded as green without losing the known streak', async () => {
+    await ci('workflow_run', A, 'Build', 'failure');
+    await ci('workflow_run', B, 'Build', 'failure');
+    await db.query(`UPDATE project_repos SET ci_prior_green_sha = NULL, ci_prior_red_count = NULL,
+      ci_last_green_sha = ci_last_checked_sha WHERE github_repo_id = 11`);
+    expect(await health()).toMatchObject({ last_green_sha: null, consecutive_red_count: 2 });
+    await ci('workflow_run', B, 'Build', 'success');
+    await ci('workflow_run', B, 'Build', 'failure');
+    expect(await health()).toMatchObject({ last_green_sha: null, consecutive_red_count: 2 });
+    expect(await alerts()).toEqual(['flipped_red', 'consecutive_red']);
+  });
+
   it('counts consecutive reds and recovers across in-order commits', async () => {
     await ci('workflow_run', A, 'Test', 'failure');
     await ci('workflow_run', B, 'Test', 'failure');
@@ -178,6 +213,8 @@ describe('default-branch CI health follows commit order', () => {
 
   describe('a CI health reset also forgets the commit order', () => {
     beforeEach(async () => {
+      await ci('workflow_run', A, 'Test', 'success');
+      await ci('workflow_run', B, 'Test', 'failure');
       await push(C);
       await ci('workflow_run', C, 'Test', 'success');
     });
@@ -206,10 +243,17 @@ describe('default-branch CI health follows commit order', () => {
 
     async function expectForgotten(): Promise<void> {
       const rows = await db.query(
-        `SELECT ci_last_checked_commit_at, default_branch_tip_sha
+        `SELECT ci_last_checked_commit_at, default_branch_tip_sha, ci_prior_green_sha, ci_prior_red_count
          FROM project_repos WHERE github_repo_id = 11`,
       );
-      expect(rows).toEqual([{ ci_last_checked_commit_at: null, default_branch_tip_sha: null }]);
+      expect(rows).toEqual([
+        {
+          ci_last_checked_commit_at: null,
+          default_branch_tip_sha: null,
+          ci_prior_green_sha: null,
+          ci_prior_red_count: null,
+        },
+      ]);
     }
   });
 

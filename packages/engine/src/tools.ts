@@ -463,6 +463,8 @@ async function registerRepo(
                default_branch_tip_sha = NULL,
                ci_health_updated_at = NULL,
                ci_consecutive_red_count = 0,
+               ci_prior_green_sha = NULL,
+               ci_prior_red_count = NULL,
                ci_failing_checks = '[]'::jsonb
            WHERE project_id = $1 AND github_repo_id = $2`,
           [principal.projectId, githubRepoId],
@@ -524,6 +526,8 @@ async function registerRepo(
            default_branch_tip_sha = NULL,
            ci_health_updated_at = NULL,
            ci_consecutive_red_count = 0,
+           ci_prior_green_sha = NULL,
+           ci_prior_red_count = NULL,
            ci_failing_checks = '[]'::jsonb
        WHERE project_id = $1 AND github_repo_id = $2`,
       [
