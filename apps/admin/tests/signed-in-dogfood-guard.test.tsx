@@ -127,17 +127,22 @@ describe('unavailable dogfood screens with OAuth configured', () => {
     expect(await screen.findByTestId('admin-projects-link')).toHaveAttribute('href', '/admin');
   });
 
-  it('waits for a choice between projects', async () => {
+  it('distinguishes same-named memberships and reads only the chosen project', async () => {
     const read = vi.fn(mapResponse);
-    vi.stubGlobal('fetch', stubNoDogfood(signedInSession, [demo, other], read));
+    const first = { ...demo, project_id: 'demo+one' };
+    vi.stubGlobal('fetch', stubNoDogfood(signedInSession, [first, demo, other], read));
     openAdmin('/map');
-    expect(await screen.findByRole('link', { name: 'Demo' })).toHaveAttribute(
+    expect(await screen.findByRole('link', { name: 'Demo (demo+one)' })).toHaveAttribute(
       'href',
-      '/map?project=prj_demo',
+      '/map?project=demo%2Bone',
     );
+    const second = screen.getByRole('link', { name: 'Demo (prj_demo)' });
+    expect(second).toHaveAttribute('href', '/map?project=prj_demo');
+    expect(screen.getByRole('link', { name: 'Other' })).toHaveTextContent(/^Other$/);
     expect(read).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole('link', { name: 'Other' }));
-    expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of other');
+    await userEvent.click(second);
+    expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of prj_demo');
+    expect(new Set(read.mock.calls.map(([id]) => id))).toEqual(new Set(['prj_demo']));
   });
 
   it('preserves the project on retry after a failed session lookup', async () => {

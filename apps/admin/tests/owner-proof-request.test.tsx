@@ -159,6 +159,27 @@ function stubFetch(options?: {
 }
 
 describe('Owner request human proof', () => {
+  it('moves the selected marker and names the Decision receiving the proof request', async () => {
+    const { recordNoteBodies } = stubFetch();
+    const user = userEvent.setup();
+    openAdmin('/owner');
+
+    const picker = await screen.findByTestId('owner-decision-picker');
+    const [first, second] = screen.getAllByTestId('cage-match-decision');
+    expect(first).toContainElement(screen.getByText('· SELECTED'));
+    const button = screen.getByRole('button', { name: 'REQUEST HUMAN PROOF FOR D-1' });
+    expect(button).toHaveTextContent('REQUEST HUMAN PROOF FOR D-1');
+
+    await user.selectOptions(picker, 'D-2');
+    expect(second).toContainElement(screen.getByText('· SELECTED'));
+    expect(button).toHaveAccessibleName('REQUEST HUMAN PROOF FOR D-2');
+    expect(button).toHaveTextContent('REQUEST HUMAN PROOF FOR D-2');
+
+    await user.click(button);
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(recordNoteBodies).toEqual([expect.objectContaining({ kind: 'blocker', ref_id: 'D-2' })]);
+  });
+
   it('rapid activation produces one write while pending', async () => {
     const note = deferred<Response>();
     const { recordNoteBodies } = stubFetch({ recordNote: [note] });

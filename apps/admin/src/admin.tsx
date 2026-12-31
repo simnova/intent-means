@@ -222,8 +222,19 @@ export function AdminPage({
       try {
         await decide(inviteId);
       } catch (e) {
-        // The write failed, so the invite stays actionable for a retry.
-        setError(errorMessage(e));
+        // A rejected invite may have expired or may still be pending.
+        const decisionError = errorMessage(e);
+        setError(decisionError);
+        setLoading(true);
+        const result = await refreshProjects();
+        if (!result.current) return;
+        if (result.error !== undefined) {
+          setError(
+            `${decisionError} The list could not be refreshed (${errorMessage(result.error)}). ` +
+              'Use RETRY to refresh the list without repeating your decision.',
+          );
+        }
+        setLoading(false);
         return;
       }
       // The decision is saved: retire every inventory read that started
@@ -1118,8 +1129,7 @@ export function AdminProjectPage({
             <p>
               Invite created for <span className="mono">{inviteConfirmation.login}</span> as{' '}
               <RoleLabel role={inviteConfirmation.role} /> in project{' '}
-              <span className="mono">{inviteConfirmation.projectId}</span>. Submitting the form
-              again would create a second invite.
+              <span className="mono">{inviteConfirmation.projectId}</span>.
             </p>
             {inventoryRefreshFailed ? (
               <>

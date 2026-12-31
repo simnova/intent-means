@@ -232,6 +232,17 @@ describe('Cage Match settlement binding', () => {
     const confirm = await screen.findByTestId('confirm-record-charter');
     expect(confirm).toBeDisabled();
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    expect(confirm).toBeDisabled();
+    const select = screen.getByLabelText('Evidence kind');
+    expect(select).toHaveValue('');
+    expect(Array.from(select.querySelectorAll('option'), (option) => option.value)).toEqual([
+      '',
+      'screenshot',
+      'trace',
+      'benchmark',
+      'unit_test',
+    ]);
+    await user.selectOptions(select, 'screenshot');
     await user.click(confirm);
     await waitFor(() => expect(toolCalls).toHaveLength(1));
     expect(toolCalls[0]).toMatchObject({
@@ -241,12 +252,56 @@ describe('Cage Match settlement binding', () => {
         expected_version: 4,
         winner_id: 'D-1:opt-2',
         head_sha: PROVEN_SHA,
-        kind: 'trace',
+        kind: 'screenshot',
         review_surface: 'headset_worn',
       },
     });
     expect(toolCalls[0]?.body.rationale).toContain('Contender 2 (Build 2)');
     expect(await screen.findByTestId('charter-recorded')).toHaveTextContent('D-1 recorded');
+  });
+
+  it('shows and sends the only accepted kind without a selection', async () => {
+    consoleState = {
+      ...provenSecond,
+      profile: { surfaces: [{ ...PROFILE.surfaces[0], accepted_kinds: ['benchmark'] }] },
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+    expect(await screen.findByText('Evidence kind benchmark')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Evidence kind')).toBeNull();
+    await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    await user.click(screen.getByTestId('confirm-record-charter'));
+    await waitFor(() => expect(toolCalls[0]?.body.kind).toBe('benchmark'));
+  });
+
+  it('keeps settlement disabled with no accepted kinds', async () => {
+    consoleState = {
+      ...provenSecond,
+      profile: { surfaces: [{ ...PROFILE.surfaces[0], accepted_kinds: [] }] },
+    };
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+    await user.click(await screen.findByTestId('settle-review-surface-choice-web-reviewed'));
+    expect(screen.queryByLabelText('Evidence kind')).toBeNull();
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+  });
+
+  it('clears evidence kind on Back and Forward between unlocked decisions', async () => {
+    consoleState = twoRecordableDecisions().initial;
+    const user = userEvent.setup();
+    renderAt('/owner/settle?decision=D-A');
+    const picker = await screen.findByTestId('settle-decision-picker');
+    pushSameRoute('/owner/settle?decision=D-B');
+    await waitFor(() => expect(picker).toHaveValue('D-B'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+    await goBack();
+    await waitFor(() => expect(picker).toHaveValue('D-A'));
+    expect(screen.getByLabelText('Evidence kind')).toHaveValue('');
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'benchmark');
+    await goForward();
+    await waitFor(() => expect(picker).toHaveValue('D-B'));
+    expect(screen.getByLabelText('Evidence kind')).toHaveValue('');
   });
 
   it('shows a failed human verdict without green or a stamp', async () => {
@@ -300,6 +355,7 @@ describe('Cage Match settlement binding', () => {
     expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-2');
     const confirm = screen.getByTestId('confirm-record-charter');
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'evidence');
     await user.click(confirm);
     await waitFor(() => expect(toolCalls).toHaveLength(1));
     expect(toolCalls[0]).toMatchObject({
@@ -353,6 +409,7 @@ describe('Cage Match settlement binding', () => {
     const confirm = screen.getByTestId('confirm-record-charter');
     expect(confirm).toBeDisabled();
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'ci_check');
     expect(confirm).toBeEnabled();
     await user.click(confirm);
     await waitFor(() => expect(toolCalls).toHaveLength(1));
@@ -391,6 +448,7 @@ describe('Cage Match settlement binding', () => {
     renderAt('/owner/settle');
     expect(await screen.findByTestId('settle-decision-picker')).toHaveValue('D-1');
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
 
     await waitFor(() =>
@@ -443,6 +501,7 @@ describe('Cage Match settlement binding', () => {
     // Record A.
     expect(await screen.findByTestId('settle-decision-picker')).toHaveValue('D-A');
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
     await waitFor(() => expect(toolCalls).toHaveLength(1));
     expect(toolCalls[0]).toMatchObject({
@@ -499,12 +558,14 @@ describe('Cage Match settlement binding', () => {
 
     // Choose a surface for A, then switch to B before submitting.
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'benchmark');
     expect(screen.getByTestId('settle-review-surface-choice-headset-worn')).toHaveAttribute(
       'aria-pressed',
       'true',
     );
     await user.selectOptions(screen.getByTestId('settle-decision-picker'), 'D-2');
 
+    expect(screen.getByLabelText('Evidence kind')).toHaveValue('');
     // Both surface buttons reset; confirmation stays disabled; no write.
     expect(screen.getByTestId('settle-review-surface-choice-web-reviewed')).toHaveAttribute(
       'aria-pressed',
@@ -519,6 +580,7 @@ describe('Cage Match settlement binding', () => {
 
     // Choose web review for B and settle.
     await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'evidence');
     const confirm = screen.getByTestId('confirm-record-charter');
     expect(confirm).toBeEnabled();
     await user.click(confirm);
@@ -579,6 +641,7 @@ describe('Cage Match settlement binding', () => {
 
     renderAt('/owner/settle');
     await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    expect(screen.queryByLabelText('Evidence kind')).toBeNull();
     expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
     expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
     expect(toolCalls).toHaveLength(0);
@@ -592,7 +655,9 @@ describe('Cage Match settlement binding', () => {
 
     const user = userEvent.setup();
     await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
+    expect(screen.getByLabelText('Evidence kind')).toBeDisabled();
     await waitFor(() => expect(toolCalls).toHaveLength(1));
     await user.click(screen.getByRole('link', { name: 'Brand' }));
     await waitFor(() => expect(window.location.pathname).toBe('/'));
@@ -640,6 +705,7 @@ describe('Cage Match settlement binding', () => {
 
     const user = userEvent.setup();
     await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     const confirm = screen.getByTestId('confirm-record-charter');
     // Two rapid activations before the deferred select_winner settles.
     fireEvent.click(confirm);
@@ -683,6 +749,7 @@ describe('Cage Match settlement binding', () => {
     renderAt('/owner/settle');
 
     await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     const confirm = screen.getByTestId('confirm-record-charter');
     await user.click(confirm);
 
@@ -731,6 +798,7 @@ describe('Cage Match settlement binding', () => {
     expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(0);
 
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     expect(confirm).toBeEnabled();
     await user.click(confirm);
     await waitFor(() =>
@@ -791,6 +859,7 @@ describe('Cage Match settlement binding', () => {
     await user.selectOptions(repeatedPicker, 'D-2');
     expect(screen.queryByTestId('settle-decision-unavailable')).toBeNull();
     await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     const confirm = screen.getByTestId('confirm-record-charter');
     await user.click(confirm);
     await waitFor(() =>
@@ -817,6 +886,7 @@ describe('Cage Match settlement binding', () => {
     renderAt('/owner/settle');
 
     await user.click(await screen.findByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     const confirm = screen.getByTestId('confirm-record-charter');
     await user.click(confirm);
     await waitFor(() =>
@@ -860,6 +930,7 @@ describe('Cage Match settlement binding', () => {
 
     // Record A using web review; its post-write refresh fails.
     await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('refresh exploded'));
     expect(screen.getByTestId('charter-recorded')).toHaveTextContent('D-A recorded');
@@ -868,6 +939,7 @@ describe('Cage Match settlement binding', () => {
     await user.selectOptions(picker, 'D-B');
     expect(screen.queryByTestId('charter-recorded')).toBeNull();
     await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     const confirm = screen.getByTestId('confirm-record-charter');
     await user.click(confirm);
     await waitFor(() =>
@@ -883,6 +955,7 @@ describe('Cage Match settlement binding', () => {
     expect(recorded).not.toHaveTextContent('D-B');
     // Choosing web review again must not unlock a duplicate write for A.
     await user.click(screen.getByTestId('settle-review-surface-choice-web-reviewed'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     expect(confirm).toBeDisabled();
     fireEvent.click(confirm);
 
@@ -916,6 +989,7 @@ describe('Cage Match settlement binding', () => {
 
     // A surface chosen for A must not carry over to B.
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     expect(screen.getByTestId('settle-review-surface-choice-headset-worn')).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -987,6 +1061,7 @@ describe('Cage Match settlement binding', () => {
     expect(screen.getByTestId('settlement-diff')).toHaveTextContent(opaqueId);
 
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
     await waitFor(() =>
       expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
@@ -1021,6 +1096,7 @@ describe('Cage Match settlement binding', () => {
 
     // Submit A, then use browser Back to B while select_winner is pending.
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
     await waitFor(() =>
       expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
@@ -1032,13 +1108,15 @@ describe('Cage Match settlement binding', () => {
 
     const refreshesBeforeResolve = refreshCount();
     gate.resolve(json({ ok: true }));
-    await waitFor(() => expect(picker).not.toBeDisabled());
 
     // B and its query parameters survive the late success untouched, and the
     // settled A is refreshed exactly once.
+    await waitFor(() => {
+      expect(picker).not.toBeDisabled();
+      expect(picker).toHaveValue('D-B');
+      expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
+    });
     expect(refreshCount()).toBe(refreshesBeforeResolve + 1);
-    expect(picker).toHaveValue('D-B');
-    expect(screen.getByTestId('settlement-diff')).toHaveTextContent('D-B');
     expect(screen.queryByTestId('charter-recorded')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
     const bParams = new URLSearchParams(window.location.search);
@@ -1071,6 +1149,7 @@ describe('Cage Match settlement binding', () => {
     pushSameRoute('/owner/settle?decision=D-A');
     await waitFor(() => expect(picker).toHaveValue('D-A'));
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
     await waitFor(() =>
       expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
@@ -1108,6 +1187,7 @@ describe('Cage Match settlement binding', () => {
     await waitFor(() => expect(picker).toHaveValue('D-A'));
 
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
     await waitFor(() =>
       expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
@@ -1159,6 +1239,7 @@ describe('Cage Match settlement binding', () => {
     const picker = await screen.findByTestId('settle-decision-picker');
     expect(picker).toHaveValue('D-A');
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
     await waitFor(() =>
       expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),
@@ -1192,6 +1273,7 @@ describe('Cage Match settlement binding', () => {
     const picker = await screen.findByTestId('settle-decision-picker');
     expect(picker).toHaveValue('D-A');
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await user.click(screen.getByTestId('confirm-record-charter'));
     await waitFor(() =>
       expect(toolCalls.filter((call) => call.name === 'select_winner')).toHaveLength(1),

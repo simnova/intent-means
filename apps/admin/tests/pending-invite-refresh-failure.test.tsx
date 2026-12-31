@@ -48,7 +48,7 @@ function installFetch(
     pending: [invite1, invite2],
     writes: 0,
     projectGets: 0,
-    // Armed by the first successful write, so the initial load succeeds.
+    // Armed by the first write, so the initial load succeeds.
     failRefreshOnce: false,
     failWriteOnce: opts.failWriteOnce ?? false,
   };
@@ -80,14 +80,14 @@ function installFetch(
       }
       if (url.includes(`/api/ui/admin/invites/inv_1/${action}`) && method === 'POST') {
         state.writes += 1;
+        if (opts.failRefreshOnce) state.failRefreshOnce = true;
+        if (!state.pending.includes(invite1)) return json({ message: 'invite expired' }, 409);
         if (state.failWriteOnce) {
           state.failWriteOnce = false;
           return json({ message: 'decision failed' }, 500);
         }
         state.pending = state.pending.filter((inv) => inv.id !== 'inv_1');
         if (action === 'accept') state.projects = [demoProject];
-        // Arm the refresh failure only after the write, so the initial load succeeds.
-        if (opts.failRefreshOnce) state.failRefreshOnce = true;
         return json({});
       }
       return json({}, 404);
@@ -163,6 +163,7 @@ describe('personal invite decision with a failed refresh', () => {
 
       openAdmin('/admin');
       await screen.findByTestId('pending-invite-inv_1');
+      const initialReads = state.projectGets;
 
       await user.click(screen.getByTestId(`${action}-invite-inv_1`));
 
@@ -172,6 +173,8 @@ describe('personal invite decision with a failed refresh', () => {
       expect(screen.getByTestId(`accept-invite-inv_1`)).toBeEnabled();
       expect(screen.getByTestId(`decline-invite-inv_1`)).toBeEnabled();
       expect(state.writes).toBe(1);
+
+      expect(state.projectGets).toBe(initialReads + 1);
 
       // The same invite can be decided again; this time it succeeds and refreshes.
       await user.click(screen.getByTestId(`${action}-invite-inv_1`));
@@ -187,6 +190,42 @@ describe('personal invite decision with a failed refresh', () => {
       }
     },
   );
+
+  it.each(['accept', 'decline'] as const)(
+    '%s: reconciles an expired invite and preserves the rejection',
+    async (action) => {
+      const user = userEvent.setup();
+      const state = installFetch(action, {});
+      openAdmin('/admin');
+      const button = await screen.findByTestId(`${action}-invite-inv_1`);
+      state.pending = [invite2];
+
+      await user.click(button);
+
+      await waitFor(() => expect(button).not.toBeInTheDocument());
+      expect(screen.getByTestId('admin-error')).toHaveTextContent('invite expired');
+      expect(screen.getByTestId('accept-invite-inv_2')).toBeEnabled();
+      expect(state.writes).toBe(1);
+    },
+  );
+
+  it('offers an inventory-only retry when both decision and refresh fail', async () => {
+    const user = userEvent.setup();
+    const state = installFetch('accept', { failRefreshOnce: true });
+    openAdmin('/admin');
+    const button = await screen.findByTestId('accept-invite-inv_1');
+    state.pending = [invite2];
+
+    await user.click(button);
+    const error = await screen.findByTestId('admin-error');
+    await waitFor(() => expect(error).toHaveTextContent('refresh failed'));
+    expect(error).toHaveTextContent('invite expired');
+    expect(state.writes).toBe(1);
+
+    await user.click(screen.getByTestId('admin-retry'));
+    await waitFor(() => expect(button).not.toBeInTheDocument());
+    expect(state.writes).toBe(1);
+  });
 
   it('accept: suppresses the false empty-memberships claim while refresh is pending, then shows the project after retry', async () => {
     const user = userEvent.setup();

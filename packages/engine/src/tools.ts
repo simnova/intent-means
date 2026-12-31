@@ -1018,27 +1018,6 @@ async function upsertIntent(
   const constraints = parseConstraints(body.constraints, profile);
   const forbidden = parseAdvisoryList(body.forbidden ?? [], 'forbidden', 25);
   const unlocked = parseAdvisoryList(body.unlocked ?? [], 'unlocked', 25);
-  if (currentVersion > 0) {
-    const previous = await loadCurrentIntent(runtime.db, principal.projectId, currentVersion);
-    const nextIds = new Set(outcomes.map((outcome) => outcome.id));
-    for (const outcome of previous.outcomes) {
-      const retiredOrRemoved =
-        !nextIds.has(outcome.id) ||
-        outcomes.find((item) => item.id === outcome.id)?.status === 'retired';
-      if (retiredOrRemoved) {
-        const decisions = await runtime.db.query(
-          `SELECT id FROM decisions WHERE project_id = $1 AND outcome_id = $2 AND status <> 'retired'`,
-          [principal.projectId, outcome.id],
-        );
-        if (decisions.length > 0) {
-          throw new IntentMeansError(
-            'VERSION_CONFLICT',
-            `Cannot retire outcome ${outcome.id} referenced by Decisions`,
-          );
-        }
-      }
-    }
-  }
   const nextVersion = currentVersion + 1;
   await runtime.db.transaction(async (tx) => {
     const locked = await tx.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
@@ -1054,6 +1033,22 @@ async function upsertIntent(
     }
     if (lockedVersion > 0) {
       const previousIntent = await loadCurrentIntent(tx, principal.projectId, lockedVersion);
+      const activeOutcomeIds = new Set(
+        outcomes.filter((outcome) => outcome.status !== 'retired').map((outcome) => outcome.id),
+      );
+      for (const outcome of previousIntent.outcomes) {
+        if (activeOutcomeIds.has(outcome.id)) continue;
+        const decisions = await tx.query(
+          `SELECT id FROM decisions WHERE project_id = $1 AND outcome_id = $2 AND status <> 'retired'`,
+          [principal.projectId, outcome.id],
+        );
+        if (decisions.length > 0) {
+          throw new IntentMeansError(
+            'VERSION_CONFLICT',
+            `Cannot retire outcome ${outcome.id} referenced by Decisions`,
+          );
+        }
+      }
       const nextConstraintIds = new Set(constraints.map((constraint) => constraint.id));
       const removedConstraintIds = previousIntent.constraints
         .filter((constraint) => !nextConstraintIds.has(constraint.id))

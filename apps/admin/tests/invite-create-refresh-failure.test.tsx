@@ -182,6 +182,7 @@ describe('project invite create when the inventory refresh fails', () => {
       expect(confirmation).toHaveTextContent('alice');
       expect(confirmation).toHaveTextContent('worker');
       expect(confirmation).toHaveTextContent('prj_demo');
+      expect(confirmation).not.toHaveTextContent('would create a second invite');
       expect(state.posts).toBe(1);
 
       // The create is saved, so the form cleared even though the refresh failed.

@@ -165,6 +165,7 @@ describe('IntentMeans self-model settlement', () => {
     const confirm = screen.getByTestId('confirm-record-charter');
     expect(confirm).toBeDisabled();
     await user.click(screen.getByTestId('settle-review-surface-choice-headset-worn'));
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
     await waitFor(() => expect(confirm).toBeEnabled());
     await user.click(confirm);
 
