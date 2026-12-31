@@ -34,7 +34,8 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
     'List recorded evidence, newest first, with optional filters including environment_tier; each row returns its environment_tier (null when omitted at record time).',
   list_notes:
     'List blocker, adaptation and operating-means notes, newest first, with optional filters.',
-  add_watch_paths: 'Append watch paths to an outcome or constraint (owner only).',
+  add_watch_paths:
+    'Append watch paths to an outcome or constraint (owner only). Refused for a merge-blocking constraint with no watch paths: it applies to every PR, so a first path would narrow it. Use upsert_intent to do that on purpose.',
   register_agent_persona:
     'Announce this agent identity, personality, harness, and capability profile.',
   list_agent_personas: 'List registered agent personalities and human display names.',
