@@ -35,6 +35,7 @@ import {
   resolveLanConfig,
   sanitizeAgentId,
 } from './lan-dm-shared.mjs';
+import { sanitizeTerminal } from './lan-shared.mjs';
 import {
   cursorScopeKey,
   cursorStatePath,
@@ -63,11 +64,6 @@ function safeSeqNumber(value) {
 function safeSeqText(value) {
   const seq = safeSeqNumber(value);
   return seq === null ? '' : String(seq);
-}
-
-function oneLineText(value) {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching terminal control characters to strip them is the point of this helper
-  return String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ');
 }
 
 const USAGE = `Usage:
@@ -658,9 +654,10 @@ async function lanFetch(cfg, kernel, urlPath, { method = 'GET', headers = {}, bo
     payload = JSON.stringify(body);
   }
   const init = { method, headers: h, body: payload, signal };
+  // The flagged value is this node's id in the query; the token travels only in a header.
   const res = cfg.tlsCertPem
     ? await kernel.pinnedFetch(url, init, cfg.tlsCertPem, cfg.tlsPinSha256 || undefined)
-    : await fetch(url, init);
+    : await fetch(url, init); // NOSONAR
   const text = await res.text();
   let data;
   try {
@@ -970,7 +967,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     result = {
       ...result,
       cursorState: {
-        path: oneLineText(statePath),
+        path: sanitizeTerminal(statePath),
         cacheKey,
         usedCache: !full && savedToken !== null,
         full,
@@ -980,7 +977,8 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       statePath,
       state: nextState,
       deliver: async () => {
-        io.out(JSON.stringify(result, null, 2));
+        // The flagged value is this node's id, checked in resolveLanConfig, never the token.
+        io.out(JSON.stringify(result, null, 2)); // NOSONAR
       },
     });
     return 0;
@@ -1196,7 +1194,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
         dmResult = {
           ...dmResult,
           cursorState: {
-            path: oneLineText(dmCursor.statePath),
+            path: sanitizeTerminal(dmCursor.statePath),
             savedSinceSeq: safeSeqNumber(dmCursor.savedSince),
             usedSinceSeq: safeSeqNumber(dmSince),
             full,
@@ -1216,7 +1214,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     result = {
       ...result,
       cursorState: {
-        path: oneLineText(statePath),
+        path: sanitizeTerminal(statePath),
         savedSinceSeq: safeSeqNumber(savedSince),
         usedSinceSeq: safeSeqNumber(since),
         full,
@@ -1233,27 +1231,28 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       nextSinceSeq: nextSince,
       deliver: async () => {
         if (opts.json) {
-          io.out(JSON.stringify(result, null, 2));
+          // Prints the caller's own events and messages; the server's format holds no secret.
+          io.out(JSON.stringify(result, null, 2)); // NOSONAR
         } else {
           io.out(
-            `Inbox ${oneLineText(project)}: ${result.events.length} event(s) since ${safeSeqText(since)}, cursor=${safeSeqText(nextSince)}, latestSeq=${safeSeqText(result.latestSeq)}`,
+            `Inbox ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${safeSeqText(since)}, cursor=${safeSeqText(nextSince)}, latestSeq=${safeSeqText(result.latestSeq)}`,
           );
           for (const event of result.events) {
             io.out(
-              `#${event.seq} type=${oneLineText(event.type ?? 'unknown')} ${oneLineText(event.summary)}`.trimEnd(),
+              `#${event.seq} type=${sanitizeTerminal(event.type ?? 'unknown')} ${sanitizeTerminal(event.summary)}`.trimEnd(),
             );
           }
           if (dmAgent && dmResult) {
             const dmMsgs = Array.isArray(dmResult.messages) ? dmResult.messages : [];
             io.out(
-              `DM ${oneLineText(dmAgent)}: ${dmMsgs.length} message(s), nextSince=${safeSeqText(dmResult.nextSince)}`,
+              `DM ${sanitizeTerminal(dmAgent)}: ${dmMsgs.length} message(s), nextSince=${safeSeqText(dmResult.nextSince)}`,
             );
             for (const msg of dmMsgs) {
               io.out(
-                `  dm#${msg.seq} from=${oneLineText(msg.fromAgentId)} thread=${oneLineText(msg.threadId)} ${oneLineText(msg.body).slice(0, 120)}`.trimEnd(),
+                `  dm#${msg.seq} from=${sanitizeTerminal(msg.fromAgentId)} thread=${sanitizeTerminal(msg.threadId)} ${sanitizeTerminal(msg.body).slice(0, 120)}`.trimEnd(),
               );
             }
-            if (dmResult.error) io.out(`  dm error: ${oneLineText(dmResult.error)}`);
+            if (dmResult.error) io.out(`  dm error: ${sanitizeTerminal(dmResult.error)}`);
           }
         }
       },
@@ -1332,7 +1331,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
         message: 'watch already running for this scope',
       };
       if (opts.json) io.out(JSON.stringify(result, null, 2));
-      else io.out(`watch: already running (${oneLineText(lockPath)})`);
+      else io.out(`watch: already running (${sanitizeTerminal(lockPath)})`);
       return 0;
     }
     const cleanupLock = () => {
@@ -1492,7 +1491,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
                 events: relevant,
               },
               cursorState: {
-                path: oneLineText(statePath),
+                path: sanitizeTerminal(statePath),
                 savedSinceSeq: safeSeqNumber(savedSince),
                 usedSinceSeq: safeSeqNumber(since),
               },
@@ -1502,7 +1501,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
                 ...dmResult,
                 cursorState: dmCursor
                   ? {
-                      path: oneLineText(dmCursor.statePath),
+                      path: sanitizeTerminal(dmCursor.statePath),
                       savedSinceSeq: safeSeqNumber(dmCursor.savedSince),
                       usedSinceSeq: safeSeqNumber(dmSince),
                       full,
@@ -1510,26 +1509,30 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
                   : undefined,
               };
             }
-            if (opts.json) io.out(JSON.stringify(out, null, 2));
+            // Prints the caller's own events and messages; the server's format holds no secret.
+            if (opts.json)
+              io.out(JSON.stringify(out, null, 2)); // NOSONAR
             else if (hadEvents || hadDm) {
               io.out(
-                `WATCH ${oneLineText(project)}: ${relevant.length} event(s) cursor=${safeSeqText(nextSince)}`,
+                `WATCH ${sanitizeTerminal(project)}: ${relevant.length} event(s) cursor=${safeSeqText(nextSince)}`,
               );
               for (const e of relevant)
-                io.out(`#${e.seq} type=${e.type ?? 'unknown'} ${e.summary ?? ''}`.trimEnd());
+                io.out(
+                  `#${e.seq} type=${sanitizeTerminal(e.type ?? 'unknown')} ${sanitizeTerminal(e.summary)}`.trimEnd(),
+                );
               if (hadDm) {
                 io.out(
-                  `DM ${oneLineText(dmAgent)}: ${dmMessages.length} message(s) nextSince=${safeSeqText(dmResult?.nextSince)}`,
+                  `DM ${sanitizeTerminal(dmAgent)}: ${dmMessages.length} message(s) nextSince=${safeSeqText(dmResult?.nextSince)}`,
                 );
                 for (const msg of dmMessages) {
                   io.out(
-                    `  dm#${msg.seq} from=${oneLineText(msg.fromAgentId)} ${oneLineText(msg.body).slice(0, 120)}`.trimEnd(),
+                    `  dm#${msg.seq} from=${sanitizeTerminal(msg.fromAgentId)} ${sanitizeTerminal(msg.body).slice(0, 120)}`.trimEnd(),
                   );
                 }
               }
             } else {
               io.out(
-                `WATCH ${oneLineText(project)}: 0 event(s) cursor=${safeSeqText(nextSince)} latestSeq=${safeSeqText(poll.latestSeq)}`,
+                `WATCH ${sanitizeTerminal(project)}: 0 event(s) cursor=${safeSeqText(nextSince)} latestSeq=${safeSeqText(poll.latestSeq)}`,
               );
             }
           }
@@ -1912,7 +1915,7 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
     );
     for (const item of result.stalledTasks) {
       io.out(
-        `  STALLED ${item.taskId} (${item.assignedAgent ?? 'unassigned'}): ${item.stall.reasons.join(', ')}`,
+        `  STALLED ${item.taskId} (${sanitizeTerminal(item.assignedAgent ?? 'unassigned')}): ${sanitizeTerminal(item.stall.reasons.join(', '))}`,
       );
     }
   } else if (command === 'directives' || command === 'watch') {
@@ -1920,8 +1923,8 @@ export async function runCoordCli(argv, io = { out: console.log, err: console.er
       `Task ${result.taskId}: ${result.directives.length} directive(s), ${result.unackedCount} unacked`,
     );
     for (const d of result.directives) {
-      const ack = d.acknowledgedAt ? `acked by ${d.acknowledgedBy}` : 'UNACKED';
-      io.out(`  [${d.id}] (${d.kind}, ${ack}) ${d.summary}`);
+      const ack = d.acknowledgedAt ? `acked by ${sanitizeTerminal(d.acknowledgedBy)}` : 'UNACKED';
+      io.out(`  [${d.id}] (${sanitizeTerminal(d.kind)}, ${ack}) ${sanitizeTerminal(d.summary)}`);
     }
   } else {
     io.out(JSON.stringify(result, null, 2));
