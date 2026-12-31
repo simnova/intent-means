@@ -771,6 +771,9 @@ describe('machine slot coordination', () => {
       waitTimeoutMs: 1000,
     };
     const baselineSigintListeners = process.listenerCount('SIGINT');
+    const baselineTurboConcurrency = process.env.TURBO_CONCURRENCY;
+    const baselineHeavyHeld = process.env.INTENTMEANS_SLOT_HELD_HEAVY;
+    const baselineOpenclinxrHeld = process.env.OPENCLINXR_HEAVY_SLOT_HELD;
     await withMachineSlot(
       'heavy',
       'outer',
@@ -798,12 +801,13 @@ describe('machine slot coordination', () => {
           "process.stdout.write([process.env.INTENTMEANS_SLOT_HELD_HEAVY, process.env.OPENCLINXR_HEAVY_SLOT_HELD, process.env.TURBO_CONCURRENCY ?? 'unset'].join('|'))",
           process.env,
         );
-        expect(output).toBe('1|1|unset');
+        expect(output).toBe(`1|1|${baselineTurboConcurrency ?? 'unset'}`);
       },
       options,
     );
     expect(process.listenerCount('SIGINT')).toBe(baselineSigintListeners);
-    expect(process.env.INTENTMEANS_SLOT_HELD_HEAVY).toBeUndefined();
+    expect(process.env.INTENTMEANS_SLOT_HELD_HEAVY).toBe(baselineHeavyHeld);
+    expect(process.env.OPENCLINXR_HEAVY_SLOT_HELD).toBe(baselineOpenclinxrHeld);
   });
 
   it('produces a secret-free capacity snapshot', async () => {
