@@ -1118,8 +1118,7 @@ export function AdminProjectPage({
             <p>
               Invite created for <span className="mono">{inviteConfirmation.login}</span> as{' '}
               <RoleLabel role={inviteConfirmation.role} /> in project{' '}
-              <span className="mono">{inviteConfirmation.projectId}</span>. Submitting the form
-              again would create a second invite.
+              <span className="mono">{inviteConfirmation.projectId}</span>.
             </p>
             {inventoryRefreshFailed ? (
               <>
