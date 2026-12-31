@@ -243,4 +243,133 @@ describe('settlement is bound to the proven contender and its verdict SHA', () =
     await verdict('constraint', 'CON-CLIN-03', SHA_TWO);
     expect((await view(id)).verified_head_sha).toBe(SHA_TWO);
   });
+
+  const tweak = async (id: string, headSha: string | null) => {
+    const before = await view(id);
+    await call('select_winner', {
+      decision_id: id,
+      expected_version: before.version,
+      result: 'tweak',
+      winner_id: `${id}:opt-1`,
+      ...(headSha ? { head_sha: headSha } : {}),
+      kind: 'trace',
+      rationale: 'Needs work.',
+      review_surface: 'headset_worn',
+    });
+    const after = await view(id);
+    await call('decision', {
+      action: 'finish',
+      decision_id: id,
+      expected_version: after.version,
+    });
+  };
+
+  it('does not unlock on an older constraint-only pass after a tweak at the same head', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(true);
+
+    await tweak(id, SHA_ONE);
+
+    const decision = await view(id);
+    expect(decision).toMatchObject({ ...locked, proof_attached: false });
+    expect(decision.contenders[0]).toMatchObject({ proof_attached: false });
+  });
+
+  it('does not unlock on an older contender pass after a tweak at the same head', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    await verdict('contender', `${id}:opt-1`, SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(true);
+
+    await tweak(id, SHA_ONE);
+
+    const decision = await view(id);
+    expect(decision).toMatchObject({ ...locked, proof_attached: false });
+    expect(decision.contenders[0]).toMatchObject({
+      proof_attached: false,
+      human_verdict: { result: 'pass', head_sha: SHA_ONE },
+    });
+  });
+
+  it('unlocks again when a new pass is recorded after a tweak at the same head (constraint-only)', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    await tweak(id, SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(false);
+
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect(await view(id)).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id}:opt-1`,
+      verified_head_sha: SHA_ONE,
+    });
+  });
+
+  it('unlocks again when new constraint and contender passes are recorded after a tweak at the same head', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    await verdict('contender', `${id}:opt-1`, SHA_ONE);
+    await tweak(id, SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(false);
+
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    await verdict('contender', `${id}:opt-1`, SHA_ONE);
+    const decision = await view(id);
+    expect(decision).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id}:opt-1`,
+      verified_head_sha: SHA_ONE,
+    });
+    expect(decision.contenders[0]).toMatchObject({ proof_attached: true });
+  });
+
+  it('a tweak on contender 1 does not lock contender 2 with its own pass at a different commit', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    await verdict('constraint', 'CON-CLIN-03', SHA_TWO);
+    await verdict('contender', `${id}:opt-2`, SHA_TWO);
+    expect((await view(id)).settleable_contender_id).toBe(`${id}:opt-2`);
+
+    await tweak(id, SHA_ONE);
+
+    const decision = await view(id);
+    expect(decision).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id}:opt-2`,
+      verified_head_sha: SHA_TWO,
+    });
+    expect(decision.contenders.map((item) => item.proof_attached)).toEqual([false, true]);
+  });
+
+  it('a tweak on one Decision does not affect another Decision using the same constraint verdict', async () => {
+    const id1 = await openDecision();
+    const id2 = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect((await view(id1)).settle_unlocked).toBe(true);
+    expect((await view(id2)).settle_unlocked).toBe(true);
+
+    await tweak(id1, SHA_ONE);
+
+    expect((await view(id1)).settle_unlocked).toBe(false);
+    expect(await view(id2)).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id2}:opt-1`,
+      verified_head_sha: SHA_ONE,
+    });
+  });
+
+  it("a tweak recorded without head_sha keeps today's behaviour", async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    expect((await view(id)).settle_unlocked).toBe(true);
+
+    await tweak(id, null);
+
+    expect(await view(id)).toMatchObject({
+      settle_unlocked: true,
+      settleable_contender_id: `${id}:opt-1`,
+      verified_head_sha: SHA_ONE,
+    });
+  });
 });
