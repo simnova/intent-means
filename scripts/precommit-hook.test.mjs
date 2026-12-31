@@ -37,6 +37,7 @@ test('hook keeps gate order unchanged', () => {
     'knip',
     'e18e',
     'audit',
+    'snyk',
     'typecheck',
     'test',
     'build',
