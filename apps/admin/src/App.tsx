@@ -1490,6 +1490,47 @@ function ownerHeading(decision: ConsoleDecision | undefined) {
   return `${decision.id} · ${decision.status}`;
 }
 
+// The settle page names each Decision by its real status, reusing the Owner
+// page's wording above. Only a settleable Decision previews a before → after
+// diff; certified, retired and flagged Decisions state what they already are.
+function settleStatusText(decision: ConsoleDecision | undefined) {
+  if (settlementTarget(decision)) {
+    return 'Open Cage Match → Certified Means';
+  }
+  if (decision?.status === 'open' || decision?.status === 'awaiting_real_surface') {
+    return 'Open Cage Match';
+  }
+  if (decision?.status === 'certified') {
+    return 'Certified Means';
+  }
+  if (decision?.status === 'retired') {
+    return 'Retired';
+  }
+  if (decision?.status === 'revisit_flagged') {
+    return 'Flagged for revisit';
+  }
+  return decision?.status ?? '';
+}
+
+// A retired Decision may carry the verdict that retired it (select_winner
+// records a fail verdict's result and rationale). Show it as plain text, never
+// as a struck stamp, Signal Green, or a claim that proof is pending.
+function retiredVerdict(decision: ConsoleDecision | undefined) {
+  if (decision?.status !== 'retired' || !decision.verdict) {
+    return null;
+  }
+  const verdict: { result?: unknown; rationale?: unknown } = decision.verdict;
+  if (typeof verdict.result !== 'string' || typeof verdict.rationale !== 'string') {
+    return null;
+  }
+  const result = verdict.result.trim();
+  const rationale = verdict.rationale.trim();
+  if (!result || !rationale) {
+    return null;
+  }
+  return { result, rationale };
+}
+
 // Certified and retired Decisions are already settled: a proof request would
 // write a false blocker note on them. revisit_flagged stays requestable so a
 // human can still be asked for proof before the Decision reopens.
@@ -1833,6 +1874,7 @@ function SettlePage({
   const target = settlementTarget(decision);
   const kind = settlementKind(state, decision);
   const sealed = decision?.status === 'certified' || target !== null;
+  const retired = retiredVerdict(decision);
   const rationale = target
     ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
     : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
@@ -2052,8 +2094,14 @@ function SettlePage({
         <div className="grid-2" style={{ marginTop: 12 }}>
           <div className="card" data-testid="settlement-diff">
             <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
-            <p>Decision status: Active Cage Match → {sealed ? 'Certified Means' : 'Pending'}</p>
-            <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
+            <p>Decision status: {settleStatusText(decision)}</p>
+            {retired ? (
+              <p>
+                Human verdict: {retired.result.toUpperCase()} · {retired.rationale}
+              </p>
+            ) : decision.status === 'retired' ? null : (
+              <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
+            )}
             <p>Durable Intent: Unchanged · Locked in Carbon</p>
             <ReviewSurfaceChoice
               value={reviewSurfaceChoice}
@@ -2082,9 +2130,18 @@ function SettlePage({
             ) : null}
             {activeError ? <p role="alert">{activeError}</p> : null}
           </div>
-          <div className="card">
+          <div className="card" data-testid="charter-entry">
             <div className="kicker">CHARTER ENTRY · {decision.id}</div>
-            {sealed ? (
+            {retired ? (
+              <div data-testid="retired-verdict">
+                <p>
+                  <strong>HUMAN VERDICT · {retired.result.toUpperCase()}</strong>
+                </p>
+                <p className="serif">{retired.rationale}</p>
+              </div>
+            ) : decision.status === 'retired' ? (
+              <p data-testid="retired-entry">This Decision was retired.</p>
+            ) : sealed ? (
               <StruckVerdictStamp
                 title="SEALED · HUMAN VERDICT"
                 quote={rationale}
