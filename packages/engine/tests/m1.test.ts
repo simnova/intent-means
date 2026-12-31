@@ -475,6 +475,68 @@ describe('M1 engine with PGLite', () => {
     expect(queued[0]?.needs_eval).toBe(true);
   });
 
+  it('freezes only the scope holder when two workers share a GitHub user', async () => {
+    github.protection = { ok: true, reasons: [] };
+    await handleHttpTool(
+      runtime,
+      'set_enforcement_status',
+      { enforcement_status: 'enforced' },
+      auth(ownerToken),
+    );
+    const second = await handleHttpTool(
+      runtime,
+      'create_principal',
+      { role: 'worker', github_user_id: 42 },
+      auth(ownerToken),
+    );
+    expect(second.status).toBe(200);
+    const secondToken = (second.body as { token: string }).token;
+    const claim = (branch: string, token: string) =>
+      handleHttpTool(
+        runtime,
+        'claim_branch_scope',
+        { github_repo_id: 11, branch, outcome_id: 'O-1', paths: ['packages/auth/'] },
+        auth(token),
+      );
+    // Principals load in no fixed order, so each worker takes a turn as the holder.
+    for (const [prNumber, holderToken, otherToken] of [
+      [4, secondToken, workerToken],
+      [5, workerToken, secondToken],
+    ] as const) {
+      const branch = `feat-wide-${prNumber}`;
+      expect((await claim(branch, holderToken)).status).toBe(200);
+      const [scope] = await runtime.db.query(
+        `SELECT holder_id FROM branch_scopes WHERE branch = $1`,
+        [branch],
+      );
+      github.files.set(
+        `simnova/demo#${prNumber}`,
+        ['a', 'b', 'c', 'd', 'e', 'f'].map((name) => ({
+          filename: `packages/auth/${name}.ts`,
+          status: 'modified',
+        })),
+      );
+      await deliverPr(prNumber, branch, SHA, 42);
+      await reconcileOnce(runtime, `shared-user-${prNumber}`);
+
+      expect(
+        await runtime.db.query(`SELECT id FROM principals WHERE frozen_at IS NOT NULL`),
+      ).toEqual([{ id: scope?.holder_id }]);
+      const blocked = await claim(`feat-holder-${prNumber}`, holderToken);
+      expect(blocked.status).toBe(409);
+      expect((blocked.body as { error: string }).error).toBe('FROZEN');
+      expect((await claim(`feat-other-${prNumber}`, otherToken)).status).toBe(200);
+
+      const unfrozen = await handleHttpTool(
+        runtime,
+        'unfreeze_principal',
+        { principal_id: scope?.holder_id, reason: 'reset' },
+        auth(ownerToken),
+      );
+      expect(unfrozen.status).toBe(200);
+    }
+  });
+
   it('separates standing exceptions from PR-pinned overrides and handles /im commands', async () => {
     await handleHttpTool(
       runtime,
