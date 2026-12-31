@@ -184,7 +184,10 @@ export function matchDecisionsForPull(args: {
     const overlapChanged = pathsOverlapAny(args.changedPaths, decisionPaths);
     const overlapScope = args.scopePaths ? pathsOverlapAny(args.scopePaths, decisionPaths) : false;
     const pathlessDecision = decisionPaths.length === 0;
-    if (overlapChanged || overlapScope || pathlessDecision) {
+    const contenderInRepo =
+      pathlessDecision &&
+      decision.contenders.some((contender) => contender.github_repo_id === args.githubRepoId);
+    if (overlapChanged || overlapScope || (pathlessDecision && contenderInRepo)) {
       matched.push(decision);
     }
   }
