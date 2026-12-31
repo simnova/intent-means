@@ -6,17 +6,9 @@ import {
   randomId,
   randomToken,
 } from '@intentmeans/kernel';
+import { assertCloserScopeKnown, type CloserScope } from './closer-scope.js';
 import { enqueuePrincipalPrs, recordEvent } from './events.js';
-import {
-  asIso,
-  asIsoOrNull,
-  asNumber,
-  asNumberOrNull,
-  asString,
-  asStringOrNull,
-  rowIntent,
-  rowProfile,
-} from './json.js';
+import { asIso, asIsoOrNull, asNumber, asNumberOrNull, asString, asStringOrNull } from './json.js';
 
 type UiSessionUser = {
   githubUserId: number;
@@ -66,8 +58,6 @@ type AdminToken = {
   revoked_at: string | null;
   status: 'active' | 'revoked' | 'expired';
 };
-
-type CloserScope = { constraint_ids: string[]; surfaces: string[] };
 
 type AdminInvite = {
   id: string;
@@ -565,51 +555,7 @@ export async function createInvite(
 
   return db.transaction(async (tx) => {
     if (closerScope) {
-      const projectRows = await tx.query(`SELECT * FROM projects WHERE id = $1`, [input.projectId]);
-      const project = projectRows[0];
-      if (!project) {
-        throw new IntentMeansError('NOT_FOUND', 'Unknown project');
-      }
-      const profile = rowProfile(project);
-      const intentVersion = asNumber(project.intent_version);
-      let intentConstraints: { id: string; status: string }[] = [];
-      if (intentVersion === 0) {
-        intentConstraints = [];
-      } else {
-        const intentRows = await tx.query(
-          'SELECT * FROM intent_versions WHERE project_id = $1 AND version = $2',
-          [input.projectId, intentVersion],
-        );
-        const intentRow = intentRows[0];
-        if (!intentRow) {
-          throw new IntentMeansError('NOT_FOUND', 'Intent version missing');
-        }
-        intentConstraints = rowIntent(intentRow).constraints;
-      }
-      const activeConstraintIds = new Set(
-        intentConstraints
-          .filter((constraint) => constraint.status === 'active')
-          .map((constraint) => constraint.id),
-      );
-      const unknownConstraints = [
-        ...new Set(closerScope.constraint_ids.filter((id) => !activeConstraintIds.has(id))),
-      ];
-      const surfaceIds = new Set(profile.surfaces.map((surface) => surface.id));
-      const unknownSurfaces = [
-        ...new Set(closerScope.surfaces.filter((id) => !surfaceIds.has(id))),
-      ];
-      if (unknownConstraints.length > 0 || unknownSurfaces.length > 0) {
-        const parts: string[] = [];
-        if (unknownConstraints.length > 0) {
-          parts.push(
-            `closer_scope references unknown or inactive constraints: ${unknownConstraints.join(', ')}`,
-          );
-        }
-        if (unknownSurfaces.length > 0) {
-          parts.push(`closer_scope references unknown surfaces: ${unknownSurfaces.join(', ')}`);
-        }
-        throw new IntentMeansError('VALIDATION_ERROR', parts.join('; '));
-      }
+      await assertCloserScopeKnown(tx, input.projectId, closerScope);
     }
 
     // Clear expired pending invites that would block the unique index.

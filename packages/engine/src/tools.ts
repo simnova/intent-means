@@ -33,6 +33,7 @@ import {
   requireOwner,
   requireRole,
 } from './auth.js';
+import { assertCloserScopeKnown } from './closer-scope.js';
 import { confirmHumanVerdict, getConsoleState } from './console.js';
 import { getDecision, mutateDecision, selectWinner } from './decisions.js';
 import {
@@ -842,6 +843,11 @@ async function createPrincipal(
     role === 'owner' ? 'own' : role === 'delegated_closer' ? 'cls' : 'wrk',
   );
   return runtime.db.transaction(async (tx) => {
+    if (closerScope) {
+      await assertCloserScopeKnown(tx, principal.projectId, closerScope, {
+        skipConstraintCheckWhenIntentVersionZero: true,
+      });
+    }
     // The unique index decides, so two simultaneous requests cannot both pass.
     const inserted = await tx.query(
       `INSERT INTO principals (project_id, id, role, github_user_id, closer_scope) VALUES ($1, $2, $3, $4, $5::jsonb)
