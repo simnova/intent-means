@@ -300,6 +300,55 @@ describe('branch delete and PR reopen webhook ordering', () => {
     expect(scope.closed_by_pr).toBeNull();
   });
 
+  it.each(['labeled', 'edited'])(
+    'keeps a newer scope open when an already closed PR is %s',
+    async (action) => {
+      const branch = `feat-reused-${action}`;
+      await claim(branch);
+      await deliverPr({ prNumber: 14, branch, action: 'opened', at: T1 });
+      await deliverPr({ prNumber: 14, branch, action: 'closed', at: T2 });
+      const first = await loadScope(branch);
+      expect(Number(first.closed_by_pr)).toBe(14);
+
+      await claim(branch);
+      await deliverPr({ prNumber: 14, branch, action, state: 'closed', at: T3 });
+
+      const open = await runtime.db.query(
+        'SELECT id FROM branch_scopes WHERE branch = $1 AND closed_at IS NULL',
+        [branch],
+      );
+      expect(open).toHaveLength(1);
+      expect(open[0]?.id).not.toBe(first.id);
+    },
+  );
+
+  it('keeps the scope open when an unknown PR is first seen already closed', async () => {
+    await claim('feat-unknown');
+    await deliverPr({
+      prNumber: 15,
+      branch: 'feat-unknown',
+      action: 'labeled',
+      state: 'closed',
+      at: T1,
+    });
+    expect((await loadScope('feat-unknown')).closed_at).toBeNull();
+  });
+
+  it('closes the scope on a later event when the closed event was missed', async () => {
+    await claim('feat-missed');
+    await deliverPr({ prNumber: 16, branch: 'feat-missed', action: 'opened', at: T1 });
+    await deliverPr({
+      prNumber: 16,
+      branch: 'feat-missed',
+      action: 'labeled',
+      state: 'closed',
+      at: T2,
+    });
+    const scope = await loadScope('feat-missed');
+    expect(scope.closed_at).not.toBeNull();
+    expect(Number(scope.closed_by_pr)).toBe(16);
+  });
+
   it.each([
     ['revoked', 'revoked_at'],
     ['frozen', 'frozen_at'],
