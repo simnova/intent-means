@@ -1021,6 +1021,49 @@ async function upsertIntent(
   }
   const nextVersion = currentVersion + 1;
   await runtime.db.transaction(async (tx) => {
+    const locked = await tx.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+      principal.projectId,
+    ]);
+    const lockedProject = locked[0];
+    if (!lockedProject) {
+      throw new IntentMeansError('NOT_FOUND', 'Unknown project');
+    }
+    const lockedVersion = asNumber(lockedProject.intent_version);
+    if (lockedVersion !== expected) {
+      throw new IntentMeansError('VERSION_CONFLICT', 'expected_intent_version does not match');
+    }
+    if (lockedVersion > 0) {
+      const previousIntent = await loadCurrentIntent(tx, principal.projectId, lockedVersion);
+      const nextConstraintIds = new Set(constraints.map((constraint) => constraint.id));
+      const removedConstraintIds = previousIntent.constraints
+        .filter((constraint) => !nextConstraintIds.has(constraint.id))
+        .map((constraint) => constraint.id);
+      if (removedConstraintIds.length > 0) {
+        const decisions = await tx.query(
+          `SELECT id, constraint_ids FROM decisions
+           WHERE project_id = $1 AND status <> 'retired'`,
+          [principal.projectId],
+        );
+        const conflicts: string[] = [];
+        for (const constraintId of removedConstraintIds) {
+          const decisionIds = decisions
+            .filter((row) => {
+              const ids = row.constraint_ids;
+              return Array.isArray(ids) && ids.includes(constraintId);
+            })
+            .map((row) => asString(row.id));
+          if (decisionIds.length > 0) {
+            conflicts.push(`${constraintId} (used by Decisions: ${decisionIds.join(', ')})`);
+          }
+        }
+        if (conflicts.length > 0) {
+          throw new IntentMeansError(
+            'VERSION_CONFLICT',
+            `Cannot remove constraint(s) referenced by live Decisions: ${conflicts.join('; ')}`,
+          );
+        }
+      }
+    }
     const cas = await tx.query(
       `UPDATE projects SET intent_version = $2 WHERE id = $1 AND intent_version = $3 RETURNING intent_version`,
       [principal.projectId, nextVersion, expected],
