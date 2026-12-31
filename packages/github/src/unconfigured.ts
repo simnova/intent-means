@@ -34,12 +34,12 @@ function isGithubOutageResponse(response: Response): boolean {
   return response.headers?.get('x-ratelimit-remaining')?.trim() === '0';
 }
 
-function githubUnavailable(status?: number): IntentMeansError {
+function githubUnavailable(status?: number, operation = 'repo lookup'): IntentMeansError {
   return new IntentMeansError(
     'SERVICE_UNAVAILABLE',
     status === undefined
-      ? 'GitHub repo lookup failed: network error'
-      : `GitHub repo lookup failed: ${status}`,
+      ? `GitHub ${operation} failed: network error`
+      : `GitHub ${operation} failed: ${status}`,
   );
 }
 
@@ -58,14 +58,22 @@ export class UnconfiguredGithubClient implements GithubClient, PathTreeLookup {
   }
 
   async getUserByLogin(oauthToken: string, login: string): Promise<GithubUser | null> {
-    const response = await githubFetch(
-      `https://api.github.com/users/${encodeURIComponent(login)}`,
-      oauthToken,
-    );
+    let response: Response;
+    try {
+      response = await githubFetch(
+        `https://api.github.com/users/${encodeURIComponent(login)}`,
+        oauthToken,
+      );
+    } catch {
+      throw githubUnavailable(undefined, 'user lookup');
+    }
     if (response.status === 404) {
       return null;
     }
     if (!response.ok) {
+      if (isGithubOutageResponse(response)) {
+        throw githubUnavailable(response.status, 'user lookup');
+      }
       throw new Error(`GitHub user lookup failed: ${response.status}`);
     }
     const body = (await response.json()) as { id: number; login: string; type?: string };
