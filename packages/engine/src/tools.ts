@@ -1738,6 +1738,45 @@ async function releaseBranchScope(
   return { scope_id: asString(updated[0].id), released: true };
 }
 
+async function assertContenderBudget(
+  db: SqlClient,
+  projectId: string,
+  contenderId: string,
+  budget: { max_rounds: number } | null,
+): Promise<void> {
+  if (!budget) return;
+  const counted = await db.query(
+    `SELECT id FROM evidence
+     WHERE project_id = $1 AND target_type = 'contender' AND target_id = $2 AND tier = 'agent_harness'`,
+    [projectId, contenderId],
+  );
+  if (counted.length >= budget.max_rounds) {
+    throw new IntentMeansError('BUDGET_EXCEEDED', 'contender evidence budget exceeded');
+  }
+}
+
+/**
+ * Locks the Decision row so agent rounds on its contenders are counted and
+ * inserted one writer at a time, and returns the budget as of the lock.
+ */
+async function lockDecisionBudget(
+  tx: SqlClient,
+  projectId: string,
+  decisionId: string,
+): Promise<{ max_rounds: number } | null> {
+  // The evidence foreign key takes this project lock anyway. Taking it first
+  // matches decision(reopen), which locks the project and then the Decision.
+  await tx.query(`SELECT id FROM projects WHERE id = $1 FOR KEY SHARE`, [projectId]);
+  const rows = await tx.query(
+    `SELECT * FROM decisions WHERE project_id = $1 AND id = $2 FOR NO KEY UPDATE`,
+    [projectId, decisionId],
+  );
+  if (!rows[0]) {
+    throw new IntentMeansError('NOT_FOUND', 'Unknown decision');
+  }
+  return rowDecision(rows[0]).budget;
+}
+
 export async function recordEvidence(
   runtime: Runtime,
   principal: AuthPrincipal,
@@ -1810,6 +1849,7 @@ export async function recordEvidence(
   }
   let headSha = optionalString(body, 'head_sha') ?? null;
   let watchTreeSha: string | null = null;
+  let cappedDecisionId: string | null = null;
 
   if (targetType === 'constraint') {
     const constraint = intent.constraints.find((item) => item.id === targetId);
@@ -1986,14 +2026,10 @@ export async function recordEvidence(
       // spent the rounds, and it never consumes a round because the count
       // query filters to tier = 'agent_harness'.
       if (decision.budget && tier === 'agent_harness') {
-        const counted = await runtime.db.query(
-          `SELECT id FROM evidence
-           WHERE project_id = $1 AND target_type = 'contender' AND target_id = $2 AND tier = 'agent_harness'`,
-          [principal.projectId, targetId],
-        );
-        if (counted.length >= decision.budget.max_rounds) {
-          throw new IntentMeansError('BUDGET_EXCEEDED', 'contender evidence budget exceeded');
-        }
+        // Refuses a spent budget before any GitHub call. The write transaction
+        // repeats this check under a lock, and that one is authoritative.
+        await assertContenderBudget(runtime.db, principal.projectId, targetId, decision.budget);
+        cappedDecisionId = decision.id;
       }
     }
     if (tier === 'real_surface_verdict' && headSha !== null) {
@@ -2035,6 +2071,10 @@ export async function recordEvidence(
 
   const evidenceId = randomId('ev');
   const inserted = await runtime.db.transaction(async (tx) => {
+    if (cappedDecisionId !== null) {
+      const budget = await lockDecisionBudget(tx, principal.projectId, cappedDecisionId);
+      await assertContenderBudget(tx, principal.projectId, targetId, budget);
+    }
     const rows = await tx.query(
       `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id, summary, review_surface, environment_tier)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18)
