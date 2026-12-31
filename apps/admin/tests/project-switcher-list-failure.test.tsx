@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
 
@@ -14,7 +14,7 @@ describe('project detail project switcher list failures', () => {
     vi.restoreAllMocks();
   });
 
-  it('shows a scoped switcher error when the project list fails, keeps members usable, recovers on reload, and allows an empty successful list without warning', async () => {
+  it('shows a scoped switcher error when the project list fails, keeps members usable, retries in place, and recovers without remounting', async () => {
     let projectListShouldFail = true;
     const projects = [
       { project_id: 'prj_alpha', name: 'Acme', role: 'owner' },
@@ -101,11 +101,23 @@ describe('project detail project switcher list failures', () => {
     // The page-level project error is not used for this scoped failure.
     expect(screen.queryByTestId('admin-project-error')).toBeNull();
 
-    // Successful reload clears the warning and restores the picker.
-    projectListShouldFail = false;
-    openAdmin('/admin/projects/prj_alpha');
+    // A repeated failure stays retryable in place.
+    projectListShouldFail = true;
+    fireEvent.click(screen.getByTestId('project-switcher-retry'));
+    expect(await screen.findByTestId('project-switcher-error')).toHaveTextContent(
+      'project list exploded',
+    );
+    expect(screen.getByTestId('project-switcher')).toBeDisabled();
+    expect(screen.getByTestId('project-switcher-retry')).toBeEnabled();
+    expect(screen.getByRole('table', { name: 'Project members' })).toBeInTheDocument();
+    expect(screen.getByText('own_1')).toBeInTheDocument();
+    expect(screen.queryByTestId('admin-project-error')).toBeNull();
 
-    const reloadedSwitcher = await screen.findByTestId('project-switcher');
+    // Successful retry clears the warning and restores the picker without remounting.
+    projectListShouldFail = false;
+    fireEvent.click(screen.getByTestId('project-switcher-retry'));
+
+    const reloadedSwitcher = screen.getByTestId('project-switcher');
     await waitFor(() => {
       expect(reloadedSwitcher).not.toBeDisabled();
     });

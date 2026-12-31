@@ -853,6 +853,20 @@ export function AdminProjectPage({
             style={{ marginTop: 8 }}
           >
             Project list unavailable: {projectListError}
+            {!error && inviteConfirmation?.projectId !== projectId ? (
+              <>
+                {' '}
+                <button
+                  className="switch"
+                  type="button"
+                  onClick={() => void load()}
+                  disabled={busy}
+                  data-testid="project-switcher-retry"
+                >
+                  RETRY
+                </button>
+              </>
+            ) : null}
           </p>
         ) : null}
       </div>
