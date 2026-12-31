@@ -1,3 +1,4 @@
+import type { QueryResultRow, SqlClient } from '@intentmeans/db';
 import { createRuntime, handleHttpTool, type Runtime } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE, evaluateScopeGate, filesFingerprintSha256 } from '@intentmeans/kernel';
@@ -533,6 +534,112 @@ describe('parallel preparation coordination', () => {
       `SELECT expires_at FROM branch_scopes WHERE branch = 'wt/expires'`,
     );
     expect(rows[0]?.expires_at).toBeNull();
+  });
+
+  it('returns SCOPE_HELD (not 500) when a competing scope appears between lookup and insert', async () => {
+    // Simulate the race: worker2's scope exists in the DB (the "winner"),
+    // but the loser's lookup does not see it. The insert then hits the
+    // unique index. The engine must surface SCOPE_HELD and must not write
+    // a scope, event, or PR re-queue for the loser.
+    const branch = 'wt/race';
+    const winnerScopeId = 'scp_winner_race';
+    await runtime.db.query(
+      `INSERT INTO branch_scopes (project_id, id, github_repo_id, branch, holder_id, outcome_id, decision_id, contender_id, external_ref, paths, advisory_paths, claimed_at, expires_at, base_sha, host)
+       VALUES ((SELECT id FROM projects LIMIT 1), $1, $2, $3, $4, $5, NULL, NULL, $6, $7::jsonb, $8::jsonb, now(), NULL, NULL, NULL)`,
+      [
+        winnerScopeId,
+        11,
+        branch,
+        worker2Id,
+        'O-1',
+        'PC-WINNER',
+        JSON.stringify(['src/winner/']),
+        JSON.stringify([]),
+      ],
+    );
+
+    // Mark an open PR so we can detect an accidental re-queue.
+    await runtime.db.query(
+      `INSERT INTO pr_evaluations (
+         project_id, github_repo_id, pr_number, head_repo_id, head_sha, head_branch, base_branch,
+         pr_author_gh_id, last_sender_gh_id, pr_state, needs_eval, eval_generation, next_run_at
+       )
+       VALUES ((SELECT id FROM projects LIMIT 1), 11, 77, 11, 'deadbeef', $1, 'main', 1, 1, 'open', false, 0, now())`,
+      [branch],
+    );
+
+    const wrap = (client: SqlClient): SqlClient => ({
+      query: async <T extends QueryResultRow = QueryResultRow>(
+        sql: string,
+        params: unknown[] = [],
+      ) => {
+        // Hide the competing open scope from the existence lookup so the
+        // claim falls through to the INSERT, which then conflicts on the
+        // real unique index.
+        if (
+          sql.includes('FROM branch_scopes') &&
+          sql.includes('github_repo_id = $2') &&
+          sql.includes('branch = $3') &&
+          sql.includes('closed_at IS NULL') &&
+          !sql.includes('holder_id')
+        ) {
+          return [] as T[];
+        }
+        return client.query<T>(sql, params);
+      },
+      exec: (sql: string) => client.exec(sql),
+      transaction: async <T>(fn: (tx: SqlClient) => Promise<T>) =>
+        client.transaction((tx) => fn(wrap(tx))),
+      close: () => client.close(),
+    });
+
+    const racingRuntime = createRuntime(wrap(runtime.db), runtime.github, {
+      webhookSecret: 'webhook-secret',
+      githubAppId: '99',
+      autoReconcile: false,
+    });
+
+    const result = await handleHttpTool(
+      racingRuntime,
+      'claim_branch_scope',
+      {
+        github_repo_id: 11,
+        branch,
+        outcome_id: 'O-1',
+        paths: ['src/loser/'],
+      },
+      auth(workerToken),
+    );
+
+    expect(result.status).toBe(409);
+    expect(result.body).toMatchObject({
+      error: 'SCOPE_HELD',
+      message: 'Branch scope is held by another principal',
+    });
+
+    // Winner's scope unchanged.
+    const scopes = await runtime.db.query(
+      `SELECT id, holder_id, paths, closed_at FROM branch_scopes WHERE project_id = (SELECT id FROM projects LIMIT 1) AND github_repo_id = 11 AND branch = $1`,
+      [branch],
+    );
+    expect(scopes).toHaveLength(1);
+    expect(scopes[0]?.id).toBe(winnerScopeId);
+    expect(scopes[0]?.holder_id).toBe(worker2Id);
+    expect(scopes[0]?.closed_at).toBeNull();
+    expect(scopes[0]?.paths).toEqual(['src/winner/']);
+
+    // No scope_claimed event written for the loser.
+    const events = await runtime.db.query(
+      `SELECT kind, ref_id, principal_id FROM events WHERE project_id = (SELECT id FROM projects LIMIT 1) AND kind = 'scope_claimed'`,
+    );
+    expect(events).toHaveLength(0);
+
+    // No PR re-queue.
+    const pr = await runtime.db.query(
+      `SELECT needs_eval, eval_generation FROM pr_evaluations WHERE project_id = (SELECT id FROM projects LIMIT 1) AND github_repo_id = 11 AND pr_number = 77`,
+    );
+    expect(pr[0]?.needs_eval).toBe(false);
+    expect(Number(pr[0]?.eval_generation)).toBe(0);
   });
 
   it('rejects context_keys of the wrong type', async () => {
