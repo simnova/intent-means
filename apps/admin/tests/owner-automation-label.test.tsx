@@ -261,6 +261,118 @@ describe('Owner automation run labeling', () => {
     ).toBe(true);
   });
 
+  it('shows each nonblank environment tier inside its own automated socket and keeps an unproven contender unsealed', async () => {
+    const tieredState = {
+      ...consoleState,
+      decisions: [
+        {
+          ...consoleState.decisions[0],
+          current_head_sha: PR_SHA,
+          verified_head_sha: null,
+          proof_attached: false,
+          settle_unlocked: false,
+          settleable_contender_id: null,
+          contenders: [
+            {
+              id: 'D-1:opt-tiered',
+              label: 'Build Tiered',
+              proof_attached: false,
+              current_head_sha: PR_SHA,
+              automated_runs: [
+                {
+                  id: 'run-offline-ci',
+                  result: 'pass',
+                  summary: 'checks green',
+                  environment_tier: 'offline_ci',
+                  persona: { display_name: 'Org Engineer' },
+                },
+                {
+                  id: 'run-headset-live',
+                  result: 'pass',
+                  summary: 'fps stable',
+                  environment_tier: 'headset_live',
+                  persona: { display_name: 'Org Engineer' },
+                },
+                {
+                  id: 'run-untagged',
+                  result: 'fail',
+                  summary: 'no tier recorded',
+                  environment_tier: null,
+                  persona: { display_name: 'Org Engineer' },
+                },
+              ],
+              human_verdict: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return json({ authenticated: false, dogfood: true, oauth_configured: false });
+        }
+        if (url.includes('/api/dev/bootstrap')) {
+          return json({
+            enabled: true,
+            project_id: 'prj_openclinxr',
+            personas: {
+              engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng' },
+              closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
+              owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
+            },
+          });
+        }
+        if (url.includes('/v1/get_console_state')) {
+          return json(tieredState);
+        }
+        if (url.includes('/v1/')) {
+          return json({ ok: true });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    openAdmin('/owner');
+
+    expect(await screen.findByText('Build Tiered')).toBeInTheDocument();
+
+    const sockets = screen.getAllByTestId('unsealed-socket');
+    const runSockets = sockets.filter((el) => el.textContent?.includes('· Org Engineer'));
+    expect(runSockets).toHaveLength(3);
+
+    // Correct per-run association: each nonblank tier is plain text inside its own socket.
+    expect(runSockets[0]).toHaveTextContent(
+      'AUTOMATED · UNSEALED · offline_ci · Org Engineer · checks green · reported result: pass',
+    );
+    expect(runSockets[1]).toHaveTextContent(
+      'AUTOMATED · UNSEALED · headset_live · Org Engineer · fps stable · reported result: pass',
+    );
+    // Untagged run omits tier (no inference, no empty marker).
+    expect(runSockets[2]).toHaveTextContent(
+      'AUTOMATED · UNSEALED · Org Engineer · no tier recorded · reported result: fail',
+    );
+    expect(runSockets[2]).not.toHaveTextContent('offline_ci');
+    expect(runSockets[2]).not.toHaveTextContent('headset_live');
+    expect(runSockets[2]).not.toHaveTextContent('local_gpu');
+
+    for (const run of runSockets) {
+      expect(run.closest('[data-testid="struck-verdict-stamp"]')).toBeNull();
+    }
+
+    // No green stamp / no human-sealed card.
+    expect(screen.queryAllByTestId('struck-verdict-stamp')).toHaveLength(0);
+    const card = screen.getByText('Build Tiered').closest('.card');
+    expect(card).not.toBeNull();
+    expect(card?.className).not.toContain('green');
+
+    // Settlement stays locked (no human proof).
+    expect(screen.getByTestId('settle-decision-locked')).toBeDisabled();
+  });
+
   it('distinguishes same-persona pass and fail runs sharing a summary or null summary after refresh', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
