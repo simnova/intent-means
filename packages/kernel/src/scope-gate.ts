@@ -496,6 +496,7 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     authorizedActors.add(input.scope.holder_github_user_id);
   }
   const identityMismatch =
+    !isFork &&
     !ownerExempt &&
     (!authorizedActors.has(input.prAuthorGhId) || !authorizedActors.has(input.lastSenderGhId));
 

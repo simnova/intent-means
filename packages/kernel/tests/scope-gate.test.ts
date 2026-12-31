@@ -1147,3 +1147,209 @@ describe('filesFingerprintSha256', () => {
     expect(filesFingerprintSha256([{ ...a, previous_path: 'src/z.ts' }, b])).not.toBe(base);
   });
 });
+
+describe('evaluateScopeGate fork PR identity (scope null)', () => {
+  const fork = { headRepoId: 99, scope: null, changedFiles: modified('docs/x.md') };
+  const outsideUser = { prAuthorGhId: 999, lastSenderGhId: 999 };
+
+  it('treats an outside-user fork PR without override as spill, not identity fault', () => {
+    const result = evaluateScopeGate(gate({ ...fork, ...outsideUser }));
+    expect(result).toMatchObject({
+      scopeStatus: 'spill',
+      conclusion: 'failure',
+      freezePrincipalId: null,
+      outcomeId: null,
+    });
+    expect(result.diagnosis).toContain('SPILL fork PR');
+    expect(result.diagnosis).not.toContain('FAULT SCOPE_IDENTITY_MISMATCH');
+  });
+
+  it('clears an outside-user fork PR only with an exact matching pr_override', () => {
+    const files = modified('docs/x.md');
+    const base = { ...fork, ...outsideUser, changedFiles: files };
+    const cleared = evaluateScopeGate(gate({ ...base, exceptions: [override(files)] }));
+    expect(cleared).toMatchObject({ scopeStatus: 'ok', conclusion: 'success', exceptionId: 'ovr' });
+
+    const otherSha = evaluateScopeGate(
+      gate({
+        ...base,
+        exceptions: [
+          override(files, {
+            scope_value: {
+              pr_number: 5,
+              files_fingerprint_sha256: filesFingerprintSha256(files),
+              head_sha: 'b'.repeat(40),
+            },
+          }),
+        ],
+      }),
+    );
+    expect(otherSha.scopeStatus).toBe('spill');
+    expect(otherSha.diagnosis).toContain('SPILL fork PR');
+
+    const otherFingerprint = evaluateScopeGate(
+      gate({ ...base, exceptions: [override(modified('docs/other.md'))] }),
+    );
+    expect(otherFingerprint.scopeStatus).toBe('spill');
+
+    const standing = evaluateScopeGate(gate({ ...base, exceptions: [exception()] }));
+    expect(standing.scopeStatus).toBe('spill');
+    expect(standing.diagnosis).toContain('SPILL fork PR');
+  });
+
+  it('treats a registered unfrozen worker fork PR the same as an outside user', () => {
+    const files = modified('docs/x.md');
+    const workerFork = {
+      ...fork,
+      changedFiles: files,
+      prAuthorGhId: WORKER_GH,
+      lastSenderGhId: WORKER_GH,
+      principals: [principal('own', 'owner', OWNER_GH), principal('wrk', 'worker', WORKER_GH)],
+    };
+    const spilled = evaluateScopeGate(gate(workerFork));
+    expect(spilled).toMatchObject({
+      scopeStatus: 'spill',
+      conclusion: 'failure',
+      freezePrincipalId: null,
+    });
+    expect(spilled.diagnosis).toContain('SPILL fork PR');
+    expect(spilled.diagnosis).not.toContain('FAULT SCOPE_IDENTITY_MISMATCH');
+
+    const cleared = evaluateScopeGate(gate({ ...workerFork, exceptions: [override(files)] }));
+    expect(cleared).toMatchObject({ scopeStatus: 'ok', exceptionId: 'ovr' });
+  });
+
+  it('still faults fork PRs for red_max_files, protected_deletions, and frozen principal; proof waiver is unchanged', () => {
+    const tooMany = modified('docs/1.md', 'docs/2.md', 'docs/3.md', 'docs/4.md', 'docs/5.md');
+    const red = evaluateScopeGate(gate({ ...fork, ...outsideUser, changedFiles: tooMany }));
+    expect(red.scopeStatus).toBe('fault');
+    expect(red.diagnosis).toEqual(
+      expect.arrayContaining([expect.stringContaining('FAULT red_max_files')]),
+    );
+    expect(red.freezePrincipalId).toBeNull();
+
+    // Standing exception can lift red_max_files but never clears the fork spill itself.
+    const redStanding = evaluateScopeGate(
+      gate({ ...fork, ...outsideUser, changedFiles: tooMany, exceptions: [exception()] }),
+    );
+    expect(redStanding.scopeStatus).toBe('spill');
+    expect(redStanding.diagnosis).toContain('red_max_files cleared by exception');
+    expect(redStanding.diagnosis).toContain('SPILL fork PR');
+
+    // A matching pr_override clears red_max_files and the fork spill under current override rules.
+    const redOverride = evaluateScopeGate(
+      gate({ ...fork, ...outsideUser, changedFiles: tooMany, exceptions: [override(tooMany)] }),
+    );
+    expect(redOverride.scopeStatus).toBe('ok');
+    expect(redOverride.diagnosis).toContain('red_max_files cleared by exception');
+
+    const deleted = [{ path: 'src/keep.ts', status: 'removed' as const }];
+    const prot = evaluateScopeGate(gate({ ...fork, ...outsideUser, changedFiles: deleted }));
+    expect(prot.scopeStatus).toBe('fault');
+    expect(prot.diagnosis).toContain('FAULT protected_deletions');
+
+    const protCleared = evaluateScopeGate(
+      gate({
+        ...fork,
+        ...outsideUser,
+        changedFiles: deleted,
+        exceptions: [override(deleted, { allow_protected_deletions: true })],
+      }),
+    );
+    expect(protCleared.diagnosis).toContain('protected_deletions cleared by pr_override');
+
+    const frozen = evaluateScopeGate(
+      gate({
+        ...fork,
+        prAuthorGhId: WORKER_GH,
+        lastSenderGhId: WORKER_GH,
+        principals: [
+          principal('own', 'owner', OWNER_GH),
+          principal('wrk', 'worker', WORKER_GH, { frozen_at: '2026-12-01T00:00:00Z' }),
+        ],
+      }),
+    );
+    expect(frozen.scopeStatus).toBe('fault');
+    expect(frozen.freezePrincipalId).toBeNull();
+    expect(frozen.diagnosis).toEqual(
+      expect.arrayContaining([expect.stringContaining('FAULT principal frozen')]),
+    );
+
+    const files = modified('src/a.ts');
+    const noWaive = evaluateScopeGate(
+      gate({
+        ...fork,
+        ...outsideUser,
+        changedFiles: files,
+        constraints: [constraint],
+        evidence: [],
+        watchTreeShaByConstraint: {},
+        exceptions: [override(files)],
+      }),
+    );
+    expect(noWaive.scopeStatus).toBe('ok');
+    expect(noWaive.proofStatus).toBe('pending');
+    expect(noWaive.conclusion).toBe('failure');
+
+    const waived = evaluateScopeGate(
+      gate({
+        ...fork,
+        ...outsideUser,
+        changedFiles: files,
+        constraints: [constraint],
+        evidence: [],
+        watchTreeShaByConstraint: {},
+        exceptions: [override(files, { waive_proof: true })],
+      }),
+    );
+    expect(waived.scopeStatus).toBe('ok');
+    expect(waived.proofStatus).toBe('verified');
+    expect(waived.conclusion).toBe('success');
+    expect(waived.diagnosis).toContain('proof waived by pr_override');
+  });
+
+  it('keeps identity mismatch, provenance grace, and freeze for in-repo PRs', () => {
+    const outsideInRepo = evaluateScopeGate(
+      gate({ scope: null, prAuthorGhId: 999, lastSenderGhId: 999 }),
+    );
+    expect(outsideInRepo.scopeStatus).toBe('fault');
+    expect(outsideInRepo.diagnosis).toContain('FAULT SCOPE_IDENTITY_MISMATCH');
+
+    const pending = evaluateScopeGate(
+      gate({
+        scope: null,
+        prAuthorGhId: WORKER_GH,
+        lastSenderGhId: WORKER_GH,
+        headPushedAt: new Date('2026-12-21T00:00:30Z'),
+      }),
+    );
+    expect(pending.scopeStatus).toBe('fault');
+    expect(pending.diagnosis).toContain('provenance pending (60s webhook grace)');
+    expect(pending.diagnosis).not.toContain('FAULT missing provenance');
+
+    const missing = evaluateScopeGate(
+      gate({
+        scope: null,
+        prAuthorGhId: WORKER_GH,
+        lastSenderGhId: WORKER_GH,
+        headPushedAt: new Date('2026-12-20T00:00:00Z'),
+      }),
+    );
+    expect(missing.scopeStatus).toBe('fault');
+    expect(missing.diagnosis).toContain('FAULT missing provenance');
+
+    const frozenInRepo = evaluateScopeGate(
+      gate({
+        scope: null,
+        prAuthorGhId: WORKER_GH,
+        lastSenderGhId: WORKER_GH,
+        principals: [
+          principal('own', 'owner', OWNER_GH),
+          principal('wrk', 'worker', WORKER_GH, { frozen_at: '2026-12-01T00:00:00Z' }),
+        ],
+      }),
+    );
+    expect(frozenInRepo.scopeStatus).toBe('fault');
+    expect(frozenInRepo.freezePrincipalId).toBe('wrk');
+  });
+});
