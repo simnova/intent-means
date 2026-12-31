@@ -151,9 +151,16 @@ async function resolveGithubUser(
 }
 
 function inviteStatus(row: Record<string, unknown>, now = Date.now()): AdminInvite['status'] {
-  if (asIsoOrNull(row.revoked_at)) return 'revoked';
   if (asIsoOrNull(row.accepted_at)) return 'accepted';
-  if (new Date(asString(row.expires_at)).getTime() <= now) return 'expired';
+  const revokedAt = asIsoOrNull(row.revoked_at);
+  const expiresAtMs = new Date(asString(row.expires_at)).getTime();
+  if (revokedAt) {
+    // Expiration at/before cleanup revocation means the row expired; an explicit
+    // revoke/decline before expiry must remain revoked.
+    if (expiresAtMs <= new Date(revokedAt).getTime()) return 'expired';
+    return 'revoked';
+  }
+  if (expiresAtMs <= now) return 'expired';
   return 'pending';
 }
 
