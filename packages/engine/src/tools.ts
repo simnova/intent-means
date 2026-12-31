@@ -1355,6 +1355,7 @@ async function claimBranchScope(
   const decisionId = optionalString(body, 'decision_id');
   const contenderId = optionalString(body, 'contender_id');
   const externalRef = parseExternalRef(body);
+  const hasExternalRef = body.external_ref !== undefined && body.external_ref !== null;
   if (decisionId && !contenderId) {
     throw new IntentMeansError(
       'VALIDATION_ERROR',
@@ -1489,11 +1490,14 @@ async function claimBranchScope(
         const nextExpires = hasExpires ? expiresAt : asIsoOrNull(existing[0].expires_at);
         const nextBaseSha = hasBaseSha ? baseSha : asStringOrNull(existing[0].base_sha);
         const nextHost = hasHost ? host : asStringOrNull(existing[0].host);
+        const nextExternalRef = hasExternalRef
+          ? (externalRef ?? null)
+          : asStringOrNull(existing[0].external_ref);
         await tx.query(
           `UPDATE branch_scopes
            SET paths = $2::jsonb, advisory_paths = $3::jsonb, claimed_at = now(),
-               expires_at = $4, base_sha = $5, host = $6
-           WHERE project_id = $1 AND id = $7`,
+               expires_at = $4, base_sha = $5, host = $6, external_ref = $7
+           WHERE project_id = $1 AND id = $8`,
           [
             principal.projectId,
             JSON.stringify(paths),
@@ -1501,6 +1505,7 @@ async function claimBranchScope(
             nextExpires,
             nextBaseSha,
             nextHost,
+            nextExternalRef,
             asString(existing[0].id),
           ],
         );
