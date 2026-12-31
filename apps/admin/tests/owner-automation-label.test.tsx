@@ -472,11 +472,11 @@ describe('Owner automation run labeling', () => {
       );
 
       const expectedTexts = [
-        'AUTOMATED · UNSEALED · Org Engineer · shared smoke summary · reported result: pass',
-        'AUTOMATED · UNSEALED · Org Engineer · shared smoke summary · reported result: fail',
-        'AUTOMATED · UNSEALED · Org Engineer · reported result: pass',
-        'AUTOMATED · UNSEALED · Org Engineer · reported result: fail',
-        'AUTOMATED · UNSEALED · Org Engineer · smoke suite passed on the preview build · reported result: unavailable',
+        'AUTOMATED · UNSEALED · Org Engineer · shared smoke summary · reported result: pass run-shared-pass',
+        'AUTOMATED · UNSEALED · Org Engineer · shared smoke summary · reported result: fail run-shared-fail',
+        'AUTOMATED · UNSEALED · Org Engineer · reported result: pass run-null-pass',
+        'AUTOMATED · UNSEALED · Org Engineer · reported result: fail run-null-fail',
+        'AUTOMATED · UNSEALED · Org Engineer · smoke suite passed on the preview build · reported result: unavailable run-blank-result',
       ];
       const orgEngineerRunTexts = () =>
         screen
@@ -507,5 +507,124 @@ describe('Owner automation run labeling', () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it('distinguishes otherwise identical automated runs by surface and exposes selectable evidence IDs', async () => {
+    const state = {
+      ...consoleState,
+      decisions: [
+        {
+          ...consoleState.decisions[0],
+          current_head_sha: PR_SHA,
+          verified_head_sha: null,
+          proof_attached: false,
+          settle_unlocked: false,
+          settleable_contender_id: null,
+          contenders: [
+            {
+              id: 'D-1:opt-surface',
+              label: 'Build Surface',
+              proof_attached: false,
+              current_head_sha: PR_SHA,
+              automated_runs: [
+                {
+                  id: 'run-surface-web-11111111111111111111111111111111',
+                  result: 'pass',
+                  summary: 'smoke suite passed on the preview build',
+                  environment_tier: 'preview',
+                  review_surface: 'quest3-webxr-runtime',
+                  persona: { display_name: 'Org Engineer' },
+                },
+                {
+                  id: 'run-surface-desktop-22222222222222222222222222222',
+                  result: 'pass',
+                  summary: 'smoke suite passed on the preview build',
+                  environment_tier: 'preview',
+                  review_surface: 'desktop-browser',
+                  persona: { display_name: 'Org Engineer' },
+                },
+                {
+                  id: 'run-surface-none-3333333333333333333333333333333',
+                  result: 'pass',
+                  summary: 'smoke suite passed on the preview build',
+                  environment_tier: 'preview',
+                  review_surface: null,
+                  persona: { display_name: 'Org Engineer' },
+                },
+              ],
+              human_verdict: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return json({ authenticated: false, dogfood: true, oauth_configured: false });
+        }
+        if (url.includes('/api/dev/bootstrap')) {
+          return json({
+            enabled: true,
+            project_id: 'prj_openclinxr',
+            personas: {
+              engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng' },
+              closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
+              owner: { role: 'owner', display_name: 'Patrick', token: 'own' },
+            },
+          });
+        }
+        if (url.includes('/v1/get_console_state')) {
+          return json(state);
+        }
+        if (url.includes('/v1/')) {
+          return json({ ok: true });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    openAdmin('/owner');
+
+    expect(await screen.findByText('Build Surface')).toBeInTheDocument();
+
+    const runSockets = screen
+      .getAllByTestId('unsealed-socket')
+      .filter((el) => el.textContent?.includes('· Org Engineer'));
+    expect(runSockets).toHaveLength(3);
+
+    // Distinct surfaces are exposed within the existing unsealed socket.
+    expect(runSockets[0]).toHaveTextContent('· quest3-webxr-runtime ·');
+    expect(runSockets[1]).toHaveTextContent('· desktop-browser ·');
+    // Blank/missing surface leaves no empty label (no dangling separators).
+    expect(runSockets[2]).not.toHaveTextContent('quest3-webxr-runtime');
+    expect(runSockets[2]).not.toHaveTextContent('desktop-browser');
+    expect(runSockets[2]).toHaveTextContent(
+      'AUTOMATED · UNSEALED · preview · Org Engineer · smoke suite passed on the preview build · reported result: pass',
+    );
+    expect(runSockets[2]!.textContent?.replace(/\s+/g, ' ')).not.toMatch(/·\s*·/);
+
+    // Full evidence IDs are distinguishable and selectable.
+    const ids = screen.getAllByTestId('automated-run-evidence-id');
+    expect(ids).toHaveLength(3);
+    expect(ids[0]).toHaveTextContent('run-surface-web-11111111111111111111111111111111');
+    expect(ids[1]).toHaveTextContent('run-surface-desktop-22222222222222222222222222222');
+    expect(ids[2]).toHaveTextContent('run-surface-none-3333333333333333333333333333333');
+    for (const idEl of ids) {
+      expect(idEl).toHaveClass('automated-run-evidence-id');
+      expect(idEl.closest('[data-testid="struck-verdict-stamp"]')).toBeNull();
+    }
+
+    // Still unsealed, no human stamps, no green badge.
+    for (const run of runSockets) {
+      expect(run).toHaveTextContent('AUTOMATED · UNSEALED');
+      expect(run.closest('[data-testid="struck-verdict-stamp"]')).toBeNull();
+    }
+    expect(screen.queryAllByTestId('struck-verdict-stamp')).toHaveLength(0);
+    const card = screen.getByText('Build Surface').closest('.card');
+    expect(card?.className).not.toContain('green');
   });
 });

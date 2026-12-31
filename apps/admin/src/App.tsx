@@ -2080,15 +2080,24 @@ function OwnerPage({
                       AUTOMATED · UNSEALED — harness evidence cannot certify this Contender
                     </UnsealedSocket>
                   )}
-                  {contender.automated_runs.map((run) => (
-                    <UnsealedSocket key={run.id}>
-                      AUTOMATED · UNSEALED
-                      {run.environment_tier?.trim() ? ` · ${run.environment_tier.trim()}` : ''} ·{' '}
-                      {run.persona?.display_name ?? 'agent'}
-                      {run.summary ? ` · ${run.summary}` : ''} · reported result:{' '}
-                      {run.result?.trim() ? run.result.trim() : 'unavailable'}
-                    </UnsealedSocket>
-                  ))}
+                  {contender.automated_runs.map((run) => {
+                    const surface = run.review_surface?.trim();
+                    return (
+                      <UnsealedSocket key={run.id}>
+                        AUTOMATED · UNSEALED
+                        {run.environment_tier?.trim() ? ` · ${run.environment_tier.trim()}` : ''}
+                        {surface ? ` · ${surface}` : ''} · {run.persona?.display_name ?? 'agent'}
+                        {run.summary ? ` · ${run.summary}` : ''} · reported result:{' '}
+                        {run.result?.trim() ? run.result.trim() : 'unavailable'}{' '}
+                        <div
+                          className="automated-run-evidence-id"
+                          data-testid="automated-run-evidence-id"
+                        >
+                          {run.id}
+                        </div>
+                      </UnsealedSocket>
+                    );
+                  })}
                 </div>
               );
             })}

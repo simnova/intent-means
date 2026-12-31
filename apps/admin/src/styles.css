@@ -233,6 +233,13 @@ p {
   font-family: "PT Mono", monospace;
   font-size: 12px;
 }
+.automated-run-evidence-id {
+  margin-top: 4px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: all;
+}
 .stamp {
   border: 3px double var(--fi-green);
   color: var(--fi-green);
