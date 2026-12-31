@@ -111,6 +111,11 @@ export function AdminPage({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  // After a saved acceptance the local project list may no longer reflect
+  // reality until a current inventory read succeeds. While stale, suppress the
+  // empty-memberships claim so a failed/still-pending refresh cannot contradict
+  // the saved decision.
+  const [projectsStale, setProjectsStale] = useState(false);
   const [pendingInviteIds, setPendingInviteIds] = useState(new Set<string>());
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
@@ -133,6 +138,7 @@ export function AdminPage({
       setProjects(data.projects);
       setInvites(data.pending_invites);
       setLoaded(true);
+      setProjectsStale(false);
       return { current: true };
     } catch (error) {
       // A retired read leaves its results, its error, and loading to the
@@ -225,8 +231,10 @@ export function AdminPage({
       // and drop only this row locally so a failed refresh below cannot
       // leave it actionable again. RETRY reloads inventory via load()
       // without repeating the decision.
+      const accepted = decide === acceptAdminInvite;
       inventoryReadRef.current += 1;
       setInvites((current) => current.filter((inv) => inv.id !== inviteId));
+      if (accepted) setProjectsStale(true);
       setLoading(true);
       const result = await refreshProjects();
       // A retired refresh leaves results, errors, and loading to the newer
@@ -385,7 +393,9 @@ export function AdminPage({
       <div className="card">
         <div className="kicker">MY PROJECTS</div>
         {!loaded ? null : projects.length === 0 ? (
-          <p className="mono">No active project memberships.</p>
+          projectsStale ? null : (
+            <p className="mono">No active project memberships.</p>
+          )
         ) : (
           <ul className="project-list" data-testid="admin-project-list">
             {projects.map((p) => (
