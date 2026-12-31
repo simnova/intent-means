@@ -605,4 +605,179 @@ describe('issued token lifetime', () => {
       'members refresh failed',
     );
   });
+
+  it('clears the issued panel when a successful refresh confirms the token was revoked in another session, but keeps the revoked row visible', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    let issueAttempts = 0;
+    const issuedRecords: Array<{
+      id: string;
+      principal_id: string;
+      github_login: string;
+      status: 'active' | 'revoked';
+    }> = [];
+    const inviteCreates: Array<{ github_login: string; role: string }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'owner', github_user_id: 1 },
+          });
+        }
+        if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+        if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+          return json({
+            projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
+            pending_invites: [],
+          });
+        }
+        if (url.endsWith('/members') && method === 'GET') {
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            members: [
+              {
+                principal_id: 'own_1',
+                project_id: 'prj_demo',
+                role: 'owner',
+                github_user_id: 1,
+                github_login: 'owner',
+                frozen_at: null,
+                revoked_at: null,
+                status: 'active',
+              },
+              ...members,
+            ],
+          });
+        }
+        if (url.endsWith('/tokens') && method === 'GET') {
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            tokens: issuedRecords.map((record) => ({
+              id: record.id,
+              principal_id: record.principal_id,
+              project_id: 'prj_demo',
+              principal_role: 'worker',
+              github_login: record.github_login,
+              github_user_id: record.principal_id === 'mem_b' ? 3 : 2,
+              expires_at: '2027-01-01T00:00:00Z',
+              revoked_at: record.status === 'revoked' ? '2026-12-31T00:00:00Z' : null,
+              status: record.status,
+            })),
+          });
+        }
+        if (url.endsWith('/tokens') && method === 'POST') {
+          issueAttempts += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { principal_id?: string };
+          const principalId = body.principal_id ?? 'mem_a';
+          const member = members.find((m) => m.principal_id === principalId);
+          const id = `tok_${issueAttempts}`;
+          issuedRecords.push({
+            id,
+            principal_id: principalId,
+            github_login: member?.github_login ?? 'unknown',
+            status: 'active',
+          });
+          return json({
+            token: `SYNTHETIC_TOKEN_${issueAttempts}`,
+            token_record: {
+              id,
+              project_id: 'prj_demo',
+              principal_id: principalId,
+              principal_role: 'worker',
+              github_login: member?.github_login ?? 'unknown',
+              github_user_id: member?.github_user_id ?? 2,
+              expires_at: '2027-01-01T00:00:00Z',
+              revoked_at: null,
+              status: 'active',
+            },
+            warning: 'This token is shown only once. Copy it now.',
+          });
+        }
+        if (url.endsWith('/invites') && method === 'GET') {
+          return json({ project_id: 'prj_demo', invites: [] });
+        }
+        if (url.endsWith('/invites') && method === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            github_login?: string;
+            role?: string;
+          };
+          inviteCreates.push({ github_login: body.github_login ?? '', role: body.role ?? '' });
+          return json({
+            invite: {
+              id: `inv_${inviteCreates.length}`,
+              project_id: 'prj_demo',
+              github_login: body.github_login,
+              github_user_id: 99,
+              role: body.role ?? 'worker',
+              closer_scope: null,
+              invited_by: 'own_1',
+              created_at: '2026-12-31T00:00:00Z',
+              expires_at: '2027-01-07T00:00:00Z',
+              accepted_at: null,
+              accepted_principal_id: null,
+              revoked_at: null,
+              status: 'pending',
+            },
+          });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    openAdmin('/admin/projects/prj_demo');
+    const principalSelect = await screen.findByTestId('issue-token-principal');
+
+    // Issue a token in this tab (session A).
+    await user.selectOptions(principalSelect, 'mem_a');
+    await user.click(screen.getByTestId('issue-token-submit'));
+
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('copy-issued-token')).toBeInTheDocument();
+    expect(screen.getByTestId('issued-token-panel')).toBeInTheDocument();
+
+    // Another session revokes that token; this tab has not refreshed yet.
+    const issued = issuedRecords[0];
+    expect(issued).toBeDefined();
+    if (!issued) throw new Error('expected issued token record');
+    issued.status = 'revoked';
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+
+    // Creating an invite in this tab triggers a successful inventory refresh (load()).
+    await user.type(screen.getByTestId('invite-login'), 'carol');
+    await user.click(screen.getByTestId('invite-submit'));
+
+    await waitFor(() => {
+      expect(inviteCreates).toHaveLength(1);
+    });
+    expect(await screen.findByTestId('invite-create-confirmation')).toBeInTheDocument();
+
+    // The refresh saw the token explicitly revoked: the one-time value and copy
+    // control are gone, but the revoked row remains visible in the token list.
+    await waitFor(() => {
+      expect(screen.queryByTestId('issued-token-panel')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('issued-token-value')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('copy-issued-token')).not.toBeInTheDocument();
+    expect(screen.queryByText('SYNTHETIC_TOKEN_1')).not.toBeInTheDocument();
+
+    const tokenRow = screen.getByText('tok_1').closest('tr');
+    expect(tokenRow).not.toBeNull();
+    expect(tokenRow).toHaveTextContent('revoked');
+    expect(tokenRow).toHaveTextContent('mem_a');
+  });
 });
