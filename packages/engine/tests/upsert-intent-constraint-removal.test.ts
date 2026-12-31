@@ -18,7 +18,7 @@ function auth(token: string): Headers {
 
 type ToolBody = { status: number; body: Record<string, unknown> };
 
-describe('upsert_intent constraint removal guard', () => {
+describe('upsert_intent removal guards', () => {
   let runtime: Runtime;
   let ownerToken: string;
   let projectId: string;
@@ -87,6 +87,7 @@ describe('upsert_intent constraint removal guard', () => {
       adminUsers: [1],
       installationId: 22,
     });
+    github.refs.set('simnova/demo:opt-1', 'a'.repeat(40));
     runtime = createRuntime(db, github, {
       webhookSecret: 'webhook-secret',
       githubAppId: '99',
@@ -105,6 +106,68 @@ describe('upsert_intent constraint removal guard', () => {
 
   afterEach(async () => {
     await runtime.db.close();
+  });
+
+  it.each(['removing', 'retiring'])(
+    'rejects %s an Outcome when a Decision opens just before the write transaction',
+    async (action) => {
+      const repo = await call('register_repo', {
+        github_repo_id: 11,
+        installation_id: 22,
+        github_oauth_token: 'oauth-owner',
+      });
+      expect(repo.status).toBe(200);
+      expect((await upsertIntentWith({})).status).toBe(200);
+
+      const transaction = runtime.db.transaction.bind(runtime.db);
+      runtime.db.transaction = async (fn) => {
+        runtime.db.transaction = transaction;
+        const opened = await call('decision', {
+          action: 'open',
+          outcome_id: 'O-1',
+          surface: 'owner_review',
+          question: 'Which option?',
+          contenders: [{ label: 'Option 1', github_repo_id: 11, ref: 'opt-1' }],
+        });
+        expect(opened.status).toBe(200);
+        return transaction(fn);
+      };
+
+      const retired = {
+        id: 'O-1',
+        observable: 'Works',
+        proof: 'Proof',
+        status: 'retired',
+        surface: 'owner_review',
+      };
+      const res = await upsertIntentWith({
+        expected: 1,
+        outcomes: action === 'removing' ? [] : [retired],
+      });
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({
+        error: 'VERSION_CONFLICT',
+        message: 'Cannot retire outcome O-1 referenced by Decisions',
+      });
+      const projects = await runtime.db.query('SELECT intent_version FROM projects WHERE id = $1', [
+        projectId,
+      ]);
+      expect(projects).toEqual([{ intent_version: 1 }]);
+      const versions = await runtime.db.query(
+        'SELECT count(*)::int AS n FROM intent_versions WHERE project_id = $1',
+        [projectId],
+      );
+      expect(versions).toEqual([{ n: 1 }]);
+    },
+  );
+
+  it('allows removing an Outcome referenced only by retired Decisions', async () => {
+    expect((await upsertIntentWith({})).status).toBe(200);
+    await insertDecision({ id: 'D-1', status: 'retired', constraintIds: [] });
+
+    const res = await upsertIntentWith({ expected: 1, outcomes: [] });
+    expect(res.status).toBe(200);
+    expect(res.body.intent_version).toBe(2);
   });
 
   it('rejects removing a constraint referenced by an awaiting_real_surface Decision and writes nothing', async () => {
