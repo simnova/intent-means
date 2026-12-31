@@ -1802,6 +1802,19 @@ function OwnerPage({
                         }
                         meta={`${contender.id} · SHA ${verdictSha.slice(0, 7)}`}
                       />
+                      <details
+                        className="sealed-reviewed-sha-disclosure"
+                        data-testid="sealed-reviewed-sha-disclosure"
+                      >
+                        <summary className="mono">Full reviewed SHA</summary>
+                        <span
+                          className="mono sealed-reviewed-sha"
+                          data-testid="sealed-reviewed-sha"
+                          style={{ overflowWrap: 'anywhere', userSelect: 'all' }}
+                        >
+                          {verdictSha}
+                        </span>
+                      </details>
                       <ReviewSurfaceBadge
                         reviewSurface={
                           contender.human_verdict?.review_surface as
@@ -1822,6 +1835,19 @@ function OwnerPage({
                           quote={item.verdict?.rationale ?? 'Certified by human verdict.'}
                           meta={`${contender.id} · SHA ${certifiedVerdictSha.slice(0, 7)}`}
                         />
+                        <details
+                          className="sealed-reviewed-sha-disclosure"
+                          data-testid="sealed-reviewed-sha-disclosure"
+                        >
+                          <summary className="mono">Full reviewed SHA</summary>
+                          <span
+                            className="mono sealed-reviewed-sha"
+                            data-testid="sealed-reviewed-sha"
+                            style={{ overflowWrap: 'anywhere', userSelect: 'all' }}
+                          >
+                            {certifiedVerdictSha}
+                          </span>
+                        </details>
                         <ReviewSurfaceBadge
                           reviewSurface={
                             item.verdict?.review_surface as
