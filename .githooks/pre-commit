@@ -85,16 +85,32 @@ run_step() {
   exit "$rc"
 }
 
+# Deleted files count, and a moved file counts at both its old and new path.
+staged() {
+  git diff --cached --name-only --no-renames | grep -Eq "$1"
+}
+DEPENDENCIES='(^|/)package\.json$|^pnpm-(lock|workspace)\.yaml$'
+
+# Tests and builds wait for one of this machine's two heavy-job places, shared
+# with OpenClinXR's hooks, so many commits at once do not time each other out.
+# The limiter is part of the kernel package, which typecheck has just built.
+heavy() {
+  node scripts/machine-coord.mjs run --pool heavy --label "intent-means pre-commit" -- "$@"
+}
+
 run_step "lint (biome)" $PNPM lint
 run_step "secrets (sonar)" scripts/sonar-staged.sh
 run_step "knip" $PNPM knip
-run_step "e18e" $PNPM run e18e
+# e18e mostly judges the dependencies. CI runs it in full on every pull request.
+if staged "$DEPENDENCIES"; then
+  run_step "e18e" $PNPM run e18e
+fi
 run_step "audit" $PNPM run audit
 run_step "snyk" scripts/snyk-staged.sh
 run_step "typecheck" $PNPM typecheck
-run_step "test" $PNPM test -- --coverage --coverage.reporter=lcov --coverage.reportsDirectory=coverage
+run_step "test" heavy $PNPM test -- --coverage --coverage.reporter=lcov --coverage.reportsDirectory=coverage
 run_step "coverage" scripts/coverage-staged.sh
-run_step "build" $PNPM build
+run_step "build" heavy $PNPM build
 
 total_end=$(date +%s)
 echo ""
