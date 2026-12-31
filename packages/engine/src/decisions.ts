@@ -260,17 +260,14 @@ export async function mutateDecision(
       throw new IntentMeansError('VALIDATION_ERROR', 'finish requires status open');
     }
     await verifyContenderRefs(runtime, runtime.db, principal.projectId, decision.contenders);
-    const updated = await casDecision(
-      runtime.db,
-      principal.projectId,
-      decisionId,
-      expectedVersion,
-      {
+    const updated = await runtime.db.transaction(async (tx) => {
+      const next = await casDecision(tx, principal.projectId, decisionId, expectedVersion, {
         status: 'awaiting_real_surface',
         contenders: decision.contenders.map((contender) => ({ ...contender, ref_verified: true })),
-      },
-    );
-    await afterDecisionChange(runtime.db, principal, updated);
+      });
+      await afterDecisionChange(tx, principal, next);
+      return next;
+    });
     return { decision: publicDecision(updated) };
   }
 
@@ -285,16 +282,13 @@ export async function mutateDecision(
     if (!findContender(decision, contenderId)) {
       throw new IntentMeansError('VALIDATION_ERROR', 'unknown provisional_contender_id');
     }
-    const updated = await casDecision(
-      runtime.db,
-      principal.projectId,
-      decisionId,
-      expectedVersion,
-      {
+    const updated = await runtime.db.transaction(async (tx) => {
+      const next = await casDecision(tx, principal.projectId, decisionId, expectedVersion, {
         provisional_contender_id: contenderId,
-      },
-    );
-    await afterDecisionChange(runtime.db, principal, updated);
+      });
+      await afterDecisionChange(tx, principal, next);
+      return next;
+    });
     return { decision: publicDecision(updated) };
   }
 
@@ -326,32 +320,26 @@ export async function mutateDecision(
     if (decision.status !== 'certified') {
       throw new IntentMeansError('VALIDATION_ERROR', 'flag_revisit requires status certified');
     }
-    const updated = await casDecision(
-      runtime.db,
-      principal.projectId,
-      decisionId,
-      expectedVersion,
-      {
+    const updated = await runtime.db.transaction(async (tx) => {
+      const next = await casDecision(tx, principal.projectId, decisionId, expectedVersion, {
         status: 'revisit_flagged',
-      },
-    );
-    await afterDecisionChange(runtime.db, principal, updated);
+      });
+      await afterDecisionChange(tx, principal, next);
+      return next;
+    });
     return { decision: publicDecision(updated) };
   }
 
   if (action === 'retire') {
     requireOwner(principal);
-    const updated = await casDecision(
-      runtime.db,
-      principal.projectId,
-      decisionId,
-      expectedVersion,
-      {
+    const updated = await runtime.db.transaction(async (tx) => {
+      const next = await casDecision(tx, principal.projectId, decisionId, expectedVersion, {
         status: 'retired',
         provisional_contender_id: null,
-      },
-    );
-    await afterDecisionChange(runtime.db, principal, updated);
+      });
+      await afterDecisionChange(tx, principal, next);
+      return next;
+    });
     return { decision: publicDecision(updated) };
   }
 
