@@ -13,6 +13,8 @@ function makeState({
     proof?: string;
     status?: string;
     parent_outcome_id?: string;
+    watch_paths?: unknown[];
+    watchPaths?: unknown[];
   }>;
 }) {
   return {
@@ -354,5 +356,72 @@ describe('state map outcomes', () => {
     );
     expect(within(root).queryByTestId('state-map-outcome-parent')).toBeNull();
     expect(root).not.toHaveTextContent('Parent:');
+  });
+
+  it('shows watch paths beside each outcome on /map with no open PRs, including a repo-wide entry and omitting a missing list', async () => {
+    renderMap(
+      makeState({
+        outcomes: [
+          {
+            id: 'O-ADMIN',
+            observable: 'Admin map shows watched scope before claim.',
+            proof: 'Org Engineer sees watched paths on the real Admin UI before merge.',
+            status: 'active',
+            watch_paths: [
+              { prefix: '', github_repo_id: 5252, repo_full_name: 'simnova/intent-means' },
+              {
+                prefix: 'apps/admin/',
+                github_repo_id: 5252,
+                repo_full_name: 'simnova/intent-means',
+              },
+              { prefix: 'apps/admin/', github_repo_id: 9999, repo_full_name: 'other/repo' },
+            ],
+          },
+          {
+            id: 'O-OPS',
+            observable: 'Operations outcome has no declared watch paths.',
+            proof: 'Operations proof remains visible.',
+          },
+        ],
+      }),
+    );
+
+    const card = await screen.findByTestId('state-map-outcomes');
+    const items = within(card).getAllByTestId('state-map-outcome');
+    expect(items).toHaveLength(2);
+    const [admin, ops] = items as [HTMLElement, HTMLElement];
+
+    // Proof and status preserved.
+    expect(within(admin).getByTestId('state-map-outcome-status')).toHaveTextContent(
+      'Status: active',
+    );
+    expect(within(admin).getByTestId('state-map-outcome-proof')).toHaveTextContent(
+      'REQUIRED PROOF',
+    );
+    expect(within(admin).getByTestId('state-map-outcome-proof')).toHaveTextContent(
+      'Org Engineer sees watched paths on the real Admin UI before merge.',
+    );
+    expect(within(ops).queryByTestId('state-map-outcome-status')).toBeNull();
+    expect(within(ops).getByTestId('state-map-outcome-proof')).toHaveTextContent('REQUIRED PROOF');
+
+    // Repo-wide empty prefix renders as all paths, named by repo.
+    const adminPaths = within(admin).getAllByTestId('state-map-outcome-watch-path');
+    expect(adminPaths.map((el) => el.textContent)).toEqual([
+      'Watch path: simnova/intent-means · all paths',
+      'Watch path: simnova/intent-means · apps/admin/',
+      'Watch path: other/repo · apps/admin/',
+    ]);
+
+    // Identical prefixes in different repos are distinguished by name/ID.
+    expect(adminPaths[1]).toHaveTextContent('simnova/intent-means · apps/admin/');
+    expect(adminPaths[2]).toHaveTextContent('other/repo · apps/admin/');
+    expect(adminPaths[1]?.textContent).not.toEqual(adminPaths[2]?.textContent);
+
+    // Missing/omitted list renders nothing and implies no unrestricted access.
+    expect(within(ops).queryByTestId('state-map-outcome-watch-paths')).toBeNull();
+    expect(within(ops).queryByTestId('state-map-outcome-watch-path')).toBeNull();
+    expect(ops).not.toHaveTextContent('Watch path');
+    expect(ops).not.toHaveTextContent('all paths');
+    expect(ops).not.toHaveTextContent('unrestricted');
   });
 });

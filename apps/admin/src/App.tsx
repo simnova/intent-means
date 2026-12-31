@@ -208,18 +208,23 @@ function watchPathLabel(entry: unknown, repoNames: ReadonlyMap<number, string>):
   const row = entry as Record<string, unknown>;
   const rawPrefix = row.prefix;
   const prefix = typeof rawPrefix === 'string' ? rawPrefix.trim() : null;
-  const repoId = row.github_repo_id;
-  const hasRepoId = typeof repoId === 'number' && Number.isFinite(repoId);
+  const rawRepoId = row.github_repo_id ?? row.githubRepoId;
+  const repoId = typeof rawRepoId === 'number' && Number.isFinite(rawRepoId) ? rawRepoId : null;
+  const hasRepoId = repoId !== null;
+  const rawRepoName = row.repo_full_name ?? row.repoFullName;
+  const repoNameFromEntry =
+    typeof rawRepoName === 'string' && rawRepoName.trim().length > 0 ? rawRepoName.trim() : null;
+  const repoLabel = hasRepoId
+    ? (repoNames.get(repoId) ?? repoNameFromEntry ?? `GitHub repository ${repoId}`)
+    : repoNameFromEntry;
   if (prefix === '') {
-    return hasRepoId
-      ? `${repoNames.get(repoId) ?? `GitHub repository ${repoId}`} · all paths`
-      : null;
+    return repoLabel !== null ? `${repoLabel} · all paths` : null;
   }
   if (prefix === null) {
     return null;
   }
-  if (hasRepoId) {
-    return `${repoNames.get(repoId) ?? `GitHub repository ${repoId}`} · ${prefix}`;
+  if (repoLabel !== null) {
+    return `${repoLabel} · ${prefix}`;
   }
   return prefix;
 }
@@ -453,6 +458,28 @@ function MapPage({ state }: { state: ConsoleState | null }) {
                 typeof outcome.parent_outcome_id === 'string'
                   ? outcome.parent_outcome_id.trim()
                   : '';
+              const watchPathsRaw = Array.isArray(outcome.watch_paths)
+                ? outcome.watch_paths
+                : Array.isArray(outcome.watchPaths)
+                  ? outcome.watchPaths
+                  : null;
+              const repoNames = new Map<number, string>();
+              for (const pr of state?.pull_requests ?? []) {
+                const name = pr.repo_full_name?.trim();
+                if (name && !repoNames.has(pr.github_repo_id)) {
+                  repoNames.set(pr.github_repo_id, name);
+                }
+              }
+              const watchPaths =
+                watchPathsRaw && watchPathsRaw.length > 0
+                  ? [
+                      ...new Set(
+                        watchPathsRaw
+                          .map((entry) => watchPathLabel(entry, repoNames))
+                          .filter((label): label is string => label !== null),
+                      ),
+                    ]
+                  : [];
               return (
                 <li key={outcome.id} data-testid="state-map-outcome">
                   <strong>{outcome.id}</strong> {outcome.observable}
@@ -461,6 +488,15 @@ function MapPage({ state }: { state: ConsoleState | null }) {
                   ) : null}
                   {parentOutcomeId ? (
                     <div data-testid="state-map-outcome-parent">Parent: {parentOutcomeId}</div>
+                  ) : null}
+                  {watchPaths.length > 0 ? (
+                    <div data-testid="state-map-outcome-watch-paths">
+                      {watchPaths.map((label) => (
+                        <p key={label} data-testid="state-map-outcome-watch-path">
+                          Watch path: {label}
+                        </p>
+                      ))}
+                    </div>
                   ) : null}
                   {proof ? (
                     <div data-testid="state-map-outcome-proof">
