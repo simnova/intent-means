@@ -231,4 +231,210 @@ describe('issued token lifetime', () => {
     expect(screen.queryByText('SYNTHETIC_TOKEN_3')).not.toBeInTheDocument();
     expect(screen.queryByTestId('admin-project-error')).not.toBeInTheDocument();
   });
+
+  it('clears the issued panel only when the matching token revocation is confirmed', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    let issueAttempts = 0;
+    let failNextTokensRefresh = false;
+    let rejectNextRevoke = false;
+    let deferRevokeId: string | null = null;
+    let resolveDeferredRevoke: (() => void) | undefined;
+    const issuedRecords: Array<{
+      id: string;
+      principal_id: string;
+      github_login: string;
+      status: 'active' | 'revoked';
+    }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'owner', github_user_id: 1 },
+          });
+        }
+        if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+        if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+          return json({
+            projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
+            pending_invites: [],
+          });
+        }
+        if (url.endsWith('/members') && method === 'GET') {
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            members: [
+              {
+                principal_id: 'own_1',
+                project_id: 'prj_demo',
+                role: 'owner',
+                github_user_id: 1,
+                github_login: 'owner',
+                frozen_at: null,
+                revoked_at: null,
+                status: 'active',
+              },
+              ...members,
+            ],
+          });
+        }
+        if (url.endsWith('/tokens') && method === 'GET') {
+          if (failNextTokensRefresh) {
+            failNextTokensRefresh = false;
+            return json({ message: 'tokens refresh failed' }, 500);
+          }
+          return json({
+            project_id: 'prj_demo',
+            viewer_role: 'owner',
+            tokens: issuedRecords.map((record) => ({
+              id: record.id,
+              principal_id: record.principal_id,
+              project_id: 'prj_demo',
+              principal_role: 'worker',
+              github_login: record.github_login,
+              github_user_id: record.principal_id === 'mem_b' ? 3 : 2,
+              expires_at: '2027-01-01T00:00:00Z',
+              revoked_at: record.status === 'revoked' ? '2026-12-31T00:00:00Z' : null,
+              status: record.status,
+            })),
+          });
+        }
+        if (url.endsWith('/tokens') && method === 'POST') {
+          issueAttempts += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { principal_id?: string };
+          const principalId = body.principal_id ?? 'mem_a';
+          const member = members.find((m) => m.principal_id === principalId);
+          const token = `SYNTHETIC_TOKEN_${issueAttempts}`;
+          const id = `tok_${issueAttempts}`;
+          issuedRecords.push({
+            id,
+            principal_id: principalId,
+            github_login: member?.github_login ?? 'unknown',
+            status: 'active',
+          });
+          return json({
+            token,
+            token_record: {
+              id,
+              project_id: 'prj_demo',
+              principal_id: principalId,
+              principal_role: 'worker',
+              github_login: member?.github_login ?? 'unknown',
+              github_user_id: member?.github_user_id ?? 2,
+              expires_at: '2027-01-01T00:00:00Z',
+              revoked_at: null,
+              status: 'active',
+            },
+            warning: 'This token is shown only once. Copy it now.',
+          });
+        }
+        const tokenRevokeMatch = url.match(/\/tokens\/(tok_\d+)$/);
+        if (tokenRevokeMatch && method === 'DELETE') {
+          const tokenId = tokenRevokeMatch[1];
+          if (deferRevokeId === tokenId) {
+            deferRevokeId = null;
+            await new Promise<void>((resolve) => {
+              resolveDeferredRevoke = resolve;
+            });
+          }
+          if (rejectNextRevoke) {
+            rejectNextRevoke = false;
+            return json({ message: 'revoke failed' }, 500);
+          }
+          const record = issuedRecords.find((r) => r.id === tokenId);
+          if (record) record.status = 'revoked';
+          return json({ ok: true });
+        }
+        if (url.endsWith('/invites') && method === 'GET') {
+          return json({ project_id: 'prj_demo', invites: [] });
+        }
+        return json({}, 404);
+      }),
+    );
+
+    openAdmin('/admin/projects/prj_demo');
+    const principalSelect = await screen.findByTestId('issue-token-principal');
+
+    // Issue token A (tok_1) and keep the panel visible.
+    await user.selectOptions(principalSelect, 'mem_a');
+    await user.click(screen.getByTestId('issue-token-submit'));
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
+
+    // A failed revoke keeps the panel.
+    rejectNextRevoke = true;
+    await user.click(await screen.findByTestId('revoke-token-tok_1'));
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent('revoke failed');
+    expect(screen.getByTestId('issued-token-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
+
+    // Revoking a different token for the same principal does not hide this panel.
+    // Issue another token for A (tok_2) so tok_1 is a different token for same principal.
+    await user.selectOptions(principalSelect, 'mem_a');
+    await user.click(screen.getByTestId('issue-token-submit'));
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_2');
+    // Revoke old tok_1 (different token, same principal) while tok_2 panel is shown.
+    await user.click(await screen.findByTestId('revoke-token-tok_1'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('revoke-token-tok_1')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('issued-token-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_2');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
+
+    // An older revoke completing after replacement cannot hide a newer token.
+    // Start revoking tok_2 (current panel) but defer it.
+    deferRevokeId = 'tok_2';
+    await user.click(screen.getByTestId('revoke-token-tok_2'));
+    await waitFor(() => {
+      expect(resolveDeferredRevoke).toBeTypeOf('function');
+    });
+    // While tok_2 revoke is in flight, issue tok_3 for B (replacement panel).
+    await user.selectOptions(principalSelect, 'mem_b');
+    await user.click(screen.getByTestId('issue-token-submit'));
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_3');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_b');
+    // Complete the older revoke (tok_2). It must NOT hide tok_3.
+    const resolveRevoke = resolveDeferredRevoke;
+    resolveRevoke?.();
+    await waitFor(() => {
+      expect(screen.queryByTestId('revoke-token-tok_2')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('issued-token-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_3');
+    expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_b');
+
+    // Confirmed matching revocation clears the panel before refresh, even if refresh fails.
+    failNextTokensRefresh = true;
+    await user.click(screen.getByTestId('revoke-token-tok_3'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('issued-token-panel')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('issued-token-recipient')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('issued-token-value')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('copy-issued-token')).not.toBeInTheDocument();
+    expect(screen.queryByText('SYNTHETIC_TOKEN_3')).not.toBeInTheDocument();
+    // Refresh failed (tokens GET returned 500) — the error is surfaced, but panel stayed cleared.
+    expect(await screen.findByTestId('tokens-owner-only')).toHaveTextContent(
+      'tokens refresh failed',
+    );
+
+    // Clipboard was never used in this test but the handler is unchanged (sanity: copy still works when panel exists).
+    expect(writeText).not.toHaveBeenCalled();
+  });
 });

@@ -452,6 +452,7 @@ export function AdminProjectPage({
   const [invitesError, setInvitesError] = useState<string | null>(null);
   const [tokensError, setTokensError] = useState<string | null>(null);
   const [issuedToken, setIssuedToken] = useState<{
+    tokenId: string;
     token: string;
     warning: string;
     principalId: string;
@@ -675,6 +676,7 @@ export function AdminProjectPage({
       inventoryReadRef.current += 1;
       if (stillSelected()) {
         setIssuedToken({
+          tokenId: result.token_record.id,
           token: result.token,
           warning: result.warning,
           principalId: recipientPrincipalId,
@@ -711,6 +713,7 @@ export function AdminProjectPage({
               : t,
           ),
         );
+        setIssuedToken((current) => (current?.tokenId === tokenId ? null : current));
       }
       await load();
     } catch (e) {
