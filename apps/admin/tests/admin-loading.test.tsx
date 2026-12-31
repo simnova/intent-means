@@ -292,7 +292,7 @@ describe('AdminPage loading states', () => {
           }
           if (url.endsWith('/api/ui/admin/projects')) {
             projectsCalls += 1;
-            if (projectsCalls === 1) {
+            if (projectsCalls <= 2) {
               return json({
                 projects: [demoProject],
                 pending_invites: [pendingInvite, { ...pendingInvite, id: 'inv_2' }],
@@ -348,7 +348,7 @@ describe('AdminPage loading states', () => {
         expect(screen.queryByTestId('pending-invite-inv_1')).not.toBeInTheDocument();
       });
       expect(screen.getByText('No pending invites.')).toBeInTheDocument();
-      expect(projectsCalls).toBe(2);
+      expect(projectsCalls).toBe(3);
     },
   );
 });
