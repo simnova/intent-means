@@ -54,7 +54,10 @@ function parseScopeInput(value: string): string[] {
     .filter(Boolean);
 }
 
-function closerScopeText(invite: AdminInvite): string {
+function closerScopeText(
+  invite: Pick<AdminInvite, 'role' | 'closer_scope'>,
+  unavailable = 'No scope',
+): string {
   if (invite.role !== 'delegated_closer') return '—';
   const rawConstraintIds = invite.closer_scope?.constraint_ids;
   const rawSurfaces = invite.closer_scope?.surfaces;
@@ -64,7 +67,7 @@ function closerScopeText(invite: AdminInvite): string {
   const surfaces = Array.isArray(rawSurfaces)
     ? rawSurfaces.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)
     : [];
-  if (constraintIds.length === 0 && surfaces.length === 0) return 'No scope';
+  if (constraintIds.length === 0 && surfaces.length === 0) return unavailable;
   const parts: string[] = [];
   if (constraintIds.length > 0) parts.push(`Constraints: ${constraintIds.join(', ')}`);
   if (surfaces.length > 0) parts.push(`Surfaces: ${surfaces.join(', ')}`);
@@ -337,6 +340,11 @@ export function AdminPage({
                       </td>
                       <td>
                         <RoleLabel role={inv.role} />
+                        {inv.role === 'delegated_closer' && (
+                          <div className="mono pending-invite-scope">
+                            {closerScopeText(inv, 'Scope unavailable')}
+                          </div>
+                        )}
                       </td>
                       <td className="mono">{inv.github_login}</td>
                       <td className="mono" data-testid={`pending-invite-invited-by-${inv.id}`}>

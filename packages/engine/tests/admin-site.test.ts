@@ -84,7 +84,44 @@ describe('admin site engine', () => {
       github_login: 'worker',
       github_user_id: 2,
       role: 'worker',
+      closer_scope: null,
     });
+  });
+
+  it('returns each pending closer scope only to its invitee', async () => {
+    const invitee = { githubUserId: 42, login: 'reviewer', oauthToken: 'oauth-reviewer' };
+    github.seedUser(invitee.oauthToken, { id: invitee.githubUserId, login: invitee.login });
+    const second = await handleHttpTool(
+      runtime,
+      'create_project',
+      { name: 'Beta', profile: DEFAULT_PROFILE, github_oauth_token: 'oauth-owner' },
+      new Headers(),
+    );
+    const secondId = (second.body as { project_id: string }).project_id;
+    const expected = [];
+    for (const [id, scope] of [
+      [projectId, { constraint_ids: ['C-1', 'C-2'], surfaces: ['owner_review'] }],
+      [secondId, { constraint_ids: ['C-3'], surfaces: ['device', 'lab'] }],
+    ] as const) {
+      const owner = await requireProjectOwner(runtime.db, ownerSession, id);
+      const invite = await createInvite(runtime.db, {
+        projectId: id,
+        invitedBy: owner.principalId,
+        role: 'delegated_closer',
+        closerScope: scope,
+        githubLogin: invitee.login,
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      });
+      expected.push(
+        expect.objectContaining({ id: invite.id, project_id: id, closer_scope: scope }),
+      );
+    }
+
+    const { pending_invites } = await listAdminProjects(runtime.db, invitee);
+    expect(pending_invites).toHaveLength(2);
+    expect(pending_invites).toEqual(expect.arrayContaining(expected));
+    expect((await listAdminProjects(runtime.db, outsiderSession)).pending_invites).toEqual([]);
   });
 
   it('owner can list/revoke members but cannot revoke last owner', async () => {

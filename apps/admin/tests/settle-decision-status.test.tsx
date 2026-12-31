@@ -184,6 +184,7 @@ describe('Settle page decision status', () => {
         winner_id: 'D-1:opt-2',
         result: 'pass',
         rationale: 'Sealed on a headset-worn verdict.',
+        head_sha: PROVEN_SHA,
       },
       contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
     });
@@ -193,10 +194,91 @@ describe('Settle page decision status', () => {
     expect(diff).not.toHaveTextContent('→');
     expect(diff).not.toHaveTextContent('Active Cage Match');
     expect(diff).toHaveTextContent('Human proof seal: Sealed');
-    expect(screen.getAllByTestId('struck-verdict-stamp')).toHaveLength(1);
+    const stamp = screen.getByTestId('struck-verdict-stamp');
+    expect(stamp).toHaveTextContent('SEALED · HUMAN VERDICT');
+    expect(stamp).toHaveTextContent('D-1:opt-2');
+    expect(stamp).toHaveTextContent(`SHA ${PROVEN_SHA.slice(0, 7)}`);
+    expect(screen.getByTestId('review-surface-unspecified')).toHaveTextContent(
+      'HUMAN VERDICT · SURFACE UNSPECIFIED',
+    );
     expect(screen.queryByTestId('unsealed-socket')).toBeNull();
     expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
     expect(await screen.findByTestId('charter-recorded')).toHaveTextContent('D-1 recorded');
+  });
+
+  it('shows a certified Decision without a verdict head_sha as unavailable, not sealed', async () => {
+    consoleState = stateWith({
+      status: 'certified',
+      verdict: {
+        winner_id: 'D-1:opt-2',
+        result: 'pass',
+        rationale: 'Sealed on a headset-worn verdict.',
+      },
+      contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
+    });
+    openAdmin('/owner/settle');
+    const diff = await screen.findByTestId('settlement-diff');
+    expect(diff).toHaveTextContent('Decision status: Certified Means');
+    expect(diff).not.toHaveTextContent('Human proof seal: Sealed');
+    expect(screen.getByTestId('verdict-sha-unavailable')).toHaveTextContent(
+      'Reviewed SHA is unavailable.',
+    );
+    expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(screen.queryByTestId('unsealed-socket')).toBeNull();
+    expect(screen.getByTestId('confirm-record-charter')).toBeDisabled();
+    expect(await screen.findByTestId('charter-recorded')).toHaveTextContent('D-1 recorded');
+  });
+
+  it('shows a web_reviewed certified verdict as not headset-worn with its SHA', async () => {
+    consoleState = stateWith({
+      status: 'certified',
+      verdict: {
+        winner_id: 'D-1:opt-2',
+        result: 'pass',
+        rationale: 'Reviewed in browser.',
+        head_sha: PROVEN_SHA,
+        review_surface: 'web_reviewed',
+      },
+      contenders: [contender(1, 'fail'), contender(2, 'pass', true)],
+    });
+    openAdmin('/owner/settle');
+    const stamp = await screen.findByTestId('struck-verdict-stamp');
+    expect(stamp).toHaveTextContent('WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)');
+    expect(stamp).toHaveTextContent('D-1:opt-2');
+    expect(stamp).toHaveTextContent(`SHA ${PROVEN_SHA.slice(0, 7)}`);
+    expect(screen.getByTestId('review-surface-web-reviewed')).toHaveTextContent(
+      'WEB-REVIEWED VERDICT · BROWSER ONLY — NOT HEADSET-WORN',
+    );
+  });
+
+  it('shows the ready-to-settle target SHA and review surface on the stamp', async () => {
+    consoleState = stateWith({
+      status: 'awaiting_real_surface',
+      proof_attached: true,
+      settle_unlocked: true,
+      settleable_contender_id: 'D-1:opt-2',
+      verified_head_sha: PROVEN_SHA,
+      contenders: [
+        contender(1, 'fail'),
+        {
+          ...contender(2, 'pass', true),
+          human_verdict: {
+            result: 'pass',
+            head_sha: PROVEN_SHA,
+            summary: 'verdict 2',
+            review_surface: 'web_reviewed',
+          },
+        },
+      ],
+    });
+    openAdmin('/owner/settle');
+    const stamp = await screen.findByTestId('struck-verdict-stamp');
+    expect(stamp).toHaveTextContent('WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)');
+    expect(stamp).toHaveTextContent('D-1:opt-2');
+    expect(stamp).toHaveTextContent(`SHA ${PROVEN_SHA.slice(0, 7)}`);
+    expect(screen.getByTestId('review-surface-web-reviewed')).toHaveTextContent(
+      'WEB-REVIEWED VERDICT · BROWSER ONLY — NOT HEADSET-WORN',
+    );
   });
 
   it('shows a retired Decision and its recorded fail verdict as plain text', async () => {

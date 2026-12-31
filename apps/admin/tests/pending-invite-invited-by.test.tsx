@@ -47,7 +47,7 @@ const invites = [
   },
 ];
 
-function installFetch() {
+function installFetch(pendingInvites: unknown[] = invites) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL) => {
@@ -62,16 +62,43 @@ function installFetch() {
       }
       if (url.includes('/api/dev/bootstrap')) return json({}, 404);
       if (url.endsWith('/api/ui/admin/projects')) {
-        return json({ projects: [], pending_invites: invites });
+        return json({ projects: [], pending_invites: pendingInvites });
       }
       return json({}, 404);
     }),
   );
 }
 
-describe('pending invite sender identity', () => {
+describe('personal pending invites', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('keeps review scope with the matching role before a decision', async () => {
+    const alpha = { constraint_ids: ['C-1', 'C-2'], surfaces: ['owner_review'] };
+    const beta = { constraint_ids: ['C-3'], surfaces: ['device', 'lab'] };
+    installFetch([
+      { ...invites[0], role: 'delegated_closer', closer_scope: alpha },
+      { ...invites[1], closer_scope: beta },
+      { ...invites[2], closer_scope: alpha },
+      { ...invites[1], id: 'missing', closer_scope: null },
+    ]);
+    openAdmin('/admin');
+
+    const first = await screen.findByTestId('pending-invite-inv_from_alpha');
+    const second = screen.getByTestId('pending-invite-inv_from_beta');
+    expect(within(first).getAllByRole('cell')[1]).toHaveTextContent(
+      'Constraints: C-1, C-2 · Surfaces: owner_review',
+    );
+    expect(first).not.toHaveTextContent('C-3');
+    expect(within(second).getAllByRole('cell')[1]).toHaveTextContent(
+      'Constraints: C-3 · Surfaces: device, lab',
+    );
+    expect(second).not.toHaveTextContent('C-1');
+    expect(screen.getByTestId('pending-invite-missing')).toHaveTextContent('Scope unavailable');
+    expect(screen.getByTestId('pending-invite-inv_missing_sender')).not.toHaveTextContent(
+      /Constraints:|Surfaces:|Scope unavailable/,
+    );
   });
 
   it('shows the inviter principal ID and recipient login for each invite before a decision', async () => {
