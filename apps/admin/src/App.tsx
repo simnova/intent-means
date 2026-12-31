@@ -293,16 +293,27 @@ function brandProvenanceGroups(state: ConsoleState) {
       <div key={repoId} data-testid="brand-provenance-repo">
         <p>{repo ? pullRequestRepoLabel(repo) : `GitHub repository ${repoId}`}</p>
         {prs.map((pr) => (
-          <div key={`${repoId}:${pr.pr_number}:${pr.head_sha}`} data-testid="brand-provenance-pr">
+          <div
+            key={`${repoId}:${pr.pr_number}:${pr.head_sha}`}
+            data-testid="brand-provenance-pr"
+            data-evaluation-pending={pr.evaluation_pending ? 'true' : 'false'}
+          >
             <p>
               PR #{pr.pr_number} · head {pr.head_sha}
+              {pr.evaluation_pending ? ' · evaluation pending — provisional' : ''}
             </p>
             {pr.triggered_constraints.map((constraint) => (
-              <BrandConstraintProvenance
+              <div
                 key={constraint.id}
-                constraint={constraint}
-                repoNames={repoNames}
-              />
+                data-testid="brand-provenance-constraint-entry"
+                data-touched={constraint.touched ? 'true' : 'false'}
+              >
+                <p>
+                  {constraint.touched ? 'touched for this head' : 'untouched for this head'}
+                  {pr.evaluation_pending ? ' · provisional' : ''}
+                </p>
+                <BrandConstraintProvenance constraint={constraint} repoNames={repoNames} />
+              </div>
             ))}
           </div>
         ))}
