@@ -5,6 +5,7 @@ import {
   createUiSession,
   handleHttpTool,
   issueTokenForPrincipal,
+  listAdminProjects,
   listInvites,
   listTokens,
   type Runtime,
@@ -146,6 +147,129 @@ describe('admin hardening', () => {
       );
       expect(revoked.status).toBe(200);
       expect(revoked.body).toMatchObject({ principal_id: workerBody.principal_id, revoked: true });
+    });
+  });
+
+  describe('revoke_principal invite revocation', () => {
+    it('revokes pending invites created by the revoked owner and leaves others unchanged', async () => {
+      github.seedUser('oauth-user4', { id: 4, login: 'user4' });
+
+      // Create second owner (B) so A can revoke B.
+      const createdB = await handleHttpTool(
+        runtime,
+        'create_principal',
+        { role: 'owner', github_user_id: 99 },
+        ownerHeaders(ownerToken),
+      );
+      expect(createdB.status).toBe(200);
+      const ownerB = createdB.body as { principal_id: string; token: string };
+
+      // B invites worker (C) - pending invite that should be revoked.
+      const inviteC = await createInvite(runtime.db, {
+        projectId,
+        invitedBy: ownerB.principal_id,
+        role: 'worker',
+        githubLogin: 'worker',
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      });
+
+      // B invites user4 and user4 accepts - accepted invite must remain unchanged.
+      const inviteAccepted = await createInvite(runtime.db, {
+        projectId,
+        invitedBy: ownerB.principal_id,
+        role: 'worker',
+        githubLogin: 'user4',
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      });
+      const accepted = await acceptInvite(
+        runtime.db,
+        { githubUserId: 4, login: 'user4', oauthToken: 'oauth-user4' },
+        inviteAccepted.id,
+      );
+      expect(accepted.invite.status).toBe('accepted');
+
+      // A invites closer - pending invite from another owner, must remain unchanged.
+      const inviteOtherOwner = await createInvite(runtime.db, {
+        projectId,
+        invitedBy: ownerPrincipalId,
+        role: 'worker',
+        githubLogin: 'closer',
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      });
+
+      // Revoke B via the tool (MCP path).
+      const revoked = await handleHttpTool(
+        runtime,
+        'revoke_principal',
+        { principal_id: ownerB.principal_id },
+        ownerHeaders(ownerToken),
+      );
+      expect(revoked.status).toBe(200);
+      expect(revoked.body).toMatchObject({ principal_id: ownerB.principal_id, revoked: true });
+
+      const invitesAfterRevoke = await listInvites(runtime.db, projectId);
+
+      // B's pending invite to C is revoked.
+      const cRow = invitesAfterRevoke.find((i) => i.id === inviteC.id);
+      expect(cRow?.status).toBe('revoked');
+      expect(cRow?.revoked_at).not.toBeNull();
+
+      // C no longer sees it in pending invites.
+      const cProjects = await listAdminProjects(runtime.db, {
+        githubUserId: 2,
+        login: 'worker',
+        oauthToken: 'oauth-worker',
+      });
+      expect(cProjects.pending_invites.find((i) => i.id === inviteC.id)).toBeUndefined();
+
+      // A can create a new invite for C.
+      const reinvite = await createInvite(runtime.db, {
+        projectId,
+        invitedBy: ownerPrincipalId,
+        role: 'worker',
+        githubLogin: 'worker',
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      });
+      expect(reinvite.status).toBe('pending');
+
+      // Accepted invite from B is unchanged.
+      const acceptedAfter = invitesAfterRevoke.find((i) => i.id === inviteAccepted.id);
+      expect(acceptedAfter?.status).toBe('accepted');
+      expect(acceptedAfter?.revoked_at).toBeNull();
+
+      // Pending invite from other owner (A) is unchanged.
+      const otherOwnerAfter = invitesAfterRevoke.find((i) => i.id === inviteOtherOwner.id);
+      expect(otherOwnerAfter?.status).toBe('pending');
+      expect(otherOwnerAfter?.revoked_at).toBeNull();
+    });
+
+    it('rejected last-owner revoke does not change pending invites', async () => {
+      const invite = await createInvite(runtime.db, {
+        projectId,
+        invitedBy: ownerPrincipalId,
+        role: 'worker',
+        githubLogin: 'worker',
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      });
+      expect(invite.status).toBe('pending');
+
+      const result = await handleHttpTool(
+        runtime,
+        'revoke_principal',
+        { principal_id: ownerPrincipalId },
+        ownerHeaders(ownerToken),
+      );
+      expect(result.status).toBe(422);
+
+      const invites = await listInvites(runtime.db, projectId);
+      const row = invites.find((i) => i.id === invite.id);
+      expect(row?.status).toBe('pending');
+      expect(row?.revoked_at).toBeNull();
     });
   });
 

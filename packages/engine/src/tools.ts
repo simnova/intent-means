@@ -845,6 +845,12 @@ async function revokePrincipal(
       `UPDATE tokens SET revoked_at = now() WHERE project_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
       [principal.projectId, principalId],
     );
+    // Revoke pending invites created by the removed principal (same rule as revokeMember).
+    await tx.query(
+      `UPDATE project_invites SET revoked_at = now()
+       WHERE project_id = $1 AND invited_by = $2 AND accepted_at IS NULL AND revoked_at IS NULL`,
+      [principal.projectId, principalId],
+    );
     await tx.query(
       `UPDATE branch_scopes SET closed_at = now(), closed_by_pr = NULL
        WHERE project_id = $1 AND holder_id = $2 AND closed_at IS NULL`,
