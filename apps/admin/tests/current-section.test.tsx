@@ -1,4 +1,5 @@
-import { screen, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
 
@@ -41,6 +42,9 @@ beforeEach(() => {
           projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
           pending_invites: [],
         });
+      }
+      if (url.endsWith('/api/ui/admin/projects/prj_intentmeans/console')) {
+        return json({ ...consoleState, project: { id: 'prj_intentmeans', name: 'IntentMeans' } });
       }
       if (url.includes('/api/ui/admin/projects/prj_demo/members')) {
         return json({
@@ -85,6 +89,32 @@ function currentLinks() {
 }
 
 describe('current section navigation', () => {
+  it('marks only State map on a member deep link and after Back', async () => {
+    const user = userEvent.setup();
+    openAdmin('/map/?project=prj_intentmeans');
+
+    const expectMap = async () => {
+      await screen.findByText('Demo purpose');
+      expect(document.title).toBe('IntentMeans · State map');
+      expect(window.location.search).toBe('?project=prj_intentmeans');
+      expect(currentLinks()).toEqual([screen.getByRole('link', { name: 'State map' })]);
+    };
+    await expectMap();
+
+    const brand = screen.getByRole('link', { name: 'Brand' });
+    await user.click(brand);
+    await waitFor(() => expect(currentLinks()).toEqual([brand]));
+
+    act(() => window.history.back());
+    await expectMap();
+  });
+
+  it('marks no link on an unknown path', async () => {
+    openAdmin('/unknown/');
+    await screen.findByRole('navigation', { name: 'Admin screens' });
+    expect(currentLinks()).toEqual([]);
+  });
+
   it('marks Admin as the only current link on a project detail route', async () => {
     openAdmin('/admin/projects/prj_demo');
 
