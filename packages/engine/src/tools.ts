@@ -75,7 +75,7 @@ import {
   registerAgentPersona,
 } from './personas.js';
 import { loadProjectRepoHealth, refreshDefaultBranchProtection } from './repo-health.js';
-import { pathLookupFor, type Runtime } from './runtime.js';
+import { pathLookupFor, type Runtime, toleratesMissingWatchPaths } from './runtime.js';
 import { getTastingFlight } from './tasting.js';
 
 const TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -1938,11 +1938,7 @@ export async function recordEvidence(
       try {
         const tree = await pathTreeSha(githubRepoId, headSha, constraint.watch_paths, lookup);
         if (tree.allMissing) {
-          if (
-            process.env.INTENTMEANS_LOCAL_GITHUB_FAKE === '1' ||
-            process.env.INTENTMEANS_USE_PGLITE === '1' ||
-            process.env.INTENTMEANS_DEV_UI === '1'
-          ) {
+          if (toleratesMissingWatchPaths()) {
             watchTreeSha = null;
           } else {
             throw new IntentMeansError(

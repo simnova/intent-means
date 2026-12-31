@@ -34,7 +34,7 @@ import {
   rowProfile,
 } from './json.js';
 import { isLegacyNullReviewSurface, reviewSurfaceLegacyCutoffMs } from './review-surface.js';
-import { pathLookupFor, type Runtime } from './runtime.js';
+import { pathLookupFor, type Runtime, toleratesMissingWatchPaths } from './runtime.js';
 
 type Json = Record<string, unknown>;
 
@@ -760,6 +760,14 @@ export async function selectWinner(
       asString(repo.repo_full_name),
     );
     const tree = await pathTreeSha(winner.github_repo_id, resolved, prefixes, lookup);
+    // A tree of only missing paths hashes the same at every commit that lacks
+    // them, so certifying it would let later unreviewed commits keep this verdict.
+    if (tree.allMissing && !toleratesMissingWatchPaths()) {
+      throw new IntentMeansError(
+        'ALL_WATCH_PATHS_MISSING',
+        `None of the certified paths exist at head_sha: ${prefixes.map((entry) => entry.prefix).join(', ')}`,
+      );
+    }
     const verdict = {
       winner_id: winnerId,
       github_repo_id: winner.github_repo_id,
