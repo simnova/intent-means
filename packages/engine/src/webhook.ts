@@ -482,6 +482,45 @@ export async function handleWebhook(
     }
   }
 
+  const newInstallationId = nestedNumber(payload, ['installation', 'id']);
+  const storedInstallationId = asNumber(repo.installation_id);
+  if (
+    githubRepoId !== null &&
+    typeof newInstallationId === 'number' &&
+    Number.isSafeInteger(newInstallationId) &&
+    newInstallationId > 0 &&
+    newInstallationId !== storedInstallationId
+  ) {
+    let owns = false;
+    try {
+      owns = await runtime.github.installationOwnsRepo(newInstallationId, githubRepoId);
+    } catch {
+      owns = false;
+    }
+    if (owns) {
+      await runtime.db.query(
+        `UPDATE project_repos
+         SET installation_id = $3
+         WHERE project_id = $1 AND github_repo_id = $2 AND archived_at IS NULL`,
+        [asString(repo.project_id), githubRepoId, newInstallationId],
+      );
+      await runtime.db.query(
+        `UPDATE pr_evaluations
+         SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+         WHERE project_id = $1 AND github_repo_id = $2 AND pr_state = 'open'`,
+        [asString(repo.project_id), githubRepoId],
+      );
+      // Merge groups have no closed state: wake only unfinished rows, never old settled ones.
+      await runtime.db.query(
+        `UPDATE merge_group_evaluations
+         SET needs_eval = true, eval_generation = eval_generation + 1, next_run_at = now()
+         WHERE project_id = $1 AND github_repo_id = $2 AND (needs_eval OR publish_pending)`,
+        [asString(repo.project_id), githubRepoId],
+      );
+      repo.installation_id = newInstallationId;
+    }
+  }
+
   const senderId = nestedNumber(payload, ['sender', 'id']) ?? 0;
   try {
     if (eventType === 'pull_request') {
