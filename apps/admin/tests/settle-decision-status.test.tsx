@@ -279,6 +279,72 @@ describe('Settle page decision status', () => {
     expect(screen.getByTestId('review-surface-web-reviewed')).toHaveTextContent(
       'WEB-REVIEWED VERDICT · BROWSER ONLY — NOT HEADSET-WORN',
     );
+    // Full reviewed SHA is selectable/wrapping and uses the proven target head SHA.
+    const disclosure = screen.getByTestId('sealed-reviewed-sha-disclosure');
+    expect(disclosure).toHaveTextContent('Full reviewed SHA');
+    const fullSha = screen.getByTestId('sealed-reviewed-sha');
+    expect(fullSha).toHaveTextContent(PROVEN_SHA);
+    expect(fullSha).toHaveStyle({ overflowWrap: 'anywhere', userSelect: 'all' });
+  });
+
+  it('shows only the selected full reviewed SHA when switching certified decisions sharing a 7-char prefix', async () => {
+    const SHA_A = '6ffe6eeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const SHA_B = '6ffe6eebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    expect(SHA_A.slice(0, 7)).toBe(SHA_B.slice(0, 7));
+
+    consoleState = {
+      project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
+      viewer: { principal_id: 'own_patrick', role: 'owner' },
+      intent: { purpose: 'Practice.', constraints: [] },
+      locked_constraints: [],
+      profile: PROFILE,
+      personas: [],
+      pull_requests: [],
+      decisions: [
+        decisionWith('D-1', {
+          status: 'certified',
+          verdict: {
+            winner_id: 'D-1:opt-2',
+            result: 'pass',
+            rationale: 'Certified A.',
+            head_sha: SHA_A,
+            review_surface: 'web_reviewed',
+          },
+          contenders: [contender(1, 'fail', false, 'D-1'), contender(2, 'pass', true, 'D-1')],
+        }),
+        decisionWith('D-2', {
+          status: 'certified',
+          verdict: {
+            winner_id: 'D-2:opt-2',
+            result: 'pass',
+            rationale: 'Certified B.',
+            head_sha: SHA_B,
+            review_surface: 'web_reviewed',
+          },
+          contenders: [contender(1, 'fail', false, 'D-2'), contender(2, 'pass', true, 'D-2')],
+        }),
+      ],
+      receipts: [],
+    };
+
+    const user = userEvent.setup();
+    openAdmin('/owner/settle');
+
+    const stampA = await screen.findByTestId('struck-verdict-stamp');
+    expect(stampA).toHaveTextContent(`SHA ${SHA_A.slice(0, 7)}`);
+    const fullShaA = screen.getByTestId('sealed-reviewed-sha');
+    expect(fullShaA).toHaveTextContent(SHA_A);
+    expect(fullShaA).toHaveStyle({ overflowWrap: 'anywhere', userSelect: 'all' });
+
+    await user.selectOptions(screen.getByTestId('settle-decision-picker'), 'D-2');
+
+    const stampB = await screen.findByTestId('struck-verdict-stamp');
+    expect(stampB).toHaveTextContent(`SHA ${SHA_B.slice(0, 7)}`);
+    const fullShaB = screen.getByTestId('sealed-reviewed-sha');
+    expect(fullShaB).toHaveTextContent(SHA_B);
+    expect(fullShaB).not.toHaveTextContent(SHA_A);
+    expect(screen.getAllByTestId('sealed-reviewed-sha')).toHaveLength(1);
+    expect(screen.getAllByTestId('sealed-reviewed-sha-disclosure')).toHaveLength(1);
   });
 
   it('shows a retired Decision and its recorded fail verdict as plain text', async () => {

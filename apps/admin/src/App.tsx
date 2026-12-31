@@ -2096,6 +2096,7 @@ function SettlePage({
   const verdictMeta = target
     ? `${target.contender.id} · SHA ${target.headSha.slice(0, 7)}`
     : `${decision?.verdict?.winner_id ?? decision?.id ?? ''} · SHA ${certifiedVerdictSha.slice(0, 7)}`;
+  const reviewedHeadSha = target ? target.headSha : certifiedVerdictSha;
   const rationale = target
     ? `Selected Contender ${target.number} (${target.contender.label}) on a passing human verdict at ${target.headSha.slice(0, 7)}.`
     : (decision?.verdict?.rationale ?? 'Certified by human verdict.');
@@ -2359,6 +2360,19 @@ function SettlePage({
                 ) : sealed ? (
                   <>
                     <StruckVerdictStamp title={verdictTitle} quote={rationale} meta={verdictMeta} />
+                    <div
+                      className="sealed-reviewed-sha-disclosure"
+                      data-testid="sealed-reviewed-sha-disclosure"
+                    >
+                      <div className="kicker">Full reviewed SHA</div>
+                      <div
+                        className="mono sealed-reviewed-sha"
+                        data-testid="sealed-reviewed-sha"
+                        style={{ overflowWrap: 'anywhere', userSelect: 'all' }}
+                      >
+                        {reviewedHeadSha}
+                      </div>
+                    </div>
                     <ReviewSurfaceBadge
                       reviewSurface={
                         verdictReviewSurface as
