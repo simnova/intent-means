@@ -500,7 +500,7 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           </ul>
         </div>
       ) : null}
-      <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
+      <BoundedContextMap contexts={state ? (state.bounded_contexts ?? []) : null} />
       {crossingPrs.length > 0 ? (
         <div className="card" data-testid="crossed-contexts" style={{ marginTop: 12 }}>
           <div className="kicker">PR SCOPE · CROSSED BOUNDED CONTEXTS</div>
@@ -1532,7 +1532,10 @@ function selectedDecision(decisions: ConsoleDecision[], selectedId: string | nul
 
 // Only open and awaiting_real_surface Decisions are open Cage Matches.
 // Settled ones must be named by their real status, never called open.
-function ownerHeading(decision: ConsoleDecision | undefined) {
+function ownerHeading(decision: ConsoleDecision | undefined, stateLoaded: boolean) {
+  if (!stateLoaded) {
+    return 'Cage Match decisions';
+  }
   if (!decision) {
     return 'No open Cage Match decisions';
   }
@@ -1736,7 +1739,8 @@ function OwnerPage({
   return (
     <section>
       <div className="kicker">PROJECT OWNER CONSOLE · CAGE MATCH</div>
-      <h1>{ownerHeading(decision)}</h1>
+      <h1>{ownerHeading(decision, state !== null)}</h1>
+      {state === null ? <p>Console state has not loaded yet.</p> : null}
       <p>
         Side-by-side CTA gating: hollow automated runs cannot unlock settlement until a struck human
         stamp drops the pin.
@@ -2275,8 +2279,8 @@ function SettlePage({
           </div>
         </div>
       ) : null}
-      <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
-      <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
+      <UbiquitousLanguageList terms={state ? (state.ubiquitous_language ?? []) : null} />
+      <BoundedContextMap contexts={state ? (state.bounded_contexts ?? []) : null} />
       <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
     </section>
   );

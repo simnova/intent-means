@@ -1,11 +1,13 @@
 import type { BoundedContextView, GlossaryTermView } from './api';
 
-export function BoundedContextMap({ contexts }: { contexts: BoundedContextView[] }) {
+export function BoundedContextMap({ contexts }: { contexts: BoundedContextView[] | null }) {
   return (
     <section className="card" data-testid="bounded-contexts" style={{ marginTop: 16 }}>
       <div className="kicker">BOUNDED CONTEXTS · INTENT-LAYER MAP</div>
       <h2>Human-owned context boundaries</h2>
-      {contexts.length === 0 ? (
+      {contexts === null ? (
+        <p>Console state has not loaded yet.</p>
+      ) : contexts.length === 0 ? (
         <p>No Bounded Contexts recorded for this project.</p>
       ) : (
         <div className="grid-2">
@@ -40,12 +42,14 @@ export function BoundedContextMap({ contexts }: { contexts: BoundedContextView[]
   );
 }
 
-export function UbiquitousLanguageList({ terms }: { terms: GlossaryTermView[] }) {
+export function UbiquitousLanguageList({ terms }: { terms: GlossaryTermView[] | null }) {
   return (
     <section className="card" data-testid="ubiquitous-language" style={{ marginTop: 16 }}>
       <div className="kicker">UBIQUITOUS LANGUAGE · CANONICAL GLOSSARY</div>
       <h2>Terms agents must keep distinct</h2>
-      {terms.length === 0 ? (
+      {terms === null ? (
+        <p>Console state has not loaded yet.</p>
+      ) : terms.length === 0 ? (
         <p>No glossary terms recorded for this project.</p>
       ) : (
         terms.map((term) => (
