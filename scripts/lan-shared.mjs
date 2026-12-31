@@ -139,3 +139,28 @@ export function sanitizeTerminal(value) {
   }
   return result;
 }
+
+/**
+ * The LAN server address, checked before anything uses it. A secret in the
+ * address would reach logs and proxies, and a query would be lost when request
+ * paths are added, so both are refused. The path may be a reverse-proxy prefix;
+ * it must not hold a secret. Errors never repeat the address.
+ */
+export function normalizeLanBaseUrl(value) {
+  let parsed;
+  try {
+    parsed = new URL(String(value));
+  } catch {
+    throw new Error('Invalid LAN server URL in configuration');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('LAN server URL must use http or https');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('LAN server URL must not contain credentials');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('LAN server URL must not contain a query or fragment');
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}

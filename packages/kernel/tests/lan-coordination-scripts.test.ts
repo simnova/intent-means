@@ -40,3 +40,9 @@ describe('scripts/lan-client-tasks-stalled.test.mjs', () => {
     runScriptSuite('scripts/lan-client-tasks-stalled.test.mjs');
   }, 120_000);
 });
+
+describe('scripts/lan-config.test.mjs', () => {
+  it('passes', () => {
+    runScriptSuite('scripts/lan-config.test.mjs');
+  }, 60_000);
+});

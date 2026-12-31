@@ -19,7 +19,7 @@ import {
   cursorStatePath,
   deliverAndAdvanceCursor,
   getSavedCursor,
-  readCursorState,
+  readSeqCursorState,
   resolveConfigDir,
 } from './lan-state.mjs';
 
@@ -276,7 +276,7 @@ async function main(argv, io = { out: console.log, err: console.error }) {
       agentId,
       scope,
     );
-    const state = readCursorState(statePath) ?? {};
+    const state = readSeqCursorState(statePath) ?? {};
     const savedSince = getSavedCursor(state);
     const explicitSince = optionalInt(opts, 'since');
     const full = Boolean(opts.full);

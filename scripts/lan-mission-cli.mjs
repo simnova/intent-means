@@ -9,7 +9,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { sanitizeTerminal } from './lan-shared.mjs';
+import { normalizeLanBaseUrl, sanitizeTerminal } from './lan-shared.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-mission-cli.mjs --config <node-config.json> brief --project <p> --task <id> [--text]
@@ -170,7 +170,7 @@ function loadConfig(values) {
     throw new Error(`Node config at ${configPath} missing token`);
   return {
     configPath,
-    serverUrl: String(serverUrlRaw).trim().replace(/\/+$/g, ''),
+    serverUrl: normalizeLanBaseUrl(serverUrlRaw.trim()),
     token,
     nodeId: typeof parsed.nodeId === 'string' ? parsed.nodeId : undefined,
     role: parsed.role === 'owner' || parsed.role === 'agent-worker' ? parsed.role : undefined,

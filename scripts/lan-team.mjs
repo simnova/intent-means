@@ -29,6 +29,7 @@ import { cpus, homedir, loadavg } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchUnreadMessages, markMessagesRead } from './lan-dm-shared.mjs';
+import { normalizeLanBaseUrl } from './lan-shared.mjs';
 import {
   buildMessagingSection,
   buildWakePrompt,
@@ -751,7 +752,7 @@ function readNodeConfig(configPath) {
 function createClient(kernel, configPath) {
   const { resolved, raw } = readNodeConfig(configPath);
   const client = new kernel.LanTeamClient({
-    serverUrl: raw.serverUrl,
+    serverUrl: normalizeLanBaseUrl(raw.serverUrl),
     nodeId: raw.nodeId,
     token: raw.token,
     tlsCertPem: raw.tlsCertPem,
