@@ -302,16 +302,22 @@ export async function mutateDecision(
     if (decision.status !== 'revisit_flagged') {
       throw new IntentMeansError('VALIDATION_ERROR', 'reopen requires status revisit_flagged');
     }
-    const updated = await casDecision(
-      runtime.db,
-      principal.projectId,
-      decisionId,
-      expectedVersion,
-      {
+    const updated = await runtime.db.transaction(async (tx) => {
+      const locked = await tx.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+        principal.projectId,
+      ]);
+      const project = locked[0];
+      if (!project) {
+        throw new IntentMeansError('NOT_FOUND', 'Unknown project');
+      }
+      const profile = rowProfile(project);
+      await assertOpenDecisionCapacity(tx, principal.projectId, profile);
+      const next = await casDecision(tx, principal.projectId, decisionId, expectedVersion, {
         status: 'open',
-      },
-    );
-    await afterDecisionChange(runtime.db, principal, updated);
+      });
+      await afterDecisionChange(tx, principal, next);
+      return next;
+    });
     return { decision: publicDecision(updated) };
   }
 
@@ -352,6 +358,21 @@ export async function mutateDecision(
   throw new IntentMeansError('VALIDATION_ERROR', `unknown decision action ${action}`);
 }
 
+async function assertOpenDecisionCapacity(
+  tx: SqlClient,
+  projectId: string,
+  profile: { attention_budget: { max_open_real_surface: number } },
+): Promise<void> {
+  const open = await tx.query(
+    `SELECT id FROM decisions
+     WHERE project_id = $1 AND status IN ('open', 'awaiting_real_surface')`,
+    [projectId],
+  );
+  if (open.length >= profile.attention_budget.max_open_real_surface) {
+    throw new IntentMeansError('WIP_CAP_EXCEEDED', 'max_open_real_surface exceeded');
+  }
+}
+
 async function openDecision(
   runtime: Runtime,
   principal: AuthPrincipal,
@@ -377,14 +398,7 @@ async function openDecision(
     if (!profile.surfaces.some((surface) => surface.id === surfaceId)) {
       throw new IntentMeansError('VALIDATION_ERROR', 'surface must exist in profile.surfaces');
     }
-    const open = await tx.query(
-      `SELECT id FROM decisions
-       WHERE project_id = $1 AND status IN ('open', 'awaiting_real_surface')`,
-      [principal.projectId],
-    );
-    if (open.length >= profile.attention_budget.max_open_real_surface) {
-      throw new IntentMeansError('WIP_CAP_EXCEEDED', 'max_open_real_surface exceeded');
-    }
+    await assertOpenDecisionCapacity(tx, principal.projectId, profile);
     const intent = await loadCurrentIntent(
       tx,
       principal.projectId,
