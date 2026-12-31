@@ -1883,6 +1883,7 @@ function OwnerPage({
         >
           <div className="kicker">
             {item.id} · {item.status}
+            {item.id === decision?.id ? <strong> · SELECTED</strong> : null}
           </div>
           <p>{item.question}</p>
           <div className="grid-2">
@@ -2114,7 +2115,7 @@ function OwnerPage({
           disabled={!decision || proofBlockedReason !== null || pendingDecisionId !== null}
           onClick={() => void requestHumanProof()}
         >
-          REQUEST HUMAN PROOF
+          REQUEST HUMAN PROOF{decision ? ` FOR ${decision.id}` : ''}
         </ThrowSwitch>
         {proofBlockedReason ? (
           <p style={{ alignSelf: 'center', margin: 0 }}>{proofBlockedReason}</p>
