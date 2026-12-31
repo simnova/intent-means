@@ -24,6 +24,12 @@ import { startLanTeamServer } from './lan-test-server.mjs';
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT = 'intent-means';
 
+// Git variables inherited from a hook would redirect the fixture commands, and
+// the supervisor's own, into the repository being committed to.
+const envWithoutGit = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')),
+);
+
 // Stands in for OpenCode: records how it was started. On the first run it records
 // progress like a real worker and completes its task.
 const FAKE_OPENCODE = `#!/usr/bin/env node
@@ -99,7 +105,7 @@ describe('team supervisor messaging', () => {
       harness: 'claude',
     });
 
-    const git = (...args) => execFileSync('git', args, { stdio: 'ignore' });
+    const git = (...args) => execFileSync('git', args, { env: envWithoutGit, stdio: 'ignore' });
     const origin = path.join(dir, 'origin.git');
     const repo = path.join(dir, 'repo');
     git('init', '-q', '--bare', '-b', 'main', origin);
@@ -146,7 +152,7 @@ describe('team supervisor messaging', () => {
       ],
       {
         env: {
-          ...process.env,
+          ...envWithoutGit,
           HOME: path.join(dir, 'home'),
           SCRIPTS: scriptsDir,
           RUNS: runs,
