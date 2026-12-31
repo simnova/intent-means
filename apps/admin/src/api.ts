@@ -82,6 +82,7 @@ export type ConsoleState = {
     repo_full_name: string;
     // True while the touched list may still change.
     evaluation_pending: boolean;
+    evaluation_error?: { message: string; attempts: number } | null;
     amber: boolean;
     cleared: boolean;
     human_verdict_attached: boolean;

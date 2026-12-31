@@ -248,6 +248,10 @@ export async function getConsoleState(
       path_group_limit: profile.scope_gate.amber_max_path_groups,
       triggered_constraints: triggered,
       evaluation_pending: pr.needs_eval === true,
+      evaluation_error:
+        pr.needs_eval === true && typeof pr.last_error === 'string' && pr.last_error.trim()
+          ? { message: pr.last_error, attempts: asNumber(pr.attempts) }
+          : null,
       amber,
       cleared: scopeStatus === 'ok' && proofStatus === 'verified' && pr.needs_eval !== true,
       human_verdict_attached: humanVerdictAttached,

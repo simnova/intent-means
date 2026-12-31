@@ -1079,7 +1079,14 @@ function SelectedPullRequest({ review }: { review: CloserReview }) {
       <p className="mono">{pr.head_branch}</p>
       <p className="mono">Head SHA {pr.head_sha}</p>
       {head.stale ? <p className="mono">Reviewed SHA {head.pinned}</p> : null}
-      {pr.evaluation_pending ? (
+      {pr.evaluation_error ? (
+        <p role="alert">
+          The last evaluation attempt failed (attempt {pr.evaluation_error.attempts}):{' '}
+          {pr.evaluation_error.message}
+          <br />
+          IntentMeans will retry. The constraints shown may be out of date.
+        </p>
+      ) : pr.evaluation_pending ? (
         <p>This PR is being re-evaluated. The touched constraints may change.</p>
       ) : null}
     </div>

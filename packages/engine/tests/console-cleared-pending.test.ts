@@ -24,6 +24,7 @@ type ConsolePr = {
   scope_status: string | null;
   proof_status: string | null;
   evaluation_pending: boolean;
+  evaluation_error: { message: string; attempts: number } | null;
   cleared: boolean;
   amber: boolean;
   human_verdict_attached: boolean;
@@ -237,6 +238,7 @@ describe('console cleared respects pending re-evaluation', () => {
     expect(pending.scope_status).toBe('ok');
     expect(pending.proof_status).toBe('verified');
     expect(pending.evaluation_pending).toBe(true);
+    expect(pending.evaluation_error).toBeNull();
     expect(pending.cleared).toBe(false);
     expect(pending.human_verdict_attached).toBe(false);
 
@@ -254,6 +256,7 @@ describe('console cleared respects pending re-evaluation', () => {
     expect(afterFail.scope_status).toBe('ok');
     expect(afterFail.proof_status).toBe('verified');
     expect(afterFail.evaluation_pending).toBe(true);
+    expect(afterFail.evaluation_error).toEqual({ message: 'github unavailable', attempts: 1 });
     expect(afterFail.cleared).toBe(false);
 
     // 4. After a successful reconcile, cleared follows the new result:
@@ -276,6 +279,7 @@ describe('console cleared respects pending re-evaluation', () => {
 
     const afterSuccess = await consolePr();
     expect(afterSuccess.evaluation_pending).toBe(false);
+    expect(afterSuccess.evaluation_error).toBeNull();
     expect(afterSuccess.cleared).toBe(false);
     // New constraint C-2 has no verdict, so proof cannot be verified.
     expect(afterSuccess.scope_status).not.toBeNull();

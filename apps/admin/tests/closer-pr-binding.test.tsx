@@ -66,7 +66,10 @@ function receipt(id: string, target: string, extra: Json = {}) {
   };
 }
 
-let pullRequests: ReturnType<typeof pullRequest>[];
+type TestPr = ReturnType<typeof pullRequest> & {
+  evaluation_error?: { message: string; attempts: number } | null;
+};
+let pullRequests: TestPr[];
 let receipts: Json[];
 let viewer: Json;
 let calls: Array<{ name: string; body: Json; token: string | null }>;
@@ -159,6 +162,36 @@ async function toConfirm(surface: 'web-reviewed' | 'headset-worn' = 'web-reviewe
 }
 
 describe('closer review binds to the selected PR', () => {
+  it.each(['failed', 'pending', 'done'])(
+    'shows the selected PR evaluation state: %s',
+    async (state) => {
+      pullRequests = [
+        {
+          ...pullRequest(1, 7, SHA_A, [constraint('C-ONE')]),
+          evaluation_pending: state !== 'done',
+          evaluation_error:
+            state === 'failed' ? { message: 'github unavailable', attempts: 5 } : null,
+        },
+      ];
+      const user = renderAt('/closer');
+      await user.click(await screen.findByTestId('closer-pr-1-7'));
+      const selected = screen.getByTestId('selected-pr');
+      const pending = 'This PR is being re-evaluated. The touched constraints may change.';
+      if (state === 'failed') {
+        expect(selected).toHaveTextContent(
+          'The last evaluation attempt failed (attempt 5): github unavailable',
+        );
+        expect(selected).toHaveTextContent(
+          'IntentMeans will retry. The constraints shown may be out of date.',
+        );
+      } else {
+        expect(selected).not.toHaveTextContent('The last evaluation attempt failed');
+      }
+      if (state === 'pending') expect(selected).toHaveTextContent(pending);
+      else expect(selected).not.toHaveTextContent(pending);
+    },
+  );
+
   it('labels an unnamed repo by GitHub repository ID in the selected PR header', async () => {
     pullRequests = [
       {
