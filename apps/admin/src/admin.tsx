@@ -542,6 +542,11 @@ export function AdminProjectPage({
           const t = await fetchProjectTokens(selectedProjectId);
           if (!isCurrent()) return;
           setTokens(t.tokens);
+          setIssuedToken((current) => {
+            if (!current) return current;
+            const match = t.tokens.find((token) => token.id === current.tokenId);
+            return match?.status === 'revoked' ? null : current;
+          });
         } catch (e) {
           // Token inventory is owner-only.
           if (!isCurrent()) return;
