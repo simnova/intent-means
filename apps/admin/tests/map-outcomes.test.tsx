@@ -7,7 +7,13 @@ function makeState({
   outcomes,
 }: {
   purpose?: string;
-  outcomes?: Array<{ id: string; observable: string; proof?: string; status?: string }>;
+  outcomes?: Array<{
+    id: string;
+    observable: string;
+    proof?: string;
+    status?: string;
+    parent_outcome_id?: string;
+  }>;
 }) {
   return {
     project: { id: 'prj_openclinxr', name: 'OpenClinXR' },
@@ -300,5 +306,53 @@ describe('state map outcomes', () => {
     for (const proof of within(card).getAllByTestId('state-map-outcome-proof')) {
       expect(proof.className).not.toMatch(/green|stamp|unsealed|sealed/);
     }
+  });
+
+  it('shows nested outcomes in server order with each child naming its immediate parent', async () => {
+    renderMap(
+      makeState({
+        outcomes: [
+          {
+            id: 'O-GRANDCHILD',
+            observable: 'Grandchild outcome.',
+            parent_outcome_id: 'O-CHILD',
+          },
+          {
+            id: 'O-ROOT',
+            observable: 'Root outcome.',
+          },
+          {
+            id: 'O-CHILD',
+            observable: 'Child outcome.',
+            parent_outcome_id: 'O-ROOT',
+          },
+        ],
+      }),
+    );
+
+    const card = await screen.findByTestId('state-map-outcomes');
+    const items = within(card).getAllByTestId('state-map-outcome');
+    expect(items).toHaveLength(3);
+    const [grandchild, root, child] = items as [HTMLElement, HTMLElement, HTMLElement];
+
+    // Mixed server order is preserved and each outcome appears once.
+    expect(grandchild).toHaveTextContent('O-GRANDCHILD');
+    expect(root).toHaveTextContent('O-ROOT');
+    expect(child).toHaveTextContent('O-CHILD');
+    expect(items.map((item) => item.querySelector('strong')?.textContent)).toEqual([
+      'O-GRANDCHILD',
+      'O-ROOT',
+      'O-CHILD',
+    ]);
+
+    // Each child names its immediate parent; root has no parent label.
+    expect(within(grandchild).getByTestId('state-map-outcome-parent')).toHaveTextContent(
+      'Parent: O-CHILD',
+    );
+    expect(within(child).getByTestId('state-map-outcome-parent')).toHaveTextContent(
+      'Parent: O-ROOT',
+    );
+    expect(within(root).queryByTestId('state-map-outcome-parent')).toBeNull();
+    expect(root).not.toHaveTextContent('Parent:');
   });
 });

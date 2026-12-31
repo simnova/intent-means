@@ -428,11 +428,18 @@ function MapPage({ state }: { state: ConsoleState | null }) {
               const proof = typeof outcome.proof === 'string' ? outcome.proof.trim() : '';
               const status = typeof outcome.status === 'string' ? outcome.status.trim() : '';
               const historical = status === 'achieved' || status === 'retired';
+              const parentOutcomeId =
+                typeof outcome.parent_outcome_id === 'string'
+                  ? outcome.parent_outcome_id.trim()
+                  : '';
               return (
                 <li key={outcome.id} data-testid="state-map-outcome">
                   <strong>{outcome.id}</strong> {outcome.observable}
                   {status ? (
                     <span data-testid="state-map-outcome-status"> Status: {status}</span>
+                  ) : null}
+                  {parentOutcomeId ? (
+                    <div data-testid="state-map-outcome-parent">Parent: {parentOutcomeId}</div>
                   ) : null}
                   {proof ? (
                     <div data-testid="state-map-outcome-proof">
