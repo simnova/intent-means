@@ -154,7 +154,10 @@ export function resolveContenderId(args: {
   headSha: string;
   scopeContenderId: string | null;
 }): string | null {
-  if (args.scopeContenderId) {
+  if (
+    args.scopeContenderId &&
+    args.decision.contenders.some((contender) => contender.id === args.scopeContenderId)
+  ) {
     return args.scopeContenderId;
   }
   const repoContenders = args.decision.contenders.filter(
