@@ -18,7 +18,7 @@ function auth(token: string): Headers {
 
 type ToolBody = { status: number; body: Record<string, unknown> };
 
-describe('upsert_intent removal guards', () => {
+describe('upsert_intent validation and removal guards', () => {
   let runtime: Runtime;
   let ownerToken: string;
   let projectId: string;
@@ -168,6 +168,30 @@ describe('upsert_intent removal guards', () => {
     const res = await upsertIntentWith({ expected: 1, outcomes: [] });
     expect(res.status).toBe(200);
     expect(res.body.intent_version).toBe(2);
+  });
+
+  it('rejects automated review without advancing intent_version', async () => {
+    expect((await upsertIntentWith({})).status).toBe(200);
+    const constraint = {
+      id: 'C-1',
+      invariant: 'Owner reviewed',
+      surface: 'owner_review',
+      watch_paths: [],
+      blocks_merge: true,
+    };
+    const rejected = await upsertIntentWith({
+      expected: 1,
+      constraints: [{ ...constraint, requires_review_surface: 'automated' }],
+    });
+    expect(rejected.status).toBe(422);
+    expect(rejected.body).toMatchObject({ error: 'VALIDATION_ERROR' });
+    expect(rejected.body.message).toContain('constraints[0].requires_review_surface');
+
+    const retry = await upsertIntentWith({
+      expected: 1,
+      constraints: [{ ...constraint, requires_review_surface: 'web_reviewed' }],
+    });
+    expect(retry.status).toBe(200);
   });
 
   it('rejects removing a constraint referenced by an awaiting_real_surface Decision and writes nothing', async () => {
