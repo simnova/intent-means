@@ -222,7 +222,7 @@ export async function getConsoleState(
       triggered_constraints: triggered,
       evaluation_pending: pr.needs_eval === true,
       amber,
-      cleared: scopeStatus === 'ok' && proofStatus === 'verified',
+      cleared: scopeStatus === 'ok' && proofStatus === 'verified' && pr.needs_eval !== true,
       human_verdict_attached: humanVerdictAttached,
       blast_radius: blastRadius,
       details,
