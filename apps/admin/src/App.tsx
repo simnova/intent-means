@@ -1712,15 +1712,11 @@ function proofRequestBlockedReason(decision: ConsoleDecision | undefined) {
   return null;
 }
 
-// select_winner rejects any kind outside the decision surface's
-// accepted_kinds, so never fall back to a hard-coded kind: prefer 'trace'
-// only when the surface accepts it, otherwise its first accepted kind.
-function settlementKind(state: ConsoleState | null, decision: ConsoleDecision | undefined) {
+function settlementKinds(state: ConsoleState | null, decision: ConsoleDecision | undefined) {
   const accepted =
     state?.profile?.surfaces?.find((surface) => surface.id === decision?.surface)?.accepted_kinds ??
     [];
-  const kinds = accepted.filter((kind) => typeof kind === 'string' && kind.length > 0);
-  return kinds.includes('trace') ? 'trace' : kinds[0];
+  return accepted.filter((kind) => typeof kind === 'string' && kind.length > 0);
 }
 
 function DecisionPicker({
@@ -2211,7 +2207,9 @@ function SettlePage({
     matchedDecision ??
     (hasExplicitDecisionParam ? undefined : (pinnedDecision ?? defaultDecision(decisions)));
   const target = settlementTarget(decision);
-  const kind = settlementKind(state, decision);
+  const [chosenKind, setChosenKind] = useState('');
+  const kinds = settlementKinds(state, decision);
+  const kind = kinds.length === 1 ? kinds[0] : kinds.find((item) => item === chosenKind);
   const certifiedVerdictSha =
     decision?.status === 'certified' ? (decision.verdict?.head_sha?.trim() ?? '') : '';
   const hasCertifiedVerdictSha = certifiedVerdictSha.length > 0;
@@ -2297,13 +2295,14 @@ function SettlePage({
     currentDecisionIdRef.current = currentDecisionId;
     currentProjectIdRef.current = projectId;
   }, [currentDecisionId, projectId]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previous = previousSelectionRef.current;
     if (previous.projectId === projectId && previous.decisionId === currentDecisionId) {
       return;
     }
     previousSelectionRef.current = { projectId, decisionId: currentDecisionId };
     setReviewSurfaceChoice(null);
+    setChosenKind('');
   }, [currentDecisionId, projectId]);
 
   function pickDecision(decisionId: string) {
@@ -2311,6 +2310,7 @@ function SettlePage({
       return;
     }
     setReviewSurfaceChoice(null);
+    setChosenKind('');
     setPinnedId(null);
     // URLSearchParams.set collapses every existing decision param into one,
     // preserves unrelated params, and encodes opaque IDs.
@@ -2409,6 +2409,7 @@ function SettlePage({
           { replace: true },
         );
         setReviewSurfaceChoice(null);
+        setChosenKind('');
       }
       await onDone();
     } catch (err) {
@@ -2503,6 +2504,24 @@ function SettlePage({
                   <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
                 )}
                 <p>Durable Intent: Unchanged · Locked in Carbon</p>
+                {target && kinds.length === 1 && <p className="mono">Evidence kind {kind}</p>}
+                {target && kinds.length > 1 && (
+                  <label>
+                    Evidence kind
+                    <select
+                      value={kind ?? ''}
+                      onChange={(event) => setChosenKind(event.target.value)}
+                      disabled={submitting}
+                    >
+                      <option value="">Choose...</option>
+                      {kinds.map((item) => (
+                        <option key={item} value={item}>
+                          {item}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <ReviewSurfaceChoice
                   value={reviewSurfaceChoice}
                   onChange={setReviewSurfaceChoice}
