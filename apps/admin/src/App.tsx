@@ -208,23 +208,18 @@ function watchPathLabel(entry: unknown, repoNames: ReadonlyMap<number, string>):
   const row = entry as Record<string, unknown>;
   const rawPrefix = row.prefix;
   const prefix = typeof rawPrefix === 'string' ? rawPrefix.trim() : null;
-  const rawRepoId = row.github_repo_id ?? row.githubRepoId;
-  const repoId = typeof rawRepoId === 'number' && Number.isFinite(rawRepoId) ? rawRepoId : null;
-  const hasRepoId = repoId !== null;
-  const rawRepoName = row.repo_full_name ?? row.repoFullName;
-  const repoNameFromEntry =
-    typeof rawRepoName === 'string' && rawRepoName.trim().length > 0 ? rawRepoName.trim() : null;
-  const repoLabel = hasRepoId
-    ? (repoNames.get(repoId) ?? repoNameFromEntry ?? `GitHub repository ${repoId}`)
-    : repoNameFromEntry;
+  const repoId = row.github_repo_id;
+  const hasRepoId = typeof repoId === 'number' && Number.isFinite(repoId);
   if (prefix === '') {
-    return repoLabel !== null ? `${repoLabel} · all paths` : null;
+    return hasRepoId
+      ? `${repoNames.get(repoId) ?? `GitHub repository ${repoId}`} · all paths`
+      : null;
   }
   if (prefix === null) {
     return null;
   }
-  if (repoLabel !== null) {
-    return `${repoLabel} · ${prefix}`;
+  if (hasRepoId) {
+    return `${repoNames.get(repoId) ?? `GitHub repository ${repoId}`} · ${prefix}`;
   }
   return prefix;
 }
@@ -458,11 +453,6 @@ function MapPage({ state }: { state: ConsoleState | null }) {
                 typeof outcome.parent_outcome_id === 'string'
                   ? outcome.parent_outcome_id.trim()
                   : '';
-              const watchPathsRaw = Array.isArray(outcome.watch_paths)
-                ? outcome.watch_paths
-                : Array.isArray(outcome.watchPaths)
-                  ? outcome.watchPaths
-                  : null;
               const repoNames = new Map<number, string>();
               for (const pr of state?.pull_requests ?? []) {
                 const name = pr.repo_full_name?.trim();
@@ -470,16 +460,10 @@ function MapPage({ state }: { state: ConsoleState | null }) {
                   repoNames.set(pr.github_repo_id, name);
                 }
               }
-              const watchPaths =
-                watchPathsRaw && watchPathsRaw.length > 0
-                  ? [
-                      ...new Set(
-                        watchPathsRaw
-                          .map((entry) => watchPathLabel(entry, repoNames))
-                          .filter((label): label is string => label !== null),
-                      ),
-                    ]
-                  : [];
+              const watchPaths = new Set(
+                (outcome.watch_paths ?? []).map((entry) => watchPathLabel(entry, repoNames)),
+              );
+              watchPaths.delete(null);
               return (
                 <li key={outcome.id} data-testid="state-map-outcome">
                   <strong>{outcome.id}</strong> {outcome.observable}
@@ -489,9 +473,9 @@ function MapPage({ state }: { state: ConsoleState | null }) {
                   {parentOutcomeId ? (
                     <div data-testid="state-map-outcome-parent">Parent: {parentOutcomeId}</div>
                   ) : null}
-                  {watchPaths.length > 0 ? (
+                  {watchPaths.size > 0 ? (
                     <div data-testid="state-map-outcome-watch-paths">
-                      {watchPaths.map((label) => (
+                      {[...watchPaths].map((label) => (
                         <p key={label} data-testid="state-map-outcome-watch-path">
                           Watch path: {label}
                         </p>
@@ -1805,8 +1789,24 @@ function OwnerPage({
               const hasPinnedVerdictSha = verdictSha.length > 0;
               const currentHeadSha = contender.current_head_sha?.trim() ?? '';
               const sealed = contender.proof_attached && hasPinnedVerdictSha;
+              const certifiedWinner =
+                !sealed && item.status === 'certified' && item.verdict?.winner_id === contender.id;
+              const certifiedVerdictSha = certifiedWinner
+                ? (item.verdict?.head_sha?.trim() ?? '')
+                : '';
+              const certifiedVerdictHasSha = certifiedVerdictSha.length > 0;
+              const certifiedVerdictHeadDiffers =
+                certifiedVerdictHasSha &&
+                currentHeadSha.length > 0 &&
+                currentHeadSha !== certifiedVerdictSha;
+              const certifiedVerdictSealed = certifiedVerdictHasSha && !certifiedVerdictHeadDiffers;
+              const cardGreen = sealed || certifiedVerdictSealed;
+              const certifiedVerdictTitle =
+                item.verdict?.review_surface === 'web_reviewed'
+                  ? 'WEB-REVIEWED · HUMAN VERDICT (NOT HEADSET-WORN)'
+                  : 'SEALED · HUMAN VERDICT';
               return (
-                <div key={contender.id} className={`card ${sealed ? 'green' : ''}`}>
+                <div key={contender.id} className={`card ${cardGreen ? 'green' : ''}`}>
                   <div className="kicker">CONTENDER 0{index + 1}</div>
                   <h2>{contender.label}</h2>
                   {sealed ? (
@@ -1834,6 +1834,77 @@ function OwnerPage({
                         environmentTier={contender.human_verdict?.environment_tier}
                       />
                     </>
+                  ) : certifiedWinner ? (
+                    certifiedVerdictSealed ? (
+                      <>
+                        <StruckVerdictStamp
+                          title={certifiedVerdictTitle}
+                          quote={item.verdict?.rationale ?? 'Certified by human verdict.'}
+                          meta={`${contender.id} · SHA ${certifiedVerdictSha.slice(0, 7)}`}
+                        />
+                        <ReviewSurfaceBadge
+                          reviewSurface={
+                            item.verdict?.review_surface as
+                              | 'web_reviewed'
+                              | 'headset_worn'
+                              | 'automated'
+                              | null
+                              | undefined
+                          }
+                          environmentTier={item.verdict?.environment_tier}
+                        />
+                      </>
+                    ) : certifiedVerdictHasSha ? (
+                      <div data-testid="certified-winner-head-mismatch">
+                        <p>
+                          <strong>HUMAN VERDICT · CERTIFIED WINNER · CURRENT HEAD DIFFERS</strong>
+                        </p>
+                        <p className="serif">
+                          {item.verdict?.rationale ?? 'Certified by human verdict.'}
+                        </p>
+                        <ReviewSurfaceBadge
+                          reviewSurface={
+                            item.verdict?.review_surface as
+                              | 'web_reviewed'
+                              | 'headset_worn'
+                              | 'automated'
+                              | null
+                              | undefined
+                          }
+                          environmentTier={item.verdict?.environment_tier}
+                        />
+                        <p className="mono" data-testid="certified-winner-reviewed-sha">
+                          Certified SHA{' '}
+                          <span title={certifiedVerdictSha}>{certifiedVerdictSha}</span>
+                        </p>
+                        <p className="mono" data-testid="certified-winner-current-sha">
+                          Current SHA <span title={currentHeadSha}>{currentHeadSha}</span>
+                        </p>
+                      </div>
+                    ) : (
+                      <div data-testid="certified-winner-sha-unavailable">
+                        <p>
+                          <strong>HUMAN VERDICT · CERTIFIED WINNER · SHA UNAVAILABLE</strong>
+                        </p>
+                        <p className="serif">
+                          {item.verdict?.rationale ?? 'Certified by human verdict.'}
+                        </p>
+                        <ReviewSurfaceBadge
+                          reviewSurface={
+                            item.verdict?.review_surface as
+                              | 'web_reviewed'
+                              | 'headset_worn'
+                              | 'automated'
+                              | null
+                              | undefined
+                          }
+                          environmentTier={item.verdict?.environment_tier}
+                        />
+                        <p className="mono">
+                          Reviewed SHA unavailable; verdict cannot be pinned to a head.
+                        </p>
+                      </div>
+                    )
                   ) : contender.human_verdict ? (
                     hasPinnedVerdictSha ? (
                       <div data-testid="unproven-human-verdict">
@@ -1886,7 +1957,9 @@ function OwnerPage({
                   )}
                   {contender.automated_runs.map((run) => (
                     <UnsealedSocket key={run.id}>
-                      AUTOMATED · UNSEALED · {run.persona?.display_name ?? 'agent'}
+                      AUTOMATED · UNSEALED
+                      {run.environment_tier?.trim() ? ` · ${run.environment_tier.trim()}` : ''} ·{' '}
+                      {run.persona?.display_name ?? 'agent'}
                       {run.summary ? ` · ${run.summary}` : ''} · reported result:{' '}
                       {run.result?.trim() ? run.result.trim() : 'unavailable'}
                     </UnsealedSocket>
@@ -2079,6 +2152,7 @@ function SettlePage({
     );
   }
   const selfModel = state?.project.id === 'prj_intentmeans';
+  const showSettlement = !selfModel || decisions.length > 0 || hasExplicitDecisionParam;
 
   async function recordCharter() {
     const decisionId = decision?.id;
@@ -2158,42 +2232,24 @@ function SettlePage({
       setSubmitting(false);
     }
   }
-  if (selfModel) {
-    return (
-      <section>
-        <div className="kicker">INTENTMEANS SELF-MODEL · LIVING CHARTER</div>
-        <h1>Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository</h1>
-        <LockedIntentBar
-          intentVersion={state?.project.intent_version}
-          constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
-        />
-        <div className="card" data-testid="self-model-charter">
-          <div className="kicker">PURPOSE</div>
-          <p>{state?.intent.purpose}</p>
-          {(state?.locked_constraints ?? []).map((constraint) => (
-            <p key={constraint.id}>
-              <strong>{constraint.id}</strong> {constraint.invariant}
-            </p>
-          ))}
-        </div>
-        <UbiquitousLanguageList terms={state?.ubiquitous_language ?? []} />
-        <BoundedContextMap contexts={state?.bounded_contexts ?? []} />
-        <ProvenanceDrawer>{settlementProvenance(state)}</ProvenanceDrawer>
-      </section>
-    );
-  }
   return (
     <section>
-      <div className="kicker">OPENCLINXR · LIVING CHARTER</div>
-      <h1>Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches</h1>
+      <div className="kicker">
+        {selfModel ? 'INTENTMEANS SELF-MODEL' : 'OPENCLINXR'} · LIVING CHARTER
+      </div>
+      <h1>
+        {selfModel
+          ? 'Durable Intent, Bounded Contexts, and Ubiquitous Language for this repository'
+          : 'Durable Intent, Bounded Contexts, Ubiquitous Language, and unsettled Cage Matches'}
+      </h1>
       <LockedIntentBar
         intentVersion={state?.project.intent_version}
         constraints={(state?.locked_constraints ?? []).map((item) => item.id)}
       />
-      <div className="card" data-testid="openclinxr-charter">
+      <div className="card" data-testid={selfModel ? 'self-model-charter' : 'openclinxr-charter'}>
         <div className="kicker">PURPOSE</div>
         <p>{state?.intent.purpose}</p>
-        {state?.intent.end_state ? (
+        {!selfModel && state?.intent.end_state ? (
           <>
             <div className="kicker">END STATE</div>
             <p>{state.intent.end_state}</p>
@@ -2205,115 +2261,119 @@ function SettlePage({
           </p>
         ))}
       </div>
-      {(state?.settled_decisions ?? []).length > 0 ? (
-        <div className="card" data-testid="settled-decisions" style={{ marginTop: 12 }}>
-          <div className="kicker">SETTLED DECISIONS</div>
-          {(state?.settled_decisions ?? []).map((item) => {
-            const question = item.original_question?.trim();
-            const source = item.settled_by?.trim();
-            return (
-              <div key={item.id} data-testid={`settled-decision-${item.id}`}>
-                <p>
-                  <strong>{item.id}</strong> {item.settled_choice}
-                </p>
-                {question ? <p>Question: {question}</p> : null}
-                {source ? <p>Settlement source: {source}</p> : null}
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-      <DecisionPicker
-        decisions={decisions}
-        value={explicitSelectionUnavailable ? (selectedId ?? '') : (decision?.id ?? '')}
-        onChange={pickDecision}
-        testId="settle-decision-picker"
-        disabled={submitting}
-        unavailable={explicitSelectionUnavailable}
-      />
-      {explicitSelectionUnavailable ? (
-        <p data-testid="settle-decision-unavailable">
-          The requested decision is unavailable. Choose a valid decision to continue.
-        </p>
-      ) : null}
-      {decision ? (
-        <div className="grid-2" style={{ marginTop: 12 }}>
-          <div className="card" data-testid="settlement-diff">
-            <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
-            <p data-testid="settlement-decision-question">{decision.question}</p>
-            <p>Decision status: {settleStatusText(decision)}</p>
-            {retired ? (
-              <p>
-                Human verdict: {retired.result.toUpperCase()} · {retired.rationale}
-              </p>
-            ) : decision.status === 'retired' ? null : certifiedMissingSha ? (
-              <p>Reviewed SHA is unavailable.</p>
-            ) : (
-              <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
-            )}
-            <p>Durable Intent: Unchanged · Locked in Carbon</p>
-            <ReviewSurfaceChoice
-              value={reviewSurfaceChoice}
-              onChange={setReviewSurfaceChoice}
-              testIdPrefix="settle-review-surface-choice"
-              disabled={submitting}
-            />
-            <ThrowSwitch
-              testId="confirm-record-charter"
-              tone="go"
-              disabled={
-                submitting ||
-                recordedIds.has(decision.id) ||
-                !target ||
-                !kind ||
-                !reviewSurfaceChoice
-              }
-              onClick={() => void recordCharter()}
-            >
-              CONFIRM & RECORD IN CHARTER
-            </ThrowSwitch>
-            {recordedIds.has(decision.id) || decision.status === 'certified' ? (
-              <p data-testid="charter-recorded" role="status">
-                {decision.id} recorded in the Living Charter.
-              </p>
-            ) : null}
-            {activeError ? <p role="alert">{activeError}</p> : null}
-          </div>
-          <div className="card" data-testid="charter-entry">
-            <div className="kicker">CHARTER ENTRY · {decision.id}</div>
-            {retired ? (
-              <div data-testid="retired-verdict">
-                <p>
-                  <strong>HUMAN VERDICT · {retired.result.toUpperCase()}</strong>
-                </p>
-                <p className="serif">{retired.rationale}</p>
-              </div>
-            ) : decision.status === 'retired' ? (
-              <p data-testid="retired-entry">This Decision was retired.</p>
-            ) : certifiedMissingSha ? (
-              <p data-testid="verdict-sha-unavailable">Reviewed SHA is unavailable.</p>
-            ) : sealed ? (
-              <>
-                <StruckVerdictStamp title={verdictTitle} quote={rationale} meta={verdictMeta} />
-                <ReviewSurfaceBadge
-                  reviewSurface={
-                    verdictReviewSurface as
-                      | 'web_reviewed'
-                      | 'headset_worn'
-                      | 'automated'
-                      | null
-                      | undefined
-                  }
-                  environmentTier={verdictEnvironmentTier}
+      {showSettlement ? (
+        <>
+          {(state?.settled_decisions ?? []).length > 0 ? (
+            <div className="card" data-testid="settled-decisions" style={{ marginTop: 12 }}>
+              <div className="kicker">SETTLED DECISIONS</div>
+              {(state?.settled_decisions ?? []).map((item) => {
+                const question = item.original_question?.trim();
+                const source = item.settled_by?.trim();
+                return (
+                  <div key={item.id} data-testid={`settled-decision-${item.id}`}>
+                    <p>
+                      <strong>{item.id}</strong> {item.settled_choice}
+                    </p>
+                    {question ? <p>Question: {question}</p> : null}
+                    {source ? <p>Settlement source: {source}</p> : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+          <DecisionPicker
+            decisions={decisions}
+            value={explicitSelectionUnavailable ? (selectedId ?? '') : (decision?.id ?? '')}
+            onChange={pickDecision}
+            testId="settle-decision-picker"
+            disabled={submitting}
+            unavailable={explicitSelectionUnavailable}
+          />
+          {explicitSelectionUnavailable ? (
+            <p data-testid="settle-decision-unavailable">
+              The requested decision is unavailable. Choose a valid decision to continue.
+            </p>
+          ) : null}
+          {decision ? (
+            <div className="grid-2" style={{ marginTop: 12 }}>
+              <div className="card" data-testid="settlement-diff">
+                <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
+                <p data-testid="settlement-decision-question">{decision.question}</p>
+                <p>Decision status: {settleStatusText(decision)}</p>
+                {retired ? (
+                  <p>
+                    Human verdict: {retired.result.toUpperCase()} · {retired.rationale}
+                  </p>
+                ) : decision.status === 'retired' ? null : certifiedMissingSha ? (
+                  <p>Reviewed SHA is unavailable.</p>
+                ) : (
+                  <p>Human proof seal: {sealed ? 'Sealed' : 'Pending SHA-pinned human verdict'}</p>
+                )}
+                <p>Durable Intent: Unchanged · Locked in Carbon</p>
+                <ReviewSurfaceChoice
+                  value={reviewSurfaceChoice}
+                  onChange={setReviewSurfaceChoice}
+                  testIdPrefix="settle-review-surface-choice"
+                  disabled={submitting}
                 />
-              </>
-            ) : (
-              <UnsealedSocket>
-                Charter entry stays unsealed until human proof is attached.
-              </UnsealedSocket>
-            )}
-          </div>
-        </div>
+                <ThrowSwitch
+                  testId="confirm-record-charter"
+                  tone="go"
+                  disabled={
+                    submitting ||
+                    recordedIds.has(decision.id) ||
+                    !target ||
+                    !kind ||
+                    !reviewSurfaceChoice
+                  }
+                  onClick={() => void recordCharter()}
+                >
+                  CONFIRM & RECORD IN CHARTER
+                </ThrowSwitch>
+                {recordedIds.has(decision.id) || decision.status === 'certified' ? (
+                  <p data-testid="charter-recorded" role="status">
+                    {decision.id} recorded in the Living Charter.
+                  </p>
+                ) : null}
+                {activeError ? <p role="alert">{activeError}</p> : null}
+              </div>
+              <div className="card" data-testid="charter-entry">
+                <div className="kicker">CHARTER ENTRY · {decision.id}</div>
+                {retired ? (
+                  <div data-testid="retired-verdict">
+                    <p>
+                      <strong>HUMAN VERDICT · {retired.result.toUpperCase()}</strong>
+                    </p>
+                    <p className="serif">{retired.rationale}</p>
+                  </div>
+                ) : decision.status === 'retired' ? (
+                  <p data-testid="retired-entry">This Decision was retired.</p>
+                ) : certifiedMissingSha ? (
+                  <p data-testid="verdict-sha-unavailable">Reviewed SHA is unavailable.</p>
+                ) : sealed ? (
+                  <>
+                    <StruckVerdictStamp title={verdictTitle} quote={rationale} meta={verdictMeta} />
+                    <ReviewSurfaceBadge
+                      reviewSurface={
+                        verdictReviewSurface as
+                          | 'web_reviewed'
+                          | 'headset_worn'
+                          | 'automated'
+                          | null
+                          | undefined
+                      }
+                      environmentTier={verdictEnvironmentTier}
+                    />
+                  </>
+                ) : (
+                  <UnsealedSocket>
+                    Charter entry stays unsealed until human proof is attached.
+                  </UnsealedSocket>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </>
       ) : null}
       <UbiquitousLanguageList terms={state ? (state.ubiquitous_language ?? []) : null} />
       <BoundedContextMap contexts={state ? (state.bounded_contexts ?? []) : null} />

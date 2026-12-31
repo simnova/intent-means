@@ -1638,9 +1638,11 @@ async function claimBranchScope(
       throw new IntentMeansError('SCOPE_LIMIT_EXCEEDED', 'max_open_scopes_per_principal exceeded');
     }
     const scopeId = randomId('scp');
-    await tx.query(
+    const inserted = await tx.query(
       `INSERT INTO branch_scopes (project_id, id, github_repo_id, branch, holder_id, outcome_id, decision_id, contender_id, external_ref, paths, advisory_paths, claimed_at, expires_at, base_sha, host)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,now(),$12,$13,$14)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,now(),$12,$13,$14)
+       ON CONFLICT (project_id, github_repo_id, branch) WHERE closed_at IS NULL DO NOTHING
+       RETURNING id`,
       [
         principal.projectId,
         scopeId,
@@ -1658,6 +1660,9 @@ async function claimBranchScope(
         host,
       ],
     );
+    if (!inserted[0]) {
+      throw new IntentMeansError('SCOPE_HELD', 'Branch scope is held by another principal');
+    }
     await recordEvent(tx, {
       projectId: principal.projectId,
       kind: 'scope_claimed',
@@ -2029,43 +2034,46 @@ export async function recordEvidence(
   }
 
   const evidenceId = randomId('ev');
-  const inserted = await runtime.db.query(
-    `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id, summary, review_surface, environment_tier)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18)
-     RETURNING seq`,
-    [
-      principal.projectId,
-      evidenceId,
-      definitionSha,
-      githubRepoId,
-      headSha,
-      watchTreeSha,
-      targetType,
-      targetId,
-      tier,
-      kind,
-      uri,
-      optionalString(body, 'content_sha256') ?? null,
-      JSON.stringify(body.metrics && typeof body.metrics === 'object' ? body.metrics : {}),
-      result,
-      principal.principalId,
-      summary,
-      reviewSurface,
-      environmentTier,
-    ],
-  );
-  await recordEvent(runtime.db, {
-    projectId: principal.projectId,
-    kind: 'evidence_recorded',
-    refId: evidenceId,
-    principalId: principal.principalId,
+  const inserted = await runtime.db.transaction(async (tx) => {
+    const rows = await tx.query(
+      `INSERT INTO evidence (project_id, id, definition_sha256, github_repo_id, head_sha, watch_tree_sha, target_type, target_id, tier, kind, uri, content_sha256, metrics, result, actor_id, summary, review_surface, environment_tier)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18)
+       RETURNING seq`,
+      [
+        principal.projectId,
+        evidenceId,
+        definitionSha,
+        githubRepoId,
+        headSha,
+        watchTreeSha,
+        targetType,
+        targetId,
+        tier,
+        kind,
+        uri,
+        optionalString(body, 'content_sha256') ?? null,
+        JSON.stringify(body.metrics && typeof body.metrics === 'object' ? body.metrics : {}),
+        result,
+        principal.principalId,
+        summary,
+        reviewSurface,
+        environmentTier,
+      ],
+    );
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'evidence_recorded',
+      refId: evidenceId,
+      principalId: principal.principalId,
+    });
+    if (!(tier === 'agent_harness' || result === 'info')) {
+      await enqueueProjectPrs(tx, principal.projectId);
+    }
+    return rows[0];
   });
-  if (!(tier === 'agent_harness' || result === 'info')) {
-    await enqueueProjectPrs(runtime.db, principal.projectId);
-  }
   return {
     evidence_id: evidenceId,
-    seq: asNumber(inserted[0]?.seq),
+    seq: asNumber(inserted?.seq),
     watch_tree_sha: watchTreeSha,
     summary: summary ?? null,
     review_surface: reviewSurface,
@@ -2460,27 +2468,29 @@ export async function grantException(
   const reason = requireString(body, 'reason');
   const exceptionId = randomId('exc');
   const expiresAt = new Date(Date.now() + ttlHours * 60 * 60 * 1000).toISOString();
-  await runtime.db.query(
-    `INSERT INTO exceptions (project_id, id, github_repo_id, owner_id, scope_type, scope_value, reason, expires_at)
-     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
-    [
-      principal.projectId,
-      exceptionId,
-      githubRepoId,
-      principal.principalId,
-      scopeType,
-      JSON.stringify(validatedScopeValue),
-      reason,
-      expiresAt,
-    ],
-  );
-  await recordEvent(runtime.db, {
-    projectId: principal.projectId,
-    kind: 'exception_changed',
-    refId: exceptionId,
-    principalId: principal.principalId,
+  await runtime.db.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO exceptions (project_id, id, github_repo_id, owner_id, scope_type, scope_value, reason, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
+      [
+        principal.projectId,
+        exceptionId,
+        githubRepoId,
+        principal.principalId,
+        scopeType,
+        JSON.stringify(validatedScopeValue),
+        reason,
+        expiresAt,
+      ],
+    );
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'exception_changed',
+      refId: exceptionId,
+      principalId: principal.principalId,
+    });
+    await enqueueProjectPrs(tx, principal.projectId);
   });
-  await enqueueProjectPrs(runtime.db, principal.projectId);
   return { exception_id: exceptionId, expires_at: expiresAt };
 }
 
@@ -2551,22 +2561,24 @@ export async function unfreezePrincipal(
   if (!rows[0]) {
     throw new IntentMeansError('NOT_FOUND', 'Unknown principal');
   }
-  await runtime.db.query(
-    `UPDATE principals
-     SET frozen_at = NULL, freeze_reason = NULL, unfrozen_at = now()
-     WHERE project_id = $1 AND id = $2`,
-    [principal.projectId, principalId],
-  );
   const unfrozenGithubUserId = asNumberOrNull(rows[0].github_user_id);
-  if (unfrozenGithubUserId !== null) {
-    await enqueuePrincipalPrs(runtime.db, principal.projectId, unfrozenGithubUserId);
-  }
-  await recordEvent(runtime.db, {
-    projectId: principal.projectId,
-    kind: 'principal_unfrozen',
-    refId: principalId,
-    principalId: principal.principalId,
-    payload: { reason },
+  await runtime.db.transaction(async (tx) => {
+    await tx.query(
+      `UPDATE principals
+       SET frozen_at = NULL, freeze_reason = NULL, unfrozen_at = now()
+       WHERE project_id = $1 AND id = $2`,
+      [principal.projectId, principalId],
+    );
+    if (unfrozenGithubUserId !== null) {
+      await enqueuePrincipalPrs(tx, principal.projectId, unfrozenGithubUserId);
+    }
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'principal_unfrozen',
+      refId: principalId,
+      principalId: principal.principalId,
+      payload: { reason },
+    });
   });
   return { principal_id: principalId, unfrozen: true };
 }
@@ -2615,34 +2627,36 @@ export async function promotePr(
   );
   const exceptionId = randomId('exc');
   const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-  await runtime.db.query(
-    `INSERT INTO exceptions (
-       project_id, id, github_repo_id, owner_id, scope_type, scope_value,
-       allow_protected_deletions, waive_proof, reason, expires_at
-     ) VALUES ($1,$2,$3,$4,'pr_override',$5::jsonb,$6,$7,$8,$9)`,
-    [
-      principal.projectId,
-      exceptionId,
-      githubRepoId,
-      principal.principalId,
-      JSON.stringify({
-        pr_number: prNumber,
-        files_fingerprint_sha256: fingerprint,
-        head_sha: headSha,
-      }),
-      body.allow_protected_deletions === true,
-      body.waive_proof === true,
-      reason,
-      expiresAt,
-    ],
-  );
-  await recordEvent(runtime.db, {
-    projectId: principal.projectId,
-    kind: 'exception_changed',
-    refId: exceptionId,
-    principalId: principal.principalId,
+  await runtime.db.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO exceptions (
+         project_id, id, github_repo_id, owner_id, scope_type, scope_value,
+         allow_protected_deletions, waive_proof, reason, expires_at
+       ) VALUES ($1,$2,$3,$4,'pr_override',$5::jsonb,$6,$7,$8,$9)`,
+      [
+        principal.projectId,
+        exceptionId,
+        githubRepoId,
+        principal.principalId,
+        JSON.stringify({
+          pr_number: prNumber,
+          files_fingerprint_sha256: fingerprint,
+          head_sha: headSha,
+        }),
+        body.allow_protected_deletions === true,
+        body.waive_proof === true,
+        reason,
+        expiresAt,
+      ],
+    );
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'exception_changed',
+      refId: exceptionId,
+      principalId: principal.principalId,
+    });
+    await enqueueProjectPrs(tx, principal.projectId);
   });
-  await enqueueProjectPrs(runtime.db, principal.projectId);
   return { exception_id: exceptionId, expires_at: expiresAt };
 }
 

@@ -54,7 +54,6 @@ export type ConsoleState = {
       status?: string;
       parent_outcome_id?: string;
       watch_paths?: unknown[];
-      watchPaths?: unknown[];
     }>;
     forbidden?: string[];
     unlocked?: string[];

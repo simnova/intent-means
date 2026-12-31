@@ -14,7 +14,6 @@ function makeState({
     status?: string;
     parent_outcome_id?: string;
     watch_paths?: unknown[];
-    watchPaths?: unknown[];
   }>;
 }) {
   return {
@@ -368,13 +367,12 @@ describe('state map outcomes', () => {
             proof: 'Org Engineer sees watched paths on the real Admin UI before merge.',
             status: 'active',
             watch_paths: [
-              { prefix: '', github_repo_id: 5252, repo_full_name: 'simnova/intent-means' },
+              { prefix: '', github_repo_id: 5252 },
               {
                 prefix: 'apps/admin/',
                 github_repo_id: 5252,
-                repo_full_name: 'simnova/intent-means',
               },
-              { prefix: 'apps/admin/', github_repo_id: 9999, repo_full_name: 'other/repo' },
+              { prefix: 'apps/admin/', github_repo_id: 9999 },
             ],
           },
           {
@@ -404,17 +402,17 @@ describe('state map outcomes', () => {
     expect(within(ops).queryByTestId('state-map-outcome-status')).toBeNull();
     expect(within(ops).getByTestId('state-map-outcome-proof')).toHaveTextContent('REQUIRED PROOF');
 
-    // Repo-wide empty prefix renders as all paths, named by repo.
+    // Repo-wide empty prefix renders as all paths, named by repository ID when no pull request names the repo.
     const adminPaths = within(admin).getAllByTestId('state-map-outcome-watch-path');
     expect(adminPaths.map((el) => el.textContent)).toEqual([
-      'Watch path: simnova/intent-means · all paths',
-      'Watch path: simnova/intent-means · apps/admin/',
-      'Watch path: other/repo · apps/admin/',
+      'Watch path: GitHub repository 5252 · all paths',
+      'Watch path: GitHub repository 5252 · apps/admin/',
+      'Watch path: GitHub repository 9999 · apps/admin/',
     ]);
 
-    // Identical prefixes in different repos are distinguished by name/ID.
-    expect(adminPaths[1]).toHaveTextContent('simnova/intent-means · apps/admin/');
-    expect(adminPaths[2]).toHaveTextContent('other/repo · apps/admin/');
+    // Identical prefixes in different repos are distinguished by ID.
+    expect(adminPaths[1]).toHaveTextContent('GitHub repository 5252 · apps/admin/');
+    expect(adminPaths[2]).toHaveTextContent('GitHub repository 9999 · apps/admin/');
     expect(adminPaths[1]?.textContent).not.toEqual(adminPaths[2]?.textContent);
 
     // Missing/omitted list renders nothing and implies no unrestricted access.
