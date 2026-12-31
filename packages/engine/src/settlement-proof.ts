@@ -230,39 +230,13 @@ export function createSettlementProver(input: ProofInput) {
         decision.status === 'certified' ? (decision.verdict?.winner_id ?? null) : null;
       return Promise.all(
         decision.contenders.map(async (contender) => {
-          if (!winnerId || contender.id !== winnerId) {
-            return {
-              currentHeadSha: null,
-              proof: null,
-              humanVerdict: null,
-              verifiedHeadSha: null,
-            };
-          }
-          const repo = repoFor(contender.github_repo_id);
-          if (!repo) {
-            return {
-              currentHeadSha: null,
-              proof: null,
-              humanVerdict: null,
-              verifiedHeadSha: null,
-            };
-          }
-          try {
-            const currentHeadSha = await currentHead(contender, repo);
-            return {
-              currentHeadSha,
-              proof: null,
-              humanVerdict: null,
-              verifiedHeadSha: null,
-            };
-          } catch {
-            return {
-              currentHeadSha: null,
-              proof: null,
-              humanVerdict: null,
-              verifiedHeadSha: null,
-            };
-          }
+          const repo = contender.id === winnerId ? repoFor(contender.github_repo_id) : undefined;
+          return {
+            currentHeadSha: repo ? await currentHead(contender, repo).catch(() => null) : null,
+            proof: null,
+            humanVerdict: null,
+            verifiedHeadSha: null,
+          };
         }),
       );
     }

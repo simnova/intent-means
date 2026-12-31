@@ -407,4 +407,77 @@ describe('state map crossed Bounded Contexts', () => {
     expect(rows[0]).not.toHaveTextContent('PR #99');
     expect(rows[0]).not.toHaveTextContent('cafebad');
   });
+
+  it('shows rationale and parity test paths per warning and omits empty fields across two warnings', async () => {
+    renderMap([
+      makePr({
+        prNumber: 10,
+        githubRepoId: 5252,
+        repoFullName: 'simnova/opencloudxr',
+        headShaShort: 'aaa1111',
+        crossed: [],
+        coChangeWarnings: [
+          {
+            pair_id: 'opencloudxr-q72-wire-parity',
+            label: 'Q72 wire codec parity (Go <-> JS)',
+            touched_paths: ['internal/transport/wire.go'],
+            missing_counterparts: ['internal/viewer/web/q72-wire.mjs'],
+            parity_test_paths: [
+              'internal/viewer/test/q72_wire_ltr.test.mjs',
+              'internal/viewer/test/q72_wire_rtl.test.mjs',
+            ],
+            rationale:
+              'The Go Q72 wire codec and the viewer codec must stay byte-for-byte identical.',
+          },
+        ],
+      }),
+      makePr({
+        prNumber: 20,
+        githubRepoId: 777,
+        repoFullName: 'simnova/other',
+        headShaShort: 'bbb2222',
+        crossed: [],
+        coChangeWarnings: [
+          {
+            pair_id: 'opencloudxr-health-summary-parity',
+            label: 'Health summary parity (Go <-> viewer dashboard helpers)',
+            touched_paths: ['internal/transport/health_summary.go'],
+            missing_counterparts: ['internal/viewer/web/dashboard-helpers.mjs'],
+            parity_test_paths: [],
+            rationale: '   ',
+          },
+        ],
+      }),
+    ]);
+
+    expect(await screen.findByTestId('state-map-purpose')).toBeInTheDocument();
+
+    const card = screen.getByTestId('co-change-warnings');
+    const rows = within(card).getAllByTestId('co-change-warning-row');
+    expect(rows).toHaveLength(2);
+
+    expect(rows[0]).toHaveTextContent('PR #10');
+    expect(rows[0]).toHaveTextContent('simnova/opencloudxr');
+    expect(rows[0]).toHaveTextContent('aaa1111');
+    expect(rows[0]).toHaveTextContent('Q72 wire codec parity (Go <-> JS)');
+    expect(rows[0]).toHaveTextContent(
+      'Rationale: The Go Q72 wire codec and the viewer codec must stay byte-for-byte identical.',
+    );
+    expect(rows[0]).toHaveTextContent('Parity test: internal/viewer/test/q72_wire_ltr.test.mjs');
+    expect(rows[0]).toHaveTextContent('Parity test: internal/viewer/test/q72_wire_rtl.test.mjs');
+    expect(rows[0]).not.toHaveTextContent('PR #20');
+    expect(rows[0]).not.toHaveTextContent('bbb2222');
+    expect(rows[0]).not.toHaveTextContent('Health summary parity');
+
+    expect(rows[1]).toHaveTextContent('PR #20');
+    expect(rows[1]).toHaveTextContent('simnova/other');
+    expect(rows[1]).toHaveTextContent('bbb2222');
+    expect(rows[1]).toHaveTextContent('Health summary parity (Go <-> viewer dashboard helpers)');
+    expect(rows[1]).not.toHaveTextContent('Rationale:');
+    expect(rows[1]).not.toHaveTextContent('Parity test:');
+    expect(rows[1]).not.toHaveTextContent('PR #10');
+    expect(rows[1]).not.toHaveTextContent('aaa1111');
+    expect(rows[1]).not.toHaveTextContent('Q72 wire codec parity');
+    expect(rows[1]).not.toHaveTextContent('q72_wire_ltr.test.mjs');
+  });
 });

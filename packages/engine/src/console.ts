@@ -265,9 +265,11 @@ export async function getConsoleState(
     evidence,
     legacyCutoff,
   });
+  // Together, so a load does not wait on GitHub once per settled Decision.
+  const proofsByDecision = await Promise.all(decisions.map(proveContenders));
   const decisionViews: Array<Record<string, unknown>> = [];
-  for (const decision of decisions) {
-    const proofs = await proveContenders(decision);
+  for (const [decisionIndex, decision] of decisions.entries()) {
+    const proofs = proofsByDecision[decisionIndex] ?? [];
     const contenders = decision.contenders.map((contender, index) => {
       const proof = proofs[index];
       const human = proof?.humanVerdict;

@@ -441,6 +441,33 @@ describe('settlement is bound to the proven contender and its verdict SHA', () =
       expect(decision).toMatchObject({ ...locked, proof_attached: true });
     });
 
+    it('looks up the winners of several Decisions at the same time', async () => {
+      const refThree = 'feat/contender-three';
+      github.refs.set(`${REPO}:${refThree}`, SHA_NEW);
+      const first = await certify([REF_TWO, REF_ONE], 0, SHA_TWO);
+      const second = await certify([refThree, REF_ONE], 0, SHA_NEW);
+      const original = github.resolveRef.bind(github);
+      const waiting = new Set([REF_TWO, refThree]);
+      let release = () => {};
+      const bothStarted = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      // Each lookup finishes only once the other has started.
+      github.resolveRef = (async (...args: Parameters<typeof original>) => {
+        waiting.delete(String(args[2]));
+        if (waiting.size === 0) {
+          release();
+        }
+        await bothStarted;
+        return original(...args);
+      }) as typeof github.resolveRef;
+      const state = (await call('get_console_state', {})) as { decisions: ConsoleDecision[] };
+      const headOf = (id: string) =>
+        state.decisions.find((item) => item.id === id)?.contenders[0]?.current_head_sha;
+      expect(headOf(first)).toBe(SHA_TWO);
+      expect(headOf(second)).toBe(SHA_NEW);
+    });
+
     it('makes no resolveRef call for an open/awaiting Decision with no human verdict', async () => {
       const id = await openDecision([REF_TWO, REF_ONE]);
       const calls: string[] = [];
