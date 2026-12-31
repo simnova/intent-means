@@ -1,4 +1,4 @@
-import { screen } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
@@ -12,14 +12,43 @@ function json(data: unknown, status = 200) {
 
 // OAuth is configured and no local bootstrap exists, so the dogfood-only
 // screens cannot load console state. The session decides which visitor opens them.
-function stubNoDogfood(session: unknown) {
+const demo = { project_id: 'prj_demo', name: 'Demo', role: 'owner' };
+const other = { project_id: 'other', name: 'Other', role: 'worker' };
+
+function mapResponse(id: string) {
+  return json({
+    project: { id },
+    intent: {
+      purpose: `Purpose of ${id}`,
+      outcomes: [{ id: 'O1', observable: 'Visible outcome' }],
+    },
+    bounded_contexts: [
+      {
+        context_key: 'billing',
+        name: 'Billing',
+        watch_paths: [],
+        owned_concepts: [],
+        upstream_contexts: [],
+        downstream_contexts: [],
+      },
+    ],
+  });
+}
+
+function stubNoDogfood(
+  session: unknown,
+  projects = [demo],
+  read: (id: string) => Response | Promise<Response> = mapResponse,
+) {
   return vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes('/api/ui/session')) return json(session);
     if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+    const match = url.match(/^\/api\/ui\/admin\/projects\/([^/]+)\/console$/);
+    if (match?.[1]) return read(match[1]);
     if (url.includes('/api/ui/admin/projects')) {
       return json({
-        projects: [{ project_id: 'prj_demo', name: 'Demo', role: 'owner' }],
+        projects,
         pending_invites: [],
       });
     }
@@ -45,7 +74,7 @@ describe('unavailable dogfood screens with OAuth configured', () => {
     vi.restoreAllMocks();
   });
 
-  it.each(['/', '/map'])(
+  it.each(['/', '/closer'])(
     'on %s a signed-in user gets an Admin link for their projects, not another OAuth start',
     async (path) => {
       vi.stubGlobal('fetch', stubNoDogfood(signedInSession));
@@ -71,10 +100,10 @@ describe('unavailable dogfood screens with OAuth configured', () => {
     },
   );
 
-  it('follows the authenticated link from /map to the Admin project list', async () => {
+  it('follows the authenticated link from / to the Admin project list', async () => {
     const user = userEvent.setup();
     vi.stubGlobal('fetch', stubNoDogfood(signedInSession));
-    openAdmin('/map');
+    openAdmin('/');
 
     await user.click(await screen.findByTestId('admin-projects-link'));
 
@@ -82,5 +111,77 @@ describe('unavailable dogfood screens with OAuth configured', () => {
     expect(screen.getByTestId('admin-user-login')).toHaveTextContent('octo');
     expect(screen.queryByTestId('admin-projects-link')).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /sign in with github/i })).not.toBeInTheDocument();
+  });
+
+  it('opens the only membership with its purpose, outcomes and bounded contexts', async () => {
+    vi.stubGlobal('fetch', stubNoDogfood(signedInSession));
+    openAdmin('/map');
+    expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of prj_demo');
+    expect(screen.getByTestId('state-map-outcomes')).toHaveTextContent('Visible outcome');
+    expect(screen.getByTestId('bounded-contexts')).toHaveTextContent('Billing');
+  });
+
+  it('keeps Open Admin without memberships', async () => {
+    vi.stubGlobal('fetch', stubNoDogfood(signedInSession, []));
+    openAdmin('/map');
+    expect(await screen.findByTestId('admin-projects-link')).toHaveAttribute('href', '/admin');
+  });
+
+  it('waits for a choice between projects', async () => {
+    const read = vi.fn(mapResponse);
+    vi.stubGlobal('fetch', stubNoDogfood(signedInSession, [demo, other], read));
+    openAdmin('/map');
+    expect(await screen.findByRole('link', { name: 'Demo' })).toHaveAttribute(
+      'href',
+      '/map?project=prj_demo',
+    );
+    expect(read).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('link', { name: 'Other' }));
+    expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of other');
+  });
+
+  it('preserves the project on retry after a failed session lookup', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json({}, 503)),
+    );
+    openAdmin('/map?project=other');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load your session');
+    expect(screen.getByRole('link', { name: 'Retry' })).toHaveAttribute(
+      'href',
+      '/map?project=other',
+    );
+    expect(screen.queryByTestId('bounded-contexts')).toBeNull();
+  });
+
+  it('retries a failed read without showing an empty charter', async () => {
+    const read = vi.fn(mapResponse).mockReturnValueOnce(json({}, 503));
+    vi.stubGlobal('fetch', stubNoDogfood(signedInSession, [demo], read));
+    openAdmin('/map');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load');
+    expect(screen.queryByTestId('bounded-contexts')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of prj_demo');
+  });
+
+  it('ignores a delayed console after navigating to another project', async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const read = vi.fn((id: string) => (id === 'prj_demo' ? pending : mapResponse(id)));
+    vi.stubGlobal('fetch', stubNoDogfood(signedInSession, [demo, other], read));
+    openAdmin('/map?project=prj_demo');
+    await waitFor(() => expect(read).toHaveBeenCalledWith('prj_demo'));
+    act(() => {
+      window.history.pushState(null, '', '/map?project=other');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of other');
+    await act(async () => {
+      finish(mapResponse('prj_demo'));
+      await pending;
+    });
+    expect(screen.getByTestId('state-map-purpose')).toHaveTextContent('Purpose of other');
   });
 });

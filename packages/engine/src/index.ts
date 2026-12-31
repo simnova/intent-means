@@ -2,6 +2,7 @@ export {
   acceptInvite,
   createInvite,
   declineInvite,
+  getMemberConsole,
   issueTokenForPrincipal,
   listAdminProjects,
   listInvites,

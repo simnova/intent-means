@@ -530,3 +530,13 @@ export async function declineAdminInvite(inviteId: string): Promise<unknown> {
 export async function signOut(): Promise<void> {
   await parse(await fetch('/api/ui/session', { method: 'DELETE', credentials: 'same-origin' }));
 }
+
+export async function fetchMemberConsole(projectId: string): Promise<ConsoleState> {
+  const value = await adminRequest<unknown>(
+    `/api/ui/admin/projects/${encodeURIComponent(projectId)}/console`,
+  );
+  if (!isConsoleState(value) || value.project.id !== projectId) {
+    throw new Error('Invalid console response');
+  }
+  return value;
+}
