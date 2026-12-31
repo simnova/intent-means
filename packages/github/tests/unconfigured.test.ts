@@ -106,6 +106,7 @@ describe('UnconfiguredGithubClient', () => {
     );
     await expect(client.resolveRef(1, 'acme/widgets', 'main')).rejects.toThrow(unavailable);
     await expect(client.getPullRequest(1, 'acme/widgets', 12)).rejects.toThrow(unavailable);
+    await expect(client.listOpenPullRequests(1, 'acme/widgets')).rejects.toThrow(unavailable);
     await expect(client.createIssueComment(1, 'acme/widgets', 12, 'hi')).rejects.toThrow(
       unavailable,
     );

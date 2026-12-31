@@ -5,6 +5,8 @@ import type {
   GithubClient,
   GithubRepo,
   GithubUser,
+  OpenPullRequest,
+  OpenPullRequestListing,
   PullRequestFile,
   PullRequestHead,
 } from './client.js';
@@ -21,6 +23,9 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   compares = new Map<string, PullRequestFile[]>();
   refs = new Map<string, string>();
   pulls = new Map<string, PullRequestHead>();
+  /** Listing-only facts by PR key. Unset PRs are in-repo with no named author. */
+  pullOrigins = new Map<string, Pick<OpenPullRequest, 'head_repo_id' | 'author_id'>>();
+  openPullListingComplete = true;
   comments: Array<{ repo: string; issue: number; body: string }> = [];
   parents = new Map<string, string[]>();
   checkRuns: CheckRunInput[] = [];
@@ -40,6 +45,7 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
   failApi = false;
   failProtectionInspect = false;
   failGetPullRequest = false;
+  failListOpenPullRequests = false;
   failListPullRequestFiles = false;
   failListCommitFiles = false;
   failUpsertCheckRun = false;
@@ -255,6 +261,33 @@ export class FakeGithubClient implements GithubClient, PathTreeLookup {
       throw new Error('github unavailable');
     }
     return this.pulls.get(`${repoFullName}#${prNumber}`) ?? null;
+  }
+
+  async listOpenPullRequests(
+    _installationId: number,
+    repoFullName: string,
+  ): Promise<OpenPullRequestListing> {
+    if (this.failListOpenPullRequests) {
+      throw new Error('github unavailable');
+    }
+    const repo = [...this.repos.values()].find((item) => item.full_name === repoFullName);
+    const pulls: OpenPullRequest[] = [];
+    for (const [key, pull] of this.pulls) {
+      if (key !== `${repoFullName}#${pull.number}` || (pull.state ?? 'open') !== 'open') {
+        continue;
+      }
+      const origin = this.pullOrigins.get(key);
+      pulls.push({
+        number: pull.number,
+        head_sha: pull.head_sha,
+        head_branch: pull.head_branch,
+        head_repo_id: origin ? origin.head_repo_id : (repo?.id ?? null),
+        base_branch: pull.base_branch ?? 'main',
+        author_id: origin?.author_id ?? null,
+        updated_at: pull.updated_at ?? null,
+      });
+    }
+    return { pulls, complete: this.openPullListingComplete };
   }
 
   async createIssueComment(

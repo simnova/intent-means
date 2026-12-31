@@ -237,3 +237,53 @@ describe('FakeGithubClient check runs and branch protection', () => {
     expect(unknown.reasons[0]).toContain('unavailable');
   });
 });
+
+describe('FakeGithubClient open pull request listing', () => {
+  const head = { head_sha: 'a'.repeat(40), head_branch: 'feat' };
+
+  it('lists only the open PRs of the named repo, in-repo and unattributed by default', async () => {
+    const client = seededClient();
+    client.seedPr('acme/widgets', 1, { ...head, updated_at: '2026-12-30T00:00:00Z' });
+    client.seedPr('acme/widgets', 2, { ...head, state: 'closed' });
+    client.seedPr('acme/other', 3, head);
+    await expect(client.listOpenPullRequests(5, 'acme/widgets')).resolves.toEqual({
+      complete: true,
+      pulls: [
+        {
+          number: 1,
+          ...head,
+          head_repo_id: 42,
+          base_branch: 'main',
+          author_id: null,
+          updated_at: '2026-12-30T00:00:00Z',
+        },
+      ],
+    });
+  });
+
+  it('reports seeded fork, deleted-fork and author facts', async () => {
+    const client = seededClient();
+    client.seedPr('acme/widgets', 1, head);
+    client.seedPr('acme/widgets', 2, head);
+    client.pullOrigins.set('acme/widgets#1', { head_repo_id: 77, author_id: 9 });
+    client.pullOrigins.set('acme/widgets#2', { head_repo_id: null, author_id: null });
+    const { pulls } = await client.listOpenPullRequests(5, 'acme/widgets');
+    expect(pulls.map((pull) => [pull.head_repo_id, pull.author_id])).toEqual([
+      [77, 9],
+      [null, null],
+    ]);
+  });
+
+  it('can report a capped listing or fail like an outage', async () => {
+    const client = seededClient();
+    client.openPullListingComplete = false;
+    await expect(client.listOpenPullRequests(5, 'acme/widgets')).resolves.toEqual({
+      complete: false,
+      pulls: [],
+    });
+    client.failListOpenPullRequests = true;
+    await expect(client.listOpenPullRequests(5, 'acme/widgets')).rejects.toThrow(
+      'github unavailable',
+    );
+  });
+});

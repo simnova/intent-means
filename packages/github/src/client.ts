@@ -59,6 +59,26 @@ export type PullRequestHead = {
   html_url: string;
 };
 
+export type OpenPullRequest = {
+  number: number;
+  head_sha: string;
+  head_branch: string;
+  /** Null when the fork that held the head branch was deleted. */
+  head_repo_id: number | null;
+  base_branch: string;
+  /** Null when GitHub does not name an author. */
+  author_id: number | null;
+  updated_at: string | null;
+};
+
+export type OpenPullRequestListing = {
+  pulls: OpenPullRequest[];
+  /** False when the page cap was reached before the last page. */
+  complete: boolean;
+};
+
+const MAX_OPEN_PULL_PAGES = 30;
+
 export interface GithubClient extends PathTreeLookup {
   getAuthenticatedUser(oauthToken: string): Promise<GithubUser>;
   getUserByLogin(oauthToken: string, login: string): Promise<GithubUser | null>;
@@ -96,6 +116,11 @@ export interface GithubClient extends PathTreeLookup {
     repoFullName: string,
     prNumber: number,
   ): Promise<PullRequestHead | null>;
+  /** Reads every page of open PRs, up to a page cap. Throws when any page cannot be read. */
+  listOpenPullRequests(
+    installationId: number,
+    repoFullName: string,
+  ): Promise<OpenPullRequestListing>;
   createIssueComment(
     installationId: number,
     repoFullName: string,
@@ -849,6 +874,47 @@ export class LiveGithubClient implements GithubClient {
       updated_at: body.updated_at ?? null,
       html_url: body.html_url,
     };
+  }
+
+  async listOpenPullRequests(
+    installationId: number,
+    repoFullName: string,
+  ): Promise<OpenPullRequestListing> {
+    const token = await this.installationToken(installationId);
+    // A PR that moves between pages while they are read can be listed twice.
+    const pulls = new Map<number, OpenPullRequest>();
+    for (let page = 1; page <= MAX_OPEN_PULL_PAGES; page += 1) {
+      // Oldest first, so a PR opened meanwhile lands at the end instead of shifting pages.
+      const response = await githubFetch(
+        `https://api.github.com/repos/${repoFullName}/pulls?state=open&sort=created&direction=asc&per_page=100&page=${page}`,
+        token,
+      );
+      if (!response.ok) {
+        throw new Error(`GitHub open pull requests failed: ${response.status}`);
+      }
+      const batch = (await response.json()) as Array<{
+        number: number;
+        updated_at?: string;
+        user: { id: number } | null;
+        head: { sha: string; ref: string; repo: { id: number } | null };
+        base: { ref: string };
+      }>;
+      for (const pull of batch) {
+        pulls.set(pull.number, {
+          number: pull.number,
+          head_sha: pull.head.sha,
+          head_branch: pull.head.ref,
+          head_repo_id: pull.head.repo?.id ?? null,
+          base_branch: pull.base.ref,
+          author_id: pull.user?.id ?? null,
+          updated_at: pull.updated_at ?? null,
+        });
+      }
+      if (batch.length < 100) {
+        return { pulls: [...pulls.values()], complete: true };
+      }
+    }
+    return { pulls: [...pulls.values()], complete: false };
   }
 
   async createIssueComment(
