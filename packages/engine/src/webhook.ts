@@ -498,10 +498,20 @@ export async function handleWebhook(
       const refType = nestedString(payload, ['ref_type']);
       const ref = nestedString(payload, ['ref']);
       if (refType === 'branch' && ref) {
+        const projectId = asString(repo.project_id);
+        const githubRepoId = asNumber(repo.github_repo_id);
+        const openPrs = await runtime.db.query(
+          `SELECT pr_number FROM pr_evaluations
+           WHERE project_id = $1 AND github_repo_id = $2 AND head_branch = $3
+             AND pr_state = 'open' AND head_repo_id = github_repo_id`,
+          [projectId, githubRepoId, ref],
+        );
+        const only = openPrs.length === 1 ? openPrs[0] : null;
+        const closedByPr = only ? asNumber(only.pr_number) : null;
         await runtime.db.query(
-          `UPDATE branch_scopes SET closed_at = now()
+          `UPDATE branch_scopes SET closed_at = now(), closed_by_pr = $4
          WHERE project_id = $1 AND github_repo_id = $2 AND branch = $3 AND closed_at IS NULL`,
-          [asString(repo.project_id), asNumber(repo.github_repo_id), ref],
+          [projectId, githubRepoId, ref, closedByPr],
         );
       }
     } else if (eventType === 'issue_comment') {
