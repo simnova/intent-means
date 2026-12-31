@@ -580,6 +580,14 @@ export function evaluateScopeGate(input: ScopeGateInput): ScopeGateResult {
     diagnosis.push('FAULT bound outcome inactive');
   }
 
+  if (bot && input.scope === null && !ownerExempt) {
+    const botOutcome = input.outcomes.find((item) => item.id === bot.outcome_id);
+    if (!botOutcome || botOutcome.status !== 'active') {
+      scopeStatus = 'fault';
+      diagnosis.push('FAULT bound outcome inactive');
+    }
+  }
+
   const decisionGate = applyDecisionGate({
     decisions: input.decisions ?? [],
     constraints: input.constraints,
