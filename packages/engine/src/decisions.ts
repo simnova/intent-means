@@ -396,10 +396,38 @@ async function openDecision(
       throw new IntentMeansError('NOT_FOUND', 'Unknown active outcome');
     }
     let constraintIds: string[];
-    if (Array.isArray(body.constraint_ids) && principal.role === 'owner') {
-      constraintIds = body.constraint_ids.filter(
-        (entry): entry is string => typeof entry === 'string',
+    if (
+      principal.role === 'owner' &&
+      body.constraint_ids !== undefined &&
+      body.constraint_ids !== null
+    ) {
+      if (!Array.isArray(body.constraint_ids)) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          'constraint_ids must be an array of strings',
+        );
+      }
+      const badEntries = body.constraint_ids.filter((entry) => typeof entry !== 'string');
+      if (badEntries.length > 0) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `constraint_ids entries must be strings: ${badEntries.map((entry) => JSON.stringify(entry)).join(', ')}`,
+        );
+      }
+      const requested = body.constraint_ids as string[];
+      const activeIds = new Set(
+        intent.constraints
+          .filter((constraint) => constraint.status === 'active')
+          .map((constraint) => constraint.id),
       );
+      const unknown = requested.filter((id) => !activeIds.has(id));
+      if (unknown.length > 0) {
+        throw new IntentMeansError(
+          'VALIDATION_ERROR',
+          `constraint_ids reference unknown or inactive constraints: ${[...new Set(unknown)].join(', ')}`,
+        );
+      }
+      constraintIds = [...new Set(requested)];
     } else {
       constraintIds = intent.constraints
         .filter((constraint) => constraint.status === 'active' && constraint.surface === surfaceId)
@@ -456,6 +484,16 @@ async function openDecision(
       ...contender,
       ref_verified: verifiedFlags[contenderIndex] ?? false,
     }));
+    const supersedesId = optionalString(body, 'supersedes_id') ?? null;
+    if (supersedesId) {
+      const superseded = await tx.query(
+        `SELECT id FROM decisions WHERE project_id = $1 AND id = $2`,
+        [principal.projectId, supersedesId],
+      );
+      if (superseded.length === 0) {
+        throw new IntentMeansError('NOT_FOUND', `Unknown supersedes_id: ${supersedesId}`);
+      }
+    }
     await tx.query(
       `INSERT INTO decisions (
          project_id, id, outcome_id, surface, constraint_ids, status, question, budget, contenders,
@@ -471,7 +509,7 @@ async function openDecision(
         budget ? JSON.stringify(budget) : null,
         JSON.stringify(verified),
         JSON.stringify(Array.isArray(body.triggers) ? body.triggers : []),
-        optionalString(body, 'supersedes_id') ?? null,
+        supersedesId,
         optionalString(body, 'external_ref') ?? null,
       ],
     );
