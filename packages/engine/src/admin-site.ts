@@ -177,6 +177,12 @@ function memberStatus(row: Record<string, unknown>): AdminMember['status'] {
   return 'active';
 }
 
+const ROLE_RANK: Record<PrincipalRole, number> = {
+  owner: 0,
+  delegated_closer: 1,
+  worker: 2,
+};
+
 export async function listAdminProjects(
   db: SqlClient,
   session: UiSessionUser,
@@ -189,11 +195,19 @@ export async function listAdminProjects(
      ORDER BY p.name ASC, p.id ASC`,
     [session.githubUserId],
   );
-  const projects = projectRows.map((row) => ({
-    project_id: asString(row.project_id),
-    name: asString(row.name),
-    role: asString(row.role) as PrincipalRole,
-  }));
+  const byProject = new Map<string, AdminProject>();
+  for (const row of projectRows) {
+    const project: AdminProject = {
+      project_id: asString(row.project_id),
+      name: asString(row.name),
+      role: asString(row.role) as PrincipalRole,
+    };
+    const existing = byProject.get(project.project_id);
+    if (!existing || ROLE_RANK[project.role] < ROLE_RANK[existing.role]) {
+      byProject.set(project.project_id, project);
+    }
+  }
+  const projects = Array.from(byProject.values());
 
   const inviteRows = await db.query(
     `SELECT i.id, i.project_id, p.name AS project_name, i.github_login, i.github_user_id, i.role,
