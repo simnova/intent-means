@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeAdmin, openAdmin } from './helpers/open-admin.js';
 
@@ -201,6 +201,13 @@ describe('Brand drawer technical provenance', () => {
     expect(bravo[0]?.textContent ?? '').not.toContain(HEAD_ALPHA);
     expect(bravo[0]?.textContent ?? '').not.toContain(HASH_ANTI_SLOP);
 
+    // Each constraint is visibly labelled against this PR head: touched vs untouched.
+    expect(within(alpha[0]!).getByText('touched for this head')).toBeInTheDocument();
+    expect(within(alpha[0]!).getByText('untouched for this head')).toBeInTheDocument();
+    expect(within(bravo[0]!).getByText('touched for this head')).toBeInTheDocument();
+    expect(within(bravo[0]!).queryByText('untouched for this head')).toBeNull();
+    expect(within(alpha[0]!).queryByText(/provisional/)).toBeNull();
+
     // A constraint with no watched paths is labelled project-wide, not blank.
     expect(screen.getByText('C-GOV-CHARTER')).toBeInTheDocument();
     expect(
@@ -267,6 +274,51 @@ describe('Brand drawer technical provenance', () => {
     expect(body.textContent ?? '').not.toContain('watch path ');
     expect(body.textContent ?? '').not.toContain(HEAD_ALPHA);
     expect(screen.getByTestId('provenance-drawer')).not.toHaveAttribute('open');
+  });
+
+  it('marks evaluation_pending PR constraints as provisional while keeping rows', async () => {
+    state = consoleState([
+      pr({
+        evaluation_pending: true,
+        triggered_constraints: [
+          {
+            id: 'C-UX-ANTI-SLOP',
+            invariant: 'No vanity KPIs.',
+            touched: true,
+            surface: 'owner_review',
+            requires_review_surface: null,
+            accepted_kinds: ['screenshot'],
+            watch_paths: [{ github_repo_id: 5252, prefix: 'apps/admin/' }],
+            definition_sha256: HASH_ANTI_SLOP,
+          },
+          {
+            id: 'C-GOV-CHARTER',
+            invariant: 'Charter edits are certified.',
+            touched: false,
+            surface: 'owner_review',
+            requires_review_surface: null,
+            accepted_kinds: ['trace'],
+            watch_paths: [],
+            definition_sha256: HASH_CHARTER,
+          },
+        ],
+      }),
+    ]);
+
+    openAdmin('/');
+
+    const blocks = await screen.findAllByTestId('brand-provenance-pr');
+    expect(blocks).toHaveLength(1);
+    const block = blocks[0]!;
+    expect(block).toHaveAttribute('data-evaluation-pending', 'true');
+    expect(block).toHaveTextContent('evaluation pending — provisional');
+    expect(block).toHaveTextContent(`head ${HEAD_ALPHA}`);
+    expect(block).toHaveTextContent('touched for this head · provisional');
+    expect(block).toHaveTextContent('untouched for this head · provisional');
+    expect(block).toHaveTextContent(`definition_sha256 ${HASH_ANTI_SLOP}`);
+    expect(block).toHaveTextContent(`definition_sha256 ${HASH_CHARTER}`);
+    expect(block).toHaveTextContent('watch path simnova/intent-means · apps/admin/');
+    expect(block).toHaveTextContent('watch path none — project-wide, not tied to a watched path');
   });
 
   it('states the no-open-PR case explicitly', async () => {
