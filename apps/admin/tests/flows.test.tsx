@@ -291,6 +291,7 @@ describe('IntentMeans admin persona flows', () => {
             project: { id: 'prj_intentmeans', name: 'IntentMeans' },
             intent: {
               purpose: 'Anchor parallel development to human-owned Intent.',
+              end_state: 'Teams inspect Durable Intent, Bounded Contexts, and Ubiquitous Language.',
               constraints: [{ id: 'C-UX-ANTI-SLOP', invariant: 'No vanity KPIs.' }],
             },
             locked_constraints: [{ id: 'C-UX-ANTI-SLOP', invariant: 'No vanity KPIs.' }],
@@ -329,7 +330,11 @@ describe('IntentMeans admin persona flows', () => {
     );
     sessionStorage.setItem('im-project', 'intentmeans');
     openAdmin('/owner/settle');
-    expect(await screen.findByTestId('self-model-charter')).toHaveTextContent('C-UX-ANTI-SLOP');
+    const charter = await screen.findByTestId('self-model-charter');
+    expect(charter).toHaveTextContent('C-UX-ANTI-SLOP');
+    const endState = 'Teams inspect Durable Intent, Bounded Contexts, and Ubiquitous Language.';
+    expect(charter).toHaveTextContent(endState);
+    expect(charter.textContent?.split(endState).length - 1).toBe(1);
     expect(screen.queryByTestId('settlement-diff')).not.toBeInTheDocument();
     expect(screen.getByTestId('glossary-term')).toHaveTextContent('Intent');
   });
