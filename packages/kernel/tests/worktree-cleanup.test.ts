@@ -20,6 +20,7 @@ import {
   removePersistentProtectedPaths,
 } from '@intentmeans/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
+import { cleanEnv } from './helpers/parallel-integrate-fixture';
 
 type CleanupReport = Awaited<ReturnType<typeof cleanupManagedWorktrees>>;
 
@@ -46,13 +47,12 @@ function git(cwd: string, args: string[]): string {
   return execFileSync(GIT_BIN, args, {
     cwd,
     encoding: 'utf8',
-    env: {
-      ...process.env,
+    env: cleanEnv({
       GIT_AUTHOR_NAME: 'Worktree Cleanup Test',
       GIT_AUTHOR_EMAIL: 'worktree-cleanup@example.invalid',
       GIT_COMMITTER_NAME: 'Worktree Cleanup Test',
       GIT_COMMITTER_EMAIL: 'worktree-cleanup@example.invalid',
-    },
+    }),
   });
 }
 
@@ -675,11 +675,11 @@ describe('verified backup before removal', () => {
 
     const backupDir = entry.backupPath ?? '';
     expect(existsSync(path.join(backupDir, 'repo.bundle'))).toBe(true);
-    const bundleVerify = execFileSync(
-      GIT_BIN,
-      ['-C', fixture.main, 'bundle', 'verify', path.join(backupDir, 'repo.bundle')],
-      { encoding: 'utf8' },
-    );
+    const bundleVerify = git(fixture.main, [
+      'bundle',
+      'verify',
+      path.join(backupDir, 'repo.bundle'),
+    ]);
     expect(bundleVerify).toContain('refs/heads/feature-backup');
 
     const uncommittedPatch = readFileSync(path.join(backupDir, 'uncommitted.patch'), 'utf8');

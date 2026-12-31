@@ -1238,9 +1238,34 @@ function collectCandidatesForRoot(managedRootLogical: string): CandidatePath[] {
   return candidates;
 }
 
+// Git exports these to its hooks, and they take precedence over `git -C`. An
+// inherited value would make cleanup inspect, and remove worktrees on the
+// evidence of, a repository other than the one it was asked about.
+const REPOSITORY_ENV_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_PREFIX',
+  'GIT_NAMESPACE',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+];
+
+function gitEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of REPOSITORY_ENV_KEYS) {
+    delete env[key];
+  }
+  return env;
+}
+
 function runGit(gitPath: string, cwd: string, args: string[]): GitResult {
   const result = spawnSync(gitPath, ['-C', cwd, ...args], {
     encoding: 'utf8',
+    env: gitEnv(),
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error) {
@@ -1255,6 +1280,7 @@ function runGit(gitPath: string, cwd: string, args: string[]): GitResult {
 
 function runGitBuffer(gitPath: string, cwd: string, args: string[]): GitBufferResult {
   const result = spawnSync(gitPath, ['-C', cwd, ...args], {
+    env: gitEnv(),
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error) {
@@ -2256,6 +2282,7 @@ async function createVerifiedBackup(
         ['-C', entry.path, 'bundle', 'create', bundlePath, '--all'],
         {
           encoding: 'utf8',
+          env: gitEnv(),
           maxBuffer: 10 * 1024 * 1024,
         },
       );

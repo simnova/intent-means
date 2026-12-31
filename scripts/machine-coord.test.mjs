@@ -32,11 +32,14 @@ after(() => {
 });
 
 // Never let ambient IntentMeans/OpenClinXR slot or lock-root environment
-// leak into these tests: every invocation gets an isolated lock root.
+// leak into these tests: every invocation gets an isolated lock root. Git
+// variables inherited from a hook would redirect fixture commands into the
+// repository being committed to, so drop those too.
 function cleanEnv(extra = {}) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (
+      key.startsWith('GIT_') ||
       key === 'INTENTMEANS_LOCK_ROOT' ||
       key === 'INTENTMEANS_PROTECTED_WORKTREES_FILE' ||
       key === 'OPENCLINXR_LOCK_ROOT' ||
