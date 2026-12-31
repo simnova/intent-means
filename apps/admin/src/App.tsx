@@ -194,6 +194,18 @@ function AdminProjectRoute({
   return <AdminProjectPage key={projectId ?? ''} session={session} sessionError={sessionError} />;
 }
 
+// The console names a repository only on its pull requests.
+function repoNamesFrom(pulls: ConsoleState['pull_requests']): ReadonlyMap<number, string> {
+  const names = new Map<number, string>();
+  for (const pr of pulls) {
+    const name = pr.repo_full_name?.trim();
+    if (name && !names.has(pr.github_repo_id)) {
+      names.set(pr.github_repo_id, name);
+    }
+  }
+  return names;
+}
+
 // Console watch paths arrive as repo-qualified prefix entries; a console may
 // also send plain path strings. Only what the console actually sent is shown —
 // never a repaired, defaulted, or inferred path.
@@ -264,13 +276,9 @@ function BrandConstraintProvenance({
 // head SHA) → constraint. PRs without triggered constraints contribute
 // nothing, and the fully-empty case says so instead of placeholder rows.
 function brandProvenanceGroups(state: ConsoleState) {
-  const repoNames = new Map<number, string>();
+  const repoNames = repoNamesFrom(state.pull_requests);
   const byRepo = new Map<number, Array<ConsoleState['pull_requests'][number]>>();
   for (const pr of state.pull_requests) {
-    const name = pr.repo_full_name?.trim();
-    if (name && !repoNames.has(pr.github_repo_id)) {
-      repoNames.set(pr.github_repo_id, name);
-    }
     if (pr.triggered_constraints.length > 0) {
       const list = byRepo.get(pr.github_repo_id) ?? [];
       list.push(pr);
@@ -405,6 +413,7 @@ function BrandPage({ state }: { state: ConsoleState | null }) {
 
 function MapPage({ state }: { state: ConsoleState | null }) {
   const selfModel = state?.project.id === 'prj_intentmeans';
+  const repoNames = repoNamesFrom(state?.pull_requests ?? []);
   const crossingPrs = (state?.pull_requests ?? []).filter(
     (pr) => (pr.blast_radius?.crossed_bounded_contexts ?? []).length > 0,
   );
@@ -453,13 +462,6 @@ function MapPage({ state }: { state: ConsoleState | null }) {
                 typeof outcome.parent_outcome_id === 'string'
                   ? outcome.parent_outcome_id.trim()
                   : '';
-              const repoNames = new Map<number, string>();
-              for (const pr of state?.pull_requests ?? []) {
-                const name = pr.repo_full_name?.trim();
-                if (name && !repoNames.has(pr.github_repo_id)) {
-                  repoNames.set(pr.github_repo_id, name);
-                }
-              }
               const watchPaths = new Set(
                 (outcome.watch_paths ?? []).map((entry) => watchPathLabel(entry, repoNames)),
               );

@@ -124,6 +124,13 @@ describe('personal invite decision with a failed refresh', () => {
       expect(screen.getByTestId('pending-invite-inv_2')).toBeInTheDocument();
       expect(screen.getByTestId(`accept-invite-inv_2`)).toBeEnabled();
       expect(screen.getByTestId(`decline-invite-inv_2`)).toBeEnabled();
+      if (action === 'accept') {
+        // A saved first-membership acceptance means inventory is stale; do not
+        // claim "no memberships" while refresh failed or is still pending.
+        expect(screen.queryByText('No active project memberships.')).not.toBeInTheDocument();
+      } else {
+        expect(screen.getByText('No active project memberships.')).toBeInTheDocument();
+      }
       expect(state.writes).toBe(1);
       expect(screen.getByTestId('admin-retry')).toBeInTheDocument();
 
@@ -180,4 +187,74 @@ describe('personal invite decision with a failed refresh', () => {
       }
     },
   );
+
+  it('accept: suppresses the false empty-memberships claim while refresh is pending, then shows the project after retry', async () => {
+    const user = userEvent.setup();
+    let resolveRefresh: ((value: Response) => void) | undefined;
+    let refreshRequested: (() => void) | undefined;
+    const refreshRequestedPromise = new Promise<void>((resolve) => {
+      refreshRequested = resolve;
+    });
+    const state = { writes: 0, projectGets: 0, accepted: false };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'owner', github_user_id: 1 },
+          });
+        }
+        if (url.includes('/api/dev/bootstrap')) return json({}, 404);
+        if (url.endsWith('/api/ui/admin/projects') && method === 'GET') {
+          state.projectGets += 1;
+          if (state.accepted && state.projectGets === 2) {
+            refreshRequested?.();
+            return await new Promise<Response>((resolve) => {
+              resolveRefresh = resolve;
+            });
+          }
+          if (state.accepted && state.projectGets === 3) {
+            return json({ projects: [demoProject], pending_invites: [invite2] });
+          }
+          return json({ projects: [], pending_invites: [invite1, invite2] });
+        }
+        if (url.includes('/api/ui/admin/invites/inv_1/accept') && method === 'POST') {
+          state.writes += 1;
+          state.accepted = true;
+          return json({});
+        }
+        return json({}, 404);
+      }),
+    );
+
+    openAdmin('/admin');
+    await screen.findByTestId('pending-invite-inv_1');
+    await user.click(screen.getByTestId('accept-invite-inv_1'));
+
+    // While the post-accept refresh is still pending, no false empty claim.
+    await refreshRequestedPromise;
+    await waitFor(() => {
+      expect(screen.queryByTestId('pending-invite-inv_1')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText('No active project memberships.')).not.toBeInTheDocument();
+    expect(screen.getByTestId('admin-loading')).toBeInTheDocument();
+
+    // The refresh fails: still no false empty claim, and the saved decision is explained.
+    resolveRefresh!(json({ message: 'refresh failed' }, 500));
+    const error = await screen.findByTestId('admin-error');
+    expect(error).toHaveTextContent(/decision succeeded/);
+    expect(screen.queryByText('No active project memberships.')).not.toBeInTheDocument();
+    expect(state.writes).toBe(1);
+
+    // RETRY refreshes inventory only and shows the new project.
+    await user.click(screen.getByTestId('admin-retry'));
+    expect(await screen.findByTestId('project-link-prj_demo')).toHaveTextContent('Demo');
+    expect(state.writes).toBe(1);
+    expect(screen.queryByText('No active project memberships.')).not.toBeInTheDocument();
+  });
 });

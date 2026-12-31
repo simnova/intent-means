@@ -5,7 +5,9 @@ import { openAdmin } from './helpers/open-admin.js';
 function makeState({
   purpose,
   outcomes,
+  pulls = [],
 }: {
+  pulls?: unknown[];
   purpose?: string;
   outcomes?: Array<{
     id: string;
@@ -27,7 +29,7 @@ function makeState({
     locked_constraints: [{ id: 'CON-CLIN-03', invariant: 'comfort' }],
     bounded_contexts: [],
     personas: [],
-    pull_requests: [],
+    pull_requests: pulls,
     decisions: [],
     receipts: [],
   };
@@ -357,9 +359,10 @@ describe('state map outcomes', () => {
     expect(root).not.toHaveTextContent('Parent:');
   });
 
-  it('shows watch paths beside each outcome on /map with no open PRs, including a repo-wide entry and omitting a missing list', async () => {
+  it('shows watch paths beside each outcome on /map, naming a repo known from its pull requests, including a repo-wide entry and omitting a missing list', async () => {
     renderMap(
       makeState({
+        pulls: [{ github_repo_id: 5252, repo_full_name: 'simnova/intent-means' }],
         outcomes: [
           {
             id: 'O-ADMIN',
@@ -402,16 +405,16 @@ describe('state map outcomes', () => {
     expect(within(ops).queryByTestId('state-map-outcome-status')).toBeNull();
     expect(within(ops).getByTestId('state-map-outcome-proof')).toHaveTextContent('REQUIRED PROOF');
 
-    // Repo-wide empty prefix renders as all paths, named by repository ID when no pull request names the repo.
+    // Repo-wide empty prefix renders as all paths, named by repo.
     const adminPaths = within(admin).getAllByTestId('state-map-outcome-watch-path');
     expect(adminPaths.map((el) => el.textContent)).toEqual([
-      'Watch path: GitHub repository 5252 · all paths',
-      'Watch path: GitHub repository 5252 · apps/admin/',
+      'Watch path: simnova/intent-means · all paths',
+      'Watch path: simnova/intent-means · apps/admin/',
       'Watch path: GitHub repository 9999 · apps/admin/',
     ]);
 
-    // Identical prefixes in different repos are distinguished by ID.
-    expect(adminPaths[1]).toHaveTextContent('GitHub repository 5252 · apps/admin/');
+    // Identical prefixes in different repos are distinguished by name or ID.
+    expect(adminPaths[1]).toHaveTextContent('simnova/intent-means · apps/admin/');
     expect(adminPaths[2]).toHaveTextContent('GitHub repository 9999 · apps/admin/');
     expect(adminPaths[1]?.textContent).not.toEqual(adminPaths[2]?.textContent);
 
