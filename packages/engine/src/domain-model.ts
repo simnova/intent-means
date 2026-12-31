@@ -173,6 +173,19 @@ async function requireActiveContext(
   }
 }
 
+async function queueOpenPrsForContextRefresh(db: SqlClient, projectId: string): Promise<void> {
+  return db
+    .query(
+      `UPDATE pr_evaluations
+       SET needs_eval = true,
+           eval_generation = eval_generation + 1,
+           next_run_at = now()
+       WHERE project_id = $1 AND pr_state = 'open'`,
+      [projectId],
+    )
+    .then(() => undefined);
+}
+
 export async function upsertBoundedContext(
   runtime: Runtime,
   principal: AuthPrincipal,
@@ -180,37 +193,40 @@ export async function upsertBoundedContext(
 ): Promise<unknown> {
   requireOwner(principal);
   const parsed = parseBoundedContextInput(asObject(bodyUnknown ?? {}));
-  await runtime.db.query(
-    `INSERT INTO bounded_contexts (
-       project_id, context_key, name, purpose, watch_paths, owned_concepts,
-       upstream_contexts, downstream_contexts, status, created_at, updated_at
-     ) VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9, now(), now())
-     ON CONFLICT (project_id, context_key) DO UPDATE SET
-       name = EXCLUDED.name,
-       purpose = EXCLUDED.purpose,
-       watch_paths = EXCLUDED.watch_paths,
-       owned_concepts = EXCLUDED.owned_concepts,
-       upstream_contexts = EXCLUDED.upstream_contexts,
-       downstream_contexts = EXCLUDED.downstream_contexts,
-       status = EXCLUDED.status,
-       updated_at = now()`,
-    [
-      principal.projectId,
-      parsed.context_key,
-      parsed.name,
-      parsed.purpose,
-      JSON.stringify(parsed.watch_paths),
-      JSON.stringify(parsed.owned_concepts),
-      JSON.stringify(parsed.upstream_contexts),
-      JSON.stringify(parsed.downstream_contexts),
-      parsed.status,
-    ],
-  );
-  await recordEvent(runtime.db, {
-    projectId: principal.projectId,
-    kind: 'bounded_context_upserted',
-    refId: parsed.context_key,
-    principalId: principal.principalId,
+  await runtime.db.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO bounded_contexts (
+         project_id, context_key, name, purpose, watch_paths, owned_concepts,
+         upstream_contexts, downstream_contexts, status, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9, now(), now())
+       ON CONFLICT (project_id, context_key) DO UPDATE SET
+         name = EXCLUDED.name,
+         purpose = EXCLUDED.purpose,
+         watch_paths = EXCLUDED.watch_paths,
+         owned_concepts = EXCLUDED.owned_concepts,
+         upstream_contexts = EXCLUDED.upstream_contexts,
+         downstream_contexts = EXCLUDED.downstream_contexts,
+         status = EXCLUDED.status,
+         updated_at = now()`,
+      [
+        principal.projectId,
+        parsed.context_key,
+        parsed.name,
+        parsed.purpose,
+        JSON.stringify(parsed.watch_paths),
+        JSON.stringify(parsed.owned_concepts),
+        JSON.stringify(parsed.upstream_contexts),
+        JSON.stringify(parsed.downstream_contexts),
+        parsed.status,
+      ],
+    );
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'bounded_context_upserted',
+      refId: parsed.context_key,
+      principalId: principal.principalId,
+    });
+    await queueOpenPrsForContextRefresh(tx, principal.projectId);
   });
   const rows = await runtime.db.query(
     `SELECT * FROM bounded_contexts WHERE project_id = $1 AND context_key = $2`,
@@ -234,23 +250,27 @@ export async function archiveBoundedContext(
   requireOwner(principal);
   const body = asObject(bodyUnknown ?? {});
   const contextKey = parseSlug(body.context_key, 'context_key');
-  const updated = await runtime.db.query(
-    `UPDATE bounded_contexts
-     SET status = 'archived', updated_at = now()
-     WHERE project_id = $1 AND context_key = $2
-     RETURNING *`,
-    [principal.projectId, contextKey],
-  );
-  if (!updated[0]) {
-    throw new IntentMeansError('NOT_FOUND', `Unknown bounded context ${contextKey}`);
-  }
-  await recordEvent(runtime.db, {
-    projectId: principal.projectId,
-    kind: 'bounded_context_archived',
-    refId: contextKey,
-    principalId: principal.principalId,
+  const rows = await runtime.db.transaction(async (tx) => {
+    const updated = await tx.query(
+      `UPDATE bounded_contexts
+       SET status = 'archived', updated_at = now()
+       WHERE project_id = $1 AND context_key = $2
+       RETURNING *`,
+      [principal.projectId, contextKey],
+    );
+    if (!updated[0]) {
+      throw new IntentMeansError('NOT_FOUND', `Unknown bounded context ${contextKey}`);
+    }
+    await recordEvent(tx, {
+      projectId: principal.projectId,
+      kind: 'bounded_context_archived',
+      refId: contextKey,
+      principalId: principal.principalId,
+    });
+    await queueOpenPrsForContextRefresh(tx, principal.projectId);
+    return updated;
   });
-  const stored = rowBoundedContext(updated[0]);
+  const stored = rowBoundedContext(rows[0]!);
   return {
     bounded_context: {
       ...publicBoundedContext(stored),
