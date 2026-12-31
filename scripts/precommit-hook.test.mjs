@@ -40,6 +40,7 @@ test('hook keeps gate order unchanged', () => {
     'snyk',
     'typecheck',
     'test',
+    'coverage',
     'build',
   ]);
 });

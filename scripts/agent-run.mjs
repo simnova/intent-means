@@ -61,8 +61,14 @@ export function buildArgs(tool, args, agent) {
   if (!agent) return out;
   switch (tool) {
     case 'turbo':
-      if (!hasFlag(out, '--ui')) out.push('--ui=stream');
-      if (!hasFlag(out, '--output-logs')) out.push('--output-logs=errors-only');
+      // Flags after `--` go to the tasks, so Turborepo's own must come before it.
+      out.splice(
+        out.includes('--') ? out.indexOf('--') : out.length,
+        0,
+        ...['--ui=stream', '--output-logs=errors-only'].filter(
+          (flag) => !hasFlag(out, flag.split('=')[0]),
+        ),
+      );
       break;
     case 'biome':
       // One line per problem with its place and message; warnings do not fail the run.

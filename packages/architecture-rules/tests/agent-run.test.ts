@@ -31,9 +31,9 @@ function cleanEnv(): Record<string, string> {
 function runWrapper(
   env: Record<string, string>,
   tool: string,
-  _extra: string[] = [],
+  extra: string[] = [],
 ): { stdout: string; status: number | null } {
-  const args = [WRAPPER, tool, '--', 'sh', '-c', 'echo "$*"', '_'];
+  const args = [WRAPPER, tool, '--', 'sh', '-c', 'echo "$*"', '_', ...extra];
   const result = spawnSync(NODE, args, { env, encoding: 'utf8' });
   return { stdout: result.stdout || '', status: result.status };
 }
@@ -93,6 +93,13 @@ describe('agent-run wrapper flag selection', () => {
     const { stdout } = runWrapper(env, 'turbo');
     expect(stdout).toContain('--ui=stream');
     expect(stdout).toContain('--output-logs=errors-only');
+  });
+
+  it('turbo flags stay before the arguments meant for the tasks', () => {
+    const env = cleanEnv();
+    env.CURSOR_AGENT = '1';
+    const { stdout } = runWrapper(env, 'turbo', ['--', '--coverage']);
+    expect(stdout).toContain('--output-logs=errors-only -- --coverage');
   });
 
   it('biome gets one line per error', () => {
