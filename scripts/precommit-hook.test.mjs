@@ -183,3 +183,32 @@ test('pinned-pnpm shim keeps nested pnpm on the pinned version', (t) => {
     rmSync(shimDir, { recursive: true, force: true });
   }
 });
+
+test('without a terminal, a step prints its output only when it fails', () => {
+  const start = hook.indexOf('STEP_LOG=');
+  const end = hook.indexOf('\n}\n', start) + 3;
+  assert.ok(start !== -1 && end > start, 'hook should define STEP_LOG and run_step');
+  const run = (steps) =>
+    spawnSync('sh', ['-c', `${hook.slice(start, end)}\n${steps}`], { encoding: 'utf8' });
+
+  const passed = run(`run_step "one" sh -c 'echo noise; echo "SKIPPED: no tool"'`);
+  assert.equal(passed.status, 0);
+  assert.doesNotMatch(passed.stdout, /noise/);
+  assert.match(passed.stdout, /SKIPPED: no tool/);
+
+  const failed = run(
+    `run_step "two" sh -c 'echo "a.ts:3: wrong"; exit 7'\nrun_step "three" echo later`,
+  );
+  assert.equal(failed.status, 7);
+  assert.match(failed.stdout, /a\.ts:3: wrong/);
+  assert.match(failed.stderr, /FAILED: two \(exit 7\)/);
+  assert.doesNotMatch(failed.stdout, /three/);
+
+  const long = run(`run_step "four" sh -c 'seq 1 500; exit 1'`);
+  const logPath = long.stdout.match(/all of them: (\S+)/)?.[1];
+  assert.ok(logPath, 'a long log should be kept and named');
+  assert.equal(readFileSync(logPath, 'utf8').trim().split('\n').length, 500);
+  rmSync(logPath);
+  assert.doesNotMatch(long.stdout, /^300$/m);
+  assert.match(long.stdout, /^500$/m);
+});
