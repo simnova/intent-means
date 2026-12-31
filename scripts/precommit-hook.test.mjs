@@ -213,3 +213,46 @@ test('without a terminal, a step prints its output only when it fails', () => {
   assert.doesNotMatch(long.stdout, /^300$/m);
   assert.match(long.stdout, /^500$/m);
 });
+
+test('tests and the build wait for a heavy-job place', () => {
+  assert.match(hook, /^run_step "test" heavy \$PNPM test /m);
+  assert.match(hook, /^run_step "build" heavy \$PNPM build$/m);
+  assert.ok(
+    hook.indexOf('run_step "typecheck"') < hook.indexOf('run_step "test"'),
+    'typecheck builds the kernel package that the limiter is part of',
+  );
+});
+
+test('e18e runs only when a dependency file is staged', () => {
+  const start = hook.indexOf('staged() {');
+  const end = hook.indexOf('\n', hook.indexOf('DEPENDENCIES=', start));
+  const gate = hook.match(/if staged "\$DEPENDENCIES"; then\n {2}run_step "e18e"/);
+  assert.ok(start !== -1 && end > start && gate, 'hook should gate e18e on staged files');
+
+  const repo = mkdtempSync(path.join(tmpdir(), 'im-precommit-e18e-'));
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')),
+  );
+  const git = (...args) => execFileSync('git', args, { cwd: repo, env, stdio: 'pipe' });
+  const runsE18e = () =>
+    spawnSync('sh', ['-c', `${hook.slice(start, end)}\nstaged "$DEPENDENCIES"`], {
+      cwd: repo,
+      env,
+    }).status === 0;
+  try {
+    git('init', '-q');
+    writeFileSync(path.join(repo, 'a.ts'), 'export {};\n');
+    writeFileSync(path.join(repo, 'my-package.json'), '{}\n');
+    git('add', '.');
+    assert.equal(runsE18e(), false);
+
+    for (const name of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
+      writeFileSync(path.join(repo, name), '{}\n');
+      git('add', name);
+      assert.equal(runsE18e(), true, name);
+      git('rm', '-q', '--cached', name);
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
