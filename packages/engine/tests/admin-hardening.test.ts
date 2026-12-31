@@ -424,6 +424,35 @@ describe('admin hardening', () => {
   describe('invite closer_scope', () => {
     it('invited delegated closer with scope gets that scope on acceptance', async () => {
       const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+      await runtime.db.query(`UPDATE projects SET profile = $2::jsonb WHERE id = $1`, [
+        projectId,
+        JSON.stringify({
+          ...DEFAULT_PROFILE,
+          surfaces: [{ id: 'launch_packet', accepted_kinds: ['report'], metrics_schema: [] }],
+        }),
+      ]);
+      await runtime.db.query(
+        `INSERT INTO intent_versions (
+          project_id, version, purpose, end_state, outcomes, constraints, forbidden, unlocked, actor_id, at
+        ) VALUES ($1, 1, 'p', 'e', '[]'::jsonb, $2::jsonb, '[]'::jsonb, '[]'::jsonb, $3, now())`,
+        [
+          projectId,
+          JSON.stringify([
+            {
+              id: 'c_launch_bundle_pinned',
+              definition_sha256: 'sha256:abc',
+              invariant: 'x',
+              watch_paths: ['**'],
+              surface: 'launch_packet',
+              blocks_merge: true,
+              status: 'active',
+            },
+          ]),
+          owner.principalId,
+        ],
+      );
+      await runtime.db.query(`UPDATE projects SET intent_version = 1 WHERE id = $1`, [projectId]);
+
       const closerSession = { githubUserId: 3, login: 'closer', oauthToken: 'oauth-closer' };
       const scope = { constraint_ids: ['c_launch_bundle_pinned'], surfaces: ['launch_packet'] };
       const invite = await createInvite(runtime.db, {
@@ -468,6 +497,134 @@ describe('admin hardening', () => {
       expect(rows[0]?.closer_scope).toBeNull();
     });
 
+    it('rejects unknown/retired constraints or unknown surfaces and writes nothing', async () => {
+      const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+      await runtime.db.query(`UPDATE projects SET profile = $2::jsonb WHERE id = $1`, [
+        projectId,
+        JSON.stringify({
+          ...DEFAULT_PROFILE,
+          surfaces: [{ id: 'launch_packet', accepted_kinds: ['report'], metrics_schema: [] }],
+        }),
+      ]);
+      await runtime.db.query(
+        `INSERT INTO intent_versions (
+          project_id, version, purpose, end_state, outcomes, constraints, forbidden, unlocked, actor_id, at
+        ) VALUES ($1, 1, 'p', 'e', '[]'::jsonb, $2::jsonb, '[]'::jsonb, '[]'::jsonb, $3, now())`,
+        [
+          projectId,
+          JSON.stringify([
+            {
+              id: 'C-OK',
+              definition_sha256: 'sha256:ok',
+              invariant: 'ok',
+              watch_paths: ['**'],
+              surface: 'launch_packet',
+              blocks_merge: true,
+              status: 'active',
+            },
+            {
+              id: 'C-OLD',
+              definition_sha256: 'sha256:old',
+              invariant: 'old',
+              watch_paths: ['**'],
+              surface: 'launch_packet',
+              blocks_merge: true,
+              status: 'retired',
+            },
+          ]),
+          owner.principalId,
+        ],
+      );
+      await runtime.db.query(`UPDATE projects SET intent_version = 1 WHERE id = $1`, [projectId]);
+
+      // expired invite for this user must remain unchanged on rejection
+      await runtime.db.query(
+        `INSERT INTO project_invites (
+          id, project_id, github_login, github_user_id, role, closer_scope, invited_by, created_at, expires_at, revoked_at
+        ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,now(),now() - interval '1 hour', null)`,
+        ['inv_expired_seed', projectId, 'closer', 3, 'delegated_closer', null, owner.principalId],
+      );
+      const beforeEvents = await runtime.db.query(
+        `SELECT count(*)::int AS n FROM events WHERE project_id = $1 AND kind = 'admin_invite_created'`,
+        [projectId],
+      );
+
+      await expect(
+        createInvite(runtime.db, {
+          projectId,
+          invitedBy: owner.principalId,
+          role: 'delegated_closer',
+          githubLogin: 'closer',
+          closerScope: { constraint_ids: ['C-UX-ANTISLOP'], surfaces: ['launch_packet'] },
+          resolver: github,
+          oauthToken: ownerSession.oauthToken,
+        }),
+      ).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+        message: expect.stringContaining('C-UX-ANTISLOP'),
+      });
+
+      await expect(
+        createInvite(runtime.db, {
+          projectId,
+          invitedBy: owner.principalId,
+          role: 'delegated_closer',
+          githubLogin: 'closer',
+          closerScope: { constraint_ids: ['C-OLD'], surfaces: ['launch_packet'] },
+          resolver: github,
+          oauthToken: ownerSession.oauthToken,
+        }),
+      ).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+        message: expect.stringContaining('C-OLD'),
+      });
+
+      await expect(
+        createInvite(runtime.db, {
+          projectId,
+          invitedBy: owner.principalId,
+          role: 'delegated_closer',
+          githubLogin: 'closer',
+          closerScope: { constraint_ids: ['C-OK'], surfaces: ['nope_surface'] },
+          resolver: github,
+          oauthToken: ownerSession.oauthToken,
+        }),
+      ).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+        message: expect.stringContaining('nope_surface'),
+      });
+
+      const mixed = await createInvite(runtime.db, {
+        projectId,
+        invitedBy: owner.principalId,
+        role: 'delegated_closer',
+        githubLogin: 'closer',
+        closerScope: { constraint_ids: ['C-OK', 'C-TYPO'], surfaces: ['launch_packet'] },
+        resolver: github,
+        oauthToken: ownerSession.oauthToken,
+      }).then(
+        () => null,
+        (error: unknown) => error as { code?: string; message?: string },
+      );
+      expect(mixed).toMatchObject({ code: 'VALIDATION_ERROR' });
+      expect(mixed?.message).toContain('C-TYPO');
+      expect(mixed?.message).not.toContain('C-OK');
+
+      const invites = await runtime.db.query<{ id: string; revoked_at: string | null }>(
+        `SELECT id, revoked_at FROM project_invites WHERE project_id = $1`,
+        [projectId],
+      );
+      expect(invites).toEqual([
+        expect.objectContaining({ id: 'inv_expired_seed', revoked_at: null }),
+      ]);
+
+      const afterEvents = await runtime.db.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM events WHERE project_id = $1 AND kind = 'admin_invite_created'`,
+        [projectId],
+      );
+      expect(afterEvents[0]?.n).toBe(beforeEvents[0]?.n);
+    });
+
     it('rejects closer_scope for non-delegated_closer roles and rejects malformed scope', async () => {
       const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
       await expect(
@@ -497,6 +654,35 @@ describe('admin hardening', () => {
 
     it('invite listings expose closer_scope', async () => {
       const owner = await requireProjectOwner(runtime.db, ownerSession, projectId);
+      await runtime.db.query(`UPDATE projects SET profile = $2::jsonb WHERE id = $1`, [
+        projectId,
+        JSON.stringify({
+          ...DEFAULT_PROFILE,
+          surfaces: [{ id: 's1', accepted_kinds: ['report'], metrics_schema: [] }],
+        }),
+      ]);
+      await runtime.db.query(
+        `INSERT INTO intent_versions (
+          project_id, version, purpose, end_state, outcomes, constraints, forbidden, unlocked, actor_id, at
+        ) VALUES ($1, 1, 'p', 'e', '[]'::jsonb, $2::jsonb, '[]'::jsonb, '[]'::jsonb, $3, now())`,
+        [
+          projectId,
+          JSON.stringify([
+            {
+              id: 'c1',
+              definition_sha256: 'sha256:c1',
+              invariant: 'c1',
+              watch_paths: ['**'],
+              surface: 's1',
+              blocks_merge: true,
+              status: 'active',
+            },
+          ]),
+          owner.principalId,
+        ],
+      );
+      await runtime.db.query(`UPDATE projects SET intent_version = 1 WHERE id = $1`, [projectId]);
+
       const scope = { constraint_ids: ['c1'], surfaces: ['s1'] };
       await createInvite(runtime.db, {
         projectId,
