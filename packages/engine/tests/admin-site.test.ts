@@ -88,6 +88,72 @@ describe('admin site engine', () => {
     });
   });
 
+  it('lists each project once with the highest active role for a user', async () => {
+    // owner + worker in one project => one entry, role owner (owner was created first).
+    await runtime.db.query(
+      `INSERT INTO principals (project_id, id, role, github_user_id)
+       VALUES ($1, $2, 'worker', $3)`,
+      [projectId, 'wrk_owner_dup', ownerSession.githubUserId],
+    );
+    const ownerProjects = await listAdminProjects(runtime.db, ownerSession);
+    expect(ownerProjects.projects.filter((project) => project.project_id === projectId)).toEqual([
+      { project_id: projectId, name: 'Demo', role: 'owner' },
+    ]);
+
+    // two same-name projects still give two entries.
+    const second = await handleHttpTool(
+      runtime,
+      'create_project',
+      { name: 'Demo', profile: DEFAULT_PROFILE, github_oauth_token: 'oauth-owner' },
+      new Headers(),
+    );
+    const secondId = (second.body as { project_id: string }).project_id;
+    const sameName = await listAdminProjects(runtime.db, ownerSession);
+    const sameNameEntries = sameName.projects.filter((project) =>
+      [projectId, secondId].includes(project.project_id),
+    );
+    const expectedSameName = [
+      { project_id: projectId, name: 'Demo', role: 'owner' as const },
+      { project_id: secondId, name: 'Demo', role: 'owner' as const },
+    ].sort((a, b) => a.name.localeCompare(b.name) || a.project_id.localeCompare(b.project_id));
+    expect(sameNameEntries).toEqual(expectedSameName);
+
+    // two worker principals => one entry, role worker.
+    await runtime.db.query(
+      `INSERT INTO principals (project_id, id, role, github_user_id)
+       VALUES ($1, $2, 'worker', $3), ($1, $4, 'worker', $3)`,
+      [projectId, 'wrk_dup_a', workerSession.githubUserId, 'wrk_dup_b'],
+    );
+    const workerProjects = await listAdminProjects(runtime.db, workerSession);
+    expect(workerProjects.projects.filter((project) => project.project_id === projectId)).toEqual([
+      { project_id: projectId, name: 'Demo', role: 'worker' },
+    ]);
+
+    // after owner principal is revoked, remaining worker principal gives worker.
+    // keep another active owner in the fixture, since the last owner cannot be revoked.
+    await runtime.db.query(
+      `INSERT INTO principals (project_id, id, role, github_user_id)
+       VALUES ($1, $2, 'owner', $3)`,
+      [projectId, 'own_second', outsiderSession.githubUserId],
+    );
+    const ownerPrincipal = await runtime.db.query<{ id: string }>(
+      `SELECT id FROM principals
+       WHERE project_id = $1 AND github_user_id = $2 AND role = 'owner' AND revoked_at IS NULL`,
+      [projectId, ownerSession.githubUserId],
+    );
+    expect(ownerPrincipal).toHaveLength(1);
+    await revokeMember(runtime.db, projectId, ownerPrincipal[0]!.id);
+    const afterRevoke = await listAdminProjects(runtime.db, ownerSession);
+    const afterRevokeEntries = afterRevoke.projects.filter((project) =>
+      [projectId, secondId].includes(project.project_id),
+    );
+    const expectedAfterRevoke = [
+      { project_id: projectId, name: 'Demo', role: 'worker' as const },
+      { project_id: secondId, name: 'Demo', role: 'owner' as const },
+    ].sort((a, b) => a.name.localeCompare(b.name) || a.project_id.localeCompare(b.project_id));
+    expect(afterRevokeEntries).toEqual(expectedAfterRevoke);
+  });
+
   it('returns each pending closer scope only to its invitee', async () => {
     const invitee = { githubUserId: 42, login: 'reviewer', oauthToken: 'oauth-reviewer' };
     github.seedUser(invitee.oauthToken, { id: invitee.githubUserId, login: invitee.login });
