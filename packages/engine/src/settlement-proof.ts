@@ -222,13 +222,49 @@ export function createSettlementProver(input: ProofInput) {
           decision.constraint_ids.includes(asString(row.target_id)),
       );
     if (!hasVerdict) {
-      // Nothing to verify: skip the GitHub lookups.
-      return decision.contenders.map(() => ({
-        currentHeadSha: null,
-        proof: null,
-        humanVerdict: null,
-        verifiedHeadSha: null,
-      }));
+      // Nothing to verify: skip the GitHub lookups. Exception: a certified
+      // Decision's winner (selected via select_winner, which stores evidence as
+      // target_type 'decision') still needs its current head so the console can
+      // show when the branch moved.
+      const winnerId =
+        decision.status === 'certified' ? (decision.verdict?.winner_id ?? null) : null;
+      return Promise.all(
+        decision.contenders.map(async (contender) => {
+          if (!winnerId || contender.id !== winnerId) {
+            return {
+              currentHeadSha: null,
+              proof: null,
+              humanVerdict: null,
+              verifiedHeadSha: null,
+            };
+          }
+          const repo = repoFor(contender.github_repo_id);
+          if (!repo) {
+            return {
+              currentHeadSha: null,
+              proof: null,
+              humanVerdict: null,
+              verifiedHeadSha: null,
+            };
+          }
+          try {
+            const currentHeadSha = await currentHead(contender, repo);
+            return {
+              currentHeadSha,
+              proof: null,
+              humanVerdict: null,
+              verifiedHeadSha: null,
+            };
+          } catch {
+            return {
+              currentHeadSha: null,
+              proof: null,
+              humanVerdict: null,
+              verifiedHeadSha: null,
+            };
+          }
+        }),
+      );
     }
 
     const invalidatedByDecisionTweak = (proof: Row, currentHeadSha: string | null): boolean => {
