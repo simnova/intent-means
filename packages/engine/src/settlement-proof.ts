@@ -224,6 +224,29 @@ export function createSettlementProver(input: ProofInput) {
         verifiedHeadSha: null,
       }));
     }
+
+    const invalidatedByDecisionTweak = (proof: Row, currentHeadSha: string | null): boolean => {
+      const proofSeq = asNumber(proof.seq);
+      const proofHead = asStringOrNull(proof.head_sha);
+      const proofRepoId = asNumberOrNull(proof.github_repo_id);
+      if (proofRepoId === null) return false;
+      return verdicts.some((row) => {
+        if (asString(row.target_type) !== 'decision') return false;
+        if (asString(row.target_id) !== decision.id) return false;
+        const result = asString(row.result);
+        if (result !== 'partial' && result !== 'fail') return false;
+        if (asNumber(row.seq) <= proofSeq) return false;
+        if (asNumberOrNull(row.github_repo_id) !== proofRepoId) return false;
+        const tweakHead = asStringOrNull(row.head_sha);
+        if (!tweakHead) return false;
+        const tweakHeadLower = tweakHead.toLowerCase();
+        return (
+          (proofHead !== null && tweakHeadLower === proofHead.toLowerCase()) ||
+          (currentHeadSha !== null && tweakHeadLower === currentHeadSha.toLowerCase())
+        );
+      });
+    };
+
     const constraints = decision.constraint_ids.map((id) =>
       intent.constraints.find((item) => item.id === id),
     );
@@ -256,6 +279,10 @@ export function createSettlementProver(input: ProofInput) {
               ? asString(proof.head_sha)
               : check.headSha;
         }
+      }
+      if (proof && invalidatedByDecisionTweak(proof, check.headSha)) {
+        proof = null;
+        verifiedHeadSha = null;
       }
       return {
         currentHeadSha: check.headSha,
