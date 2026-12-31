@@ -19,12 +19,20 @@ type ContenderOverrides = {
   reviewedSha?: string | null;
   currentSha?: string | null;
   result?: string;
+  reviewSurface?: string | null;
+  environmentTier?: string | null;
 };
 
 function contender(
   id: string,
   label: string,
-  { reviewedSha = REVIEWED_A, currentSha = CURRENT_A, result = 'pass' }: ContenderOverrides = {},
+  {
+    reviewedSha = REVIEWED_A,
+    currentSha = CURRENT_A,
+    result = 'pass',
+    reviewSurface = 'web_reviewed',
+    environmentTier,
+  }: ContenderOverrides = {},
 ) {
   return {
     id: `${id}:${label}`,
@@ -36,7 +44,8 @@ function contender(
       result,
       head_sha: reviewedSha,
       summary: `${label} human review`,
-      review_surface: 'web_reviewed',
+      review_surface: reviewSurface,
+      environment_tier: environmentTier ?? null,
     },
   };
 }
@@ -194,5 +203,63 @@ describe('Owner unproven contender SHA labels', () => {
     expect(within(cardB).getByTestId('unproven-current-sha')).toHaveTextContent(CURRENT_B);
     expect(cardA).not.toHaveClass('green');
     expect(screen.getByTestId('settle-decision-locked')).toBeDisabled();
+  });
+
+  it('shows the recorded web surface on a matching-SHA pass that lacks required proof', async () => {
+    renderOwner([
+      contender('D-1', 'Build A', {
+        reviewedSha: REVIEWED_A,
+        currentSha: REVIEWED_A,
+        result: 'pass',
+        reviewSurface: 'web_reviewed',
+        environmentTier: 'local_preview',
+      }),
+    ]);
+
+    const verdict = await screen.findByTestId('unproven-human-verdict');
+    const card = await contenderCard('Build A');
+
+    expect(verdict).toHaveTextContent(
+      'HUMAN VERDICT · PASS · NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE',
+    );
+    expect(within(verdict).getByTestId('unproven-reviewed-sha')).toHaveTextContent(REVIEWED_A);
+    expect(within(verdict).getByTestId('unproven-current-sha')).toHaveTextContent(REVIEWED_A);
+
+    const surface = within(card).getByTestId('review-surface-web-reviewed');
+    expect(surface).toHaveTextContent('WEB-REVIEWED VERDICT');
+    expect(surface).toHaveTextContent('NOT HEADSET-WORN');
+    expect(within(card).getByTestId('environment-tier')).toHaveTextContent('local_preview');
+    expect(within(card).queryByTestId('review-surface-headset-worn')).toBeNull();
+    expect(within(card).queryByTestId('review-surface-unspecified')).toBeNull();
+
+    expect(card).not.toHaveClass('green');
+    expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(screen.getByTestId('settle-decision-locked')).toBeDisabled();
+    expect(screen.queryByTestId('settle-decision')).toBeNull();
+  });
+
+  it('marks a missing review surface as unspecified on an unproven verdict', async () => {
+    renderOwner([
+      contender('D-1', 'Build A', {
+        reviewedSha: REVIEWED_A,
+        currentSha: REVIEWED_A,
+        result: 'pass',
+        reviewSurface: null,
+      }),
+    ]);
+
+    const verdict = await screen.findByTestId('unproven-human-verdict');
+    const card = await contenderCard('Build A');
+
+    expect(verdict).toHaveTextContent('NOT VALID FOR THE CURRENT HEAD OR REQUIRED SURFACE');
+    const surface = within(card).getByTestId('review-surface-unspecified');
+    expect(surface).toHaveTextContent('HUMAN VERDICT · SURFACE UNSPECIFIED');
+    expect(within(card).queryByTestId('review-surface-web-reviewed')).toBeNull();
+    expect(within(card).queryByTestId('review-surface-headset-worn')).toBeNull();
+
+    expect(card).not.toHaveClass('green');
+    expect(screen.queryByTestId('struck-verdict-stamp')).toBeNull();
+    expect(screen.getByTestId('settle-decision-locked')).toBeDisabled();
+    expect(screen.queryByTestId('settle-decision')).toBeNull();
   });
 });
