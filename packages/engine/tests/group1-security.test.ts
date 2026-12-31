@@ -8,7 +8,7 @@ import {
 } from '@intentmeans/engine';
 import { FakeGithubClient } from '@intentmeans/github';
 import { DEFAULT_PROFILE } from '@intentmeans/kernel';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openTestDb } from './helpers/db.js';
 
 function signGithubPayload(secret: string, payload: string): string {
@@ -636,9 +636,16 @@ describe('group1 security hardening', () => {
   it('H8: per-token rate limit enforced including whitespace variants', async () => {
     const call = (h: string) =>
       handleHttpTool(runtime, 'record_note', {}, new Headers({ authorization: h }));
-    for (let i = 0; i < 25; i++) await call(`Bearer ${workerToken}`);
-    const spaced = await call(`Bearer   ${workerToken}`);
-    expect(spaced.status).toBe(429);
+    // The bucket refills 10 calls a second, so a slow machine never empties it.
+    // Stop the clock to count calls, not machine speed.
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      for (let i = 0; i < 25; i++) await call(`Bearer ${workerToken}`);
+      const spaced = await call(`Bearer   ${workerToken}`);
+      expect(spaced.status).toBe(429);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   // H9

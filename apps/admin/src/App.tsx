@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Link,
   Route,
@@ -900,7 +900,7 @@ function useCloserReview({ state, draft, setDraft }: CloserPageProps) {
       }
       // The verdict was formed on the old commit, so it is dropped with the old pin.
       setDraft(null);
-      navigate(`/closer${pullRequestSearch(pr)}`);
+      void navigate(`/closer${pullRequestSearch(pr)}`);
     },
   };
 }
@@ -1945,8 +1945,12 @@ function SettlePage({
   // A picker pick clears the review choice synchronously; this also covers
   // selection changes from back/forward navigation or another shared link.
   // The scoped error is kept: it reappears under its own Decision, not B's.
-  useEffect(() => {
+  // The ref follows the committed screen, before paint: a passive effect left a
+  // gap after Back in which a finishing settlement rewrote the URL to A.
+  useLayoutEffect(() => {
     currentDecisionIdRef.current = currentDecisionId;
+  }, [currentDecisionId]);
+  useEffect(() => {
     if (previousDecisionIdRef.current === currentDecisionId) {
       return;
     }
