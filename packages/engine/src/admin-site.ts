@@ -7,7 +7,7 @@ import {
   randomToken,
 } from '@intentmeans/kernel';
 import { assertCloserScopeKnown, type CloserScope } from './closer-scope.js';
-import { enqueuePrincipalPrs, recordEvent } from './events.js';
+import { enqueuePrincipalPrs, enqueuePrsForClosedScopes, recordEvent } from './events.js';
 import { asIso, asIsoOrNull, asNumber, asNumberOrNull, asString, asStringOrNull } from './json.js';
 
 type UiSessionUser = {
@@ -337,10 +337,19 @@ export async function revokeMember(
       [projectId, principalId, revokedAt],
     );
     // M3: match revokePrincipal tool enforcement (close scopes + re-evaluate open PRs).
-    await tx.query(
+    const closedScopes = await tx.query(
       `UPDATE branch_scopes SET closed_at = now(), closed_by_pr = NULL
-       WHERE project_id = $1 AND holder_id = $2 AND closed_at IS NULL`,
+       WHERE project_id = $1 AND holder_id = $2 AND closed_at IS NULL
+       RETURNING github_repo_id, branch`,
       [projectId, principalId],
+    );
+    await enqueuePrsForClosedScopes(
+      tx,
+      projectId,
+      closedScopes.map((scope) => ({
+        github_repo_id: scope.github_repo_id as number | string,
+        branch: asString(scope.branch),
+      })),
     );
     const revokedGithubUserId = asNumberOrNull(row.github_user_id);
     if (revokedGithubUserId !== null) {
