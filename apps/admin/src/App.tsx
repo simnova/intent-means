@@ -421,16 +421,24 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           <div className="kicker">DURABLE INTENT · OUTCOMES</div>
           <ul>
             {(state?.intent.outcomes ?? []).map((outcome) => {
-              // The proof field states what evidence must show for this
-              // outcome. It is a requirement, never completed evidence: plain
-              // text under its own outcome, no green, stamp, or seal styling.
+              // Active and legacy outcomes without a status still carry an
+              // outstanding proof requirement. Achieved and retired outcomes
+              // keep their proof as historical criteria only, never as a
+              // completed seal or green evidence.
               const proof = typeof outcome.proof === 'string' ? outcome.proof.trim() : '';
+              const status = typeof outcome.status === 'string' ? outcome.status.trim() : '';
+              const historical = status === 'achieved' || status === 'retired';
               return (
                 <li key={outcome.id} data-testid="state-map-outcome">
                   <strong>{outcome.id}</strong> {outcome.observable}
+                  {status ? (
+                    <span data-testid="state-map-outcome-status"> Status: {status}</span>
+                  ) : null}
                   {proof ? (
                     <div data-testid="state-map-outcome-proof">
-                      <div className="kicker">REQUIRED PROOF</div>
+                      <div className="kicker">
+                        {historical ? 'HISTORICAL CRITERIA' : 'REQUIRED PROOF'}
+                      </div>
                       <p>{proof}</p>
                     </div>
                   ) : null}
