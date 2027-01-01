@@ -468,7 +468,8 @@ export function AdminProjectPage({
   const [members, setMembers] = useState<AdminMember[]>([]);
   const [tokens, setTokens] = useState<AdminToken[]>([]);
   const [invites, setInvites] = useState<AdminInvite[]>([]);
-  const [viewerRole, setViewerRole] = useState<string>('');
+  const [viewer, setViewer] = useState<Pick<AdminInvite, 'role' | 'closer_scope'> | null>(null);
+  const viewerRole = viewer?.role;
   const [error, setError] = useState<string | null>(null);
   const [invitesError, setInvitesError] = useState<string | null>(null);
   const [tokensError, setTokensError] = useState<string | null>(null);
@@ -539,7 +540,7 @@ export function AdminProjectPage({
         ]);
         if (!isCurrent()) return;
         setMembers(m.members);
-        setViewerRole(m.viewer_role);
+        setViewer({ role: m.viewer_role, closer_scope: m.viewer_closer_scope ?? null });
         if (projectList.ok) {
           setProjects(projectList.projects);
           setProjectListError(null);
@@ -907,6 +908,9 @@ export function AdminProjectPage({
       {viewerRole ? (
         <p className="mono">
           Your role: <RoleLabel role={viewerRole} />
+          {viewer?.role === 'delegated_closer' ? (
+            <span> · {closerScopeText(viewer, 'Scope unavailable')}</span>
+          ) : null}
         </p>
       ) : null}
       {!isOwner && viewerRole ? (
