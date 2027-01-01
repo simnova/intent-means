@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Link,
+  matchPath,
   Route,
   Routes,
   useLocation,
@@ -2846,7 +2847,10 @@ export function App() {
 
   const body = useMemo(() => {
     const onMap = /^\/map\/?$/.test(location.pathname);
-    if (onMap && sessionError && !sessionInfo) {
+    const onReview = ['/engineer/*', '/closer/*', '/owner/*'].some((path) =>
+      matchPath(path, location.pathname),
+    );
+    if ((onMap || onReview) && sessionError && !sessionInfo) {
       return (
         <p role="alert">
           Could not load your session.{' '}
