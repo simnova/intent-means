@@ -122,7 +122,6 @@ function Shell({
         <div className="brand">
           <CaliperMark />
           INTENTMEANS
-          <small>FIELD INSTRUMENT · WORKSHOP STAMP · FINAL SYSTEM</small>
         </div>
         <div className="status-pill" data-testid="session-status">
           {sessionNote}
@@ -181,10 +180,6 @@ function Shell({
           {children}
         </main>
       </div>
-      <footer className="footer">
-        Token spec · 14 bound color variants · Inter / PT Mono / PT Serif · Zero AI gradients or
-        glow
-      </footer>
     </div>
   );
 }
