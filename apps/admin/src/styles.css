@@ -71,6 +71,8 @@ a {
   text-decoration: none;
 }
 .topbar {
+  flex-wrap: wrap;
+  gap: 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -115,6 +117,7 @@ a {
   border-bottom: 1px solid var(--fi-channel);
 }
 .status-pill {
+  overflow-wrap: anywhere;
   font-family: "PT Mono", monospace;
   font-size: 11px;
   border: 1px solid var(--fi-channel);
