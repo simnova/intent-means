@@ -339,6 +339,55 @@ describe('Brand drawer technical provenance', () => {
     expect(screen.getByTestId('provenance-drawer')).not.toHaveAttribute('open');
   });
 
+  it('shows a pending head without inventing constraint provenance', async () => {
+    state = consoleState([pr({ evaluation_pending: true })]);
+
+    openAdmin('/');
+
+    const repo = await screen.findByTestId('brand-provenance-repo');
+    expect(repo).toHaveTextContent('simnova/intent-means');
+    const pending = within(repo).getByTestId('brand-provenance-pr');
+    expect(pending).toHaveTextContent(`PR #13 · head ${HEAD_ALPHA} · evaluation pending`);
+    expect(screen.queryByTestId('brand-provenance-constraint-entry')).toBeNull();
+    expect(screen.getByTestId('provenance-drawer-body')).not.toHaveTextContent(
+      /none reports triggered constraints|definition_sha256|watch path/,
+    );
+  });
+
+  it('keeps an empty pending head separate from evaluated constraints', async () => {
+    state = consoleState([
+      pr({ evaluation_pending: true }),
+      pr({
+        pr_number: 14,
+        head_sha: HEAD_BRAVO,
+        head_sha_short: HEAD_BRAVO.slice(0, 7),
+        triggered_constraints: [
+          {
+            id: 'C-GOV-CHARTER',
+            invariant: 'Charter edits are certified.',
+            touched: true,
+            surface: 'owner_review',
+            requires_review_surface: null,
+            accepted_kinds: ['trace'],
+            watch_paths: [],
+            definition_sha256: HASH_CHARTER,
+          },
+        ],
+      }),
+    ]);
+
+    openAdmin('/');
+
+    const repo = await screen.findByTestId('brand-provenance-repo');
+    const blocks = within(repo).getAllByTestId('brand-provenance-pr');
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toHaveTextContent(`PR #13 · head ${HEAD_ALPHA} · evaluation pending`);
+    expect(blocks[0]).not.toHaveTextContent(/C-GOV-CHARTER|definition_sha256/);
+    expect(blocks[1]).toHaveTextContent(`PR #14 · head ${HEAD_BRAVO}`);
+    expect(blocks[1]).toHaveTextContent(`definition_sha256 ${HASH_CHARTER}`);
+    expect(blocks[1]).not.toHaveTextContent(/pending|provisional/);
+  });
+
   it('marks evaluation_pending PR constraints as provisional while keeping rows', async () => {
     state = consoleState([
       pr({
