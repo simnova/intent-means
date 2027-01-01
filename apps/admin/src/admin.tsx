@@ -494,7 +494,11 @@ export function AdminProjectPage({
   // then offers a read-only RETRY that re-reads the lists without re-posting.
   const [inventoryRefreshFailed, setInventoryRefreshFailed] = useState(false);
   const [issuePrincipalId, setIssuePrincipalId] = useState('');
-  const [issuingToken, setIssuingToken] = useState(false);
+  const [pendingIssue, setPendingIssue] = useState<{
+    projectId: string;
+    principalId: string;
+  } | null>(null);
+  const issuingToken = pendingIssue !== null;
   const [busy, setBusy] = useState(false);
   const [pendingRevokes, setPendingRevokes] = useState<Partial<Record<string, true>>>({});
 
@@ -515,6 +519,15 @@ export function AdminProjectPage({
   function isRevokePending(kind: 'member' | 'token' | 'invite', id: string): boolean {
     return pendingRevokes[`${projectId}:${kind}:${id}`] === true;
   }
+
+  function memberWritePending(principalId: string): boolean {
+    return (
+      (pendingIssue?.projectId === projectId && pendingIssue.principalId === principalId) ||
+      isRevokePending('member', principalId)
+    );
+  }
+
+  const issueBlocked = issuingToken || isRevokePending('member', issuePrincipalId);
 
   // Refresh whichever project is selected now, not the project this callback
   // was created under.
@@ -649,7 +662,7 @@ export function AdminProjectPage({
 
   async function onRevokeMember(principalId: string) {
     const key = `${projectId}:member:${principalId}`;
-    if (pendingRevokes[key]) return;
+    if (memberWritePending(principalId)) return;
     const writeProjectId = projectId;
     const stillSelected = () => liveAdminProjectRef.current === writeProjectId;
     setPendingRevokes((current) => ({ ...current, [key]: true }));
@@ -689,7 +702,7 @@ export function AdminProjectPage({
 
   async function onIssueToken(e: React.FormEvent) {
     e.preventDefault();
-    if (issuingToken) return;
+    if (issueBlocked) return;
     const selectedMember = eligibleMembers.find((m) => m.principal_id === issuePrincipalId);
     if (!selectedMember) return;
     const recipientPrincipalId = selectedMember.principal_id;
@@ -697,7 +710,7 @@ export function AdminProjectPage({
     const stillSelected = () => liveAdminProjectRef.current === writeProjectId;
     setError(null);
     setIssuedToken(null);
-    setIssuingToken(true);
+    setPendingIssue({ projectId: writeProjectId, principalId: recipientPrincipalId });
     try {
       const result = await issueProjectToken(writeProjectId, recipientPrincipalId);
       inventoryReadRef.current += 1;
@@ -714,7 +727,7 @@ export function AdminProjectPage({
     } catch (e) {
       if (stillSelected()) setError(errorMessage(e));
     } finally {
-      setIssuingToken(false);
+      setPendingIssue(null);
     }
   }
 
@@ -977,7 +990,7 @@ export function AdminProjectPage({
                           type="button"
                           aria-label={`REVOKE member ${m.principal_id}`}
                           onClick={() => void onRevokeMember(m.principal_id)}
-                          disabled={isRevokePending('member', m.principal_id)}
+                          disabled={memberWritePending(m.principal_id)}
                           data-testid={`revoke-member-${m.principal_id}`}
                         >
                           REVOKE
@@ -1055,7 +1068,7 @@ export function AdminProjectPage({
               <button
                 className="switch primary"
                 type="submit"
-                disabled={!selectedMemberEligible || issuingToken}
+                disabled={!selectedMemberEligible || issueBlocked}
                 data-testid="issue-token-submit"
               >
                 ISSUE TOKEN

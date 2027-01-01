@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openAdmin } from './helpers/open-admin.js';
@@ -8,6 +8,14 @@ function json(data: unknown, status = 200) {
     status,
     headers: { 'content-type': 'application/json' },
   });
+}
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 const members = [
@@ -443,7 +451,9 @@ describe('issued token lifetime', () => {
 
     let issueAttempts = 0;
     let failMembersRefreshAfterRemoval = false;
-    let rejectNextMemberRevoke = false;
+    let revokeAttempts = 0;
+    const firstIssue = deferredResponse();
+    const failedRemoval = deferredResponse();
     const issuedRecords: Array<{
       id: string;
       principal_id: string;
@@ -516,6 +526,7 @@ describe('issued token lifetime', () => {
         }
         if (url.endsWith('/tokens') && method === 'POST') {
           issueAttempts += 1;
+          if (issueAttempts === 1) return firstIssue.promise;
           const body = JSON.parse(String(init?.body ?? '{}')) as { principal_id?: string };
           const principalId = body.principal_id ?? 'mem_a';
           const member = members.find((m) => m.principal_id === principalId);
@@ -544,10 +555,8 @@ describe('issued token lifetime', () => {
         }
         const memberDelete = url.match(/\/members\/(mem_[ab])$/);
         if (memberDelete && method === 'DELETE') {
-          if (rejectNextMemberRevoke) {
-            rejectNextMemberRevoke = false;
-            return json({ message: 'revoke failed' }, 500);
-          }
+          revokeAttempts += 1;
+          if (revokeAttempts === 2) return failedRemoval.promise;
           const principalId = memberDelete[1] ?? '';
           removedMembers.add(principalId);
           // Server revokes the recipient's tokens when the member is removed.
@@ -566,10 +575,23 @@ describe('issued token lifetime', () => {
     openAdmin('/admin/projects/prj_demo');
     const principalSelect = await screen.findByTestId('issue-token-principal');
 
-    // Issue a token for member A.
+    const issue = screen.getByTestId('issue-token-submit');
+    const revoke = screen.getByTestId('revoke-member-mem_a');
+    await user.selectOptions(principalSelect, 'mem_a');
+    await user.click(issue);
+    expect(revoke).toBeDisabled();
+    expect(screen.getByTestId('revoke-member-mem_b')).toBeEnabled();
+    await user.click(revoke);
+    expect(revokeAttempts).toBe(0);
+    firstIssue.resolve(json({ message: 'issue failed' }, 500));
+    expect(await screen.findByTestId('admin-project-error')).toHaveTextContent('issue failed');
+    expect(revoke).toBeEnabled();
+    expect(issue).toBeEnabled();
+
+    // Retry issuance for member A.
     await user.selectOptions(principalSelect, 'mem_a');
     await user.click(screen.getByTestId('issue-token-submit'));
-    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(await screen.findByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_2');
     expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
 
     // Removing a different member must not hide A's token panel.
@@ -578,15 +600,21 @@ describe('issued token lifetime', () => {
       expect(screen.getByText('mem_b').closest('tr')).toHaveTextContent('revoked');
     });
     expect(screen.getByTestId('issued-token-panel')).toBeInTheDocument();
-    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_2');
     expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
 
     // A failed removal of the recipient must preserve the panel.
-    rejectNextMemberRevoke = true;
-    await user.click(screen.getByTestId('revoke-member-mem_a'));
+    await user.selectOptions(principalSelect, 'mem_a');
+    await user.click(revoke);
+    expect(issue).toBeDisabled();
+    await user.click(issue);
+    fireEvent.submit(issue.closest('form')!);
+    expect(issueAttempts).toBe(2);
+    failedRemoval.resolve(json({ message: 'revoke failed' }, 500));
+    await waitFor(() => expect(issue).toBeEnabled());
     expect(await screen.findByTestId('admin-project-error')).toHaveTextContent('revoke failed');
     expect(screen.getByTestId('issued-token-panel')).toBeInTheDocument();
-    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_1');
+    expect(screen.getByTestId('issued-token-value')).toHaveTextContent('SYNTHETIC_TOKEN_2');
     expect(screen.getByTestId('issued-token-recipient')).toHaveTextContent('mem_a');
 
     // Successful removal of the recipient clears the panel before refresh,
@@ -599,7 +627,7 @@ describe('issued token lifetime', () => {
     });
     expect(screen.queryByTestId('issued-token-recipient')).not.toBeInTheDocument();
     expect(screen.queryByTestId('issued-token-value')).not.toBeInTheDocument();
-    expect(screen.queryByText('SYNTHETIC_TOKEN_1')).not.toBeInTheDocument();
+    expect(screen.queryByText('SYNTHETIC_TOKEN_2')).not.toBeInTheDocument();
     // The failed refresh surfaces an error but does not resurrect the panel.
     expect(await screen.findByTestId('admin-project-error')).toHaveTextContent(
       'members refresh failed',
