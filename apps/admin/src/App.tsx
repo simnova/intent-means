@@ -491,6 +491,12 @@ function MemberMap({ project, login }: { project: string | null; login: string |
 
 function MapPage({ state }: { state: ConsoleState | null }) {
   const selfModel = state?.project.id === 'prj_intentmeans';
+  const lockedConstraints = state?.locked_constraints ?? [];
+  const showConstraints =
+    selfModel || ((state?.project.intent_version ?? 0) > 0 && lockedConstraints.length > 0);
+  const mergePolicies = new Map(
+    state?.intent?.constraints?.map(({ id, blocks_merge }) => [id, blocks_merge]),
+  );
   const repoNames = repoNamesFrom(state?.pull_requests ?? []);
   const crossingPrs = (state?.pull_requests ?? []).filter(
     (pr) => (pr.blast_radius?.crossed_bounded_contexts ?? []).length > 0,
@@ -662,41 +668,32 @@ function MapPage({ state }: { state: ConsoleState | null }) {
           )}
         </div>
       ) : null}
-      {selfModel ? (
-        <div className="card" style={{ marginTop: 12 }}>
-          <div className="kicker">SELF-MODEL · UX HARD CONSTRAINTS</div>
-          {(state?.locked_constraints ?? []).map((constraint) => (
-            <p key={constraint.id}>
-              <strong>{constraint.id}</strong> {constraint.invariant}
-            </p>
-          ))}
+      {showConstraints ? (
+        <div className="card" data-testid="state-map-locked-constraints" style={{ marginTop: 12 }}>
+          <div className="kicker">
+            {selfModel ? 'SELF-MODEL · LOCKED CONSTRAINTS' : 'LOCKED CONSTRAINTS'}
+          </div>
+          {lockedConstraints.map((constraint) => {
+            const blocksMerge = mergePolicies.get(constraint.id);
+            const policy =
+              blocksMerge === true
+                ? 'blocking'
+                : blocksMerge === false
+                  ? 'non-blocking'
+                  : 'unspecified';
+            return (
+              <p key={constraint.id} data-testid="state-map-locked-constraint">
+                <strong>{constraint.id}</strong> {constraint.invariant}
+                <br />
+                <span className="mono">Merge policy: {policy}</span>
+              </p>
+            );
+          })}
         </div>
-      ) : (
+      ) : null}
+      {!selfModel && (
         <>
-          {(state?.project.intent_version ?? 0) > 0 &&
-          (state?.locked_constraints?.length ?? 0) > 0 ? (
-            <div
-              className="card"
-              data-testid="state-map-locked-constraints"
-              style={{ marginTop: 12 }}
-            >
-              <div className="kicker">LOCKED CONSTRAINTS</div>
-              {(state?.locked_constraints ?? []).map((constraint) => (
-                <p key={constraint.id} data-testid="state-map-locked-constraint">
-                  <strong>{constraint.id}</strong> {constraint.invariant}
-                </p>
-              ))}
-            </div>
-          ) : null}
-          <div
-            className="card"
-            style={
-              (state?.project.intent_version ?? 0) > 0 &&
-              (state?.locked_constraints?.length ?? 0) > 0
-                ? { marginTop: 12 }
-                : undefined
-            }
-          >
+          <div className="card" style={showConstraints ? { marginTop: 12 } : undefined}>
             <div className="kicker">FLOW 01 · ORG ENGINEER</div>
             <p>
               Scope gate → amber triage → pinned handoff → gate cleared. A cleared gate alone

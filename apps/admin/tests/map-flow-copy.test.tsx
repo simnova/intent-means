@@ -109,7 +109,7 @@ describe('state map flow copy', () => {
     sessionStorage.setItem('im-project', 'intentmeans');
     renderMap(intentMeansState);
 
-    const kicker = await screen.findByText('SELF-MODEL · UX HARD CONSTRAINTS');
+    const kicker = await screen.findByText('SELF-MODEL · LOCKED CONSTRAINTS');
     const card = kicker.closest('.card');
     expect(card).not.toBeNull();
     expect(card ?? kicker).toHaveTextContent('C-UX-ANTI-SLOP');

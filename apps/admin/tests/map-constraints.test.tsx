@@ -9,7 +9,7 @@ function makeState({
 }: {
   projectId?: string;
   intentVersion?: number;
-  lockedConstraints?: Array<{ id: string; invariant: string }>;
+  lockedConstraints?: Array<{ id: string; invariant: string; blocks_merge?: boolean }>;
 }) {
   return {
     project: { id: projectId, name: 'OpenClinXR', intent_version: intentVersion },
@@ -66,6 +66,45 @@ function renderMap(state: ReturnType<typeof makeState>) {
 }
 
 describe('state map locked constraints', () => {
+  it.each(['prj_intentmeans', 'prj_openclinxr'])(
+    'matches merge policy by ID in locked order for %s',
+    async (projectId) => {
+      const state = makeState({
+        projectId,
+        intentVersion: 3,
+        lockedConstraints: [
+          { id: 'C-UX-ANTI-SLOP', invariant: 'No vanity KPIs.' },
+          { id: 'C-UX-ENFORCEMENT-FLOOR', invariant: 'Maintain enforcement.' },
+          { id: 'C-MISSING', invariant: 'Missing flag.' },
+          { id: 'C-UNMATCHED', invariant: 'No source entry.' },
+        ],
+      });
+      renderMap({
+        ...state,
+        intent: {
+          ...state.intent,
+          constraints: [
+            { id: 'C-EXTRA', invariant: 'Unlocked.', blocks_merge: true },
+            { id: 'C-MISSING', invariant: 'Missing flag.' },
+            {
+              id: 'C-UX-ENFORCEMENT-FLOOR',
+              invariant: 'Maintain enforcement.',
+              blocks_merge: false,
+            },
+            { id: 'C-UX-ANTI-SLOP', invariant: 'No vanity KPIs.', blocks_merge: true },
+          ],
+        },
+      });
+
+      const rows = await screen.findAllByTestId('state-map-locked-constraint');
+      expect(rows).toHaveLength(4);
+      expect(rows[0]).toHaveTextContent(/C-UX-ANTI-SLOP.*Merge policy: blocking/);
+      expect(rows[1]).toHaveTextContent(/C-UX-ENFORCEMENT-FLOOR.*Merge policy: non-blocking/);
+      expect(rows[2]).toHaveTextContent(/C-MISSING.*Merge policy: unspecified/);
+      expect(rows[3]).toHaveTextContent(/C-UNMATCHED.*Merge policy: unspecified/);
+    },
+  );
+
   it('shows two locked constraint invariants for a non-self project with a recorded charter', async () => {
     renderMap(
       makeState({
