@@ -1721,7 +1721,7 @@ function retiredVerdict(decision: ConsoleDecision | undefined) {
 // human can still be asked for proof before the Decision reopens.
 function proofRequestBlockedReason(decision: ConsoleDecision | undefined) {
   if (decision?.status === 'certified') {
-    return 'This Decision is certified; its human verdict is already sealed.';
+    return 'Certified Decisions no longer accept proof requests.';
   }
   if (decision?.status === 'retired') {
     return 'This Decision is retired; it no longer takes proof requests.';
