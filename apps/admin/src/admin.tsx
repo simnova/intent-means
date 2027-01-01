@@ -640,7 +640,10 @@ export function AdminProjectPage({
   const isOwner = viewerRole === 'owner';
   // Outside a confirmed invite create (which offers its own RETRY REFRESH),
   // a failed inventory refresh offers a read-only retry from the error card.
-  const showLoadRetry = inventoryRefreshFailed && inviteConfirmation?.projectId !== projectId;
+  const showLoadRetry =
+    inventoryRefreshFailed &&
+    inviteConfirmation?.projectId !== projectId &&
+    (Boolean(error) || (isOwner && !projectListError && Boolean(tokensError || invitesError)));
   const inviteConstraintIdList = parseScopeInput(inviteConstraintIds);
   const inviteSurfaceList = parseScopeInput(inviteSurfaces);
   const closerScopeComplete =
@@ -915,9 +918,9 @@ export function AdminProjectPage({
           <p>Owner role is required to manage members, tokens, and invites.</p>
         </div>
       ) : null}
-      {error ? (
+      {error || showLoadRetry ? (
         <div className="card amber" data-testid="admin-project-error">
-          <span>{error}</span>{' '}
+          <span>{error || 'Some project data could not be loaded.'}</span>{' '}
           {showLoadRetry ? (
             <>
               RETRY re-reads the members, tokens, invites, and project list.{' '}
