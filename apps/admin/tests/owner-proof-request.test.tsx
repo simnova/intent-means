@@ -585,6 +585,7 @@ describe('Owner proof requests on settled decisions', () => {
       contenders: [
         {
           id: `${id}:opt-1`,
+          current_head_sha: 'b'.repeat(40),
           label: 'Cached turns candidate',
           proof_attached: true,
           automated_runs: [],
@@ -595,7 +596,11 @@ describe('Owner proof requests on settled decisions', () => {
   }
 
   it.each([
-    { status: 'certified', heading: 'D-1 · Certified', reason: /already sealed/ },
+    {
+      status: 'certified',
+      heading: 'D-1 · Certified',
+      reason: 'Certified Decisions no longer accept proof requests.',
+    },
     { status: 'retired', heading: 'D-1 · Retired', reason: /no longer takes proof/ },
   ])(
     'a console with only a $status Decision is not an open Cage Match and sends no note',
@@ -624,32 +629,22 @@ describe('Owner proof requests on settled decisions', () => {
     },
   );
 
-  it('switching the picker back to an awaiting Decision restores the open heading and one note', async () => {
+  it.each([
+    { headSha: PROVEN_SHA, warning: /CURRENT HEAD DIFFERS/ },
+    { headSha: null, warning: /SHA UNAVAILABLE/ },
+  ])('switches away from $warning', async ({ headSha, warning }) => {
+    const certified = {
+      ...settledDecision('D-1', 'certified'),
+      verdict: {
+        winner_id: 'D-1:opt-1',
+        rationale: 'Human chose cached turns.',
+        head_sha: headSha,
+      },
+    };
     const { recordNoteBodies } = stubFetch({
       state: {
         ...consoleState,
-        decisions: [
-          settledDecision('D-1', 'certified'),
-          {
-            id: 'D-2',
-            version: 1,
-            status: 'awaiting_real_surface',
-            question: 'Which capture path?',
-            proof_attached: false,
-            settle_unlocked: false,
-            current_head_sha: '2a5c992aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-            constraint_ids: ['CON-CLIN-03'],
-            contenders: [
-              {
-                id: 'D-2:opt-1',
-                label: 'Phone capture candidate',
-                proof_attached: false,
-                automated_runs: [],
-                human_verdict: null,
-              },
-            ],
-          },
-        ],
+        decisions: [certified, ...consoleState.decisions.slice(1)],
       },
     });
     const user = userEvent.setup();
@@ -666,14 +661,19 @@ describe('Owner proof requests on settled decisions', () => {
     expect(screen.queryByRole('heading', { name: /Open Cage Match/ })).toBeNull();
     const button = screen.getByTestId('request-human-proof');
     expect(button).toBeDisabled();
-    expect(screen.getByText(/already sealed/)).toBeInTheDocument();
+    expect(
+      screen.getByText('Certified Decisions no longer accept proof requests.'),
+    ).toBeInTheDocument();
+    expect(screen.getByText(warning)).toBeInTheDocument();
+    expect(screen.getByText('Human chose cached turns.')).toBeInTheDocument();
+    expect(screen.queryByText(/\bsealed\b/i)).toBeNull();
     await user.click(button);
     expect(recordNoteBodies).toHaveLength(0);
 
     // Switch back to the awaiting Decision: open again, and one proof note.
     await user.selectOptions(picker, 'D-2');
     expect(screen.getByRole('heading', { name: 'D-2 · Open Cage Match' })).toBeInTheDocument();
-    expect(screen.queryByText(/already sealed/)).toBeNull();
+    expect(screen.queryByText('Certified Decisions no longer accept proof requests.')).toBeNull();
     await waitFor(() => expect(button).toBeEnabled());
 
     await user.click(button);
