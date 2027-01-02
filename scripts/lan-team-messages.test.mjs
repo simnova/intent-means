@@ -37,6 +37,10 @@ import { appendFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 const args = process.argv.slice(2);
 const env = process.env;
+if (env.FAKE_EXIT) {
+  appendFileSync(env.RUNS, JSON.stringify({ task: env.INTENTMEANS_TASK, prompt: args.at(-1) }) + '\\n');
+  process.exit(Number(env.FAKE_EXIT));
+}
 const resumed = args.at(-1).startsWith('You have new messages');
 const common = ['--config', env.INTENTMEANS_CONFIG, '--project', env.INTENTMEANS_PROJECT];
 let progress = null;
@@ -179,6 +183,12 @@ describe('team supervisor messaging', () => {
       child.kill('SIGTERM');
     });
 
+  /** Keeps a task from being picked up by the supervisors of later tests. */
+  const putAway = async (id) => {
+    const { task } = await owner.getTaskContext(PROJECT, id, { full: true });
+    await owner.updateTask(PROJECT, id, { status: 'deferred', expectedVersion: task.version });
+  };
+
   const send = (to, body) =>
     runDmCli(
       [
@@ -278,6 +288,33 @@ describe('team supervisor messaging', () => {
     );
     assert.deepEqual(JSON.parse(out.join('')).messages, []);
     assert.ok(Date.now() - startedAt >= 390);
+  });
+
+  it('pauses instead of claiming again and again when workers die at once', async () => {
+    const { id } = await owner.createTask(PROJECT, { title: 'No credits', description: 'x' });
+    const sup = startSupervisor('dying', { env: { FAKE_EXIT: '1' } });
+    await until(() => sup.readRuns().length > 0 && /pausing small claims/.test(sup.log()), 'pause');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(sup.readRuns().length, 1);
+    const { task } = await owner.getTaskContext(PROJECT, id, { full: true });
+    assert.equal(task.status, 'open');
+    assert.deepEqual(task.failedApproaches, []);
+    await stop(sup.child);
+    await putAway(id);
+  });
+
+  it('records why a worker gave up and does not hand the task out again at once', async () => {
+    const { id } = await owner.createTask(PROJECT, { title: 'No PR', description: 'x' });
+    const sup = startSupervisor('gaveup', { env: { FAKE_EXIT: '0' } });
+    const notes = await until(async () => {
+      const { task } = await owner.getTaskContext(PROJECT, id, { full: true });
+      return task.failedApproaches.length > 0 && task.failedApproaches;
+    }, 'the failure note');
+    assert.match(notes[0].result, /without opening a PR/);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(sup.readRuns().length, 1);
+    await stop(sup.child);
+    await putAway(id);
   });
 
   it('stops restarting an agent at --max-wakes', async () => {

@@ -424,6 +424,10 @@ node scripts/lan-client.mjs task-complete --project openclinxr --task <task-id> 
 node scripts/lan-client.mjs task-release --project openclinxr --task <task-id> --reason 'Waiting on assets'
 ```
 
+Releasing a claimed task needs a `--reason`, and `--failed` needs a `--summary`:
+what was tried and what stopped it. The text is kept in the task's
+`failedApproaches`, and the next worker gets it in its prompt.
+
 Ranking is priority descending, then preferred-agent match for the claiming
 node, then oldest first. A task may require an agent (`--require-agent`) and/or
 capabilities (`--require-cap`, e.g. `gpu,rust`); claiming nodes must satisfy

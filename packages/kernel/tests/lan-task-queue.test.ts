@@ -659,6 +659,40 @@ describe('shared task queue server', { timeout: 20_000 }, () => {
     expect(types).toContain('task_failed');
   });
 
+  it('keeps what failed on the task for the next worker, and refuses to drop it silently', async () => {
+    const { url, ownerToken } = await startTestServer();
+    await setupProject(url, ownerToken);
+    const node = await joinWorker(url, ownerToken, 'alice5-mac');
+    const client = new LanTeamClient({ serverUrl: url, token: node.token, nodeId: node.nodeId });
+    const { id } = await client.createTask('queue-proj', { title: 'hard one' });
+    const claim = () => client.claimTask('queue-proj', id, {});
+
+    await claim();
+    await expect(client.releaseTask('queue-proj', id, {})).rejects.toMatchObject({
+      code: 'REASON_REQUIRED',
+    });
+    await expect(client.completeTask('queue-proj', id, { status: 'failed' })).rejects.toMatchObject(
+      { code: 'SUMMARY_REQUIRED' },
+    );
+    const back = await client.releaseTask('queue-proj', id, 'the push was refused');
+    expect(back.failedApproaches).toMatchObject([
+      { seq: 1, result: 'the push was refused', recordedByNodeId: node.nodeId },
+    ]);
+
+    // A worker that never started has nothing to teach.
+    await claim();
+    await client.releaseTask('queue-proj', id, { reason: 'no credits', notTried: true });
+    await claim();
+    const failed = await client.completeTask('queue-proj', id, {
+      status: 'failed',
+      summary: 'needs a login',
+    });
+    expect(failed.failedApproaches?.map((note) => note.result)).toEqual([
+      'the push was refused',
+      'needs a login',
+    ]);
+  });
+
   it('releases a claimed task back to open so another node can reclaim it', async () => {
     const { url, ownerToken } = await startTestServer();
     await setupProject(url, ownerToken);

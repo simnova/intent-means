@@ -551,7 +551,10 @@ describe('LanTeamClient task calls', () => {
     expect(claimed).toMatchObject({ status: 'claimed', assignedAgent: 'claude' });
     const renewed = await client.renewTask('intent-means', created.id, 120_000);
     expect(renewed.leaseMs).toBe(120_000);
-    const released = await client.releaseTask('intent-means', created.id, renewed.version);
+    const released = await client.releaseTask('intent-means', created.id, {
+      reason: 'handing back',
+      expectedVersion: renewed.version,
+    });
     expect(released.status).toBe('open');
     const next = await client.claimNextTask('intent-means', {
       intentId: 'intent:client',

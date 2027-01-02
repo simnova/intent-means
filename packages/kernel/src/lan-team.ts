@@ -556,7 +556,10 @@ interface CompleteTaskInput {
 }
 
 interface ReleaseTaskInput {
+  /** What was tried and what stopped it. Required to release a claimed task. */
   reason?: string;
+  /** The worker never got to the task, so the reason is no lesson for the next one. */
+  notTried?: boolean;
   expectedVersion?: number;
   [key: string]: unknown;
 }
@@ -592,6 +595,7 @@ interface PublishUpdateInput {
 const MAX_TASK_TITLE_LENGTH = 256;
 const MAX_TASK_DESCRIPTION_LENGTH = 4000;
 const MAX_TASK_INTENT_ID_LENGTH = 128;
+const MAX_FAILURE_NOTES = 50;
 const MAX_TASK_SUMMARY_LENGTH = 2000;
 const MAX_TASK_AGENT_LENGTH = 64;
 const MAX_TASK_STATUS_LENGTH = 128;
@@ -7273,7 +7277,7 @@ class LanTeamServer {
       }
       this.ensureTaskDefaults(task);
       const entries = Array.isArray(task.failedApproaches) ? task.failedApproaches : [];
-      const seq = entries.length + 1;
+      const seq = (entries.at(-1)?.seq ?? 0) + 1;
       const entry: TaskFailedApproach = {
         id: `fa_${randomHex(8)}`,
         seq,
@@ -7496,6 +7500,16 @@ class LanTeamServer {
         task.resultSummary ??
         null;
       const now = this.nowIso();
+      if (finalStatus === 'failed') {
+        if (summary === null || summary.trim() === '') {
+          throw new HttpError(400, {
+            error: 'SUMMARY_REQUIRED',
+            message:
+              'Marking a task as failed needs a summary: what was tried and what stopped it. The next worker reads it.',
+          });
+        }
+        this.noteFailedAttempt(task, 'Marked as failed', summary, principal, now);
+      }
       task.status = finalStatus;
       task.resultSummary = summary;
       task.completedAt = now;
@@ -7520,6 +7534,29 @@ class LanTeamServer {
     sendJson(ctx.res, 200, result);
   }
 
+  /** Keeps what went wrong on the task itself, where the next worker sees it. */
+  private noteFailedAttempt(
+    task: LanTaskRecord,
+    approach: string,
+    result: string,
+    principal: Principal,
+    createdAt: string,
+  ): void {
+    this.ensureTaskDefaults(task);
+    const notes = task.failedApproaches ?? [];
+    const note: TaskFailedApproach = {
+      id: `fa_${randomHex(8)}`,
+      seq: (notes.at(-1)?.seq ?? 0) + 1,
+      approach,
+      result,
+      evidence: null,
+      recordedBy: task.assignedAgent ?? null,
+      recordedByNodeId: principal.nodeId,
+      createdAt,
+    };
+    task.failedApproaches = [...notes, note].slice(-MAX_FAILURE_NOTES);
+  }
+
   private async handleReleaseTask(
     ctx: RequestContext,
     projectId: string,
@@ -7534,6 +7571,18 @@ class LanTeamServer {
       this.checkOptionalVersion(ctx, body, task.version, task);
       const reason = this.boundedStringField(body, ['reason'], 'reason', MAX_TASK_SUMMARY_LENGTH);
       const now = this.nowIso();
+      if (task.status === 'claimed') {
+        if (reason === undefined || reason.trim() === '') {
+          throw new HttpError(400, {
+            error: 'REASON_REQUIRED',
+            message:
+              'Releasing a claimed task needs a reason: what was tried and what stopped it. The next worker reads it.',
+          });
+        }
+        if (body.notTried !== true) {
+          this.noteFailedAttempt(task, 'Released without finishing', reason, principal, now);
+        }
+      }
       task.status = 'open';
       task.assignedNodeId = null;
       task.assignedAgent = null;
@@ -8683,14 +8732,10 @@ export class LanTeamClient {
   async releaseTask(
     projectId: string,
     taskId: string,
-    input: ReleaseTaskInput | string | number = {},
+    input: ReleaseTaskInput | string = {},
   ): Promise<LanTaskRecord> {
     const body: Record<string, unknown> =
-      typeof input === 'string'
-        ? { reason: input }
-        : typeof input === 'number'
-          ? { expectedVersion: input }
-          : { ...(input as Record<string, unknown>) };
+      typeof input === 'string' ? { reason: input } : { ...(input as Record<string, unknown>) };
     const result = await this.request<unknown>(
       this.projectPath(projectId, `/tasks/${encodeURIComponent(taskId)}/release`),
       { method: 'POST', body },
