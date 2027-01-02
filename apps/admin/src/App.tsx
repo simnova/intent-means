@@ -489,6 +489,24 @@ function MemberMap({ project, login }: { project: string | null; login: string |
   );
 }
 
+function ScopeRowHeader({ pr }: { pr: ConsoleState['pull_requests'][number] }) {
+  return (
+    <p>
+      <strong>PR #{pr.pr_number}</strong> <span className="mono">{pullRequestRepoLabel(pr)}</span>{' '}
+      <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
+      {pr.evaluation_pending ? (
+        <>
+          <br />
+          <strong>Provisional scope</strong> ·{' '}
+          {pr.evaluation_error
+            ? 'Last Scope Gate attempt failed. Retry pending.'
+            : 'Scope Gate evaluation in progress.'}
+        </>
+      ) : null}
+    </p>
+  );
+}
+
 function MapPage({ state }: { state: ConsoleState | null }) {
   const selfModel = state?.project.id === 'prj_intentmeans';
   const repoNames = repoNamesFrom(state?.pull_requests ?? []);
@@ -610,11 +628,7 @@ function MapPage({ state }: { state: ConsoleState | null }) {
               data-testid="crossed-context-row"
               style={{ marginTop: 8 }}
             >
-              <p>
-                <strong>PR #{pr.pr_number}</strong>{' '}
-                <span className="mono">{pullRequestRepoLabel(pr)}</span>{' '}
-                <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
-              </p>
+              <ScopeRowHeader pr={pr} />
               {(pr.blast_radius?.crossed_bounded_contexts ?? []).map((entry) => (
                 <p key={entry.context_key} className="mono">
                   {entry.name ? `${entry.context_key} (${entry.name})` : entry.context_key}
@@ -640,11 +654,7 @@ function MapPage({ state }: { state: ConsoleState | null }) {
                   data-testid="co-change-warning-row"
                   style={{ marginTop: 8 }}
                 >
-                  <p>
-                    <strong>PR #{pr.pr_number}</strong>{' '}
-                    <span className="mono">{pullRequestRepoLabel(pr)}</span>{' '}
-                    <span className="mono">{pr.head_sha_short || pr.head_sha.slice(0, 7)}</span>
-                  </p>
+                  <ScopeRowHeader pr={pr} />
                   <p className="mono">Pair: {warning.label}</p>
                   <p className="mono">Touched: {warning.touched_paths.join(' · ')}</p>
                   <p className="mono">

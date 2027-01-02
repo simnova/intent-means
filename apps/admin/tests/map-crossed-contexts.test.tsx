@@ -136,6 +136,79 @@ function renderMap(pullRequests: ReturnType<typeof makePr>[]) {
 }
 
 describe('state map crossed Bounded Contexts', () => {
+  it('marks only pending scope in both sections until the member refreshes', async () => {
+    const pulls = [1, 2, 3].map((prNumber) => ({
+      ...makePr({
+        prNumber,
+        repoFullName: 'org/demo',
+        crossed: [{ context_key: 'api', name: 'API', matched_paths: ['api.ts'] }],
+        coChangeWarnings: [
+          {
+            pair_id: 'client',
+            label: 'API and client',
+            touched_paths: ['api.ts'],
+            missing_counterparts: ['client.ts'],
+            parity_test_paths: [],
+            rationale: '',
+          },
+        ],
+      }),
+      evaluation_pending: prNumber !== 3,
+      evaluation_error: prNumber === 2 ? { attempts: 1, message: 'timeout' } : null,
+    }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/ui/session')) {
+          return json({
+            authenticated: true,
+            dogfood: false,
+            oauth_configured: true,
+            user: { login: 'member', github_user_id: 1 },
+          });
+        }
+        if (url.endsWith('/projects')) {
+          return json({
+            projects: [{ project_id: 'prj_openclinxr', name: 'OpenClinXR', role: 'worker' }],
+            pending_invites: [],
+          });
+        }
+        if (url.endsWith('/prj_openclinxr/console')) return json(makeState(pulls));
+        return json({}, 404);
+      }),
+    );
+    const path = '/map?project=prj_openclinxr';
+    openAdmin(path);
+    const sections = ['crossed-context-row', 'co-change-warning-row'];
+    for (const section of sections) {
+      const rows = await screen.findAllByTestId(section);
+      expect(rows).toHaveLength(3);
+      for (const row of rows) {
+        expect(row).toHaveTextContent(/org\/demo.*abc1234.*api\.ts/);
+        if (section === 'co-change-warning-row') expect(row).toHaveTextContent('client.ts');
+        if (row.textContent?.includes('PR #1')) {
+          expect(row).toHaveTextContent(/Provisional scope.*evaluation in progress/);
+        } else if (row.textContent?.includes('PR #2')) {
+          expect(row).toHaveTextContent(/Provisional scope.*attempt failed.*Retry pending/);
+        } else {
+          expect(row).toHaveTextContent('PR #3');
+          expect(row).not.toHaveTextContent(/provisional/i);
+        }
+      }
+    }
+
+    for (const pr of pulls) {
+      pr.evaluation_pending = false;
+      pr.evaluation_error = null;
+    }
+    openAdmin(path);
+    for (const section of sections) {
+      expect(await screen.findAllByTestId(section)).toHaveLength(3);
+    }
+    expect(screen.queryByText(/provisional/i)).not.toBeInTheDocument();
+  });
+
   it('shows one row per crossing PR when two PRs cross contexts', async () => {
     renderMap([
       makePr({
