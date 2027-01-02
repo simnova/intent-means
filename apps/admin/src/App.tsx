@@ -93,7 +93,7 @@ const INTENTMEANS_SELF_MODEL_UNAVAILABLE =
 function intentMeansToken(boot: Bootstrap | null | undefined, persona: PersonaKey): string | null {
   const self = boot?.self_model;
   if (!self) return null;
-  return persona === 'engineer' ? self.engineer.token : self.owner.token;
+  return self[persona]?.token ?? null;
 }
 
 function Shell({

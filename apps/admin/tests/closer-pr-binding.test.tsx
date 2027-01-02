@@ -72,6 +72,8 @@ type TestPr = ReturnType<typeof pullRequest> & {
 let pullRequests: TestPr[];
 let receipts: Json[];
 let viewer: Json;
+let consoleAuths: Array<string | null>;
+let selfCloser: Json | undefined;
 let calls: Array<{ name: string; body: Json; token: string | null }>;
 let respond: (name: string, body: Json) => Response | Promise<Response>;
 
@@ -79,6 +81,8 @@ const recorded = () => calls.filter((call) => call.name === 'record_evidence');
 
 beforeEach(() => {
   calls = [];
+  consoleAuths = [];
+  selfCloser = { role: 'delegated_closer', display_name: 'Closer', token: 'cls-im' };
   receipts = [];
   viewer = {
     principal_id: 'cls_maya',
@@ -108,6 +112,12 @@ beforeEach(() => {
         return json({
           enabled: true,
           project_id: 'prj_demo',
+          self_model: {
+            project_id: 'prj_intentmeans',
+            engineer: { token: 'eng-im' },
+            owner: { token: 'own-im' },
+            closer: selfCloser,
+          },
           personas: {
             engineer: { role: 'worker', display_name: 'Engineer', token: 'eng' },
             closer: { role: 'delegated_closer', display_name: 'Maya', token: 'cls' },
@@ -116,6 +126,7 @@ beforeEach(() => {
         });
       }
       if (url.includes('/v1/get_console_state')) {
+        consoleAuths.push(new Headers(init?.headers).get('authorization'));
         return json({
           project: { id: 'prj_demo', name: 'Demo' },
           viewer,
@@ -162,6 +173,43 @@ async function toConfirm(surface: 'web-reviewed' | 'headset-worn' = 'web-reviewe
 }
 
 describe('closer review binds to the selected PR', () => {
+  it.each(['switch', 'restore'])('uses the scoped IntentMeans closer on %s', async (mode) => {
+    if (mode === 'restore') sessionStorage.setItem('im-project', 'intentmeans');
+    else sessionStorage.setItem('im-persona', 'engineer');
+    const user = renderAt('/closer');
+    if (mode === 'switch') {
+      await user.click(await screen.findByTestId('project-intentmeans'));
+      await waitFor(() => expect(consoleAuths.at(-1)).toBe('Bearer eng-im'));
+      consoleAuths = [];
+      await user.click(screen.getByTestId('persona-closer'));
+    }
+    await user.click(await screen.findByTestId('closer-pr-2-7'));
+    expect(screen.queryByTestId('cover-C-OTHER')).toBeNull();
+    expect(screen.getByTestId('touched-constraint-C-OTHER')).toHaveTextContent(
+      'NOT YOURS TO CLOSE',
+    );
+    await user.click(screen.getByTestId('cover-C-ONE'));
+    await user.click(screen.getByTestId('verdict-pass'));
+    await user.type(screen.getByTestId('verdict-notes'), NOTES);
+    await user.click(screen.getByTestId('review-confirm-verdict'));
+    await user.click(await screen.findByTestId('review-surface-choice-web-reviewed'));
+    await user.click(screen.getByTestId('confirm-strike-seal'));
+    await waitFor(() => expect(recorded()).toHaveLength(1));
+    expect(new Set(consoleAuths)).toEqual(new Set(['Bearer cls-im']));
+    expect(calls).toMatchObject([
+      { name: 'confirm_human_verdict', token: 'Bearer cls-im' },
+      { name: 'record_evidence', token: 'Bearer cls-im', body: { target_id: 'C-ONE' } },
+    ]);
+  });
+
+  it('does not load the owner console when the restored closer is unavailable', async () => {
+    selfCloser = undefined;
+    sessionStorage.setItem('im-project', 'intentmeans');
+    renderAt('/closer');
+    await screen.findByText(/IntentMeans self-model is unavailable/);
+    expect(consoleAuths).toEqual([]);
+  });
+
   it.each(['failed', 'pending', 'done'])(
     'shows the selected PR evaluation state: %s',
     async (state) => {

@@ -141,6 +141,41 @@ describe('bounded contexts, glossary, capsule, and self-model seed', () => {
     ).toBe(true);
   });
 
+  it('backfills a missing self-model closer and preserves edited scope and charter', async () => {
+    const first = await seedDevConsole(runtime);
+    const consoleFor = async (credential: string) => {
+      const response = await handleHttpTool(runtime, 'get_console_state', {}, auth(credential));
+      expect(response.status).toBe(200);
+      return response.body as { viewer: { principal_id: string }; intent: unknown };
+    };
+    const initial = await consoleFor(first.self_model.closer);
+    expect(initial.viewer).toMatchObject({
+      role: 'delegated_closer',
+      closer_scope: { constraint_ids: ['C-UX-ANTI-SLOP'], surfaces: ['owner_review'] },
+    });
+    const key = [SELF_MODEL_PROJECT_ID, initial.viewer.principal_id];
+    await runtime.db.query('DELETE FROM tokens WHERE project_id = $1 AND principal_id = $2', key);
+    await runtime.db.query('DELETE FROM principals WHERE project_id = $1 AND id = $2', key);
+    await runtime.db.query(
+      "UPDATE intent_versions SET purpose = 'Local charter' WHERE project_id = $1",
+      [SELF_MODEL_PROJECT_ID],
+    );
+    const second = await seedDevConsole(runtime);
+    const restored = await consoleFor(second.self_model.closer);
+    expect(restored.viewer).toEqual(initial.viewer);
+    expect(restored.intent).toMatchObject({ purpose: 'Local charter' });
+    const scope = { constraint_ids: ['C-UX-EVIDENCE-SCARCITY'], surfaces: ['owner_review'] };
+    await runtime.db.query(
+      'UPDATE principals SET closer_scope = $3::jsonb WHERE project_id = $1 AND id = $2',
+      [...key, JSON.stringify(scope)],
+    );
+    const third = await seedDevConsole(runtime);
+    expect(third.self_model.closer !== second.self_model.closer).toBe(true);
+    const refreshed = await consoleFor(third.self_model.closer);
+    expect(refreshed.viewer).toEqual({ ...initial.viewer, closer_scope: scope });
+    expect(refreshed.intent).toEqual(restored.intent);
+  });
+
   it('seeds the IntentMeans self-model idempotently and records blast radius contexts', async () => {
     const first = await seedDevConsole(runtime);
     const second = await seedDevConsole(runtime);

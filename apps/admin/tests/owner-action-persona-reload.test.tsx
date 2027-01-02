@@ -127,6 +127,7 @@ function stubFetch(options?: { selfModel?: boolean }) {
   const toolCalls: ToolCall[] = [];
   const stateForAuth = (auth: string | null): unknown => {
     if (selfModel) {
+      if (auth === 'Bearer cls-im') return { ...intentMeansState(), viewer: closerState().viewer };
       if (auth === 'Bearer own-im' || auth === 'Bearer eng-im') return intentMeansState();
       return auth === 'Bearer own-open' ? ownerState() : closerState();
     }
@@ -153,6 +154,7 @@ function stubFetch(options?: { selfModel?: boolean }) {
                 project_id: 'prj_intentmeans',
                 repo_full_name: 'simnova/intent-means',
                 seed_key: 'intentmeans-self-model',
+                closer: { role: 'delegated_closer', display_name: 'Closer', token: 'cls-im' },
                 owner: { role: 'owner', display_name: 'Patrick', token: 'own-im' },
                 engineer: { role: 'worker', display_name: 'Org Engineer', token: 'eng-im' },
               },
@@ -289,7 +291,7 @@ describe('owner actions keep the selected persona console', () => {
     expect(within(outside).getByTestId('cover-C-OUT-SCOPE')).toBeInTheDocument();
   });
 
-  it('keeps the IntentMeans self-model tokens for the owner write and its refresh', async () => {
+  it('writes as IntentMeans owner and refreshes as the restored closer', async () => {
     const { consoleAuths, toolCalls } = stubFetch({ selfModel: true });
     sessionStorage.setItem('im-project', 'intentmeans');
     sessionStorage.setItem('im-persona', 'closer');
@@ -308,6 +310,6 @@ describe('owner actions keep the selected persona console', () => {
     // The self-model owner credential, not an OpenClinXR dogfood token.
     expect(toolCalls[0]).toMatchObject({ name: 'record_note', auth: 'Bearer own-im' });
     await waitFor(() => expect(consoleAuths.length).toBeGreaterThan(readsBeforeWrite));
-    expect(consoleAuths[readsBeforeWrite]).toBe('Bearer own-im');
+    expect(new Set(consoleAuths)).toEqual(new Set(['Bearer cls-im']));
   });
 });
