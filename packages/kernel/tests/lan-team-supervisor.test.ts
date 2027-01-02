@@ -506,6 +506,47 @@ describe('tiered manager delegation, runner command building, and heartbeat agen
     expect(sp).toContain('--require-cap tier:engineering --prefer-agent codex');
   });
 
+  it('fills a free engineering slot before small tasks', () => {
+    const scoutPrompt = (engineeringSlots: number, openTasks: object[] = []) =>
+      buildScoutPrompt({
+        project: 'intent-means',
+        missionText: '{}',
+        openTasks,
+        configPath: '/tmp/cfg.json',
+        clientScriptPath: '/tmp/lan-client.mjs',
+        engineeringSlots,
+      });
+    const task = (status: string, tier = 'engineering', stale = false) => ({
+      id: `t_${tier}_${status}`,
+      status,
+      stale,
+      assignedNodeId: status === 'claimed' ? 'node_a' : null,
+      requiredCapabilities: [`tier:${tier}`],
+      title: 'A job',
+    });
+    const free = 'The engineering lane has a free slot';
+    const full = 'The engineering lane is full';
+    const limit = 'Create at most 1 tier:engineering task per pass';
+
+    expect(scoutPrompt(1)).toContain(free);
+    expect(scoutPrompt(1)).not.toContain(limit);
+    expect(scoutPrompt(1)).toContain('Create a tier:small task only when');
+    expect(scoutPrompt(1)).toContain('Creating no tasks is a good result');
+    expect(scoutPrompt(1, [task('open', 'small'), task('claimed', 'small')])).toContain(free);
+
+    // Running work holds the slot, so the scout does not queue a rival beside it.
+    expect(scoutPrompt(1, [task('claimed')])).toContain(full);
+    expect(scoutPrompt(1, [task('claimed')])).not.toContain(free);
+    expect(scoutPrompt(1, [task('open')])).toContain(full);
+    expect(scoutPrompt(2, [task('claimed')])).toContain(free);
+    expect(scoutPrompt(2, [task('claimed'), task('open')])).toContain(full);
+    // An abandoned claim must not block the lane for good.
+    expect(scoutPrompt(1, [task('claimed', 'engineering', true)])).toContain(free);
+
+    expect(scoutPrompt(0)).toContain(limit);
+    expect(scoutPrompt(0)).not.toContain(free);
+  });
+
   it('populates heartbeat agents from detectLocalAgents and reports activeAgentCount in capacity + server overview', async () => {
     const mockKernel = {
       detectLocalAgents: () => ({

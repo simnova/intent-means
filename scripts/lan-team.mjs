@@ -578,6 +578,31 @@ export function buildHeartbeatPayload({
 }
 
 /**
+ * Rules that decide which size of task the scout creates. A lane that only ever
+ * gets small tasks drifts into small fixes, so a free engineering slot is filled
+ * first. Work in progress holds its slot, or the scout would queue a rival while
+ * it runs; an expired claim does not. `engineeringSlots` is 0 when this
+ * supervisor runs no engineering lane, where another machine may still have one.
+ */
+function scoutSizeRules(engineeringSlots, openTasks) {
+  if (engineeringSlots <= 0) {
+    return [
+      '- Create at most 1 tier:engineering task per pass, only for genuine core engineering work.',
+    ];
+  }
+  const taken = openTasks.filter((t) => classifyTaskTier(t) === 'engineering' && !t.stale).length;
+  const fillLane =
+    taken >= engineeringSlots
+      ? `- The engineering lane is full (${taken} tier:engineering task(s) running or waiting). Create no more of them in this pass.`
+      : '- The engineering lane has a free slot. Look for a tier:engineering task FIRST, before you consider any small task. Create at most 1, and none if the Intent asks for nothing of that size.';
+  return [
+    fillLane,
+    '- A tier:engineering task delivers one working capability that an Intent asks for, usually across several files or packages, in one PR that a person can review in one sitting. State what must work when it is done and a fault its tests must catch. Never bundle unrelated small fixes to reach that size.',
+    '- Create a tier:small task only when it finishes or unblocks the work an Intent is on now, or fixes a bug that loses data, blocks a user or weakens security. Name that work or bug in the description.',
+  ];
+}
+
+/**
  * Build the prompt for the read-only Engineering Manager / Intent-to-Task Scout agent.
  */
 export function buildScoutPrompt({
@@ -594,6 +619,7 @@ export function buildScoutPrompt({
   repoRoot = '',
   scoutAgent = 'claude',
   engineeringAgent = 'claude',
+  engineeringSlots = 0,
 }) {
   const openSummary =
     openTasks.length === 0
@@ -629,7 +655,7 @@ export function buildScoutPrompt({
     '- Every task must fix a problem that can happen in the running product or add something the Intent asks for. Name the file and line, and how a user or caller reaches it. If you cannot, do not create the task.',
     '- Never create a task that only adds tests, unless it covers a bug that has already happened; name that bug.',
     '- Never repeat work from an open PR or from a PR that was closed without merging. Those were rejected.',
-    '- Create at most 1 tier:engineering task per pass, only for genuine core engineering work.',
+    ...scoutSizeRules(engineeringSlots, openTasks),
     '',
     '## How to Create Each Task',
     '### For a small task delegated to OpenCode Go:',
@@ -855,6 +881,7 @@ async function runOneScout({
   scoutAgent = 'opencode',
   scoutModel = DEFAULT_SUPERVISOR_OPTIONS.opencodeModel,
   engineeringAgent = '',
+  engineeringSlots = engineeringAgent ? 1 : 0,
   direnvDir = '',
   scoutTimeoutMs = DEFAULT_SUPERVISOR_OPTIONS.scoutTimeoutMs,
   log,
@@ -931,6 +958,7 @@ async function runOneScout({
     repoRoot,
     scoutAgent,
     engineeringAgent,
+    engineeringSlots,
   });
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
@@ -1644,6 +1672,7 @@ async function runSupervisor(parsed) {
             scoutAgent,
             scoutModel,
             engineeringAgent,
+            engineeringSlots: allowEngineeringPool ? engineeringWorkers : 0,
             direnvDir,
             scoutTimeoutMs,
             log,
