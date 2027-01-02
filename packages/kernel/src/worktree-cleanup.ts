@@ -26,6 +26,7 @@ import {
   type MachineCoordinatorStatus,
   readMachineCoordinatorStatus,
 } from './machine-coordinator.js';
+import { trimChars, trimEndChars, trimStartChars } from './trim-chars.js';
 
 // Resolve `du` by absolute path so a caller-supplied PATH cannot shadow it
 // when measuring directory sizes.
@@ -781,7 +782,7 @@ function defaultLiveProcessProbe(
     errors.push(`command probe (ps) failed with exit code ${psResult.status ?? 'unknown'}`);
   } else {
     for (const line of psStdout.split(/\r?\n/)) {
-      const match = line.trimStart().match(/^(\d+)\s+(.*)$/);
+      const match = line.trimStart().match(/^(\d+)\s(.*)$/);
       if (!match) {
         continue;
       }
@@ -849,7 +850,7 @@ function textReferencesCandidate(text: string, candidateReal: string, variants: 
   }
   for (const tokenRaw of text.split(/[\s"'`]+/)) {
     for (const piece of tokenRaw.split('=')) {
-      const cleaned = piece.replace(/^[([{]+/, '').replace(/[)\]}.,;:]+$/, '');
+      const cleaned = trimEndChars(trimStartChars(piece, '([{'), ')]}.,;:');
       if (!cleaned || !path.isAbsolute(cleaned)) {
         continue;
       }
@@ -2182,11 +2183,7 @@ function sha256File(filePath: string): string {
 }
 
 function slugify(input: string): string {
-  const slug = input
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
+  const slug = trimChars(input.toLowerCase().replace(/[^a-z0-9]+/g, '-'), '-').slice(0, 48);
   return slug || 'worktree';
 }
 

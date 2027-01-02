@@ -1,4 +1,5 @@
 import { IntentMeansError } from './errors.js';
+import { trimEndChars } from './trim-chars.js';
 
 export type RepoPath = {
   github_repo_id: number;
@@ -36,7 +37,7 @@ export function stripTrailingSlash(prefix: string): string {
 }
 
 function pathMatchesPrefix(path: string, prefix: string): boolean {
-  const normalizedPath = path.replace(/\/+$/, '');
+  const normalizedPath = trimEndChars(path, '/');
   if (prefix === '') {
     return true;
   }

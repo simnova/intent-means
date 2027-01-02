@@ -103,6 +103,7 @@ import {
   type TaskMatchContext,
 } from './lan-task-queue.js';
 import type { MachineCapacitySnapshot } from './machine-coordinator.js';
+import { trimChars, trimEndChars } from './trim-chars.js';
 
 export {
   computeLanModelProvenance,
@@ -1673,15 +1674,11 @@ function filesOverlap(a: string, b: string): boolean {
 }
 
 function slugifyProjectId(raw: string): string {
-  const slug = raw
+  const safe = raw
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .replace(/\.\./g, '.')
-    .slice(0, 64)
-    .replace(/^-+|-+$/g, '');
-  return slug;
+    .replace(/[^a-z0-9._-]+/g, '-');
+  return trimChars(trimChars(safe, '-').replace(/\.\./g, '.').slice(0, 64), '-');
 }
 
 function projectIdFromInput(raw: string | undefined): string | null {
@@ -3596,7 +3593,7 @@ class LanTeamServer {
     if (typeof header !== 'string') {
       return null;
     }
-    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    const match = /^Bearer\s+(\S.*)$/i.exec(header.trim());
     if (match === null || match[1] === undefined || match[1].trim() === '') {
       return null;
     }
@@ -5245,7 +5242,7 @@ class LanTeamServer {
 
         const hintPaths = this.dedupeStrings([...(task.filesHint ?? []), ...links.codePaths]);
         const overlaps = (prefix: string): boolean => {
-          const clean = prefix.trim().replace(/\/+$/g, '');
+          const clean = trimEndChars(prefix.trim(), '/');
           if (clean === '') {
             return false;
           }
@@ -5253,7 +5250,7 @@ class LanTeamServer {
             (hint) =>
               hint === clean ||
               hint.startsWith(`${clean}/`) ||
-              clean.startsWith(`${hint.replace(/\/+$/g, '')}/`),
+              clean.startsWith(`${trimEndChars(hint, '/')}/`),
           );
         };
         for (const outcome of summary?.intent?.outcomes ?? []) {
@@ -7928,7 +7925,7 @@ interface RequestCall {
 }
 
 function normalizeBaseUrl(value: string): string {
-  return value.trim().replace(/\/+$/g, '');
+  return trimEndChars(value.trim(), '/');
 }
 
 function sleepDefault(ms: number): Promise<void> {

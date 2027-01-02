@@ -8,6 +8,21 @@
 
 import { createHash } from 'node:crypto';
 
+// Patterns such as /\/+$/ rescan a long run of the character from every start
+// position, so a crafted value can hold a script up. These read each character
+// at most once. packages/kernel/src/trim-chars.ts has the same helpers.
+export function trimEndChars(text, chars) {
+  let end = text.length;
+  while (end > 0 && chars.includes(text.charAt(end - 1))) end -= 1;
+  return text.slice(0, end);
+}
+
+export function trimChars(text, chars) {
+  let start = 0;
+  while (start < text.length && chars.includes(text.charAt(start))) start += 1;
+  return trimEndChars(text.slice(start), chars);
+}
+
 // ---------------------------------------------------------------------------
 // TLS certificate helpers (pure; exported for tests)
 // ---------------------------------------------------------------------------
@@ -162,5 +177,5 @@ export function normalizeLanBaseUrl(value) {
   if (parsed.search || parsed.hash) {
     throw new Error('LAN server URL must not contain a query or fragment');
   }
-  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  return `${parsed.origin}${trimEndChars(parsed.pathname, '/')}`;
 }

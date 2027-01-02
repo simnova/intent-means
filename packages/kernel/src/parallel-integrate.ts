@@ -9,6 +9,7 @@
 import type { ManifestCoChangeWarning } from './co-change.js';
 import type { EvidenceSummary, ReachabilityResult } from './evidence-reachability.js';
 import type { SemanticMismatchWarning } from './semantic-mismatch.js';
+import { trimChars } from './trim-chars.js';
 
 export type IntegrationMode = 'batch' | 'per-branch';
 export type IntegrationOrder = 'auto' | 'ours-first' | 'theirs-first';
@@ -714,16 +715,32 @@ function parseWithCustomPatterns(
   return null;
 }
 
+// The rest of a line after a leading `name:task:`, or null without one. When the
+// first word has more colons, the last pair counts.
+function afterTaskPrefix(line: string): string | null {
+  const word = /^\S+/.exec(line)?.[0] ?? '';
+  const last = word.lastIndexOf(':');
+  if (last < 3) {
+    return null;
+  }
+  const first = word.lastIndexOf(':', last - 2);
+  if (first < 1) {
+    return null;
+  }
+  const rest = line.slice(word.indexOf(':', first + 2) + 1).trimStart();
+  return /[\n\r\u2028\u2029]/.test(rest) ? null : rest;
+}
+
 // Turbo prefixes lines with the package and task, like `@scope/pkg:test: `.
 // A Jest `Tests:` line has no inner colon, so it is kept intact.
 function stripTurboPrefix(line: string): string {
   let result = line.trimStart();
   for (let count = 0; count < 3; count += 1) {
-    const match = /^(\S+:\S+?):\s*(.*)$/.exec(result);
-    if (!match) {
+    const rest = afterTaskPrefix(result);
+    if (rest === null) {
       break;
     }
-    result = match[2] ?? result;
+    result = rest;
   }
   return result;
 }
@@ -746,7 +763,7 @@ function isTestSummaryRest(rest: string): boolean {
 }
 
 function classifyTestsLine(line: string): LineTierMatch | null {
-  const match = /\bTests(\s*:|\s+)\s*(.*?)\s*$/i.exec(line);
+  const match = /\bTests(\s*:|\s)(.*)$/i.exec(line.trimEnd());
   if (!match) {
     return null;
   }
@@ -796,9 +813,9 @@ function parsePytestSummaryCount(line: string): number | null {
     return null;
   }
   const decorated = trimmed.startsWith('=') || trimmed.endsWith('=');
-  const undecorated = trimmed.replace(/^=+/, '').replace(/=+$/, '').trim();
-  const inMatch = /^(.+?)\s+in\s+[\d.]+\s*s$/i.exec(undecorated);
-  const body = inMatch ? (inMatch[1] ?? '') : undecorated;
+  const undecorated = trimChars(trimmed, '=').trim();
+  const inMatch = /\sin\s+[\d.]+\s*s$/i.exec(undecorated);
+  const body = inMatch ? undecorated.slice(0, inMatch.index).trimEnd() : undecorated;
   if (!inMatch && !decorated) {
     return null;
   }
@@ -829,12 +846,8 @@ function isSourceLocationLine(rawLine: string): boolean {
     if (/^\S+:\d+:/.test(line)) {
       return true;
     }
-    const match = /^(\S+:\S+?):\s*(.*)$/.exec(line);
-    if (!match) {
-      return false;
-    }
-    const rest = match[2] ?? '';
-    if (rest === line) {
+    const rest = afterTaskPrefix(line);
+    if (rest === null || rest === line) {
       return false;
     }
     line = rest.trimStart();
@@ -876,7 +889,7 @@ function classifyFileLevelLine(rawLine: string): LineTierMatch | null {
   if (line === '' || isSourceLocationLine(rawLine)) {
     return null;
   }
-  const testFilesMatch = /\bTest Files(\s*:|\s+)\s*(.*?)\s*$/i.exec(line);
+  const testFilesMatch = /\bTest Files(\s*:|\s)(.*)$/i.exec(line.trimEnd());
   if (testFilesMatch) {
     const rest = testFilesMatch[2] ?? '';
     if (isTestSummaryRest(rest)) {

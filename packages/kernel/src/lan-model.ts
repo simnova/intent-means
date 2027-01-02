@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { normalizeOperatingMeans, type OperatingMeansEntry } from './capsule-session.js';
+import { trimChars, trimEndChars } from './trim-chars.js';
 
 /**
  * Writable view over the LAN-owned copy of the full hierarchical IntentMeans
@@ -218,7 +219,7 @@ export function normalizeGithubPullRequestUrl(value: unknown): string | null {
   if (typeof value !== 'string') {
     return null;
   }
-  const trimmed = value.trim().replace(/\/+$/g, '');
+  const trimmed = trimEndChars(value.trim(), '/');
   return GITHUB_PR_EXACT.test(trimmed) ? trimmed : null;
 }
 
@@ -875,7 +876,7 @@ function syntheticGithubUserId(seed: string): number {
 }
 
 function sanitizePrincipalSegment(value: string): string {
-  const cleaned = value.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  const cleaned = trimChars(value.replace(/[^A-Za-z0-9_-]+/g, '-'), '-');
   return cleaned === '' ? 'unknown' : cleaned.slice(0, 96);
 }
 
