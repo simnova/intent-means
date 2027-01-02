@@ -11,7 +11,12 @@ function json(data: unknown, status = 200) {
 }
 
 function installFetch(
-  opts: { failMembersOnce?: boolean; viewerRole?: string; ownerOnlyForbidden?: boolean } = {},
+  opts: {
+    failMembersOnce?: boolean;
+    failOnce?: string[];
+    viewerRole?: string;
+    ownerOnlyForbidden?: boolean;
+  } = {},
 ) {
   const state = {
     gets: { members: 0, projects: 0, tokens: 0, invites: 0 },
@@ -74,16 +79,37 @@ function installFetch(
         }
         if (kind === 'tokens') {
           state.gets.tokens += 1;
+          if (opts.failOnce?.includes(kind) && state.gets.tokens === 1) {
+            return json({ message: 'tokens unavailable' }, 500);
+          }
           if (opts.ownerOnlyForbidden) {
             return json({ message: 'Owner role required for tokens' }, 403);
           }
-          return json({ project_id: projectId, viewer_role: viewerRole, tokens: [] });
+          return json({
+            project_id: projectId,
+            viewer_role: viewerRole,
+            tokens: [
+              {
+                project_id: projectId,
+                id: 'inventory-row',
+                principal_id: 'other',
+                principal_role: 'owner',
+                status: 'active',
+              },
+            ],
+          });
         }
         state.gets.invites += 1;
+        if (opts.failOnce?.includes(kind) && state.gets.invites === 1) {
+          return json({ message: 'invites unavailable' }, 500);
+        }
         if (opts.ownerOnlyForbidden) {
           return json({ message: 'Owner role required for invites' }, 403);
         }
-        return json({ project_id: projectId, invites: [] });
+        return json({
+          project_id: projectId,
+          invites: [{ project_id: projectId, id: 'invite-row', role: 'worker', status: 'pending' }],
+        });
       }
 
       return json({}, 404);
@@ -126,6 +152,34 @@ describe('project page load retry', () => {
     expect(state.gets).toEqual({ members: 2, projects: 2, tokens: 1, invites: 1 });
     expect(state.writes).toEqual([]);
   });
+
+  it.each([['tokens'], ['invites'], ['tokens', 'invites']].map((failOnce) => ({ failOnce })))(
+    'offers one read-only owner retry after $failOnce fails',
+    async ({ failOnce }) => {
+      const state = installFetch({ failOnce });
+      const user = userEvent.setup();
+      openAdmin('/admin/projects/prj_demo');
+
+      const retry = await screen.findByRole('button', { name: 'RETRY' });
+      expect(screen.getByText('own_1')).toBeInTheDocument();
+      const rows = { tokens: 'inventory-row', invites: 'invite-row' };
+      for (const [kind, row] of Object.entries(rows)) {
+        expect(
+          screen.getByText(failOnce.includes(kind) ? `${kind} unavailable` : row),
+        ).toBeInTheDocument();
+      }
+
+      await user.click(retry);
+      for (const row of Object.values(rows)) {
+        expect(await screen.findByText(row)).toBeInTheDocument();
+      }
+      expect(screen.queryByText(/(tokens|invites) unavailable/)).not.toBeInTheDocument();
+      expect(screen.queryByTestId('admin-project-error')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'RETRY' })).not.toBeInTheDocument();
+      expect(state.gets).toEqual({ members: 2, projects: 2, tokens: 2, invites: 2 });
+      expect(state.writes).toEqual([]);
+    },
+  );
 
   it('offers no retry on the non-owner 403 tokens/invites messages', async () => {
     const state = installFetch({ viewerRole: 'worker', ownerOnlyForbidden: true });
