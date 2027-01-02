@@ -221,6 +221,74 @@ describe('Cage Match settlement binding', () => {
     act(() => window.history.forward());
   }
 
+  function multiplePasses(sha = SECOND_PROVEN_SHA) {
+    return stateWith({
+      proof_attached: true,
+      contenders: [
+        { ...contender(1, 'pass', true), verified_head_sha: PROVEN_SHA },
+        { ...contender(2, 'pass', true), verified_head_sha: sha },
+      ],
+    });
+  }
+
+  it('requires a choice and fresh review before recording only the second verified pair once', async () => {
+    consoleState = multiplePasses();
+    const user = userEvent.setup();
+    renderAt('/owner');
+    await user.click(await screen.findByTestId('settle-decision'));
+    const picker = await screen.findByLabelText('Verified contender');
+    const confirm = screen.getByTestId('confirm-record-charter');
+    const web = screen.getByTestId('settle-review-surface-choice-web-reviewed');
+    expect(picker).toHaveValue('');
+    expect(confirm).toBeDisabled();
+    await user.selectOptions(picker, 'D-1:opt-1');
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
+    await user.click(web);
+    expect(confirm).toBeEnabled();
+    await user.selectOptions(picker, 'D-1:opt-2');
+    expect(screen.getByTestId('charter-entry')).toHaveTextContent('D-1:opt-2');
+    expect(screen.getByTestId('sealed-reviewed-sha')).toHaveTextContent(SECOND_PROVEN_SHA);
+    expect(confirm).toBeDisabled();
+    expect(toolCalls).toHaveLength(0);
+    await user.click(web);
+    await user.dblClick(confirm);
+    await screen.findByTestId('charter-recorded');
+    expect(toolCalls).toMatchObject([
+      {
+        name: 'select_winner',
+        body: {
+          winner_id: 'D-1:opt-2',
+          head_sha: SECOND_PROVEN_SHA,
+        },
+      },
+    ]);
+  });
+
+  it('invalidates explicit review on a same-prefix SHA change and on loss of eligibility', async () => {
+    consoleState = multiplePasses();
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+    await user.selectOptions(await screen.findByLabelText('Verified contender'), 'D-1:opt-2');
+    await user.selectOptions(screen.getByLabelText('Evidence kind'), 'trace');
+    const web = screen.getByTestId('settle-review-surface-choice-web-reviewed');
+    const confirm = screen.getByTestId('confirm-record-charter');
+    await user.click(web);
+    expect(confirm).toBeEnabled();
+    const moved = `${SECOND_PROVEN_SHA.slice(0, -1)}b`;
+    consoleState = multiplePasses(moved);
+    await user.click(screen.getByTestId('persona-engineer'));
+    await screen.findByText(moved);
+    expect(web).toHaveAttribute('aria-pressed', 'false');
+    expect(confirm).toBeDisabled();
+    await user.click(web);
+    expect(confirm).toBeEnabled();
+    consoleState = stateWith({ question: 'Proof expired' });
+    await user.click(screen.getByTestId('persona-engineer'));
+    await screen.findByText('Proof expired');
+    expect(confirm).toBeDisabled();
+    expect(toolCalls).toHaveLength(0);
+  });
+
   it('submits the proven contender and its verdict SHA', async () => {
     consoleState = provenSecond;
     const user = userEvent.setup();

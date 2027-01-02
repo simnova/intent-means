@@ -285,6 +285,8 @@ export async function getConsoleState(
       );
       return {
         ...contender,
+        verified_head_sha:
+          decision.status === 'awaiting_real_surface' ? (proof?.verifiedHeadSha ?? null) : null,
         current_head_sha: proof?.currentHeadSha ?? null,
         proof_attached: Boolean(proof?.proof),
         human_verdict: human
@@ -311,23 +313,18 @@ export async function getConsoleState(
         })),
       };
     });
-    // Two proven contenders need a human choice, so neither is offered.
-    const provenIndexes =
-      decision.status === 'awaiting_real_surface'
-        ? proofs.flatMap((proof, index) => (proof.verifiedHeadSha ? [index] : []))
-        : [];
-    const settleIndex = provenIndexes.length === 1 ? provenIndexes[0] : undefined;
+    // Only a unique match may be targeted without an explicit human choice.
+    const verified = contenders.filter((item) => item.verified_head_sha);
+    const automatic = verified.length === 1 ? verified[0] : undefined;
     decisionViews.push({
       ...publicDecision(decision),
       contenders,
       proof_attached:
         contenders.some((contender) => contender.proof_attached) ||
         (decision.status === 'certified' && decision.verdict?.result === 'pass'),
-      settle_unlocked: settleIndex !== undefined,
-      settleable_contender_id:
-        settleIndex === undefined ? null : (decision.contenders[settleIndex]?.id ?? null),
-      verified_head_sha:
-        settleIndex === undefined ? null : (proofs[settleIndex]?.verifiedHeadSha ?? null),
+      settle_unlocked: !!automatic,
+      settleable_contender_id: automatic?.id ?? null,
+      verified_head_sha: automatic?.verified_head_sha ?? null,
       current_head_sha:
         pullRequests.find((pr) => pr.head_branch === decision.contenders[0]?.ref)?.head_sha ??
         decision.contenders[0]?.ref ??
