@@ -16,7 +16,7 @@ import { homedir, networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { attachAgentDm } from './lan-agent-dm.mjs';
 import { attachMissionBriefs } from './lan-mission.mjs';
-import { sanitizeTerminal } from './lan-shared.mjs';
+import { sanitizeTerminal, trimEndChars } from './lan-shared.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-server.mjs serve [--host 127.0.0.1] [--lan] [--tls] [--no-tls]
@@ -243,7 +243,7 @@ function resolveDataDir(values) {
 }
 
 function normalizeServerUrl(raw) {
-  return raw.trim().replace(/\/+$/g, '');
+  return trimEndChars(raw.trim(), '/');
 }
 
 function localTlsCertPem(kernel, dataDir) {

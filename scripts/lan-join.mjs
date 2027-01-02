@@ -22,7 +22,7 @@ import {
 } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import path from 'node:path';
-import { sanitizeTerminal } from './lan-shared.mjs';
+import { sanitizeTerminal, trimEndChars } from './lan-shared.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-join.mjs --server <url> --code <CODE> [--tls-cert <base64url-der-or-pem-path>]
@@ -329,7 +329,7 @@ async function main() {
     console.log(USAGE);
     return;
   }
-  const serverUrl = requireValue(values, 'server').trim().replace(/\/+$/g, '');
+  const serverUrl = trimEndChars(requireValue(values, 'server').trim(), '/');
   warnIfNonLoopbackHttp(serverUrl);
   const code = requireValue(values, 'code').trim();
   const configPath =

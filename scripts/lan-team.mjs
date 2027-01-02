@@ -1483,6 +1483,14 @@ async function runSupervisor(parsed) {
       const quickExit = isQuickExit({ exitCode: code, startedAtMs, nowMs });
       let ok = false;
       let conflict = false;
+      // Before the task goes back, or the next tick could claim it once more.
+      if (quickExit) {
+        noteQuickFailure(
+          tier,
+          startedAtMs,
+          `worker ${workerId} died at once (exit=${code}), see ${logPath}`,
+        );
+      }
 
       try {
         const logText = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
@@ -1536,15 +1544,7 @@ async function runSupervisor(parsed) {
           }
         }
       } finally {
-        if (quickExit && !ok) {
-          noteQuickFailure(
-            tier,
-            startedAtMs,
-            `worker ${workerId} died at once (exit=${code}), see ${logPath}`,
-          );
-        } else {
-          launchBackoff[tier].worked();
-        }
+        if (ok || !quickExit) launchBackoff[tier].worked();
         removeCleanWorktree(repoRoot, worktreePath, workerId);
         agentRecords.update(agentId, { finished: true });
         recentOutcomes.push({ atMs: nowMs, ok, conflict });
@@ -1673,6 +1673,8 @@ async function runSupervisor(parsed) {
             agentId: workerAgentKind,
             capabilities: [cap],
             leaseMs,
+            // Refused when the task changed since it was listed, for example by a new failure note.
+            expectedVersion: candidate.version,
           });
           candidate.status = 'claimed';
           candidate.assignedNodeId = nodeConfig.nodeId;

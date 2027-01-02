@@ -30,6 +30,7 @@ import {
   computeCertFingerprintSha256,
   derToCertPem,
   sanitizeTerminal,
+  trimEndChars,
 } from './lan-shared.mjs';
 
 export {
@@ -724,7 +725,7 @@ function loadNodeConfig(configPath) {
         : undefined;
   return {
     configPath,
-    serverUrl: serverUrlRaw.trim().replace(/\/+$/g, ''),
+    serverUrl: trimEndChars(serverUrlRaw.trim(), '/'),
     token,
     savedPin,
     savedCert,
@@ -1023,7 +1024,7 @@ async function runMetrics(parsed) {
       : defaultConfigPath();
   const loaded = loadNodeConfig(configPath);
   const serverUrl =
-    parsed.server !== undefined ? parsed.server.trim().replace(/\/+$/g, '') : loaded.serverUrl;
+    parsed.server !== undefined ? trimEndChars(parsed.server.trim(), '/') : loaded.serverUrl;
   if (serverUrl === '') {
     throw new Error('Coordinator URL is empty; pass --server <url> or fix the node config');
   }

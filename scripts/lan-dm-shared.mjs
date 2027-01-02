@@ -8,7 +8,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import path from 'node:path';
-import { normalizeLanBaseUrl } from './lan-shared.mjs';
+import { normalizeLanBaseUrl, trimChars } from './lan-shared.mjs';
 import {
   cursorScopeKey,
   cursorStatePath,
@@ -83,7 +83,7 @@ export function saveLocalSecret(configDir, project, agentId, agentSecret) {
 
 export function sanitizeAgentId(value) {
   const raw = String(value ?? '').trim();
-  const cleaned = raw.replace(/[^A-Za-z0-9._:@-]+/g, '-').replace(/^-+|-+$/g, '');
+  const cleaned = trimChars(raw.replace(/[^A-Za-z0-9._:@-]+/g, '-'), '-');
   return cleaned.slice(0, 120) || 'agent';
 }
 
