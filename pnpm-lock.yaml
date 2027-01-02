@@ -188,8 +188,8 @@ importers:
         specifier: ^26.6.12
         version: 26.6.12
       archunit:
-        specifier: 2.3.0
-        version: 2.3.0
+        specifier: 3.1.0
+        version: 3.1.0
       typescript:
         specifier: ^7.1.2
         version: 7.1.2
@@ -2048,8 +2048,8 @@ packages:
     resolution: {integrity: sha512-Cxwpt2SfTzTtXcfOlzGEee8O+c+MmUgGrNiBcXnuWxuFJHe6a5Hz7qwhwe5OgaSYI0IJvkLqWX1ASG+cJOkEiA==}
     engines: {node: '>=10'}
 
-  archunit@2.3.0:
-    resolution: {integrity: sha512-qFAzkcFRzyyuTzw5U3JVjbYNSh0xpSOa88K/p0jZB6xhiOIpinmArqjNjG4kk9CqEOZX434mdsFqlUrZxlawGw==}
+  archunit@3.1.0:
+    resolution: {integrity: sha512-IMwQ7a/dqOp2w0lWNyDepqiny0nSyTZZZWDsgYXPFJTDN8Kw8TDr9hE41A3NoP/GjpE9pBJp8gzQN3yJJL78kQ==}
     engines: {node: '>=14.0.0', npm: '>=6.0.0'}
 
   aria-query@5.3.0:
@@ -2069,10 +2069,6 @@ packages:
   async@3.2.6:
     resolution: {integrity: sha512-htCUDlxyyCLMgaM3xXg0C0LW2xqfuQ6p05pCEIsXuyQ+a1koYKTuBMzRNwmybfLgvJDMd0r1LTn4+E0Ti6C2AA==}
 
-  balanced-match@4.0.4:
-    resolution: {integrity: sha512-BLrgEcRTwX2o6gGxGOCNyMvGSp35YofuYzw9h1IMTRmKqttAZZVU67bdb9Pr2vUHA8+j3i2tJfjO6C6+4myGTA==}
-    engines: {node: 18 || 20 || >=22}
-
   baseline-browser-mapping@2.11.46:
     resolution: {integrity: sha512-Jk24mGVzPSBapc3c6BQYCfVl0utM/TSF2m45rv7N751py9N6Xyfu+gDyAXEUxxREstjLmpCgHq4ucYuQaP9BQQ==}
     engines: {node: '>=6.0.0'}
@@ -2080,10 +2076,6 @@ packages:
 
   bidi-js@1.1.0:
     resolution: {integrity: sha512-fX1Onk0tdVPC7obPWB5EbJ1z7NVhLq4m2xZLq2YXBkxzMXIGRpNMU88n0EPgWseKl12J7zXs7qrDxPK4sRs2fg==}
-
-  brace-expansion@5.1.6:
-    resolution: {integrity: sha512-5lEFQ+l0ycwynRkc7f9Cny32Pe2tmBvE2G7qtlXR+bFo270j9N0v5pUDuJQDzbzFPwVjEEijs70FMeAnv4bsSw==}
-    engines: {node: 20 || >=22}
 
   braces@3.0.3:
     resolution: {integrity: sha512-yQbXgO/OSZVD2IsiLlro+7Hf6Q18EJrKSEsdoMzKePKXct3gvD8oLcOQdIzGupr5Fj+EDe8gO/lxc1BzfMpxvA==}
@@ -2508,10 +2500,6 @@ packages:
   min-indent@1.0.1:
     resolution: {integrity: sha512-I9jwMn07Sy/IwOj3zVkVik2JTvgpaykDZEigL6Rx6N9LbMywwUSMtxET+7lVoDLLd3O3IXwJwvuuns8UB/HeAg==}
     engines: {node: '>=4'}
-
-  minimatch@10.2.6:
-    resolution: {integrity: sha512-vpLQEs+VLCr1nU0BXS07maYoFwlDAH0gngQuuttxIwutDFEMHq2blX+8vpgxDdK3J1PwjCJiep77OitTZ4Ll1A==}
-    engines: {node: 18 || 20 || >=22}
 
   module-replacements-codemods@2.0.2:
     resolution: {integrity: sha512-Eh4nSCaZk3vpT7OSLib1pKrMKiixfsXE7lxrMSDoGBCvb1UZ1dlmLcmPC8olKEGvQUNaFQ8XTmxHTYXcmZBrlg==}
@@ -4364,10 +4352,10 @@ snapshots:
 
   ansi-styles@5.2.0: {}
 
-  archunit@2.3.0:
+  archunit@3.1.0:
     dependencies:
       '@zerollup/ts-helpers': 1.7.18(typescript@5.9.3)
-      minimatch: 10.2.6
+      picomatch: 4.0.7
       plantuml-parser: 0.4.0
       typescript: 5.9.3
 
@@ -4387,17 +4375,11 @@ snapshots:
 
   async@3.2.6: {}
 
-  balanced-match@4.0.4: {}
-
   baseline-browser-mapping@2.11.46: {}
 
   bidi-js@1.1.0:
     dependencies:
       require-from-string: 2.0.2
-
-  brace-expansion@5.1.6:
-    dependencies:
-      balanced-match: 4.0.4
 
   braces@3.0.3:
     dependencies:
@@ -4801,10 +4783,6 @@ snapshots:
       picomatch: 2.3.2
 
   min-indent@1.0.1: {}
-
-  minimatch@10.2.6:
-    dependencies:
-      brace-expansion: 5.1.6
 
   module-replacements-codemods@2.0.2:
     dependencies:

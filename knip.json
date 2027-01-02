@@ -10,6 +10,7 @@
         "scripts/mcp-stdio.mjs",
         "scripts/copy-admin.mjs",
         "scripts/new-coverage.mjs",
+        "scripts/snyk-code.mjs",
         "scripts/*.test.mjs",
         "scripts/lan-server.mjs",
         "scripts/lan-join.mjs",
@@ -31,7 +32,8 @@
         "@intentmeans/config-typescript",
         "@intentmeans/config-rolldown",
         "@e18e/cli"
-      ]
+      ],
+      "ignoreBinaries": ["snyk"]
     },
     "apps/api": {},
     "apps/admin": {

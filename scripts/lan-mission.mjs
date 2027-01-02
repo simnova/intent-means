@@ -117,6 +117,13 @@ function sendJson(res, status, body) {
   res.end(payload);
 }
 
+// The details go to the server's own log: an unexpected error can name files or
+// queries the caller should not see.
+function sendInternalError(res, code, err) {
+  console.error(err);
+  sendJson(res, 500, { error: code, message: 'Internal server error' });
+}
+
 function sendText(res, status, text) {
   if (res.headersSent || res.writableEnded) return;
   const payload = String(text);
@@ -1824,7 +1831,7 @@ function callOriginal(originalListeners, req, res) {
       // If a listener throws synchronously, try to send 500
       if (!res.headersSent && !res.writableEnded) {
         try {
-          sendJson(res, 500, { error: 'INTERNAL_ERROR', message: err?.message ?? String(err) });
+          sendInternalError(res, 'INTERNAL_ERROR', err);
         } catch {
           /* ignore */
         }
@@ -2221,10 +2228,7 @@ export function attachMissionBriefs(server, { dataDir }) {
           }
         } catch (err) {
           if (!res.headersSent && !res.writableEnded) {
-            sendJson(res, 500, {
-              error: 'MISSION_BRIEF_ERROR',
-              message: err?.message ?? String(err),
-            });
+            sendInternalError(res, 'MISSION_BRIEF_ERROR', err);
           }
           return;
         }
@@ -2278,10 +2282,7 @@ export function attachMissionBriefs(server, { dataDir }) {
     })().catch((err) => {
       if (!res.headersSent && !res.writableEnded) {
         try {
-          sendJson(res, 500, {
-            error: 'MISSION_BRIEF_ERROR',
-            message: err?.message ?? String(err),
-          });
+          sendInternalError(res, 'MISSION_BRIEF_ERROR', err);
         } catch {
           /* ignore */
         }

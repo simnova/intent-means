@@ -1,0 +1,86 @@
+[
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "chmodSync(fullPath, BACKUP_FILE_MODE);",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "writeFileSync(path.join(backupDir, 'uncommitted.patch'), uncommitted);",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\\n`, {",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "symlinks.push({ path: relative, target: readlinkSync(sourcePath) });",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "if (targetByPath.get(relative) !== readlinkSync(sourcePath)) {",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "copyFileSync(sourcePath, destPath);",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "const parsed = JSON.parse(readFileSync(info.manifestPath, 'utf8')) as unknown;",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "scripts/lan-dm.mjs",
+    "code": "await deliverAndAdvanceCursor({",
+    "reason": "The server's reply supplies the saved cursor number, never the file path, which comes from the local project and agent names."
+  },
+  {
+    "rule": "javascript/HttpToHttps",
+    "path": "packages/kernel/src/lan-team.ts",
+    "code": ": createServer(requestHandler);",
+    "reason": "Plain HTTP is allowed only when the operator sets no TLS certificate; the server supports TLS, and refuses public addresses."
+  },
+  {
+    "rule": "javascript/ServerLeak",
+    "path": "scripts/lan-mission.mjs",
+    "code": "res.end(payload);",
+    "reason": "Only the request-body errors are returned: too large, or where the caller's JSON is invalid. Unexpected errors are logged and answered with a fixed message."
+  },
+  {
+    "rule": "javascript/Sqli",
+    "path": "packages/engine/src/tools.ts",
+    "code": "const totalRows = await runtime.db.query(",
+    "reason": "The WHERE text is fixed clauses with numbered placeholders. Every value is passed as a query parameter."
+  },
+  {
+    "rule": "javascript/Sqli",
+    "path": "packages/engine/src/tools.ts",
+    "code": "const rows = await runtime.db.query(",
+    "reason": "The WHERE text is fixed clauses with numbered placeholders. Every value is passed as a query parameter."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "const fd = openSync(filePath, 'r');",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  },
+  {
+    "rule": "javascript/PT",
+    "path": "packages/kernel/src/worktree-cleanup.ts",
+    "code": "for (let read = readSync(fd, buffer); read > 0; read = readSync(fd, buffer)) {",
+    "reason": "Cleanup of local Git worktrees. The paths come from git's own listing of the worktree and a backup folder this tool creates, not from a remote caller."
+  }
+]
