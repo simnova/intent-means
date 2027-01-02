@@ -37,6 +37,8 @@ import { appendFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 const args = process.argv.slice(2);
 const env = process.env;
+// The supervisor also runs it with --version to see which tools are installed.
+if (!env.INTENTMEANS_TASK) process.exit(0);
 if (env.FAKE_EXIT) {
   appendFileSync(env.RUNS, JSON.stringify({ task: env.INTENTMEANS_TASK, prompt: args.at(-1) }) + '\\n');
   process.exit(Number(env.FAKE_EXIT));
