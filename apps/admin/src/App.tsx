@@ -423,6 +423,10 @@ function AdminLink({ login }: { login: string | undefined }) {
   );
 }
 
+function memberMapPath(project: string | null) {
+  return project ? `/map?project=${encodeURIComponent(project)}` : '/map';
+}
+
 function MemberMap({ project, login }: { project: string | null; login: string | undefined }) {
   const [result, setResult] = useState<ConsoleState | AdminProject[] | 'failed' | null>(null);
 
@@ -472,7 +476,7 @@ function MemberMap({ project, login }: { project: string | null; login: string |
       <ul>
         {result.map((item) => (
           <li key={item.project_id}>
-            <Link to={`/map?project=${encodeURIComponent(item.project_id)}`}>
+            <Link to={memberMapPath(item.project_id)}>
               {item.name}
               {(nameCounts.get(item.name) ?? 0) > 1 && ` (${item.project_id})`}
             </Link>
@@ -2873,8 +2877,8 @@ export function App() {
       );
     }
     if (onMap && bootstrapPending) return <p>Loading State Map…</p>;
+    const project = onMap ? new URLSearchParams(location.search).get('project') : null;
     if (onMap && !bootstrap && sessionInfo?.authenticated) {
-      const project = new URLSearchParams(location.search).get('project');
       return <MemberMap key={location.search} project={project} login={sessionInfo.user?.login} />;
     }
     if (!bootstrap && oauthConfigured && !location.pathname.startsWith('/admin')) {
@@ -2883,9 +2887,12 @@ export function App() {
       if (sessionInfo?.authenticated) {
         return <AdminLink login={sessionInfo.user?.login} />;
       }
+      const signIn = onMap
+        ? `/api/auth/github?redirect=${encodeURIComponent(memberMapPath(project))}`
+        : '/api/auth/github';
       return (
         <p>
-          <a href="/api/auth/github">Sign in with GitHub</a> for org-scoped read-only visibility.
+          <a href={signIn}>Sign in with GitHub</a> for org-scoped read-only visibility.
         </p>
       );
     }

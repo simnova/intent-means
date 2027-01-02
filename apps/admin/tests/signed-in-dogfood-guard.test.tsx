@@ -88,17 +88,40 @@ describe('unavailable dogfood screens with OAuth configured', () => {
     },
   );
 
-  it.each(['/', '/map'])(
-    'on %s a signed-out user still gets the GitHub sign-in link',
-    async (path) => {
-      vi.stubGlobal('fetch', stubNoDogfood(signedOutSession));
-      openAdmin(path);
+  it.each([
+    ['/', '/api/auth/github'],
+    ['/closer?project=other', '/api/auth/github'],
+    ['/map', '/api/auth/github?redirect=%2Fmap'],
+    ['/map/?redirect=//example.org', '/api/auth/github?redirect=%2Fmap'],
+  ])('on %s a signed-out user still gets the GitHub sign-in link', async (path, href) => {
+    vi.stubGlobal('fetch', stubNoDogfood(signedOutSession));
+    openAdmin(path);
 
-      const signIn = await screen.findByRole('link', { name: /sign in with github/i });
-      expect(signIn).toHaveAttribute('href', '/api/auth/github');
-      expect(screen.queryByTestId('admin-projects-link')).not.toBeInTheDocument();
-    },
-  );
+    const signIn = await screen.findByRole('link', { name: /sign in with github/i });
+    expect(signIn).toHaveAttribute('href', href);
+    expect(screen.queryByTestId('admin-projects-link')).not.toBeInTheDocument();
+  });
+
+  it('returns to the requested membership after GitHub sign-in', async () => {
+    vi.stubGlobal('fetch', stubNoDogfood(signedOutSession));
+    openAdmin('/map/?project=team%26one%2Btwo&redirect=//example.org&extra=1#ignored');
+    const signIn = await screen.findByRole<HTMLAnchorElement>('link', {
+      name: /sign in with github/i,
+    });
+    const start = new URL(signIn.href);
+    expect(start.pathname).toBe('/api/auth/github');
+    expect([...start.searchParams]).toEqual([['redirect', '/map?project=team%26one%2Btwo']]);
+
+    const team = { ...other, project_id: 'team&one+two' };
+    vi.stubGlobal(
+      'fetch',
+      stubNoDogfood(signedInSession, [demo, team], (id) => mapResponse(decodeURIComponent(id))),
+    );
+    openAdmin(start.searchParams.get('redirect') ?? '/');
+    expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent(
+      'Purpose of team&one+two',
+    );
+  });
 
   it('follows the authenticated link from / to the Admin project list', async () => {
     const user = userEvent.setup();
