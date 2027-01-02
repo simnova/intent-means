@@ -260,6 +260,57 @@ describe('Cage Match settlement binding', () => {
     expect(await screen.findByTestId('charter-recorded')).toHaveTextContent('D-1 recorded');
   });
 
+  it.each([
+    ['unchanged target', 2, PROVEN_SHA, true],
+    ['different full SHA', 2, `${PROVEN_SHA.slice(0, -1)}b`, false],
+    ['different contender', 1, PROVEN_SHA, false],
+    ['lost proof', 2, null, false],
+  ] as const)('scopes web review across a refresh with %s', async (_, index, sha, retained) => {
+    consoleState = provenSecond;
+    const user = userEvent.setup();
+    renderAt('/owner/settle');
+    const web = () => screen.getByTestId('settle-review-surface-choice-web-reviewed');
+    const confirm = () => screen.getByTestId('confirm-record-charter');
+    await user.selectOptions(await screen.findByLabelText('Evidence kind'), 'trace');
+    await user.click(web());
+    expect(confirm()).toBeEnabled();
+
+    const winner = contender(index, 'pass', true);
+    consoleState = stateWith({
+      question: 'Refreshed decision',
+      proof_attached: !!sha,
+      settle_unlocked: !!sha,
+      settleable_contender_id: sha ? winner.id : null,
+      verified_head_sha: sha,
+      contenders: sha
+        ? [{ ...winner, human_verdict: { ...winner.human_verdict, head_sha: sha } }]
+        : [],
+    });
+    await user.click(screen.getByTestId('persona-engineer'));
+    await screen.findByText('Refreshed decision');
+    if (!sha) {
+      expect(confirm()).toBeDisabled();
+      consoleState = provenSecond;
+      await user.click(screen.getByTestId('persona-engineer'));
+      await screen.findByText('Which build for D-1?');
+    }
+    expect(web()).toHaveAttribute('aria-pressed', String(retained));
+    if (!retained) {
+      expect(confirm()).toBeDisabled();
+      await user.click(confirm());
+      expect(toolCalls).toHaveLength(0);
+      await user.click(web());
+    }
+    expect(confirm()).toBeEnabled();
+    await user.click(confirm());
+    await waitFor(() =>
+      expect(toolCalls[0]).toMatchObject({
+        name: 'select_winner',
+        body: { winner_id: winner.id, head_sha: sha ?? PROVEN_SHA, review_surface: 'web_reviewed' },
+      }),
+    );
+  });
+
   it('shows and sends the only accepted kind without a selection', async () => {
     consoleState = {
       ...provenSecond,

@@ -2298,9 +2298,13 @@ function SettlePage({
     error.decisionId === decision.id
       ? error.message
       : null;
-  const previousSelectionRef = useRef<{ projectId: string | null; decisionId: string | null }>({
-    projectId: null,
-    decisionId: null,
+  const contenderId = target?.contender.id;
+  const headSha = target?.headSha;
+  const previousSelectionRef = useRef({
+    projectId,
+    decisionId: currentDecisionId,
+    contenderId,
+    headSha,
   });
   const currentDecisionIdRef = useRef<string | null>(null);
   const currentProjectIdRef = useRef<string | null>(null);
@@ -2315,13 +2319,21 @@ function SettlePage({
   }, [currentDecisionId, projectId]);
   useLayoutEffect(() => {
     const previous = previousSelectionRef.current;
-    if (previous.projectId === projectId && previous.decisionId === currentDecisionId) {
-      return;
+    const decisionChanged =
+      previous.projectId !== projectId || previous.decisionId !== currentDecisionId;
+    if (decisionChanged) {
+      setChosenKind('');
     }
-    previousSelectionRef.current = { projectId, decisionId: currentDecisionId };
-    setReviewSurfaceChoice(null);
-    setChosenKind('');
-  }, [currentDecisionId, projectId]);
+    if (decisionChanged || previous.contenderId !== contenderId || previous.headSha !== headSha) {
+      setReviewSurfaceChoice(null);
+    }
+    previousSelectionRef.current = {
+      projectId,
+      decisionId: currentDecisionId,
+      contenderId,
+      headSha,
+    };
+  }, [currentDecisionId, projectId, contenderId, headSha]);
 
   function pickDecision(decisionId: string) {
     if (submittingRef.current) {
@@ -2748,7 +2760,7 @@ export function App() {
 
   const reloadForSwitch = useCallback(
     async (nextPersona = persona, boot = bootstrap, nextProject = dogfoodProject) => {
-      setConsoleState(null);
+      if (nextPersona !== persona || nextProject !== dogfoodProject) setConsoleState(null);
       try {
         await reload(nextPersona, boot, nextProject);
       } catch (error) {
