@@ -17,7 +17,7 @@ const other = { project_id: 'other', name: 'Other', role: 'worker' };
 
 function mapResponse(id: string) {
   return json({
-    project: { id },
+    project: { id: decodeURIComponent(id), name: id === 'other' ? 'Other' : 'Demo' },
     intent: {
       purpose: `Purpose of ${id}`,
       outcomes: [{ id: 'O1', observable: 'Visible outcome' }],
@@ -117,6 +117,7 @@ describe('unavailable dogfood screens with OAuth configured', () => {
     vi.stubGlobal('fetch', stubNoDogfood(signedInSession));
     openAdmin('/map');
     expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of prj_demo');
+    expect(screen.getByText('Demo (prj_demo)')).toBeVisible();
     expect(screen.getByTestId('state-map-outcomes')).toHaveTextContent('Visible outcome');
     expect(screen.getByTestId('bounded-contexts')).toHaveTextContent('Billing');
   });
@@ -142,7 +143,14 @@ describe('unavailable dogfood screens with OAuth configured', () => {
     expect(read).not.toHaveBeenCalled();
     await userEvent.click(second);
     expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of prj_demo');
+    expect(screen.getByText('Demo (prj_demo)')).toBeVisible();
     expect(new Set(read.mock.calls.map(([id]) => id))).toEqual(new Set(['prj_demo']));
+
+    act(() => window.history.back());
+    await userEvent.click(await screen.findByRole('link', { name: 'Demo (demo+one)' }));
+    await screen.findByTestId('state-map-purpose');
+    expect(screen.getByText('Demo (demo+one)')).toBeVisible();
+    expect(screen.queryByText('Demo (prj_demo)')).toBeNull();
   });
 
   it.each([
@@ -165,11 +173,14 @@ describe('unavailable dogfood screens with OAuth configured', () => {
   });
 
   it('retries a failed read without showing an empty charter', async () => {
-    const read = vi.fn(mapResponse).mockReturnValueOnce(json({}, 503));
+    let failed = true;
+    const read = (id: string) => (failed ? json({}, 503) : mapResponse(id));
     vi.stubGlobal('fetch', stubNoDogfood(signedInSession, [demo], read));
-    openAdmin('/map');
+    openAdmin('/map?project=prj_demo');
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load');
     expect(screen.queryByTestId('bounded-contexts')).toBeNull();
+    expect(screen.queryByText(/prj_demo/)).toBeNull();
+    failed = false;
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByTestId('state-map-purpose')).toHaveTextContent('Purpose of prj_demo');
   });
