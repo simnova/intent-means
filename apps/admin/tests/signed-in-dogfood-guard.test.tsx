@@ -145,17 +145,22 @@ describe('unavailable dogfood screens with OAuth configured', () => {
     expect(new Set(read.mock.calls.map(([id]) => id))).toEqual(new Set(['prj_demo']));
   });
 
-  it('preserves the project on retry after a failed session lookup', async () => {
+  it.each([
+    '/map?project=other',
+    '/engineer',
+    '/engineer/handoff?pr=13',
+    '/closer?repo=1230462619&pr=13',
+    '/closer/confirm?repo=1230462619&pr=13',
+    '/owner',
+    '/owner/settle?decision=demo%2Bone',
+  ])('preserves %s on retry after a failed session lookup', async (url) => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => json({}, 503)),
     );
-    openAdmin('/map?project=other');
+    openAdmin(url);
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load your session');
-    expect(screen.getByRole('link', { name: 'Retry' })).toHaveAttribute(
-      'href',
-      '/map?project=other',
-    );
+    expect(screen.getByRole('link', { name: 'Retry' })).toHaveAttribute('href', url);
     expect(screen.queryByTestId('bounded-contexts')).toBeNull();
   });
 
