@@ -460,7 +460,16 @@ function MemberMap({ project, login }: { project: string | null; login: string |
       </p>
     );
   }
-  if (!Array.isArray(result)) return <MapPage state={result} />;
+  if (!Array.isArray(result)) {
+    return (
+      <>
+        <p>
+          {result.project.name} ({result.project.id})
+        </p>
+        <MapPage state={result} />
+      </>
+    );
+  }
   if (!result.length) return <AdminLink login={login} />;
   const nameCounts = new Map<string, number>();
   for (const { name } of result) {
