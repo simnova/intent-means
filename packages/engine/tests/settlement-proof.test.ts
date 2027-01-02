@@ -158,6 +158,21 @@ describe('settlement is bound to the proven contender and its verdict SHA', () =
     expect((await view(id)).settle_unlocked).toBe(true);
   });
 
+  it('offers both verified heads without choosing one automatically', async () => {
+    const id = await openDecision();
+    await verdict('constraint', 'CON-CLIN-03', SHA_ONE);
+    await verdict('constraint', 'CON-CLIN-03', SHA_TWO);
+    await verdict('contender', `${id}:opt-1`, SHA_ONE);
+    await verdict('contender', `${id}:opt-2`, SHA_TWO);
+    expect(await view(id)).toMatchObject({
+      ...locked,
+      contenders: [
+        { id: `${id}:opt-1`, verified_head_sha: SHA_ONE },
+        { id: `${id}:opt-2`, verified_head_sha: SHA_TWO },
+      ],
+    });
+  });
+
   it('attributes a pass on contender 2 to contender 2 only, and it settles', async () => {
     const id = await openDecision();
     await verdict('constraint', 'CON-CLIN-03', SHA_TWO);
@@ -181,7 +196,14 @@ describe('settlement is bound to the proven contender and its verdict SHA', () =
       review_surface: 'headset_worn',
     })) as { decision: { verdict: unknown } };
     expect(settled.decision.verdict).toMatchObject({ winner_id: `${id}:opt-2`, head_sha: SHA_TWO });
-    expect(await view(id)).toMatchObject({ ...locked, proof_attached: true });
+    expect(await view(id)).toMatchObject({
+      ...locked,
+      proof_attached: true,
+      contenders: [
+        { id: `${id}:opt-1`, verified_head_sha: null },
+        { id: `${id}:opt-2`, verified_head_sha: null },
+      ],
+    });
   });
 
   it('drops a pass once the contender head moves to a different watch tree', async () => {
@@ -228,7 +250,14 @@ describe('settlement is bound to the proven contender and its verdict SHA', () =
     });
     // Two proven contenders are a human choice, never an automatic one.
     await verdict('contender', `${id}:opt-1`, SHA_ONE);
-    expect(await view(id)).toMatchObject({ ...locked, proof_attached: true });
+    expect(await view(id)).toMatchObject({
+      ...locked,
+      proof_attached: true,
+      contenders: [
+        { id: `${id}:opt-1`, verified_head_sha: SHA_ONE },
+        { id: `${id}:opt-2`, verified_head_sha: SHA_ONE },
+      ],
+    });
   });
 
   it('stays locked without constraint proof, on the wrong surface, or when GitHub is down', async () => {

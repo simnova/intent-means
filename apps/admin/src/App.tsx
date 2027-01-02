@@ -1628,19 +1628,25 @@ function ConfirmPage(
 
 type ConsoleDecision = ConsoleState['decisions'][number];
 
-// The contender and SHA settlement may submit. Null keeps settlement locked.
-function settlementTarget(decision: ConsoleDecision | undefined) {
-  if (decision?.status !== 'awaiting_real_surface' || !decision.settle_unlocked) {
-    return null;
-  }
-  const index = decision.contenders.findIndex(
-    (item) => item.id === decision.settleable_contender_id,
+function verifiedChoices(decision: ConsoleDecision | undefined) {
+  if (decision?.status !== 'awaiting_real_surface') return [];
+  const choices = decision.contenders.filter(
+    (item) => item.proof_attached && item.verified_head_sha,
   );
+  return choices.length > 1 ? choices : [];
+}
+
+function settlementTarget(decision: ConsoleDecision | undefined, chosenId = '') {
+  if (decision?.status !== 'awaiting_real_surface') return null;
+  const choices = verifiedChoices(decision);
+  const manual = choices.length > 0;
+  if (!manual && !decision.settle_unlocked) return null;
+  const id = manual ? chosenId : decision.settleable_contender_id;
+  const index = decision.contenders.findIndex((item) => item.id === id);
   const contender = decision.contenders[index];
-  if (!contender?.proof_attached || !decision.verified_head_sha) {
-    return null;
-  }
-  return { contender, number: index + 1, headSha: decision.verified_head_sha };
+  const headSha = manual ? contender?.verified_head_sha : decision.verified_head_sha;
+  if (!contender?.proof_attached || !headSha) return null;
+  return { contender, number: index + 1, headSha };
 }
 
 // Default to the first decision settlement may actually submit, then the
@@ -1684,8 +1690,8 @@ function ownerHeading(decision: ConsoleDecision | undefined, stateLoaded: boolea
 // The settle page names each Decision by its real status, reusing the Owner
 // page's wording above. Only a settleable Decision previews a before → after
 // diff; certified, retired and flagged Decisions state what they already are.
-function settleStatusText(decision: ConsoleDecision | undefined) {
-  if (settlementTarget(decision)) {
+function settleStatusText(decision: ConsoleDecision | undefined, chosenId: string) {
+  if (settlementTarget(decision, chosenId)) {
     return 'Open Cage Match → Certified Means';
   }
   if (decision?.status === 'open' || decision?.status === 'awaiting_real_surface') {
@@ -1778,7 +1784,8 @@ function DecisionPicker({
         {decisions.map((item) => (
           <option key={item.id} value={item.id}>
             {item.id} · {item.status}
-            {settlementTarget(item) ? ' · settle unlocked' : ''} — {item.question}
+            {settlementTarget(item) ? ' · settle unlocked' : ''}
+            {verifiedChoices(item).length > 0 ? ' · choose contender' : ''} — {item.question}
           </option>
         ))}
       </select>
@@ -1800,6 +1807,7 @@ function OwnerPage({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const decision = selectedDecision(decisions, selectedId);
   const target = settlementTarget(decision);
+  const needsChoice = verifiedChoices(decision).length > 0;
   const [pendingDecisionId, setPendingDecisionId] = useState<string | null>(null);
   // Scoped by project and Decision: a late failure belongs to the submitted
   // project's Decision, never to a same-numbered Decision in another project.
@@ -2136,7 +2144,7 @@ function OwnerPage({
         {proofBlockedReason ? (
           <p style={{ alignSelf: 'center', margin: 0 }}>{proofBlockedReason}</p>
         ) : null}
-        {target ? (
+        {target || needsChoice ? (
           <ThrowSwitch
             testId="settle-decision"
             tone="go"
@@ -2144,7 +2152,9 @@ function OwnerPage({
               navigate(`/owner/settle?decision=${encodeURIComponent(decision?.id ?? '')}`)
             }
           >
-            SETTLE {decision?.id} ON CONTENDER {target.number}
+            {target
+              ? `SETTLE ${decision?.id} ON CONTENDER ${target.number}`
+              : `CHOOSE CONTENDER FOR ${decision?.id}`}
           </ThrowSwitch>
         ) : (
           <ThrowSwitch testId="settle-decision-locked" disabled>
@@ -2155,9 +2165,11 @@ function OwnerPage({
       {activeConfirmation ? (
         <p role="status" data-testid="proof-request-confirmation">
           Human proof requested for {activeConfirmation.decisionId}. The request note is saved;{' '}
-          {target
-            ? 'a verified passing human verdict is already pinned for this Decision, so settlement is enabled and the request can still be repeated any time.'
-            : 'the Decision stays unsealed until a human verdict is pinned, so ask again any time.'}
+          {needsChoice
+            ? 'choose a verified contender in the settlement diff.'
+            : target
+              ? 'a verified passing human verdict is already pinned for this Decision, so settlement is enabled and the request can still be repeated any time.'
+              : 'the Decision stays unsealed until a human verdict is pinned, so ask again any time.'}
         </p>
       ) : null}
       {activeError ? <p role="alert">{activeError}</p> : null}
@@ -2230,7 +2242,9 @@ function SettlePage({
   const decision =
     matchedDecision ??
     (hasExplicitDecisionParam ? undefined : (pinnedDecision ?? defaultDecision(decisions)));
-  const target = settlementTarget(decision);
+  const [chosenId, setChosenId] = useState('');
+  const choices = verifiedChoices(decision);
+  const target = settlementTarget(decision, chosenId);
   const [chosenKind, setChosenKind] = useState('');
   const kinds = settlementKinds(state, decision);
   const kind = kinds.length === 1 ? kinds[0] : kinds.find((item) => item === chosenKind);
@@ -2327,6 +2341,7 @@ function SettlePage({
     const previous = previousSelectionRef.current;
     const decisionChanged =
       previous.projectId !== projectId || previous.decisionId !== currentDecisionId;
+    if (decisionChanged || (chosenId && chosenId !== contenderId)) setChosenId('');
     if (decisionChanged) {
       setChosenKind('');
     }
@@ -2339,7 +2354,7 @@ function SettlePage({
       contenderId,
       headSha,
     };
-  }, [currentDecisionId, projectId, contenderId, headSha]);
+  }, [currentDecisionId, projectId, contenderId, headSha, chosenId]);
 
   function pickDecision(decisionId: string) {
     if (submittingRef.current) {
@@ -2527,8 +2542,27 @@ function SettlePage({
               <div className="card" data-testid="settlement-diff">
                 <div className="kicker">STEP 01 · SETTLEMENT DIFF PREVIEW ({decision.id})</div>
                 <p data-testid="settlement-decision-question">{decision.question}</p>
-                <p>Decision status: {settleStatusText(decision)}</p>
-                {retired ? (
+                <p>Decision status: {settleStatusText(decision, chosenId)}</p>
+                {choices.length > 0 && (
+                  <label>
+                    Verified contender
+                    <select
+                      value={chosenId}
+                      disabled={submitting}
+                      onChange={(event) => setChosenId(event.target.value)}
+                    >
+                      <option value="">Choose...</option>
+                      {choices.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.id} · {item.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {choices.length > 0 && !target ? (
+                  <p>Choose a contender to review its verified SHA.</p>
+                ) : retired ? (
                   <p>
                     Human verdict: {retired.result.toUpperCase()} · {retired.rationale}
                   </p>
@@ -2562,7 +2596,7 @@ function SettlePage({
                   value={reviewSurfaceChoice}
                   onChange={setReviewSurfaceChoice}
                   testIdPrefix="settle-review-surface-choice"
-                  disabled={submitting}
+                  disabled={submitting || (choices.length > 0 && !target)}
                 />
                 <ThrowSwitch
                   testId="confirm-record-charter"
@@ -2667,7 +2701,9 @@ function SettlePage({
                   </>
                 ) : (
                   <UnsealedSocket>
-                    Charter entry stays unsealed until human proof is attached.
+                    {choices.length > 0
+                      ? 'Choose a verified contender to preview the Charter entry.'
+                      : 'Charter entry stays unsealed until human proof is attached.'}
                   </UnsealedSocket>
                 )}
               </div>

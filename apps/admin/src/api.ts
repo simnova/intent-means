@@ -124,7 +124,7 @@ export type ConsoleState = {
     question: string;
     proof_attached: boolean;
     settle_unlocked: boolean;
-    // The one contender settlement may name, and the SHA its human proof covers.
+    // The unique automatic target, and the SHA its human proof covers.
     settleable_contender_id: string | null;
     verified_head_sha: string | null;
     verdict?: {
@@ -140,6 +140,7 @@ export type ConsoleState = {
       id: string;
       label: string;
       proof_attached: boolean;
+      verified_head_sha?: string | null;
       current_head_sha: string | null;
       automated_runs: Array<{
         id: string;
