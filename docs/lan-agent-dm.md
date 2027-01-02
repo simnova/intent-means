@@ -327,6 +327,23 @@ same branch, with the messages in the prompt:
 - Codex and Cursor workers can exchange messages while they run. The supervisor
   does not restart them, because it cannot preset their session.
 
+### When work fails
+
+- A worker that dies within a minute of starting, for example because the AI
+  service is out of credits, pauses new claims for its tier. The pause starts at
+  one minute and doubles up to 30 minutes. Then one worker tries first.
+- A task released with a failure note waits before the supervisor claims it
+  again: 15 minutes, then four times longer per note, up to a day. Changing the
+  task, such as its description, ends the wait. `task-claim` ignores it.
+
+### Work that is already done
+
+The planner creates tasks through `scripts/lan-plan-task.mjs`. It looks for the
+same files or a similar title in the last 14 days of `main` and in the 100
+newest PRs, whatever their state. If it finds any, it lists them and creates
+nothing until the planner says with `--new-because` what is still missing.
+Workers get the same list in their prompt.
+
 To send a message to the agent that worked on a task:
 
 ```sh

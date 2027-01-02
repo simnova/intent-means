@@ -2194,7 +2194,7 @@ describe('lan CLI scripts', () => {
           await api(url, `/api/lan/projects/openclinxr/tasks/${failedTask.id}/complete`, {
             method: 'POST',
             token: freshWorker.token,
-            body: { status: 'failed' },
+            body: { status: 'failed', summary: 'it broke' },
           })
         ).status,
         200,

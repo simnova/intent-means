@@ -29,7 +29,9 @@ import { cpus, homedir, loadavg } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchUnreadMessages, markMessagesRead } from './lan-dm-shared.mjs';
+import { findPriorWork, formatPriorWork } from './lan-prior-work.mjs';
 import { normalizeLanBaseUrl } from './lan-shared.mjs';
+import { isQuickExit, LaunchBackoff, taskRetryAtMs } from './lan-team-backoff.mjs';
 import {
   buildMessagingSection,
   buildWakePrompt,
@@ -205,13 +207,15 @@ export function classifyTaskTier(task) {
 }
 
 /**
- * Return true if a task is open, unassigned, ready, and matches the requested tier.
+ * Return true if a task is open, unassigned, ready, and matches the requested
+ * tier. A task that recently came back with a failure note has to wait.
  */
-export function isTaskEligibleForTier(task, tier) {
+export function isTaskEligibleForTier(task, tier, nowMs = Date.now()) {
   if (!task || typeof task !== 'object') return false;
   if (task.status !== 'open' && task.status !== 'pending') return false;
   if (task.assignedNodeId !== null && task.assignedNodeId !== undefined) return false;
   if (task.ready === false) return false;
+  if (nowMs < taskRetryAtMs(task)) return false;
   if (!tier) return true;
   return classifyTaskTier(task) === tier;
 }
@@ -250,11 +254,11 @@ export function selectNextTaskForTier(tasks, tier, agentKind = '') {
  * (excludes deferred, hold, claimed, completed, failed, cancelled, assigned,
  * and ready === false tasks). Optionally filters by tier ('small' | 'engineering').
  */
-export function countClaimableTasks(tasks, tier) {
+export function countClaimableTasks(tasks, tier, nowMs = Date.now()) {
   if (!Array.isArray(tasks)) return 0;
   let count = 0;
   for (const task of tasks) {
-    if (isTaskEligibleForTier(task, tier)) {
+    if (isTaskEligibleForTier(task, tier, nowMs)) {
       count += 1;
     }
   }
@@ -277,7 +281,8 @@ export function shouldScoutReplenish({
   openPrCount = null,
   maxOpenPrs = DEFAULT_SUPERVISOR_OPTIONS.maxOpenPrs,
 }) {
-  const claimableCount = countClaimableTasks(tasks);
+  // Tasks waiting after a failure count too, or failing work would only bring in more tasks.
+  const claimableCount = countClaimableTasks(tasks, undefined, Number.POSITIVE_INFINITY);
   if (claimableCount >= lowWaterMark) {
     return { shouldRun: false, claimableCount, budget: 0, reason: 'above_low_water_mark' };
   }
@@ -613,9 +618,11 @@ export function buildScoutPrompt({
   recentCommits = '',
   openPrs = '',
   rejectedPrs = '',
+  mergedPrs = '',
   budget = 3,
   configPath,
   clientScriptPath,
+  planScriptPath = '',
   repoRoot = '',
   scoutAgent = 'claude',
   engineeringAgent = 'claude',
@@ -634,6 +641,10 @@ export function buildScoutPrompt({
     deferredTasks.length === 0
       ? '(none)'
       : deferredTasks.map((t) => `- [${t.id}] (${t.status}) ${t.title}`).join('\n');
+  // With a local repo, tasks are only created after a check for earlier work.
+  const createCommand = repoRoot
+    ? `node ${planScriptPath} --repo ${repoRoot} -- --config ${configPath}`
+    : `node ${clientScriptPath} --config ${configPath} task-create`;
   const engPreferred =
     engineeringAgent || (ENGINEERING_AGENT_SET.has(scoutAgent) ? scoutAgent : 'claude');
 
@@ -658,11 +669,14 @@ export function buildScoutPrompt({
     ...scoutSizeRules(engineeringSlots, openTasks),
     '',
     '## How to Create Each Task',
+    repoRoot
+      ? 'Before creating a task, confirm in the current code on origin/main that the problem is still there. The command below looks for the same work on main and in open, merged and closed PRs. If it finds any, it creates nothing and lists it. Read that work. Only if something is still missing, run the command again with --new-because "<what is missing and where you checked>" placed before the --.'
+      : '',
     '### For a small task delegated to OpenCode Go:',
-    `node ${clientScriptPath} --config ${configPath} task-create --project ${project} --intent <INTENT_ID> --priority <30-75> --require-cap tier:small --prefer-agent opencode --title "<concise title>" --description "<clear goal, files/module hints, acceptance criteria, and test command>"`,
+    `${createCommand} --project ${project} --intent <INTENT_ID> --priority <30-75> --require-cap tier:small --prefer-agent opencode --title "<concise title>" --description "<clear goal, files/module hints, acceptance criteria, and test command>"`,
     '',
     `### For a large / core engineering task kept for non-Go subscription leads (${engPreferred}):`,
-    `node ${clientScriptPath} --config ${configPath} task-create --project ${project} --intent <INTENT_ID> --priority <55-85> --require-cap tier:engineering --prefer-agent ${engPreferred} --title "<concise title>" --description "<clear goal, architecture/files hints, acceptance criteria, and test command>"`,
+    `${createCommand} --project ${project} --intent <INTENT_ID> --priority <55-85> --require-cap tier:engineering --prefer-agent ${engPreferred} --title "<concise title>" --description "<clear goal, architecture/files hints, acceptance criteria, and test command>"`,
     '',
     repoRoot
       ? `## Local Repo (read-only inspection via git -C ${repoRoot} or reading files)
@@ -684,6 +698,9 @@ ${repoRoot}`
     '## Currently Open PRs',
     openPrs || '(none)',
     '',
+    '## Recently Merged PRs (done: do NOT recreate)',
+    mergedPrs || '(none)',
+    '',
     '## PRs Closed Without Merging (rejected: do NOT recreate)',
     rejectedPrs || '(none)',
     '',
@@ -691,6 +708,17 @@ ${repoRoot}`
   ]
     .filter((line) => line !== undefined)
     .join('\n');
+}
+
+/** What earlier workers on the task ran into, newest last. */
+function failureNotesSection(notes) {
+  if (!Array.isArray(notes) || notes.length === 0) return '';
+  const lines = notes
+    .slice(-5)
+    .map((note) =>
+      `- ${note.createdAt}: ${note.approach}\n  Result: ${note.result}`.slice(0, 1200),
+    );
+  return `## What Failed Before\nDo not repeat these. Start from what they found:\n${lines.join('\n')}\n`;
 }
 
 /**
@@ -713,6 +741,7 @@ export function buildWorkerPrompt({
   agentId = null,
   messages = [],
   restartable = false,
+  priorWork = '',
 }) {
   return [
     `You are autonomous builder worker ${workerId} (${agentKind}, tier=${tier} on ${machine}) executing an IntentMeans task.`,
@@ -729,6 +758,10 @@ export function buildWorkerPrompt({
     '## Task Description',
     task.description || '(no description provided)',
     '',
+    failureNotesSection(task.failedApproaches),
+    priorWork
+      ? `## Recent Work on the Same Files\nCheck first whether one of these already did this task:\n${priorWork}\n`
+      : '',
     taskContextJson ? `## IntentMeans Task Context\n${taskContextJson.slice(0, 6000)}` : '',
     '',
     '## Safety & Environment Rules (MANDATORY)',
@@ -753,7 +786,7 @@ export function buildWorkerPrompt({
     `   node ${clientScriptPath} --config ${configPath} task-link --project ${project} --task ${task.id} --prs "<PR_URL>"`,
     `   node ${clientScriptPath} --config ${configPath} task-complete --project ${project} --task ${task.id} --summary "Implemented and opened PR <PR_URL>; tests passed."`,
     '6. If you uncover concrete adjacent follow-up work, file it in IntentMeans with task-create linked to the same --intent (use --require-cap tier:small --prefer-agent opencode for small delegated work, or --require-cap tier:engineering for complex engineering work).',
-    '7. If you cannot complete the task cleanly, release it with a clear --reason using task-release.',
+    '7. If you cannot complete the task cleanly, release it using task-release. Its --reason is required and the next worker reads it: say what you tried, what stopped you, and what to do differently. Name any branch or commit worth keeping.',
   ]
     .filter(Boolean)
     .join('\n');
@@ -919,8 +952,9 @@ async function runOneScout({
     (t) => t.status === 'open' || t.status === 'pending' || t.status === 'claimed',
   );
   const deferredTasks = allTasks.filter((t) => t.status === 'deferred' || t.status === 'hold');
+  if (repoRoot) safeExec('git', ['-C', repoRoot, 'fetch', '-q', 'origin', 'main'], repoRoot);
   const recentCommits = repoRoot
-    ? safeExec('git', ['-C', repoRoot, 'log', '-n', '10', '--oneline', 'origin/main'], repoRoot)
+    ? safeExec('git', ['-C', repoRoot, 'log', '-n', '40', '--oneline', 'origin/main'], repoRoot)
     : '';
   const openPrs = repoRoot
     ? safeExec('gh', ['pr', 'list', '--limit', '60', '--json', 'number,title'], repoRoot)
@@ -944,6 +978,14 @@ async function runOneScout({
       )
     : '';
 
+  const mergedPrs = repoRoot
+    ? safeExec(
+        'gh',
+        ['pr', 'list', '--state', 'merged', '--limit', '40', '--json', 'number,title'],
+        repoRoot,
+      )
+    : '';
+
   const prompt = buildScoutPrompt({
     project,
     missionText,
@@ -952,9 +994,11 @@ async function runOneScout({
     recentCommits,
     openPrs,
     rejectedPrs,
+    mergedPrs,
     budget,
     configPath,
     clientScriptPath,
+    planScriptPath: path.join(REPO_ROOT, 'scripts', 'lan-plan-task.mjs'),
     repoRoot,
     scoutAgent,
     engineeringAgent,
@@ -1155,6 +1199,7 @@ async function runSupervisor(parsed) {
   let lastScaleUpAtMs = 0;
   let lastScaleReason = 'initial';
   const recentOutcomes = []; // { atMs, ok, conflict }
+  const launchBackoff = { small: new LaunchBackoff(), engineering: new LaunchBackoff() };
   let stopping = false;
 
   const countActiveByTier = (tier) => {
@@ -1254,12 +1299,23 @@ async function runSupervisor(parsed) {
     }
   };
 
+  const noteQuickFailure = (tier, startedAtMs, what) => {
+    const pauseMs = launchBackoff[tier].failed({ startedAtMs, nowMs: Date.now() });
+    if (pauseMs > 0) {
+      log(`${what}; pausing ${tier} claims for ${Math.round(pauseMs / 1000)}s`);
+    }
+  };
+
   const launchWorker = async (project, task, { tier, workerAgentKind, workerModel }) => {
+    const launchedAtMs = Date.now();
     const repoRoot = repos[project];
     if (!repoRoot || !existsSync(repoRoot)) {
       log(`worker skip: no local repo configured for ${project}, releasing ${task.id}`);
       await client
-        .releaseTask(project, task.id, { reason: `No local repo configured on ${machine}` })
+        .releaseTask(project, task.id, {
+          reason: `No local repo configured on ${machine}`,
+          notTried: true,
+        })
         .catch(() => {});
       return;
     }
@@ -1270,8 +1326,15 @@ async function runSupervisor(parsed) {
     const shortId = String(task.id)
       .replace(/^task_/, '')
       .slice(0, 8);
-    const worktreePath = path.join(baseDir, 'worktrees', `${project}-${shortId}-${workerId}`);
-    const branchName = `auto/${workerId}-${project}-${shortId}`;
+    // Worker numbers start over with the supervisor. The start time keeps a retry
+    // from colliding with a branch that an earlier worker left.
+    const runTag = launchedAtMs.toString(36);
+    const worktreePath = path.join(
+      baseDir,
+      'worktrees',
+      `${project}-${shortId}-${workerId}-${runTag}`,
+    );
+    const branchName = `auto/${workerId}-${project}-${shortId}-${runTag}`;
 
     safeExec('git', ['-C', repoRoot, 'fetch', '-q', 'origin', 'main'], repoRoot);
     try {
@@ -1286,8 +1349,12 @@ async function runSupervisor(parsed) {
     } catch (err) {
       log(`worktree add failed for ${project}/${task.id}: ${err?.message || err}`);
       await client
-        .releaseTask(project, task.id, { reason: `Worktree creation failed on ${machine}` })
+        .releaseTask(project, task.id, {
+          reason: `Worktree creation failed on ${machine}`,
+          notTried: true,
+        })
         .catch(() => {});
+      noteQuickFailure(tier, launchedAtMs, `worktree creation failed for ${project}`);
       return;
     }
 
@@ -1316,6 +1383,15 @@ async function runSupervisor(parsed) {
       log(`messaging problem for worker ${workerId}: ${err?.message || err}`);
     }
 
+    let priorWork = '';
+    try {
+      priorWork = formatPriorWork(
+        findPriorWork({ repoRoot, title: task.title, description: task.description }),
+      ).slice(0, 4000);
+    } catch (err) {
+      log(`earlier-work check failed for ${project}/${task.id}: ${err?.message || err}`);
+    }
+
     const prompt = buildWorkerPrompt({
       project,
       task,
@@ -1333,11 +1409,13 @@ async function runSupervisor(parsed) {
       agentId,
       messages: unread.messages,
       restartable: sessionId !== null,
+      priorWork,
     });
     const promptPath = path.join(baseDir, 'prompts', `${workerId}-${project}-${shortId}.md`);
     writeFileSync(promptPath, prompt, 'utf8');
     const logPath = path.join(baseDir, 'logs', `${workerId}-${project}-${shortId}.log`);
 
+    const startedAtMs = Date.now();
     const child = spawnCliAgent({
       agentKind: workerAgentKind,
       model: workerModel,
@@ -1409,8 +1487,17 @@ async function runSupervisor(parsed) {
       clearTimeout(timeoutTimer);
       activeWorkers.delete(workerId);
       const nowMs = Date.now();
+      const quickExit = isQuickExit({ exitCode: code, startedAtMs, nowMs });
       let ok = false;
       let conflict = false;
+      // Before the task goes back, or the next tick could claim it once more.
+      if (quickExit) {
+        noteQuickFailure(
+          tier,
+          startedAtMs,
+          `worker ${workerId} died at once (exit=${code}), see ${logPath}`,
+        );
+      }
 
       try {
         const logText = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
@@ -1456,13 +1543,15 @@ async function runSupervisor(parsed) {
           } else {
             await client
               .releaseTask(project, task.id, {
-                reason: `Autonomous worker ${workerId} (${workerAgentKind}/${tier}) exited (code=${code}) without opening a PR.`,
+                reason: `Autonomous worker ${workerId} (${workerAgentKind}/${tier}) exited (code=${code}) without opening a PR${quickExit ? ` after ${Math.round((nowMs - startedAtMs) / 1000)}s` : ''}.`,
+                notTried: quickExit,
               })
               .catch(() => {});
             log(`worker ${workerId} released ${project}/${task.id} (exit=${code}, no PR)`);
           }
         }
       } finally {
+        if (ok || !quickExit) launchBackoff[tier].worked();
         removeCleanWorktree(repoRoot, worktreePath, workerId);
         agentRecords.update(agentId, { finished: true });
         recentOutcomes.push({ atMs: nowMs, ok, conflict });
@@ -1577,10 +1666,11 @@ async function runSupervisor(parsed) {
     workerModel,
   }) => {
     const cap = tier === 'engineering' ? 'tier:engineering' : 'tier:small';
-    while (countActiveByTier(tier) < targetCount && !stopping) {
+    const mayRun = () => launchBackoff[tier].limit(targetCount, Date.now());
+    while (countActiveByTier(tier) < mayRun() && !stopping) {
       let claimedAny = false;
       for (const project of projects) {
-        if (countActiveByTier(tier) >= targetCount) break;
+        if (countActiveByTier(tier) >= mayRun()) break;
         if (!repos[project]) continue;
         const projectTasks = tasksByProject.get(project) || [];
         const candidate = selectNextTaskForTier(projectTasks, tier, workerAgentKind);
@@ -1590,6 +1680,8 @@ async function runSupervisor(parsed) {
             agentId: workerAgentKind,
             capabilities: [cap],
             leaseMs,
+            // Refused when the task changed since it was listed, for example by a new failure note.
+            expectedVersion: candidate.version,
           });
           candidate.status = 'claimed';
           candidate.assignedNodeId = nodeConfig.nodeId;
