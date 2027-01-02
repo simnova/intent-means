@@ -1326,8 +1326,15 @@ async function runSupervisor(parsed) {
     const shortId = String(task.id)
       .replace(/^task_/, '')
       .slice(0, 8);
-    const worktreePath = path.join(baseDir, 'worktrees', `${project}-${shortId}-${workerId}`);
-    const branchName = `auto/${workerId}-${project}-${shortId}`;
+    // Worker numbers start over with the supervisor. The start time keeps a retry
+    // from colliding with a branch that an earlier worker left.
+    const runTag = launchedAtMs.toString(36);
+    const worktreePath = path.join(
+      baseDir,
+      'worktrees',
+      `${project}-${shortId}-${workerId}-${runTag}`,
+    );
+    const branchName = `auto/${workerId}-${project}-${shortId}-${runTag}`;
 
     safeExec('git', ['-C', repoRoot, 'fetch', '-q', 'origin', 'main'], repoRoot);
     try {

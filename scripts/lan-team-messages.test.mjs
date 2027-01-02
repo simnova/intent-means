@@ -173,7 +173,10 @@ describe('team supervisor messaging', () => {
             .split('\n')
             .map((line) => JSON.parse(line))
         : [];
-    const log = () => readFileSync(path.join(baseDir, 'logs', 'supervisor.log'), 'utf8');
+    const log = () => {
+      const file = path.join(baseDir, 'logs', 'supervisor.log');
+      return existsSync(file) ? readFileSync(file, 'utf8') : '';
+    };
     return { child, readRuns, log };
   }
 
@@ -293,28 +296,35 @@ describe('team supervisor messaging', () => {
   it('pauses instead of claiming again and again when workers die at once', async () => {
     const { id } = await owner.createTask(PROJECT, { title: 'No credits', description: 'x' });
     const sup = startSupervisor('dying', { env: { FAKE_EXIT: '1' } });
-    await until(() => sup.readRuns().length > 0 && /pausing small claims/.test(sup.log()), 'pause');
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    assert.equal(sup.readRuns().length, 1);
-    const { task } = await owner.getTaskContext(PROJECT, id, { full: true });
-    assert.equal(task.status, 'open');
-    assert.deepEqual(task.failedApproaches, []);
-    await stop(sup.child);
-    await putAway(id);
+    try {
+      await until(() => /pausing small claims/.test(sup.log()), 'the pause');
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      assert.deepEqual(
+        sup.readRuns().map((run) => run.task),
+        [id],
+        sup.log(),
+      );
+      const { task } = await owner.getTaskContext(PROJECT, id, { full: true });
+      assert.equal(task.status, 'open');
+      assert.deepEqual(task.failedApproaches, []);
+    } finally {
+      await stop(sup.child);
+    }
   });
 
-  it('records why a worker gave up and does not hand the task out again at once', async () => {
-    const { id } = await owner.createTask(PROJECT, { title: 'No PR', description: 'x' });
+  it('lets the next worker try after a restart and records why it gave up', async () => {
+    const [{ id }] = await owner.listTasks(PROJECT, { status: 'open' });
     const sup = startSupervisor('gaveup', { env: { FAKE_EXIT: '0' } });
-    const notes = await until(async () => {
+    try {
+      await until(() => /exit=0, no PR/.test(sup.log()), 'the worker to give up');
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      assert.equal(sup.readRuns().length, 1, sup.log());
       const { task } = await owner.getTaskContext(PROJECT, id, { full: true });
-      return task.failedApproaches.length > 0 && task.failedApproaches;
-    }, 'the failure note');
-    assert.match(notes[0].result, /without opening a PR/);
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    assert.equal(sup.readRuns().length, 1);
-    await stop(sup.child);
-    await putAway(id);
+      assert.match(task.failedApproaches[0].result, /without opening a PR/);
+    } finally {
+      await stop(sup.child);
+      await putAway(id);
+    }
   });
 
   it('stops restarting an agent at --max-wakes', async () => {
