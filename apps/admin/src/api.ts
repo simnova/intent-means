@@ -10,6 +10,7 @@ export type Bootstrap = {
     project_id: string;
     repo_full_name: string;
     seed_key: string;
+    closer?: { role: string; display_name: string; token: string };
     owner: { role: string; display_name: string; token: string };
     engineer: { role: string; display_name: string; token: string };
   };

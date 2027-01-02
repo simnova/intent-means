@@ -33,6 +33,7 @@ const consoleByToken: Record<string, { projectName: string; principalId: string 
   cls: { projectName: 'OpenClinXR Closer', principalId: 'dlg_closer' },
   own: { projectName: 'OpenClinXR Owner', principalId: 'own_owner' },
   'im-eng': { projectName: 'IntentMeans Engine', principalId: 'im_engineer' },
+  'im-cls': { projectName: 'IntentMeans Closer', principalId: 'im_closer' },
   'im-own': { projectName: 'IntentMeans Owner', principalId: 'im_owner' },
 };
 
@@ -67,6 +68,11 @@ beforeEach(() => {
             project_id: 'prj_intentmeans',
             repo_full_name: 'simnova/intent-means',
             seed_key: 'intentmeans-self-model',
+            closer: {
+              role: 'delegated_closer',
+              display_name: 'IntentMeans Closer',
+              token: 'im-cls',
+            },
             owner: { role: 'owner', display_name: 'IntentMeans Owner', token: 'im-own' },
             engineer: { role: 'worker', display_name: 'IntentMeans Engineer', token: 'im-eng' },
           },
@@ -132,7 +138,7 @@ describe('storage fallback', () => {
     ).toHaveAttribute('aria-pressed', 'true');
     await waitFor(() =>
       expect(screen.getByTestId('provenance-drawer-body')).toHaveTextContent(
-        'Project IntentMeans Owner.',
+        'Project IntentMeans Closer.',
       ),
     );
   });

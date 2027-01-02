@@ -7,6 +7,7 @@ export const SELF_MODEL_SEED_VERSION = 1;
 export const SELF_MODEL_PROJECT_ID = 'prj_intentmeans';
 export const SELF_MODEL_REPO_ID = 5252;
 const SELF_MODEL_OWNER_ID = 'own_intentmeans';
+const SELF_MODEL_CLOSER_ID = 'cls_intentmeans';
 const SELF_MODEL_ENGINEER_ID = 'wrk_intentmeans_engineer';
 const SELF_MODEL_INSTALLATION_ID = 9002;
 const SELF_MODEL_SHA = '5cf6e8b4c6eace618f74e22e8eeadef472bf3700';
@@ -14,6 +15,7 @@ const SELF_MODEL_SHA = '5cf6e8b4c6eace618f74e22e8eeadef472bf3700';
 export type SelfModelTokens = {
   owner: string;
   engineer: string;
+  closer: string;
 };
 
 const PROFILE = {
@@ -429,23 +431,40 @@ function seedSelfModelGithub(github: FakeGithubClient): void {
   github.trees.set(`${SELF_MODEL_REPO_ID}:${SELF_MODEL_SHA}`, `tree${SELF_MODEL_SHA.slice(0, 36)}`);
 }
 
+async function issueSelfModelTokens(runtime: Runtime): Promise<SelfModelTokens> {
+  // Backfill already-seeded projects without replaying the charter or resetting scope.
+  await runtime.db.query(
+    `INSERT INTO principals (project_id, id, role, github_user_id, display_name, harness, personality, closer_scope)
+     VALUES ($1, $2, 'delegated_closer', -13, 'IntentMeans Closer', 'human', 'Delegated Closer', $3::jsonb)
+     ON CONFLICT (project_id, id) DO NOTHING`,
+    [
+      SELF_MODEL_PROJECT_ID,
+      SELF_MODEL_CLOSER_ID,
+      JSON.stringify({ constraint_ids: ['C-UX-ANTI-SLOP'], surfaces: ['owner_review'] }),
+    ],
+  );
+  const tokens: SelfModelTokens = {
+    owner: randomToken(),
+    closer: randomToken(),
+    engineer: randomToken(),
+  };
+
+  await insertToken(runtime, SELF_MODEL_PROJECT_ID, SELF_MODEL_OWNER_ID, tokens.owner);
+  await insertToken(runtime, SELF_MODEL_PROJECT_ID, SELF_MODEL_ENGINEER_ID, tokens.engineer);
+  await insertToken(runtime, SELF_MODEL_PROJECT_ID, SELF_MODEL_CLOSER_ID, tokens.closer);
+  return tokens;
+}
+
 export async function seedIntentMeansSelfModel(runtime: Runtime): Promise<SelfModelTokens> {
   if (runtime.github instanceof FakeGithubClient) {
     seedSelfModelGithub(runtime.github);
   }
-  const tokens: SelfModelTokens = {
-    owner: randomToken(),
-    engineer: randomToken(),
-  };
-
   const applied = await runtime.db.query<{ version: number }>(
     `SELECT version FROM self_model_seeds WHERE project_id = $1 AND seed_key = $2`,
     [SELF_MODEL_PROJECT_ID, SELF_MODEL_SEED_KEY],
   );
   if (applied[0] && Number(applied[0].version) >= SELF_MODEL_SEED_VERSION) {
-    await insertToken(runtime, SELF_MODEL_PROJECT_ID, SELF_MODEL_OWNER_ID, tokens.owner);
-    await insertToken(runtime, SELF_MODEL_PROJECT_ID, SELF_MODEL_ENGINEER_ID, tokens.engineer);
-    return tokens;
+    return issueSelfModelTokens(runtime);
   }
 
   const existing = await runtime.db.query(`SELECT id FROM projects WHERE id = $1`, [
@@ -514,7 +533,5 @@ export async function seedIntentMeansSelfModel(runtime: Runtime): Promise<SelfMo
        applied_at = now()`,
     [SELF_MODEL_PROJECT_ID, SELF_MODEL_SEED_KEY, SELF_MODEL_SEED_VERSION],
   );
-  await insertToken(runtime, SELF_MODEL_PROJECT_ID, SELF_MODEL_OWNER_ID, tokens.owner);
-  await insertToken(runtime, SELF_MODEL_PROJECT_ID, SELF_MODEL_ENGINEER_ID, tokens.engineer);
-  return tokens;
+  return issueSelfModelTokens(runtime);
 }

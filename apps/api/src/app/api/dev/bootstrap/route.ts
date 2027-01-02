@@ -51,6 +51,11 @@ export async function GET(request: Request): Promise<Response> {
       repo_full_name: 'simnova/intent-means',
       seed_key: SELF_MODEL_SEED_KEY,
       seed_version: SELF_MODEL_SEED_VERSION,
+      closer: {
+        role: 'delegated_closer',
+        display_name: 'IntentMeans Closer',
+        token: tokens.self_model.closer,
+      },
       owner: {
         role: 'owner',
         display_name: 'IntentMeans Owner',

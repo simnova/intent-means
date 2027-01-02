@@ -102,6 +102,7 @@ function mintDemoTokens(): DemoTokens {
       antigravity: randomToken(),
     },
     self_model: {
+      closer: randomToken(),
       owner: randomToken(),
       engineer: randomToken(),
     },
