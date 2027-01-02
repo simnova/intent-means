@@ -430,6 +430,7 @@ async function fetchProjectInventory<T>(
 export async function fetchProjectMembers(projectId: string): Promise<{
   project_id: string;
   viewer_role: string;
+  viewer_closer_scope?: AdminInvite['closer_scope'];
   members: AdminMember[];
 }> {
   return fetchProjectInventory(projectId, 'members');

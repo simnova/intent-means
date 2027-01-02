@@ -15,7 +15,12 @@ export async function GET(
     const db = (await getRuntime()).db;
     const viewer = await requireProjectMember(db, session, projectId);
     const members = await listMembers(db, projectId);
-    return jsonOk({ project_id: projectId, viewer_role: viewer.role, members });
+    return jsonOk({
+      project_id: projectId,
+      viewer_role: viewer.role,
+      ...(viewer.role === 'delegated_closer' ? { viewer_closer_scope: viewer.closerScope } : {}),
+      members,
+    });
   } catch (error) {
     return jsonError(error);
   }

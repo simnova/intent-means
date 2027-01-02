@@ -73,6 +73,49 @@ describe('admin API routes', () => {
     };
   }
 
+  it('returns only the signed-in closer’s scope for the requested project', async () => {
+    const { runtime, projectId, ownerSessionId, workerSessionId } = await load();
+    const other = await load();
+    const read = (id: string, session = workerSessionId) =>
+      getMembers(
+        new Request(`http://localhost/api/ui/admin/projects/${id}/members`, {
+          headers: cookieHeader(session),
+        }),
+        { params: Promise.resolve({ projectId: id }) },
+      );
+    expect((await read(projectId)).status).toBe(403);
+    for (const [id, surface] of [
+      [projectId, 'web'],
+      [other.projectId, 'api'],
+    ] as const) {
+      const scope = { constraint_ids: [`C-${surface}`], surfaces: [surface] };
+      await runtime.db.query(
+        `INSERT INTO principals (project_id, id, role, github_user_id, github_login, closer_scope)
+         VALUES ($1, 'self', 'delegated_closer', 2, 'worker', $2),
+                ($1, 'peer', 'delegated_closer', 3, 'peer', $3)`,
+        [id, JSON.stringify(scope), JSON.stringify({ constraint_ids: ['private'], surfaces: [] })],
+      );
+      const body = await (await read(id)).json();
+      expect(body.viewer_closer_scope).toEqual(scope);
+      expect(JSON.stringify(body)).not.toContain('private');
+      for (const member of body.members) expect(member).not.toHaveProperty('closer_scope');
+    }
+    expect((await (await read(projectId)).json()).viewer_closer_scope.surfaces).toEqual(['web']);
+    expect(await (await read(projectId, ownerSessionId)).json()).not.toHaveProperty(
+      'viewer_closer_scope',
+    );
+    await runtime.db.query(
+      "UPDATE principals SET closer_scope = NULL WHERE project_id = $1 AND id = 'self'",
+      [projectId],
+    );
+    expect(await (await read(projectId)).json()).toMatchObject({ viewer_closer_scope: null });
+    await runtime.db.query(
+      "UPDATE principals SET role = 'worker' WHERE project_id = $1 AND id = 'self'",
+      [projectId],
+    );
+    expect(await (await read(projectId)).json()).not.toHaveProperty('viewer_closer_scope');
+  });
+
   it('reads console state only for an active session and project principal', async () => {
     const { runtime, projectId, ownerSessionId, workerSessionId } = await load();
     const read = (id?: string) =>
