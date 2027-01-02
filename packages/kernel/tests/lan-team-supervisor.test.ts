@@ -506,46 +506,45 @@ describe('tiered manager delegation, runner command building, and heartbeat agen
     expect(sp).toContain('--require-cap tier:engineering --prefer-agent codex');
   });
 
-  it('fills a free engineering lane before small tasks', () => {
-    const scoutPrompt = (engineeringLane: boolean, openTasks: object[] = []) =>
+  it('fills a free engineering slot before small tasks', () => {
+    const scoutPrompt = (engineeringSlots: number, openTasks: object[] = []) =>
       buildScoutPrompt({
         project: 'intent-means',
         missionText: '{}',
         openTasks,
         configPath: '/tmp/cfg.json',
         clientScriptPath: '/tmp/lan-client.mjs',
-        engineeringLane,
+        engineeringSlots,
       });
-    const engineering = (status: string) => ({
-      id: `t_${status}`,
+    const task = (status: string, tier = 'engineering', stale = false) => ({
+      id: `t_${tier}_${status}`,
       status,
+      stale,
       assignedNodeId: status === 'claimed' ? 'node_a' : null,
-      requiredCapabilities: ['tier:engineering'],
-      title: 'Large job',
+      requiredCapabilities: [`tier:${tier}`],
+      title: 'A job',
     });
-    const small = {
-      ...engineering('open'),
-      id: 't_small',
-      requiredCapabilities: ['tier:small'],
-    };
+    const free = 'The engineering lane has a free slot';
+    const full = 'The engineering lane is full';
+    const limit = 'Create at most 1 tier:engineering task per pass';
 
-    const free = scoutPrompt(true);
-    expect(free).toContain('Look for one FIRST, and create exactly 1');
-    expect(free).toContain('Create a tier:small task only when it finishes or unblocks');
-    expect(free).not.toContain('Create at most 1 tier:engineering task');
-    expect(free).toContain('Creating no tasks is a good result');
+    expect(scoutPrompt(1)).toContain(free);
+    expect(scoutPrompt(1)).not.toContain(limit);
+    expect(scoutPrompt(1)).toContain('Create a tier:small task only when');
+    expect(scoutPrompt(1)).toContain('Creating no tasks is a good result');
+    expect(scoutPrompt(1, [task('open', 'small'), task('claimed', 'small')])).toContain(free);
 
-    // Small tasks and work in progress leave the lane's queue empty.
-    expect(scoutPrompt(true, [small, engineering('claimed')])).toContain('Look for one FIRST');
+    // Running work holds the slot, so the scout does not queue a rival beside it.
+    expect(scoutPrompt(1, [task('claimed')])).toContain(full);
+    expect(scoutPrompt(1, [task('claimed')])).not.toContain(free);
+    expect(scoutPrompt(1, [task('open')])).toContain(full);
+    expect(scoutPrompt(2, [task('claimed')])).toContain(free);
+    expect(scoutPrompt(2, [task('claimed'), task('open')])).toContain(full);
+    // An abandoned claim must not block the lane for good.
+    expect(scoutPrompt(1, [task('claimed', 'engineering', true)])).toContain(free);
 
-    const waiting = scoutPrompt(true, [engineering('open')]);
-    expect(waiting).toContain('1 tier:engineering task(s) already wait');
-    expect(waiting).not.toContain('Look for one FIRST');
-
-    // Nobody would claim the task, so a supervisor without the lane keeps the old limit.
-    const noLane = scoutPrompt(false);
-    expect(noLane).toContain('Create at most 1 tier:engineering task');
-    expect(noLane).not.toContain('Look for one FIRST');
+    expect(scoutPrompt(0)).toContain(limit);
+    expect(scoutPrompt(0)).not.toContain(free);
   });
 
   it('populates heartbeat agents from detectLocalAgents and reports activeAgentCount in capacity + server overview', async () => {
