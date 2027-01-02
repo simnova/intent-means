@@ -85,12 +85,6 @@ a {
   font-weight: 700;
   letter-spacing: 0.08em;
 }
-.brand small {
-  font-family: "PT Mono", monospace;
-  font-weight: 400;
-  color: var(--fi-graphite);
-  letter-spacing: 0.04em;
-}
 .mark {
   width: 28px;
   height: 28px;
@@ -389,14 +383,6 @@ textarea:focus-visible {
   font-size: 12px;
   color: var(--fi-graphite);
   overflow-wrap: anywhere;
-}
-.footer {
-  margin-top: auto;
-  padding: 10px 18px;
-  border-top: 1px solid var(--fi-channel);
-  font-family: "PT Mono", monospace;
-  font-size: 11px;
-  color: var(--fi-graphite);
 }
 .tokens {
   display: grid;
