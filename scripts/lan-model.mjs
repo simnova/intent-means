@@ -39,6 +39,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { trimChars, trimEndChars } from './lan-shared.mjs';
 
 const USAGE = `Usage:
   node scripts/lan-model.mjs import --source <copy-of-full-model-db>
@@ -546,9 +547,7 @@ function hashShort(seed) {
 }
 
 function sanitizeIdPart(value) {
-  const cleaned = String(value)
-    .replace(/[^A-Za-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+  const cleaned = trimChars(String(value).replace(/[^A-Za-z0-9_-]+/g, '-'), '-');
   return cleaned === '' ? 'unknown' : cleaned;
 }
 
@@ -946,16 +945,9 @@ async function runBackfill(values, booleans) {
     if (typeof token !== 'string' || token === '') {
       throw new Error(`Node config at ${configPath} does not contain a token`);
     }
-    const serverUrl = (
-      serverRaw ??
-      config.serverUrl ??
-      config.server ??
-      config.baseUrl ??
-      config.url ??
-      ''
-    )
-      .trim()
-      .replace(/\/+$/g, '');
+    const configuredUrl =
+      serverRaw ?? config.serverUrl ?? config.server ?? config.baseUrl ?? config.url ?? '';
+    const serverUrl = trimEndChars(configuredUrl.trim(), '/');
     if (serverUrl === '') {
       throw new Error(
         'Backfill --server mode needs --server <url> or a serverUrl in the node config',

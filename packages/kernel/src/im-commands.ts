@@ -1,4 +1,5 @@
 import { IntentMeansError } from './errors.js';
+import { trimChars } from './trim-chars.js';
 import { ENVIRONMENT_TIERS, type EnvironmentTier, type ReviewSurface } from './types.js';
 
 type ImVerdictCommand = {
@@ -170,8 +171,8 @@ export function parseImCommand(raw: string, maxExceptionTtlHours = 168): ImComma
           "except paths: requires at least one path (or paths:'' for repo-wide)",
         );
       }
-      const rawPaths = rawValue.replace(/^'+|'+$/g, '');
-      const parsed = rawPaths.split(',').map((entry) => entry.trim().replace(/^'+|'+$/g, ''));
+      const rawPaths = trimChars(rawValue, "'");
+      const parsed = rawPaths.split(',').map((entry) => trimChars(entry.trim(), "'"));
       if (parsed.some((entry) => entry.length === 0)) {
         throw new IntentMeansError(
           'VALIDATION_ERROR',

@@ -2802,3 +2802,15 @@ describe('declarations read by the parser', () => {
     expect(combine(side('alpha'), side('beta'))).toMatchObject({ resolved: true });
   });
 });
+
+it('reads a class member line with a long run of spaces in one pass', () => {
+  const text = diff3Text({
+    before: ['class Example {'],
+    ours: ['  first = 1;'],
+    theirs: [`  second${' '.repeat(2_000)}value`],
+    after: ['}'],
+  });
+  const started = performance.now();
+  combineDiff3Insertions(text, { filePath: 'example.ts' });
+  expect(performance.now() - started).toBeLessThan(2_000);
+});

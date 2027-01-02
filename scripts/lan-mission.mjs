@@ -332,7 +332,7 @@ function getAuthInfo(dataDir) {
 function authenticate(dataDir, req) {
   const header = req.headers?.authorization;
   if (typeof header !== 'string') return null;
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  const match = /^Bearer\s+(\S.*)$/i.exec(header.trim());
   if (!match?.[1]?.trim()) return null;
   const presentedHash = sha256Hex(match[1].trim());
   const { ownerTokenHash, nodes } = getAuthInfo(dataDir);

@@ -45,6 +45,7 @@ import {
   isGoMergeInsertionsPath,
 } from './merge-insertions-go.js';
 import { combineJsonDiff3Insertions, isJsonMergeInsertionsPath } from './merge-insertions-json.js';
+import { trimEndChars } from './trim-chars.js';
 
 export {
   type CombinedSectionResult,
@@ -104,9 +105,8 @@ function addImportClauseNames(clause: string, names: Set<string>): void {
   const braceStart = clause.indexOf('{');
   const braceEnd = clause.lastIndexOf('}');
   const beforeBrace = braceStart >= 0 ? clause.slice(0, braceStart) : clause;
-  const head = beforeBrace
-    .replace(new RegExp(`\\*\\s+as\\s+${IDENTIFIER}`), '')
-    .replace(/,+\s*$/, '')
+  const unnamed = beforeBrace.replace(new RegExp(`\\*\\s+as\\s+${IDENTIFIER}`), '');
+  const head = trimEndChars(unnamed.trimEnd(), ',')
     .trim()
     .replace(/^type\s+/, '')
     .trim();
@@ -123,7 +123,7 @@ function addImportClauseNames(clause: string, names: Set<string>): void {
         continue;
       }
       specifier = specifier.replace(/^type\s+(?=[A-Za-z_$])/, '').trim();
-      const parts = specifier.split(/\s+as\s+/);
+      const parts = specifier.replace(/\s+/g, ' ').split(' as ');
       const local = (parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '';
       const localMatch = IDENTIFIER_AT_START.exec(local.trim().replace(/^type\s+/, ''));
       addName(names, localMatch?.[1]);
@@ -131,10 +131,34 @@ function addImportClauseNames(clause: string, names: Set<string>): void {
   }
 }
 
+// The text between each `import` and the next `from '...'`. Each part is found
+// in one pass, so text with many unfinished imports stays fast to read.
+function importClauses(text: string): string[] {
+  const sources = [...text.matchAll(/(?<=\s)from\s*['"][^'"]+['"]/g)];
+  const clauses: string[] = [];
+  let next = 0;
+  let readTo = 0;
+  for (const keyword of text.matchAll(/\bimport\s+/g)) {
+    if (keyword.index < readTo) {
+      continue;
+    }
+    const start = keyword.index + keyword[0].length;
+    while ((sources[next]?.index ?? Number.POSITIVE_INFINITY) <= start) {
+      next += 1;
+    }
+    const source = sources[next];
+    if (source === undefined) {
+      break;
+    }
+    clauses.push(text.slice(start, source.index).trimEnd());
+    readTo = source.index + source[0].length;
+  }
+  return clauses;
+}
+
 function addImportNames(text: string, names: Set<string>): void {
-  const importFrom = /\bimport\s+(?:type\s+)?([\s\S]*?)\s+from\s*['"][^'"]+['"]/g;
-  for (const match of text.matchAll(importFrom)) {
-    addImportClauseNames(match[1] ?? '', names);
+  for (const clause of importClauses(text)) {
+    addImportClauseNames(clause, names);
   }
   const importEquals = new RegExp(`\\bimport\\s+(${IDENTIFIER})\\s*=`, 'g');
   for (const match of text.matchAll(importEquals)) {
@@ -370,7 +394,7 @@ function addMemberNameFromLine(rawLine: string, names: Set<string>): void {
     }
   }
 
-  const quotedMatch = /^(['"])([^'"]+)\1\s*\??\s*[:(]/.exec(rest);
+  const quotedMatch = /^(['"])([^'"]+)\1\s*(?:\?\s*)?[:(]/.exec(rest);
   if (quotedMatch) {
     const quoted = quotedMatch[2] ?? '';
     if (quoted !== '') {
@@ -380,7 +404,7 @@ function addMemberNameFromLine(rawLine: string, names: Set<string>): void {
   }
 
   const memberMatch = new RegExp(
-    `^#?(${IDENTIFIER})\\s*\\??\\s*(?:<[^>]*>)?\\s*\\??\\s*[:\\(]`,
+    `^#?(${IDENTIFIER})\\s*(?:\\?\\s*)?(?:<[^>]*>\\s*)?(?:\\?\\s*)?[:\\(]`,
   ).exec(rest);
   if (memberMatch) {
     const name = memberMatch[1] ?? '';
@@ -718,12 +742,12 @@ function isMemberDeclarationLine(trimmed: string): boolean {
     }
   }
 
-  if (/^(['"])[^'"]+\1\s*\??\s*[:(]/.test(rest)) {
+  if (/^(['"])[^'"]+\1\s*(?:\?\s*)?[:(]/.test(rest)) {
     return true;
   }
 
   const memberMatch = new RegExp(
-    `^#?(${IDENTIFIER})\\s*\\??\\s*(?:<[^>]*>)?\\s*\\??\\s*[:\\(]`,
+    `^#?(${IDENTIFIER})\\s*(?:\\?\\s*)?(?:<[^>]*>\\s*)?(?:\\?\\s*)?[:\\(]`,
   ).exec(rest);
   const name = memberMatch?.[1] ?? '';
   return name !== '' && !MEMBER_KEYWORDS.has(name);
