@@ -1067,6 +1067,9 @@ function CloserEmptyState({ state, review }: { state: ConsoleState | null; revie
     message = search
       ? 'The selected pull request is not open in this project. Pick another one.'
       : 'Pick the pull request you reviewed. Nothing is selected for you.';
+  } else if (review.pr.evaluation_pending && !review.canClose) {
+    message =
+      'Review scope is provisional. Refresh after Scope Gate finishes evaluating this PR to see whether a verdict is needed.';
   } else if (review.touched.length === 0) {
     message = 'This pull request touches no constraint that needs a human verdict.';
   } else if (!review.canClose) {
