@@ -6,14 +6,15 @@ import { describe, expect, it } from 'vitest';
 // scripts/precommit-hook.test.mjs asserts .githooks/pre-commit runs every
 // gate through the packageManager-pinned pnpm and keeps nested bare `pnpm`
 // calls (turbo package scripts, `pnpm --filter`, the audit step) on that
-// pinned version. The architecture vitest config only includes this
-// package's tests, so this wrapper runs that suite inside CI; without it,
-// hook regressions would pass unnoticed.
+// pinned version. scripts/snyk-code.test.mjs covers how reviewed Snyk findings
+// are matched. The architecture vitest config only includes this package's
+// tests, so this wrapper runs those suites inside CI; without it, regressions
+// would pass unnoticed.
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
-describe('scripts/precommit-hook.test.mjs', () => {
+describe.each(['precommit-hook', 'snyk-code'])('scripts/%s.test.mjs', (name) => {
   it('passes', () => {
-    const result = spawnSync(process.execPath, ['--test', 'scripts/precommit-hook.test.mjs'], {
+    const result = spawnSync(process.execPath, ['--test', `scripts/${name}.test.mjs`], {
       cwd: repoRoot,
       encoding: 'utf8',
       env: { ...process.env, CI: '1' },

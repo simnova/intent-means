@@ -10,7 +10,7 @@
   "devDependencies": {
     "@intentmeans/config-typescript": "workspace:*",
     "@types/node": "^26.6.12",
-    "archunit": "2.3.0",
+    "archunit": "3.1.0",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
