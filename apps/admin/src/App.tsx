@@ -279,14 +279,12 @@ function BrandConstraintProvenance({
   );
 }
 
-// The current console's triggered constraints, grouped repo → PR (number +
-// head SHA) → constraint. PRs without triggered constraints contribute
-// nothing, and the fully-empty case says so instead of placeholder rows.
+// Keep pending heads visible even before any triggered constraints are available.
 function brandProvenanceGroups(state: ConsoleState) {
   const repoNames = repoNamesFrom(state.pull_requests);
   const byRepo = new Map<number, Array<ConsoleState['pull_requests'][number]>>();
   for (const pr of state.pull_requests) {
-    if (pr.triggered_constraints.length > 0) {
+    if (pr.evaluation_pending || pr.triggered_constraints.length > 0) {
       const list = byRepo.get(pr.github_repo_id) ?? [];
       list.push(pr);
       byRepo.set(pr.github_repo_id, list);
