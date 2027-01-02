@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -296,6 +297,45 @@ describe('lan dm integration (launcher + cursors + coord inbox/watch)', () => {
     assert.ok(dumped.argv.includes('--resume'));
     assert.ok(dumped.argv.includes(resumeId));
     assert.ok(!dumped.argv.includes('--session-id'));
+  });
+
+  it('launcher reports the session id codex wrote during the run', async () => {
+    const task = await owner.createTask('intent-means', { title: 'codex capture task' });
+    const sessionsDir = path.join(tmpDir, 'codex-sessions');
+    const fake = path.join(tmpDir, 'fake-codex.mjs');
+    writeFileSync(
+      fake,
+      `#!/usr/bin/env node
+import { mkdirSync, writeFileSync } from 'node:fs';
+const dir = process.env.INTENTMEANS_CODEX_SESSIONS_DIR;
+mkdirSync(dir, { recursive: true });
+const payload = { id: 'codex-captured-1', cwd: process.cwd() };
+writeFileSync(dir + '/rollout-1.jsonl', JSON.stringify({ type: 'session_meta', payload }));
+`,
+      { mode: 0o755 },
+    );
+    const prevDir = process.env.INTENTMEANS_CODEX_SESSIONS_DIR;
+    process.env.INTENTMEANS_CODEX_SESSIONS_DIR = sessionsDir;
+    let res;
+    try {
+      res = await capture((io) =>
+        runCoordCli(
+          [
+            ...['--config', configPath, 'launch', '--project', 'intent-means', '--task', task.id],
+            ...['--agent', 'codex', '--agent-cmd', fake, '--cwd', realpathSync(tmpDir)],
+            ...['--no-sidecar', '--json'],
+          ],
+          io,
+        ),
+      );
+    } finally {
+      if (prevDir === undefined) delete process.env.INTENTMEANS_CODEX_SESSIONS_DIR;
+      else process.env.INTENTMEANS_CODEX_SESSIONS_DIR = prevDir;
+    }
+    assert.equal(res.code, 0, res.err + '\n' + res.out);
+    const data = JSON.parse(res.out);
+    assert.equal(data.sessionId, 'codex-captured-1');
+    assert.deepEqual(data.sessionCapture, { status: 'captured', source: 'codex-sessions' });
   });
 
   it('launcher applies --unset-env and --env-from without leaking values', async () => {

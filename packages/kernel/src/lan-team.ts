@@ -1963,6 +1963,283 @@ interface RequestContext {
   method: string;
 }
 
+/** Matches any single path segment, such as a task id. */
+const ANY_SEGMENT = null;
+
+/** One route under `/api/lan/projects/:projectId`; `path` is what follows the project id. */
+interface ProjectRoute {
+  methods: readonly string[];
+  path: readonly (string | typeof ANY_SEGMENT)[];
+  run: (
+    server: LanTeamServer,
+    ctx: RequestContext,
+    projectId: string,
+    tail: string[],
+  ) => void | Promise<void>;
+}
+
+function projectRouteMatches(route: ProjectRoute, method: string, tail: string[]): boolean {
+  return (
+    route.path.length === tail.length &&
+    route.methods.includes(method) &&
+    route.path.every((part, index) => part === ANY_SEGMENT || part === tail[index])
+  );
+}
+
+/** Parsed query string of the task list route; text filters stay raw (null when absent). */
+interface TaskListQuery {
+  ranked: boolean;
+  suitable: boolean;
+  staleOnly: boolean;
+  unlinkedOnly: boolean;
+  stalledOnly: boolean;
+  unackedOnly: boolean;
+  noProgressMs: string | null;
+  unackedMs: string | null;
+  status: string | null;
+  intentId: string | null;
+  minPriority: number | undefined;
+  capabilities: string | null;
+  agents: string | null;
+}
+
+function parseMinPriorityParam(raw: string | null): number | undefined {
+  if (raw === null || raw.trim() === '') {
+    return undefined;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < -MAX_PRIORITY || parsed > MAX_PRIORITY) {
+    throw new HttpError(400, {
+      error: 'VALIDATION_ERROR',
+      message: 'minPriority must be an integer between -1000 and 1000',
+    });
+  }
+  return parsed;
+}
+
+/** Parsed query string of the event poll route. */
+interface EventQuery {
+  sinceSeq: number;
+  waitMs: number;
+  /** null when the caller sent no limit: return everything that matches. */
+  limit: number | null;
+  taskIds: Set<string>;
+  kinds: Set<string>;
+  excludeNodeIds: Set<string>;
+  excludeAgents: Set<string>;
+}
+
+interface CollectedEvents {
+  selected: LanEvent[];
+  hasMore: boolean;
+  nextSince: number;
+}
+
+/** Comma-separated values of every listed query key, trimmed, without blanks. */
+function queryListValues(params: URLSearchParams, keys: readonly string[]): string[] {
+  return keys
+    .flatMap((key) => params.getAll(key))
+    .flatMap((value) => value.split(','))
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+}
+
+function parseSinceSeqParam(params: URLSearchParams): number {
+  const raw = params.get('sinceSeq') ?? params.get('since') ?? params.get('cursor') ?? '0';
+  const sinceSeq = Number(raw);
+  if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
+    throw new HttpError(400, {
+      error: 'VALIDATION_ERROR',
+      message: 'sinceSeq must be a non-negative integer',
+    });
+  }
+  return sinceSeq;
+}
+
+function parseEventLimitParam(limitParam: string | null): number | null {
+  if (limitParam === null) {
+    return null;
+  }
+  const limitRaw = Number(limitParam);
+  return Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 500) : 200;
+}
+
+function parseEventQuery(params: URLSearchParams, principal: Principal): EventQuery {
+  const sinceSeq = parseSinceSeqParam(params);
+  const waitMsRaw = Number(params.get('waitMs') ?? '0');
+  const waitMs =
+    Number.isFinite(waitMsRaw) && waitMsRaw > 0 ? Math.min(Math.floor(waitMsRaw), 20000) : 0;
+  const limit = parseEventLimitParam(params.get('limit'));
+  const taskIds = new Set(queryListValues(params, ['taskId', 'taskIds', 'task']));
+  if (taskIds.size > 16) {
+    throw new HttpError(400, {
+      error: 'VALIDATION_ERROR',
+      message: 'taskId filter supports at most 16 task ids',
+    });
+  }
+  const kinds = new Set(
+    queryListValues(params, ['kind', 'kinds', 'type', 'types', 'eventType']).map((kind) =>
+      kind.toLowerCase(),
+    ),
+  );
+  const excludeSelf = ['1', 'true', 'yes'].includes(
+    (params.get('excludeSelf') ?? '').toLowerCase(),
+  );
+  const excludeNodeIds = new Set(
+    queryListValues(params, ['excludeNodeId', 'excludeNodeIds']).map((nodeId) =>
+      nodeId === 'self' ? principal.nodeId : nodeId,
+    ),
+  );
+  // excludeSelf excludes by agent identity, NOT by node. Coordinator and workers
+  // often share one node; node-level exclusion would hide coordinator directives.
+  // Use excludeNodeId explicitly when node-level exclusion is truly wanted.
+  const excludeAgents = new Set(
+    queryListValues(params, ['excludeAgent', 'excludeAgents', 'selfAgent']),
+  );
+  if (excludeSelf) {
+    const selfAgent = (params.get('selfAgent') ?? '').trim();
+    if (selfAgent) excludeAgents.add(selfAgent);
+    // no nodeId exclusion: same node may host coordinator + worker
+  }
+  return { sinceSeq, waitMs, limit, taskIds, kinds, excludeNodeIds, excludeAgents };
+}
+
+function eventTaskId(event: LanEvent): string | null {
+  const payload = isRecord(event.payload) ? event.payload : null;
+  const candidates = [
+    payload?.taskId,
+    payload?.task_id,
+    payload?.id,
+    isRecord(payload?.task) ? payload.task.id : undefined,
+    isRecord(payload?.task) ? payload.task.taskId : undefined,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim();
+  }
+  return null;
+}
+
+function eventAgentNames(event: LanEvent): string[] {
+  const payload = isRecord(event.payload) ? event.payload : null;
+  const out: string[] = [];
+  const candidates = [
+    payload?.agent,
+    payload?.agentId,
+    payload?.assignedAgent,
+    payload?.issuedBy,
+    payload?.acknowledgedBy,
+    payload?.acceptedBy,
+    payload?.fromAgent,
+    payload?.toAgent,
+    payload?.createdBy,
+    isRecord(payload?.task) ? payload.task.assignedAgent : undefined,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) out.push(c.trim());
+  }
+  return out;
+}
+
+/** True when kind filter `f` names a group of event types that includes this one. */
+function inEventKindGroup(f: string, type: string, kind: string): boolean {
+  switch (f) {
+    case 'directive':
+      return type.startsWith('task_directive');
+    case 'progress':
+      return type === 'task_progress';
+    case 'handoff':
+      return type.startsWith('task_handoff');
+    case 'task_lifecycle':
+    case 'task':
+      return type.startsWith('task_');
+    case 'update':
+      return type === 'update' || ['update', 'progress', 'milestone', 'note'].includes(kind);
+    case 'claim':
+      return type.includes('claim');
+    default:
+      return false;
+  }
+}
+
+function eventMatchesKinds(event: LanEvent, kinds: Set<string>): boolean {
+  if (kinds.size === 0) return true;
+  const type = String(event.type ?? '').toLowerCase();
+  const kind = typeof event.kind === 'string' ? event.kind.toLowerCase() : '';
+  for (const f of kinds) {
+    if (f === type || f === kind) return true;
+    if (inEventKindGroup(f, type, kind)) return true;
+    if (type.includes(f) || kind.includes(f)) return true;
+  }
+  return false;
+}
+
+function eventMatchesQuery(event: LanEvent, query: EventQuery): boolean {
+  const { excludeNodeIds, excludeAgents, taskIds } = query;
+  if (event.seq <= query.sinceSeq) return false;
+  if (
+    excludeNodeIds.size > 0 &&
+    typeof event.nodeId === 'string' &&
+    excludeNodeIds.has(event.nodeId)
+  )
+    return false;
+  if (excludeAgents.size > 0) {
+    const agents = eventAgentNames(event);
+    if (agents.some((a) => excludeAgents.has(a))) return false;
+  }
+  if (taskIds.size > 0) {
+    const tid = eventTaskId(event);
+    if (!tid || !taskIds.has(tid)) return false;
+  }
+  return eventMatchesKinds(event, query.kinds);
+}
+
+function hasMatchingEventAfter(events: LanEvent[], seq: number, query: EventQuery): boolean {
+  return events.some((event) => event.seq > seq && eventMatchesQuery(event, query));
+}
+
+function collectProjectEvents(project: InternalProject, query: EventQuery): CollectedEvents {
+  const { sinceSeq } = query;
+  const selected: LanEvent[] = [];
+  let scannedMaxSeq = sinceSeq;
+  let hasMore = false;
+  const cap = query.limit ?? Number.POSITIVE_INFINITY;
+  for (const event of project.events) {
+    if (event.seq <= sinceSeq) continue;
+    scannedMaxSeq = Math.max(scannedMaxSeq, event.seq);
+    if (!eventMatchesQuery(event, query)) continue;
+    if (selected.length >= cap) {
+      hasMore = true;
+      // do not advance past unseen matching events
+      scannedMaxSeq = Math.max(sinceSeq, selected[selected.length - 1]?.seq ?? sinceSeq);
+      break;
+    }
+    selected.push(event);
+  }
+  const lastSelected = selected[selected.length - 1]?.seq ?? sinceSeq;
+  // If we returned some but there may be more matching after last selected, detect hasMore.
+  if (!hasMore && selected.length > 0 && Number.isFinite(cap)) {
+    hasMore = hasMatchingEventAfter(project.events, lastSelected, query);
+  }
+  // When no matching events are returned, advance cursor past filtered rows we scanned
+  // ONLY when we scanned to the end of available events (no hasMore) - this avoids re-scanning
+  // filtered rows forever while preserving exclusive cursor semantics.
+  // When limit was omitted (legacy), return all matching events and report hasMore=false.
+  let nextSince = project.seq;
+  if (selected.length > 0) {
+    nextSince = lastSelected;
+  } else if (hasMore) {
+    nextSince = scannedMaxSeq;
+  }
+  return { selected, hasMore, nextSince };
+}
+
+function suggestedPollDelayMs(collected: CollectedEvents, waited: boolean): number {
+  if (collected.hasMore || collected.selected.length > 0) {
+    return 1000;
+  }
+  return waited ? 0 : 15000;
+}
+
 class LanTeamServer {
   readonly server: Server;
   readonly dataDir: string;
@@ -3956,640 +4233,467 @@ class LanTeamServer {
     throw new HttpError(404, { error: 'NOT_FOUND', message: 'Route not found' });
   }
 
+  // Every route under a project, tried in order; the first match handles the
+  // request. Each handler does its own requireAuth before anything else.
+  private static readonly projectRoutes: readonly ProjectRoute[] = [
+    { methods: ['GET'], path: [], run: (s, ctx, id) => s.handleGetProject(ctx, id) },
+    { methods: ['GET'], path: ['intent'], run: (s, ctx, id) => s.handleGetIntent(ctx, id) },
+    { methods: ['GET'], path: ['intents'], run: (s, ctx, id) => s.handleGetIntent(ctx, id) },
+    {
+      methods: ['POST', 'PUT', 'PATCH'],
+      path: ['intent'],
+      run: (s, ctx, id) => s.handleUpsertIntent(ctx, id),
+    },
+    {
+      methods: ['POST', 'PUT', 'PATCH'],
+      path: ['intents'],
+      run: (s, ctx, id) => s.handleUpsertIntent(ctx, id),
+    },
+    {
+      methods: ['POST'],
+      path: ['intent-proposals'],
+      run: (s, ctx, id) => s.handleCreateProposal(ctx, id),
+    },
+    {
+      methods: ['GET'],
+      path: ['intent-proposals'],
+      run: (s, ctx, id) => s.handleListProposals(ctx, id),
+    },
+    // Full-model read routes (authenticated exactly like other LAN routes;
+    // the model content itself is read-only over LAN for every role).
+    { methods: ['GET'], path: ['model'], run: (s, ctx, id) => s.handleModelSummary(ctx, id) },
+    {
+      methods: ['GET'],
+      path: ['model', 'outcomes', ANY_SEGMENT],
+      run: (s, ctx, id, tail) => s.handleModelOutcome(ctx, id, tail[2] ?? ''),
+    },
+    {
+      methods: ['GET'],
+      path: ['model', 'means'],
+      run: (s, ctx, id) => s.handleModelMeans(ctx, id),
+    },
+    {
+      methods: ['GET'],
+      path: ['model', 'evidence'],
+      run: (s, ctx, id) => s.handleModelEvidence(ctx, id),
+    },
+    // Writable model routes: provisional means / cage-match decisions and
+    // structured evidence. The single-process PGLite store serializes and
+    // transaction-wraps every write; governance (worker 403s) is enforced
+    // in the store and mapped to HTTP errors below.
+    {
+      methods: ['POST'],
+      path: ['means'],
+      run: (s, ctx, id) => s.handleCreateModelDecision(ctx, id),
+    },
+    {
+      methods: ['POST'],
+      path: ['decisions'],
+      run: (s, ctx, id) => s.handleCreateModelDecision(ctx, id),
+    },
+    {
+      methods: ['PATCH', 'PUT'],
+      path: ['decisions', ANY_SEGMENT],
+      run: (s, ctx, id, tail) => s.handleUpdateModelDecision(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['PATCH', 'PUT'],
+      path: ['means', ANY_SEGMENT],
+      run: (s, ctx, id, tail) => s.handleUpdateModelDecision(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['evidence'],
+      run: (s, ctx, id) => s.handleRecordModelEvidence(ctx, id),
+    },
+    { methods: ['POST'], path: ['claims'], run: (s, ctx, id) => s.handleCreateClaim(ctx, id) },
+    { methods: ['GET'], path: ['claims'], run: (s, ctx, id) => s.handleListClaims(ctx, id) },
+    {
+      methods: ['PATCH', 'PUT'],
+      path: ['claims', ANY_SEGMENT],
+      run: (s, ctx, id, tail) => s.handlePatchClaim(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['DELETE'],
+      path: ['claims', ANY_SEGMENT],
+      run: (s, ctx, id, tail) => s.handleDeleteClaim(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['claims', ANY_SEGMENT, 'release'],
+      run: (s, ctx, id, tail) => s.handleDeleteClaim(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', 'claim-next'],
+      run: (s, ctx, id) => s.handleClaimNextTask(ctx, id),
+    },
+    { methods: ['POST'], path: ['tasks'], run: (s, ctx, id) => s.handleCreateTask(ctx, id) },
+    { methods: ['GET'], path: ['tasks'], run: (s, ctx, id) => s.handleListTasks(ctx, id) },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'claim'],
+      run: (s, ctx, id, tail) => s.handleClaimTask(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'complete'],
+      run: (s, ctx, id, tail) => s.handleCompleteTask(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'release'],
+      run: (s, ctx, id, tail) => s.handleReleaseTask(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'renew'],
+      run: (s, ctx, id, tail) => s.handleRenewTask(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'reclaim'],
+      run: (s, ctx, id, tail) => s.handleReclaimTask(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['GET'],
+      path: ['tasks', ANY_SEGMENT],
+      run: (s, ctx, id, tail) => s.handleGetTask(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['PATCH', 'PUT'],
+      path: ['tasks', ANY_SEGMENT],
+      run: (s, ctx, id, tail) => s.handlePatchTask(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['GET'],
+      path: ['coordination', 'status'],
+      run: (s, ctx, id) => s.handleProjectCoordinationStatus(ctx, id),
+    },
+    {
+      methods: ['GET'],
+      path: ['coordination', 'stalled'],
+      run: (s, ctx, id) => s.handleProjectCoordinationStatus(ctx, id),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'progress'],
+      run: (s, ctx, id, tail) => s.handleTaskProgress(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'directives'],
+      run: (s, ctx, id, tail) => s.handleIssueTaskDirective(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['GET'],
+      path: ['tasks', ANY_SEGMENT, 'directives'],
+      run: (s, ctx, id, tail) => s.handleListTaskDirectives(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'directives', ANY_SEGMENT, 'ack'],
+      run: (s, ctx, id, tail) => s.handleAckTaskDirective(ctx, id, tail[1] ?? '', tail[3] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'handoff'],
+      run: (s, ctx, id, tail) => s.handleHandoffTask(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['POST'],
+      path: ['tasks', ANY_SEGMENT, 'failed-approach'],
+      run: (s, ctx, id, tail) => s.handleRecordFailedApproach(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['GET'],
+      path: ['tasks', ANY_SEGMENT, 'failed-approaches'],
+      run: (s, ctx, id, tail) => s.handleListFailedApproaches(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['GET'],
+      path: ['tasks', ANY_SEGMENT, 'context'],
+      run: (s, ctx, id, tail) => s.handleTaskContext(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['GET'],
+      path: ['tasks', ANY_SEGMENT, 'links'],
+      run: (s, ctx, id, tail) => s.handleGetTaskLinks(ctx, id, tail[1] ?? ''),
+    },
+    {
+      methods: ['PUT', 'POST', 'PATCH'],
+      path: ['tasks', ANY_SEGMENT, 'links'],
+      run: (s, ctx, id, tail) => s.handlePutTaskLinks(ctx, id, tail[1] ?? ''),
+    },
+    { methods: ['POST'], path: ['updates'], run: (s, ctx, id) => s.handlePublishUpdate(ctx, id) },
+    { methods: ['GET'], path: ['events'], run: (s, ctx, id) => s.handlePollEvents(ctx, id) },
+    { methods: ['GET'], path: ['updates'], run: (s, ctx, id) => s.handlePollEvents(ctx, id) },
+  ];
+
   private async routeProject(
     ctx: RequestContext,
     projectId: string,
     tail: string[],
   ): Promise<void> {
-    const { method } = ctx;
     // Agent identity + private DM routes (kernel-native; /api/lan only).
     if (ctx.segments[1] === 'lan' && (tail[0] === 'agents' || tail[0] === 'dm')) {
       await this.handleAgentDmRoute(ctx, projectId, tail);
       return;
     }
-    if (tail.length === 0 && method === 'GET') {
-      this.requireAuth(ctx);
-      sendJson(ctx.res, 200, { project: this.publicProject(this.requireProject(projectId)) });
-      return;
+    const route = LanTeamServer.projectRoutes.find((entry) =>
+      projectRouteMatches(entry, ctx.method, tail),
+    );
+    if (route === undefined) {
+      throw new HttpError(404, { error: 'NOT_FOUND', message: 'Route not found' });
     }
-    if (tail.length === 1 && (tail[0] === 'intent' || tail[0] === 'intents')) {
-      if (method === 'GET') {
-        this.requireAuth(ctx);
-        const project = this.requireProject(projectId);
-        sendJson(ctx.res, 200, { projectId, intent: project.intent });
-        return;
-      }
-      if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
-        await this.handleUpsertIntent(ctx, projectId);
-        return;
-      }
+    await route.run(this, ctx, projectId, tail);
+  }
+
+  private handleGetProject(ctx: RequestContext, projectId: string): void {
+    this.requireAuth(ctx);
+    sendJson(ctx.res, 200, { project: this.publicProject(this.requireProject(projectId)) });
+  }
+
+  private handleGetIntent(ctx: RequestContext, projectId: string): void {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    sendJson(ctx.res, 200, { projectId, intent: project.intent });
+  }
+
+  private handleListProposals(ctx: RequestContext, projectId: string): void {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    sendJson(ctx.res, 200, { proposals: project.proposals, projectId });
+  }
+
+  private handleListClaims(ctx: RequestContext, projectId: string): void {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    sendJson(ctx.res, 200, {
+      claims: project.claims.filter((claim) => this.isClaimActive(claim)),
+      projectId,
+    });
+  }
+
+  private handleGetTask(ctx: RequestContext, projectId: string, taskId: string): void {
+    this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    const task = project.tasks.find((entry) => entry.id === taskId);
+    if (task === undefined) {
+      throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
     }
-    if (tail.length === 1 && tail[0] === 'intent-proposals') {
-      if (method === 'POST') {
-        await this.handleCreateProposal(ctx, projectId);
-        return;
-      }
-      if (method === 'GET') {
-        this.requireAuth(ctx);
-        const project = this.requireProject(projectId);
-        sendJson(ctx.res, 200, { proposals: project.proposals, projectId });
-        return;
-      }
+    this.ensureTaskDefaults(task);
+    sendJson(ctx.res, 200, { ...task, task });
+  }
+
+  private handleListTasks(ctx: RequestContext, projectId: string): void {
+    const principal = this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    for (const task of project.tasks) {
+      this.ensureTaskDefaults(task);
     }
-    // Full-model read routes (authenticated exactly like other LAN routes;
-    // the model content itself is read-only over LAN for every role).
-    if (tail.length === 1 && tail[0] === 'model' && method === 'GET') {
-      await this.handleModelSummary(ctx, projectId);
-      return;
+    const query = this.parseTaskListQuery(ctx.url.searchParams);
+    const matchCtx = this.taskListMatchContext(principal, query);
+    // Filter by status/intent/minPriority first (preserving insertion
+    // order), then suitable/ranked ordering below.
+    let tasks = this.filterTasksByField([...project.tasks], query);
+    tasks = this.filterTasksByState(tasks, query);
+    if (query.suitable && matchCtx !== null) {
+      tasks = tasks.filter((task) => isTaskSuitableForNode(task, matchCtx));
     }
-    if (tail.length === 3 && tail[0] === 'model' && tail[1] === 'outcomes' && method === 'GET') {
-      await this.handleModelOutcome(ctx, projectId, tail[2] ?? '');
-      return;
+    if (query.ranked || query.suitable) {
+      tasks = [...tasks].sort((a, b) => compareTasksByRank(a, b, matchCtx ?? undefined));
     }
-    if (tail.length === 2 && tail[0] === 'model' && tail[1] === 'means' && method === 'GET') {
-      await this.handleModelMeans(ctx, projectId);
-      return;
-    }
-    if (tail.length === 2 && tail[0] === 'model' && tail[1] === 'evidence' && method === 'GET') {
-      await this.handleModelEvidence(ctx, projectId);
-      return;
-    }
-    // Writable model routes: provisional means / cage-match decisions and
-    // structured evidence. The single-process PGLite store serializes and
-    // transaction-wraps every write; governance (worker 403s) is enforced
-    // in the store and mapped to HTTP errors below.
-    if (
-      tail.length === 1 &&
-      (tail[0] === 'means' || tail[0] === 'decisions') &&
-      method === 'POST'
-    ) {
-      await this.handleCreateModelDecision(ctx, projectId);
-      return;
-    }
-    if (
-      tail.length === 2 &&
-      (tail[0] === 'decisions' || tail[0] === 'means') &&
-      (method === 'PATCH' || method === 'PUT')
-    ) {
-      await this.handleUpdateModelDecision(ctx, projectId, tail[1] ?? '');
-      return;
-    }
-    if (tail.length === 1 && tail[0] === 'evidence' && method === 'POST') {
-      await this.handleRecordModelEvidence(ctx, projectId);
-      return;
-    }
-    if (tail.length === 1 && tail[0] === 'claims') {
-      if (method === 'POST') {
-        await this.handleCreateClaim(ctx, projectId);
-        return;
-      }
-      if (method === 'GET') {
-        this.requireAuth(ctx);
-        const project = this.requireProject(projectId);
-        sendJson(ctx.res, 200, {
-          claims: project.claims.filter((claim) => this.isClaimActive(claim)),
-          projectId,
-        });
-        return;
-      }
-    }
-    if (tail.length === 2 && tail[0] === 'claims') {
-      const claimId = tail[1] ?? '';
-      if (method === 'PATCH' || method === 'PUT') {
-        await this.handlePatchClaim(ctx, projectId, claimId);
-        return;
-      }
-      if (method === 'DELETE') {
-        await this.handleDeleteClaim(ctx, projectId, claimId);
-        return;
-      }
-    }
-    if (tail.length === 3 && tail[0] === 'claims' && tail[2] === 'release' && method === 'POST') {
-      await this.handleDeleteClaim(ctx, projectId, tail[1] ?? '');
-      return;
-    }
-    if (tail.length === 2 && tail[0] === 'tasks' && tail[1] === 'claim-next' && method === 'POST') {
-      await this.handleClaimNextTask(ctx, projectId);
-      return;
-    }
-    if (tail.length === 1 && tail[0] === 'tasks') {
-      if (method === 'POST') {
-        await this.handleCreateTask(ctx, projectId);
-        return;
-      }
-      if (method === 'GET') {
-        const principal = this.requireAuth(ctx);
-        const project = this.requireProject(projectId);
-        for (const task of project.tasks) {
-          this.ensureTaskDefaults(task);
-        }
-        const params = ctx.url.searchParams;
-        const isTruthy = (value: string | null): boolean =>
-          value === '1' || (value ?? '').toLowerCase() === 'true';
-        const ranked = isTruthy(params.get('ranked'));
-        const suitable = isTruthy(params.get('suitable'));
-        const staleOnly = isTruthy(params.get('stale'));
-        const unlinkedOnly = isTruthy(params.get('unlinked'));
-        const stalledOnly = isTruthy(params.get('stalled'));
-        const unackedOnly = isTruthy(params.get('unacked'));
-        const noProgressMsParam = params.get('noProgressMs');
-        const unackedMsParam = params.get('unackedMs');
-        const statusParam = params.get('status');
-        const intentParam = params.get('intentId');
-        const minPriorityParam = params.get('minPriority');
-        this.assertBoundedLength(statusParam ?? undefined, 'status', MAX_QUERY_STATUS_LENGTH);
-        this.assertBoundedLength(intentParam ?? undefined, 'intentId', MAX_TASK_INTENT_ID_LENGTH);
-        for (const capParam of [params.get('capabilities'), params.get('capability')]) {
-          this.assertBoundedLength(
-            capParam ?? undefined,
-            'capabilities',
-            MAX_QUERY_CAPABILITIES_LENGTH,
-          );
-        }
-        for (const agentParam of [params.get('agents'), params.get('agent')]) {
-          this.assertBoundedLength(
-            agentParam ?? undefined,
-            'agents',
-            MAX_QUERY_CAPABILITIES_LENGTH,
-          );
-        }
-        let minPriority: number | undefined;
-        if (minPriorityParam !== null && minPriorityParam.trim() !== '') {
-          const parsed = Number(minPriorityParam);
-          if (!Number.isInteger(parsed) || parsed < -MAX_PRIORITY || parsed > MAX_PRIORITY) {
-            throw new HttpError(400, {
-              error: 'VALIDATION_ERROR',
-              message: 'minPriority must be an integer between -1000 and 1000',
-            });
-          }
-          minPriority = parsed;
-        }
-        const capabilitiesParam = params.get('capabilities') ?? params.get('capability');
-        const agentsParam = params.get('agents') ?? params.get('agent');
-        let matchCtx: TaskMatchContext | null = null;
-        if (ranked || suitable) {
-          matchCtx = this.buildTaskMatchContext(principal, {
-            capabilities:
-              capabilitiesParam !== null && capabilitiesParam !== ''
-                ? capabilitiesParam.split(',')
-                : [],
-            agents: agentsParam !== null && agentsParam !== '' ? agentsParam.split(',') : [],
-          });
-        }
-        let tasks: LanTaskRecord[] = [...project.tasks];
-        // Filter by status/intent/minPriority first (preserving insertion
-        // order), then suitable/ranked ordering below.
-        if (statusParam !== null && statusParam !== '') {
-          const wanted = statusParam
-            .split(',')
-            .map((entry) => entry.trim())
-            .filter((entry) => entry !== '');
-          tasks = tasks.filter((task) => wanted.includes(task.status));
-        }
-        const trimmedIntent = intentParam === null ? null : intentParam.trim();
-        if (trimmedIntent !== null && trimmedIntent !== '' && unlinkedOnly) {
-          throw new HttpError(400, {
-            error: 'CONFLICTING_FILTERS',
-            message:
-              'intentId and unlinked=true cannot be combined: intentId selects tasks linked to one intent, while unlinked=true selects tasks with no intent',
-          });
-        }
-        if (trimmedIntent !== null && trimmedIntent !== '') {
-          const wantedIntent = trimmedIntent === 'null' ? null : trimmedIntent;
-          tasks = tasks.filter((task) => {
-            const linked = typeof task.intentId === 'string' ? task.intentId.trim() : null;
-            return (linked === '' ? null : linked) === wantedIntent;
-          });
-        }
-        if (minPriority !== undefined) {
-          tasks = tasks.filter((task) => (task.priority ?? 0) >= (minPriority as number));
-        }
-        if (staleOnly) {
-          tasks = tasks.filter((task) => this.isTaskStale(task));
-        }
-        if (unlinkedOnly) {
-          // Unlinked: no intentId recorded on the task (null, absent, or blank).
-          tasks = tasks.filter((task) => {
-            const linked = task.intentId;
-            return typeof linked !== 'string' || linked.trim() === '';
-          });
-        }
-        if (stalledOnly) {
-          const stallOpts = this.parseStallThresholdParams(noProgressMsParam, unackedMsParam);
-          tasks = tasks.filter(
-            (task) =>
-              assessTaskStall(task, {
-                nowMs: this.nowMs(),
-                staleLease: this.isTaskStale(task),
-                ...stallOpts,
-              }).stalled,
-          );
-        }
-        if (unackedOnly) {
-          tasks = tasks.filter((task) => getUnackedDirectives(task.directives).length > 0);
-        }
-        if (suitable && matchCtx !== null) {
-          tasks = tasks.filter((task) => isTaskSuitableForNode(task, matchCtx as TaskMatchContext));
-        }
-        if (ranked || suitable) {
-          tasks = [...tasks].sort((a, b) => compareTasksByRank(a, b, matchCtx ?? undefined));
-        }
-        const listPayload = { tasks, projectId };
-        const listToken = createHash('sha256')
-          .update(JSON.stringify(listPayload))
-          .digest('hex')
-          .slice(0, 32);
-        const ifNoneMatch =
-          ctx.url.searchParams.get('ifNoneMatch') ??
-          ctx.url.searchParams.get('cacheToken') ??
-          ctx.req.headers['if-none-match'];
-        if (typeof ifNoneMatch === 'string' && ifNoneMatch.replace(/^"|"$/g, '') === listToken) {
-          sendJson(ctx.res, 200, {
-            projectId,
-            tasks: [],
-            unchanged: true,
-            cacheToken: listToken,
-            revision: listToken,
-            count: tasks.length,
-          });
-          return;
-        }
-        sendJson(ctx.res, 200, {
-          ...listPayload,
-          unchanged: false,
-          cacheToken: listToken,
-          revision: listToken,
-        });
-        return;
-      }
-    }
-    if (
-      tail.length === 3 &&
-      tail[0] === 'tasks' &&
-      method === 'POST' &&
-      (tail[2] === 'claim' ||
-        tail[2] === 'complete' ||
-        tail[2] === 'release' ||
-        tail[2] === 'renew' ||
-        tail[2] === 'reclaim')
-    ) {
-      const taskId = tail[1] ?? '';
-      if (tail[2] === 'claim') {
-        await this.handleClaimTask(ctx, projectId, taskId);
-      } else if (tail[2] === 'complete') {
-        await this.handleCompleteTask(ctx, projectId, taskId);
-      } else if (tail[2] === 'release') {
-        await this.handleReleaseTask(ctx, projectId, taskId);
-      } else if (tail[2] === 'renew') {
-        await this.handleRenewTask(ctx, projectId, taskId);
-      } else {
-        await this.handleReclaimTask(ctx, projectId, taskId);
-      }
-      return;
-    }
-    if (tail.length === 2 && tail[0] === 'tasks') {
-      const taskId = tail[1] ?? '';
-      if (method === 'GET') {
-        this.requireAuth(ctx);
-        const project = this.requireProject(projectId);
-        const task = project.tasks.find((entry) => entry.id === taskId);
-        if (task === undefined) {
-          throw new HttpError(404, { error: 'TASK_NOT_FOUND', message: 'Task was not found' });
-        }
-        this.ensureTaskDefaults(task);
-        sendJson(ctx.res, 200, { ...task, task });
-        return;
-      }
-      if (method === 'PATCH' || method === 'PUT') {
-        await this.handlePatchTask(ctx, projectId, taskId);
-        return;
-      }
-    }
-    if (
-      tail.length === 2 &&
-      tail[0] === 'coordination' &&
-      (tail[1] === 'status' || tail[1] === 'stalled') &&
-      method === 'GET'
-    ) {
-      await this.handleProjectCoordinationStatus(ctx, projectId);
-      return;
-    }
-    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'progress' && method === 'POST') {
-      await this.handleTaskProgress(ctx, projectId, tail[1] ?? '');
-      return;
-    }
-    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'directives') {
-      const taskId = tail[1] ?? '';
-      if (method === 'POST') {
-        await this.handleIssueTaskDirective(ctx, projectId, taskId);
-        return;
-      }
-      if (method === 'GET') {
-        await this.handleListTaskDirectives(ctx, projectId, taskId);
-        return;
-      }
-    }
-    if (
-      tail.length === 5 &&
-      tail[0] === 'tasks' &&
-      tail[2] === 'directives' &&
-      tail[4] === 'ack' &&
-      method === 'POST'
-    ) {
-      await this.handleAckTaskDirective(ctx, projectId, tail[1] ?? '', tail[3] ?? '');
-      return;
-    }
-    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'handoff' && method === 'POST') {
-      await this.handleHandoffTask(ctx, projectId, tail[1] ?? '');
-      return;
-    }
-    if (
-      tail.length === 3 &&
-      tail[0] === 'tasks' &&
-      tail[2] === 'failed-approach' &&
-      method === 'POST'
-    ) {
-      await this.handleRecordFailedApproach(ctx, projectId, tail[1] ?? '');
-      return;
-    }
-    if (
-      tail.length === 3 &&
-      tail[0] === 'tasks' &&
-      tail[2] === 'failed-approaches' &&
-      method === 'GET'
-    ) {
-      await this.handleListFailedApproaches(ctx, projectId, tail[1] ?? '');
-      return;
-    }
-    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'context' && method === 'GET') {
-      await this.handleTaskContext(ctx, projectId, tail[1] ?? '');
-      return;
-    }
-    if (tail.length === 3 && tail[0] === 'tasks' && tail[2] === 'links') {
-      const taskId = tail[1] ?? '';
-      if (method === 'GET') {
-        await this.handleGetTaskLinks(ctx, projectId, taskId);
-        return;
-      }
-      if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
-        await this.handlePutTaskLinks(ctx, projectId, taskId);
-        return;
-      }
-    }
-    if (tail.length === 1 && tail[0] === 'updates' && method === 'POST') {
-      await this.handlePublishUpdate(ctx, projectId);
-      return;
-    }
-    if (tail.length === 1 && (tail[0] === 'events' || tail[0] === 'updates') && method === 'GET') {
-      const principal = this.requireAuth(ctx);
-      const project = this.requireProject(projectId);
-      const raw =
-        ctx.url.searchParams.get('sinceSeq') ??
-        ctx.url.searchParams.get('since') ??
-        ctx.url.searchParams.get('cursor') ??
-        '0';
-      const sinceSeq = Number(raw);
-      if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
-        throw new HttpError(400, {
-          error: 'VALIDATION_ERROR',
-          message: 'sinceSeq must be a non-negative integer',
-        });
-      }
-      const waitMsRaw = Number(ctx.url.searchParams.get('waitMs') ?? '0');
-      const waitMs =
-        Number.isFinite(waitMsRaw) && waitMsRaw > 0 ? Math.min(Math.floor(waitMsRaw), 20000) : 0;
-      const limitParam = ctx.url.searchParams.get('limit');
-      const limitRaw = limitParam === null ? null : Number(limitParam);
-      const limit =
-        limitRaw === null
-          ? null
-          : Number.isFinite(limitRaw) && limitRaw > 0
-            ? Math.min(Math.floor(limitRaw), 500)
-            : 200;
-      const taskIdFilters = new Set<string>();
-      for (const key of ['taskId', 'taskIds', 'task']) {
-        for (const value of ctx.url.searchParams.getAll(key)) {
-          for (const part of value.split(',')) {
-            const trimmed = part.trim();
-            if (trimmed) taskIdFilters.add(trimmed);
-          }
-        }
-      }
-      if (taskIdFilters.size > 16) {
-        throw new HttpError(400, {
-          error: 'VALIDATION_ERROR',
-          message: 'taskId filter supports at most 16 task ids',
-        });
-      }
-      const kindFilters = new Set<string>();
-      for (const key of ['kind', 'kinds', 'type', 'types', 'eventType']) {
-        for (const value of ctx.url.searchParams.getAll(key)) {
-          for (const part of value.split(',')) {
-            const trimmed = part.trim().toLowerCase();
-            if (trimmed) kindFilters.add(trimmed);
-          }
-        }
-      }
-      const excludeSelf = ['1', 'true', 'yes'].includes(
-        (ctx.url.searchParams.get('excludeSelf') ?? '').toLowerCase(),
+    this.sendTaskList(ctx, projectId, tasks);
+  }
+
+  private parseTaskListQuery(params: URLSearchParams): TaskListQuery {
+    const isTruthy = (value: string | null): boolean =>
+      value === '1' || (value ?? '').toLowerCase() === 'true';
+    const status = params.get('status');
+    const intentId = params.get('intentId');
+    this.assertBoundedLength(status ?? undefined, 'status', MAX_QUERY_STATUS_LENGTH);
+    this.assertBoundedLength(intentId ?? undefined, 'intentId', MAX_TASK_INTENT_ID_LENGTH);
+    for (const capParam of [params.get('capabilities'), params.get('capability')]) {
+      this.assertBoundedLength(
+        capParam ?? undefined,
+        'capabilities',
+        MAX_QUERY_CAPABILITIES_LENGTH,
       );
-      const excludeNodeIds = new Set<string>();
-      for (const key of ['excludeNodeId', 'excludeNodeIds']) {
-        for (const value of ctx.url.searchParams.getAll(key)) {
-          for (const part of value.split(',')) {
-            const trimmed = part.trim();
-            if (!trimmed) continue;
-            if (trimmed === 'self') excludeNodeIds.add(principal.nodeId);
-            else excludeNodeIds.add(trimmed);
-          }
-        }
-      }
-      // excludeSelf excludes by agent identity, NOT by node. Coordinator and workers
-      // often share one node; node-level exclusion would hide coordinator directives.
-      // Use excludeNodeId explicitly when node-level exclusion is truly wanted.
-      const excludeAgents = new Set<string>();
-      for (const key of ['excludeAgent', 'excludeAgents', 'selfAgent']) {
-        for (const value of ctx.url.searchParams.getAll(key)) {
-          for (const part of value.split(',')) {
-            const trimmed = part.trim();
-            if (trimmed) excludeAgents.add(trimmed);
-          }
-        }
-      }
-      if (excludeSelf) {
-        const selfAgent = (ctx.url.searchParams.get('selfAgent') ?? '').trim();
-        if (selfAgent) excludeAgents.add(selfAgent);
-        // no nodeId exclusion: same node may host coordinator + worker
-      }
+    }
+    for (const agentParam of [params.get('agents'), params.get('agent')]) {
+      this.assertBoundedLength(agentParam ?? undefined, 'agents', MAX_QUERY_CAPABILITIES_LENGTH);
+    }
+    return {
+      ranked: isTruthy(params.get('ranked')),
+      suitable: isTruthy(params.get('suitable')),
+      staleOnly: isTruthy(params.get('stale')),
+      unlinkedOnly: isTruthy(params.get('unlinked')),
+      stalledOnly: isTruthy(params.get('stalled')),
+      unackedOnly: isTruthy(params.get('unacked')),
+      noProgressMs: params.get('noProgressMs'),
+      unackedMs: params.get('unackedMs'),
+      status,
+      intentId,
+      minPriority: parseMinPriorityParam(params.get('minPriority')),
+      capabilities: params.get('capabilities') ?? params.get('capability'),
+      agents: params.get('agents') ?? params.get('agent'),
+    };
+  }
 
-      const eventTaskId = (event: LanEvent): string | null => {
-        const payload = isRecord(event.payload) ? event.payload : null;
-        const candidates = [
-          payload?.taskId,
-          payload?.task_id,
-          payload?.id,
-          isRecord(payload?.task) ? payload.task.id : undefined,
-          isRecord(payload?.task) ? payload.task.taskId : undefined,
-        ];
-        for (const c of candidates) {
-          if (typeof c === 'string' && c.trim()) return c.trim();
-        }
-        return null;
-      };
-      const eventAgentNames = (event: LanEvent): string[] => {
-        const payload = isRecord(event.payload) ? event.payload : null;
-        const out: string[] = [];
-        const candidates = [
-          payload?.agent,
-          payload?.agentId,
-          payload?.assignedAgent,
-          payload?.issuedBy,
-          payload?.acknowledgedBy,
-          payload?.acceptedBy,
-          payload?.fromAgent,
-          payload?.toAgent,
-          payload?.createdBy,
-          isRecord(payload?.task) ? payload.task.assignedAgent : undefined,
-        ];
-        for (const c of candidates) {
-          if (typeof c === 'string' && c.trim()) out.push(c.trim());
-        }
-        return out;
-      };
-      const matchesKind = (event: LanEvent): boolean => {
-        if (kindFilters.size === 0) return true;
-        const type = String(event.type ?? '').toLowerCase();
-        const kind = typeof event.kind === 'string' ? event.kind.toLowerCase() : '';
-        for (const f of kindFilters) {
-          if (f === type || f === kind) return true;
-          if (f === 'directive' && type.startsWith('task_directive')) return true;
-          if (f === 'progress' && type === 'task_progress') return true;
-          if (f === 'handoff' && type.startsWith('task_handoff')) return true;
-          if ((f === 'task_lifecycle' || f === 'task') && type.startsWith('task_')) return true;
-          if (
-            f === 'update' &&
-            (type === 'update' ||
-              kind === 'update' ||
-              kind === 'progress' ||
-              kind === 'milestone' ||
-              kind === 'note')
-          )
-            return true;
-          if (
-            f === 'claim' &&
-            (type.includes('claim') || type === 'claim_created' || type === 'claim_released')
-          )
-            return true;
-          if (type.includes(f) || kind.includes(f)) return true;
-        }
-        return false;
-      };
-      const matches = (event: LanEvent): boolean => {
-        if (event.seq <= sinceSeq) return false;
-        if (
-          excludeNodeIds.size > 0 &&
-          typeof event.nodeId === 'string' &&
-          excludeNodeIds.has(event.nodeId)
-        )
-          return false;
-        if (excludeAgents.size > 0) {
-          const agents = eventAgentNames(event);
-          if (agents.some((a) => excludeAgents.has(a))) return false;
-        }
-        if (taskIdFilters.size > 0) {
-          const tid = eventTaskId(event);
-          if (!tid || !taskIdFilters.has(tid)) return false;
-        }
-        if (!matchesKind(event)) return false;
-        return true;
-      };
+  private taskListMatchContext(
+    principal: Principal,
+    query: TaskListQuery,
+  ): TaskMatchContext | null {
+    if (!query.ranked && !query.suitable) {
+      return null;
+    }
+    const { capabilities, agents } = query;
+    return this.buildTaskMatchContext(principal, {
+      capabilities: capabilities !== null && capabilities !== '' ? capabilities.split(',') : [],
+      agents: agents !== null && agents !== '' ? agents.split(',') : [],
+    });
+  }
 
-      const collect = () => {
-        const selected: LanEvent[] = [];
-        let scannedMaxSeq = sinceSeq;
-        let hasMore = false;
-        const cap = limit ?? Number.POSITIVE_INFINITY;
-        for (const event of project.events) {
-          if (event.seq <= sinceSeq) continue;
-          scannedMaxSeq = Math.max(scannedMaxSeq, event.seq);
-          if (!matches(event)) continue;
-          if (selected.length >= cap) {
-            hasMore = true;
-            // do not advance past unseen matching events
-            scannedMaxSeq = Math.max(sinceSeq, selected[selected.length - 1]?.seq ?? sinceSeq);
-            break;
-          }
-          selected.push(event);
-        }
-        // If we returned some but there may be more matching after last selected, detect hasMore.
-        if (!hasMore && selected.length > 0 && Number.isFinite(cap)) {
-          const lastSelected = selected[selected.length - 1]?.seq ?? sinceSeq;
-          for (const event of project.events) {
-            if (event.seq <= lastSelected) continue;
-            if (matches(event)) {
-              hasMore = true;
-              break;
-            }
-          }
-        }
-        // When no matching events are returned, advance cursor past filtered rows we scanned
-        // ONLY when we scanned to the end of available events (no hasMore) - this avoids re-scanning
-        // filtered rows forever while preserving exclusive cursor semantics.
-        // When limit was omitted (legacy), return all matching events and report hasMore=false.
-        const nextSince =
-          selected.length > 0
-            ? (selected[selected.length - 1]?.seq ?? sinceSeq)
-            : hasMore
-              ? scannedMaxSeq
-              : project.seq;
-        return { selected, hasMore, nextSince };
-      };
+  private filterTasksByField(all: LanTaskRecord[], query: TaskListQuery): LanTaskRecord[] {
+    let tasks = all;
+    if (query.status !== null && query.status !== '') {
+      const wanted = query.status
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '');
+      tasks = tasks.filter((task) => wanted.includes(task.status));
+    }
+    const trimmedIntent = query.intentId === null ? '' : query.intentId.trim();
+    if (trimmedIntent !== '' && query.unlinkedOnly) {
+      throw new HttpError(400, {
+        error: 'CONFLICTING_FILTERS',
+        message:
+          'intentId and unlinked=true cannot be combined: intentId selects tasks linked to one intent, while unlinked=true selects tasks with no intent',
+      });
+    }
+    if (trimmedIntent !== '') {
+      const wantedIntent = trimmedIntent === 'null' ? null : trimmedIntent;
+      tasks = tasks.filter((task) => {
+        const linked = typeof task.intentId === 'string' ? task.intentId.trim() : null;
+        return (linked === '' ? null : linked) === wantedIntent;
+      });
+    }
+    const { minPriority } = query;
+    if (minPriority !== undefined) {
+      tasks = tasks.filter((task) => (task.priority ?? 0) >= minPriority);
+    }
+    return tasks;
+  }
 
-      let collected = collect();
-      let waited = false;
-      if (collected.selected.length === 0 && !collected.hasMore && waitMs > 0) {
-        waited = true;
-        const deadline = Date.now() + waitMs;
-        while (Date.now() < deadline) {
-          const remaining = deadline - Date.now();
-          await this.waitForProjectEvent(Math.min(1000, remaining), ctx.req);
-          if (
-            (ctx.req as unknown as { aborted?: boolean; destroyed?: boolean }).aborted ||
-            (ctx.req as unknown as { destroyed?: boolean }).destroyed
-          )
-            break;
-          collected = collect();
-          if (collected.selected.length > 0 || collected.hasMore) break;
-          // If nothing matched but project advanced, we can continue waiting until deadline
-          // (filtered rows / unrelated events should not wake the caller as a match).
-          // collect() already advances nextSince past scanned filtered rows when none match.
-        }
-        // final collect after wait window
-        collected = collect();
-      }
+  private filterTasksByState(all: LanTaskRecord[], query: TaskListQuery): LanTaskRecord[] {
+    let tasks = all;
+    if (query.staleOnly) {
+      tasks = tasks.filter((task) => this.isTaskStale(task));
+    }
+    if (query.unlinkedOnly) {
+      // Unlinked: no intentId recorded on the task (null, absent, or blank).
+      tasks = tasks.filter((task) => {
+        const linked = task.intentId;
+        return typeof linked !== 'string' || linked.trim() === '';
+      });
+    }
+    if (query.stalledOnly) {
+      const stallOpts = this.parseStallThresholdParams(query.noProgressMs, query.unackedMs);
+      tasks = tasks.filter(
+        (task) =>
+          assessTaskStall(task, {
+            nowMs: this.nowMs(),
+            staleLease: this.isTaskStale(task),
+            ...stallOpts,
+          }).stalled,
+      );
+    }
+    if (query.unackedOnly) {
+      tasks = tasks.filter((task) => getUnackedDirectives(task.directives).length > 0);
+    }
+    return tasks;
+  }
 
-      const nextPollMs = collected.hasMore
-        ? 1000
-        : waited && collected.selected.length === 0
-          ? 0
-          : collected.selected.length === 0
-            ? 15000
-            : 1000;
+  private sendTaskList(ctx: RequestContext, projectId: string, tasks: LanTaskRecord[]): void {
+    const listPayload = { tasks, projectId };
+    const listToken = createHash('sha256')
+      .update(JSON.stringify(listPayload))
+      .digest('hex')
+      .slice(0, 32);
+    const ifNoneMatch =
+      ctx.url.searchParams.get('ifNoneMatch') ??
+      ctx.url.searchParams.get('cacheToken') ??
+      ctx.req.headers['if-none-match'];
+    if (typeof ifNoneMatch === 'string' && ifNoneMatch.replace(/^"|"$/g, '') === listToken) {
       sendJson(ctx.res, 200, {
         projectId,
-        events: collected.selected,
-        updates: collected.selected,
-        sinceSeq,
-        cursor: collected.nextSince,
-        nextSince: collected.nextSince,
-        latestSeq: project.seq,
-        hasMore: collected.hasMore,
-        nextPollMs,
-        waitedMs: waited ? waitMs : 0,
+        tasks: [],
+        unchanged: true,
+        cacheToken: listToken,
+        revision: listToken,
+        count: tasks.length,
       });
       return;
     }
-    throw new HttpError(404, { error: 'NOT_FOUND', message: 'Route not found' });
+    sendJson(ctx.res, 200, {
+      ...listPayload,
+      unchanged: false,
+      cacheToken: listToken,
+      revision: listToken,
+    });
+  }
+
+  private async handlePollEvents(ctx: RequestContext, projectId: string): Promise<void> {
+    const principal = this.requireAuth(ctx);
+    const project = this.requireProject(projectId);
+    const query = parseEventQuery(ctx.url.searchParams, principal);
+    const { sinceSeq, waitMs } = query;
+
+    let collected = collectProjectEvents(project, query);
+    let waited = false;
+    if (collected.selected.length === 0 && !collected.hasMore && waitMs > 0) {
+      waited = true;
+      await this.waitForMatchingEvent(ctx, project, query);
+      // final collect after wait window
+      collected = collectProjectEvents(project, query);
+    }
+
+    sendJson(ctx.res, 200, {
+      projectId,
+      events: collected.selected,
+      updates: collected.selected,
+      sinceSeq,
+      cursor: collected.nextSince,
+      nextSince: collected.nextSince,
+      latestSeq: project.seq,
+      hasMore: collected.hasMore,
+      nextPollMs: suggestedPollDelayMs(collected, waited),
+      waitedMs: waited ? waitMs : 0,
+    });
+  }
+
+  /** Long-poll until an event matches, the client goes away, or waitMs runs out. */
+  private async waitForMatchingEvent(
+    ctx: RequestContext,
+    project: InternalProject,
+    query: EventQuery,
+  ): Promise<void> {
+    const deadline = Date.now() + query.waitMs;
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      await this.waitForProjectEvent(Math.min(1000, remaining), ctx.req);
+      if (
+        (ctx.req as unknown as { aborted?: boolean; destroyed?: boolean }).aborted ||
+        (ctx.req as unknown as { destroyed?: boolean }).destroyed
+      )
+        break;
+      const collected = collectProjectEvents(project, query);
+      if (collected.selected.length > 0 || collected.hasMore) break;
+      // If nothing matched but project advanced, we can continue waiting until deadline
+      // (filtered rows / unrelated events should not wake the caller as a match).
+      // collectProjectEvents() already advances nextSince past scanned filtered rows when none match.
+    }
   }
 
   private async handleModelSummary(ctx: RequestContext, projectId: string): Promise<void> {

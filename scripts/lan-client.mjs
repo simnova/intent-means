@@ -1538,6 +1538,1316 @@ function printTaskContextHuman(context) {
   }
 }
 
+// Each run* function below handles one command. It gets { command, kernel, client, values,
+// booleans, asJson } and prints its own output.
+
+function runAgents({ kernel, asJson }) {
+  const report = detectReport(kernel);
+  if (asJson) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    printAgentsHuman(report);
+  }
+}
+
+function readCapacity(kernel, values) {
+  return kernel.readMachineCapacitySnapshot({
+    ...(typeof values['lock-root'] === 'string' && values['lock-root'].trim() !== ''
+      ? { lockRoot: path.resolve(expandHome(values['lock-root'].trim())) }
+      : {}),
+  });
+}
+
+function parseCapabilitiesFlag(values) {
+  return values.cap !== undefined ? parseCommaList('cap', values.cap) : undefined;
+}
+
+async function runHeartbeatOnce({ kernel, client, values, booleans, asJson }) {
+  const report = detectReport(kernel);
+  const capacity = booleans.has('with-capacity') ? readCapacity(kernel, values) : undefined;
+  const capabilities = parseCapabilitiesFlag(values);
+  const heartbeatOptions = {
+    ...(capacity !== undefined ? { capacity } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
+  };
+  const result =
+    capacity !== undefined || capabilities !== undefined
+      ? await client.heartbeat(report.agents, heartbeatOptions)
+      : await client.heartbeat(report.agents);
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  console.log(`Heartbeat ok at ${sanitizeTerminal(result.serverTime ?? '')}`.trimEnd());
+  if (result.node !== undefined) {
+    printAgentsHuman({ ...report, agents: result.node.agents ?? report.agents });
+  } else {
+    printAgentsHuman(report);
+  }
+}
+
+async function runHeartbeatTickOnce({ kernel, asJson }, makeHeartbeatDeps) {
+  const report = detectReport(kernel);
+  const summary = await kernel.runHeartbeatTick(makeHeartbeatDeps({ agents: report.agents }));
+  if (asJson) {
+    console.log(JSON.stringify(summary, null, 2));
+  } else {
+    printHeartbeatTickHuman(summary, report);
+  }
+  if (!summary.heartbeatOk || summary.failedCount > 0) {
+    process.exitCode = 1;
+  }
+}
+
+async function runHeartbeatLoop({ kernel, asJson }, makeHeartbeatDeps, intervalMs) {
+  const controller = new AbortController();
+  const onInterrupt = () => controller.abort();
+  process.once('SIGINT', onInterrupt);
+  process.once('SIGTERM', onInterrupt);
+  try {
+    const loop = kernel.createHeartbeatLoop(
+      makeHeartbeatDeps({
+        intervalMs,
+        signal: controller.signal,
+        onTick: (summary) => {
+          if (asJson) {
+            console.log(JSON.stringify(summary));
+          } else {
+            printHeartbeatTickHuman(summary);
+          }
+        },
+      }),
+    );
+    const result = await loop;
+    if (result.stoppedByMaxConsecutiveFailures) {
+      process.exitCode = 1;
+      if (!asJson) {
+        console.error('Error: Heartbeat loop stopped after repeated heartbeat failures');
+      }
+    } else if (!asJson) {
+      console.log(`Heartbeat loop stopped after ${result.ticks} tick(s)`);
+    }
+  } finally {
+    process.removeListener('SIGINT', onInterrupt);
+    process.removeListener('SIGTERM', onInterrupt);
+  }
+}
+
+async function runHeartbeat(ctx) {
+  const { kernel, client, values, booleans } = ctx;
+  const renewTasks =
+    values['renew-tasks'] !== undefined ? parseRenewTasksFlag(values['renew-tasks']) : undefined;
+  const intervalMs = parseIntervalMsFlag(values);
+  if (renewTasks === undefined && intervalMs === undefined) {
+    // Default one-shot heartbeat, unchanged.
+    await runHeartbeatOnce(ctx);
+    return;
+  }
+  if (
+    typeof kernel.runHeartbeatTick !== 'function' ||
+    typeof kernel.createHeartbeatLoop !== 'function'
+  ) {
+    throw new Error(
+      'The built kernel does not expose the LAN heartbeat loop helpers. ' +
+        'Build the kernel first: pnpm --filter @intentmeans/kernel build',
+    );
+  }
+  const capabilities = parseCapabilitiesFlag(values);
+  // Extra deps spread last so callers can override the per-tick agent
+  // factory (the one-shot path reuses its already-detected report).
+  const makeHeartbeatDeps = (extra = {}) => ({
+    client,
+    agents: () => detectReport(kernel).agents,
+    ...(booleans.has('with-capacity') ? { getCapacity: () => readCapacity(kernel, values) } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(renewTasks !== undefined ? { activeTasks: renewTasks } : {}),
+    ...extra,
+  });
+  if (intervalMs === undefined) {
+    await runHeartbeatTickOnce(ctx, makeHeartbeatDeps);
+    return;
+  }
+  await runHeartbeatLoop(ctx, makeHeartbeatDeps, intervalMs);
+}
+
+async function runNodes({ client, asJson }) {
+  const nodes = await client.listNodes();
+  if (asJson) {
+    console.log(JSON.stringify({ nodes }, null, 2));
+  } else {
+    printNodesHuman(nodes);
+  }
+}
+
+async function runProjects({ client, asJson }) {
+  const projects = await client.listProjects();
+  if (asJson) {
+    console.log(JSON.stringify({ projects }, null, 2));
+  } else {
+    console.log(`Projects (${projects.length}):`);
+    if (projects.length === 0) {
+      console.log('  (none)');
+    } else {
+      for (const project of projects) {
+        console.log(
+          `  ${sanitizeTerminal(project.id)} (${sanitizeTerminal(project.name)}) latestSeq=${sanitizeTerminal(project.latestSeq ?? project.seq ?? 0)}`,
+        );
+      }
+    }
+  }
+}
+
+async function runOverview({ client, asJson }) {
+  let overview;
+  if (typeof client.getTeamOverview === 'function') {
+    overview = await client.getTeamOverview();
+  } else {
+    const result = await client.request('/api/team/overview');
+    overview = result?.overview ?? result;
+  }
+  if (asJson) {
+    console.log(JSON.stringify({ ...overview, overview }, null, 2));
+  } else {
+    printOverviewHuman(overview);
+  }
+}
+
+// The agent named with --agent, else the default detected one, else undefined.
+function resolveAgentId(kernel, values) {
+  if (values.agent !== undefined && values.agent !== '') {
+    return values.agent;
+  }
+  try {
+    return pickDefaultAgentId(detectReport(kernel));
+  } catch {
+    return undefined;
+  }
+}
+
+async function runClaim({ kernel, client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const branch = requireValue(values, 'branch');
+  const files = parseCommaList('files', requireValue(values, 'files'));
+  const agentId = resolveAgentId(kernel, values);
+  const claim = await client.claim(project, {
+    branch,
+    files,
+    ...(typeof values.worktree === 'string' && values.worktree !== ''
+      ? { worktree: values.worktree }
+      : {}),
+    ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
+    ...(values.ttl !== undefined ? { ttlMs: parsePositiveInteger('ttl-ms', values.ttl) } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...claim, claim }, null, 2));
+  } else {
+    console.log(
+      `Claimed files on ${sanitizeTerminal(project)} branch ${sanitizeTerminal(branch)}:`,
+    );
+    console.log(`  claim: ${sanitizeTerminal(claim.id)}`);
+    console.log(`  agent: ${sanitizeTerminal(claim.agentId ?? agentId ?? '')}`.trimEnd());
+    console.log(`  files: ${claim.files.map((file) => sanitizeTerminal(file)).join(', ')}`);
+    console.log(`  version: ${sanitizeTerminal(claim.version)}`);
+    console.log(`  expires: ${sanitizeTerminal(claim.expiresAt)}`);
+  }
+}
+
+async function runRelease({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const claimId = requireValue(values, 'claim');
+  const version = parseNonNegativeInteger('version', requireValue(values, 'version'));
+  const claim = await client.releaseClaim(project, claimId, version);
+  if (asJson) {
+    console.log(JSON.stringify({ ...claim, claim }, null, 2));
+  } else {
+    console.log(
+      `Released claim ${sanitizeTerminal(claim.id)} on ${sanitizeTerminal(project)} (status ${sanitizeTerminal(claim.status)}, version ${sanitizeTerminal(claim.version)})`,
+    );
+  }
+}
+
+async function runPublish({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const kind = requireValue(values, 'kind');
+  const summary = requireValue(values, 'summary');
+  const event = await client.publishUpdate(project, {
+    kind,
+    summary,
+    ...(values.files !== undefined ? { paths: parseCommaList('files', values.files) } : {}),
+    ...(values.symbols !== undefined ? { symbols: parseCommaList('symbols', values.symbols) } : {}),
+    ...(values.agent !== undefined ? { agentId: values.agent } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...event, event, update: event }, null, 2));
+  } else {
+    console.log(
+      `Published #${sanitizeTerminal(event.seq)} [${sanitizeTerminal(kind)}] on ${sanitizeTerminal(project)}: ${sanitizeTerminal(event.summary ?? summary)}`,
+    );
+  }
+}
+
+// The cursor file to use: --cursor-state when given, else one per node, agent and scope.
+function resolveCursorStatePath(values, config, agentName, scope) {
+  return values['cursor-state']
+    ? path.resolve(expandHome(String(values['cursor-state'])))
+    : cursorStatePath(
+        resolveConfigDir(config.configPath),
+        config.nodeId ?? 'node',
+        agentName,
+        scope,
+      );
+}
+
+// Saved position of an event command (poll, inbox or watch) and where this run starts reading.
+function openEventCursor(command, project, { values, booleans }) {
+  const config = loadConfig(values);
+  const agentName = values.agent ?? config.nodeId ?? 'agent';
+  const scope = cursorScopeKey(project, {
+    command,
+    taskIds: values.task,
+    kinds: values.kind,
+    excludeSelf: booleans.has('exclude-self'),
+    excludeNodeId: values['exclude-node'],
+    excludeAgent: values['exclude-agent'],
+  });
+  const statePath = resolveCursorStatePath(values, config, agentName, scope);
+  const state = readCursorState(statePath) ?? {};
+  const explicitSince =
+    values.since !== undefined ? parseNonNegativeInteger('since', values.since) : undefined;
+  const savedSince = getSavedCursor(state);
+  const full = booleans.has('full');
+  const sinceSeq = explicitSince ?? (full ? 0 : (savedSince ?? 0));
+  return { config, agentName, statePath, state, explicitSince, savedSince, full, sinceSeq };
+}
+
+function parseExcludeFlags({ values, booleans }, agentName) {
+  return {
+    ...(values['exclude-node'] !== undefined
+      ? { excludeNodeId: parseCommaList('exclude-node', values['exclude-node']) }
+      : {}),
+    ...(values['exclude-agent'] !== undefined
+      ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
+      : {}),
+    ...(booleans.has('exclude-self') ? { excludeSelf: true, selfAgent: agentName } : {}),
+  };
+}
+
+function parseOptionalNonNegative(values, name) {
+  return values[name] !== undefined ? parseNonNegativeInteger(name, values[name]) : undefined;
+}
+
+// Wait, limit, task and kind settings shared by inbox and watch.
+function parseListenFlags(values) {
+  const waitMs = parseOptionalNonNegative(values, 'wait-ms') ?? 20000;
+  const limit = parseOptionalNonNegative(values, 'limit') ?? 200;
+  const taskIds =
+    values.task !== undefined ? parseCommaList('task', values.task).slice(0, 16) : undefined;
+  const kinds =
+    values.kind !== undefined
+      ? parseCommaList('kind', values.kind)
+      : ['directive', 'progress', 'handoff', 'task_lifecycle', 'update'];
+  return { waitMs, limit, taskIds, kinds };
+}
+
+function nextSinceOf(result) {
+  if (typeof result.nextSince === 'number') return result.nextSince;
+  return typeof result.cursor === 'number' ? result.cursor : result.latestSeq;
+}
+
+function printPollHuman(project, result, sinceSeq, nextSince) {
+  console.log(
+    `Project ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(sinceSeq)}, cursor=${sanitizeTerminal(nextSince)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
+  );
+  if (result.events.length === 0) {
+    console.log('  (none)');
+    return;
+  }
+  for (const event of result.events) {
+    const kindLabel = sanitizeTerminal(event.kind ?? event.type ?? 'update');
+    // Trusted server-stamped fields come FIRST (seq, type, role,
+    // nodeId) and every interpolated string is sanitized, so a
+    // worker-controlled kind/summary cannot forge a new terminal
+    // line or disguise the origin of an event in poll output.
+    const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
+    const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
+    const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
+    console.log(
+      `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} [kind=${kindLabel}] ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
+    );
+  }
+}
+
+async function runPoll(ctx) {
+  const { client, values, asJson } = ctx;
+  const project = requireValue(values, 'project');
+  const { agentName, statePath, state, savedSince, full, sinceSeq } = openEventCursor(
+    'poll',
+    project,
+    ctx,
+  );
+  const waitMs = parseOptionalNonNegative(values, 'wait-ms');
+  const limit = parseOptionalNonNegative(values, 'limit');
+  const result = await client.pollEvents(project, {
+    sinceSeq,
+    ...(waitMs !== undefined ? { waitMs } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(values.task !== undefined ? { taskId: parseCommaList('task', values.task) } : {}),
+    ...(values.kind !== undefined ? { kind: parseCommaList('kind', values.kind) } : {}),
+    ...parseExcludeFlags(ctx, agentName),
+  });
+  const nextSince = nextSinceOf(result);
+  const output = {
+    ...result,
+    cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: sinceSeq, full },
+  };
+  await deliverAndAdvanceCursor({
+    statePath,
+    state,
+    nextSinceSeq: nextSince,
+    deliver: async () => {
+      if (asJson) {
+        console.log(JSON.stringify(output, null, 2));
+      } else {
+        printPollHuman(project, result, sinceSeq, nextSince);
+      }
+    },
+  });
+}
+
+function printInboxHuman(project, result, sinceSeq, nextSince) {
+  console.log(
+    `Inbox ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(sinceSeq)}, cursor=${sanitizeTerminal(nextSince)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
+  );
+  for (const event of result.events) {
+    const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
+    const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
+    const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
+    console.log(
+      `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
+    );
+  }
+}
+
+async function runInbox(ctx) {
+  const { client, values, asJson } = ctx;
+  const project = requireValue(values, 'project');
+  const { agentName, statePath, state, savedSince, full, sinceSeq } = openEventCursor(
+    'inbox',
+    project,
+    ctx,
+  );
+  const { waitMs, limit, taskIds, kinds } = parseListenFlags(values);
+  const result = await client.pollEvents(project, {
+    sinceSeq,
+    waitMs,
+    limit,
+    ...(taskIds && taskIds.length > 0 ? { taskId: taskIds } : {}),
+    kind: kinds,
+    ...parseExcludeFlags(ctx, agentName),
+  });
+  const nextSince = nextSinceOf(result);
+  const output = {
+    ...result,
+    cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: sinceSeq, full },
+    filter: { taskIds: taskIds ?? null, kinds },
+  };
+  await deliverAndAdvanceCursor({
+    statePath,
+    state,
+    nextSinceSeq: nextSince,
+    deliver: async () => {
+      if (asJson) {
+        console.log(JSON.stringify(output, null, 2));
+      } else {
+        printInboxHuman(project, result, sinceSeq, nextSince);
+      }
+    },
+  });
+}
+
+function isLockHolderAlive(lockPath) {
+  try {
+    const holder = Number(readFileSync(lockPath, 'utf8').trim());
+    if (!Number.isInteger(holder) || holder <= 0) return false;
+    process.kill(holder, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Single-flight lock per node+agent+project+scope so detached watchers do not duplicate.
+function acquireWatchLock(lockPath) {
+  mkdirSync(path.dirname(lockPath), { recursive: true });
+  try {
+    if (existsSync(lockPath) && !isLockHolderAlive(lockPath)) {
+      rmSync(lockPath, { force: true });
+    }
+    const fd = openSync(lockPath, 'wx');
+    writeSync(fd, String(process.pid));
+    closeSync(fd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function releaseLockOnExit(lockPath) {
+  const releaseLock = () => {
+    try {
+      rmSync(lockPath, { force: true });
+    } catch {}
+  };
+  process.once('exit', releaseLock);
+  process.once('SIGINT', () => {
+    releaseLock();
+    process.exit(130);
+  });
+  process.once('SIGTERM', () => {
+    releaseLock();
+    process.exit(143);
+  });
+}
+
+function isAddressedToUs(event, agentName, nodeId) {
+  const p = event?.payload && typeof event.payload === 'object' ? event.payload : {};
+  if (String(event?.type ?? '').startsWith('task_handoff')) {
+    const targetAgent = p.toAgent ?? p.targetAgent ?? null;
+    const targetNode = p.toNodeId ?? p.targetNodeId ?? p.targetNode ?? null;
+    if (targetAgent && String(targetAgent) !== String(agentName)) return false;
+    if (targetNode && nodeId && String(targetNode) !== String(nodeId)) return false;
+  }
+  return true;
+}
+
+// Silent seed/baseline on first run for broad watches: do not replay old history.
+// Targeted task watches start from 0 so directives issued before the watch are visible.
+async function seedWatchCursor({ client, booleans }, watch) {
+  const { project, taskIds, statePath } = watch;
+  const isFirstRun = watch.explicitSince === undefined && watch.savedSince === null;
+  if (!isFirstRun || watch.full || (taskIds && taskIds.length > 0)) {
+    return;
+  }
+  const seed = await client.pollEvents(project, { sinceSeq: 0, waitMs: 0, limit: 1 });
+  watch.sinceSeq = typeof seed.latestSeq === 'number' ? seed.latestSeq : 0;
+  watch.state = {
+    ...(watch.state || {}),
+    sinceSeq: watch.sinceSeq,
+    seededAt: new Date().toISOString(),
+  };
+  writeCursorState(statePath, watch.state);
+  if (!booleans.has('quiet')) {
+    console.error(`watch seeded cursor for ${project} at ${watch.sinceSeq} (silent baseline)`);
+  }
+}
+
+// One long poll. Returns null after a transient error, once the back-off wait is over.
+async function pollWatchOnce(ctx, watch) {
+  const { client, booleans } = ctx;
+  const { project, sinceSeq, waitMs, limit, taskIds, kinds, agentName } = watch;
+  try {
+    return await client.pollEvents(project, {
+      sinceSeq,
+      waitMs,
+      limit,
+      ...(taskIds && taskIds.length > 0 ? { taskId: taskIds } : {}),
+      kind: kinds,
+      ...parseExcludeFlags(ctx, agentName),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // stop on auth errors; back off on transient
+    if (/\b(401|403)\b/.test(msg) || /UNAUTHORIZED|FORBIDDEN/i.test(msg)) {
+      throw err;
+    }
+    if (!booleans.has('quiet')) console.error(`watch transient error, backing off: ${msg}`);
+    await new Promise((r) => setTimeout(r, 5000));
+    return null;
+  }
+}
+
+function printWatchRound({ booleans, asJson }, watch, { result, relevantEvents, nextSince }) {
+  const hadEvents = relevantEvents.length > 0;
+  if (!hadEvents && booleans.has('quiet')) return;
+  if (asJson) {
+    const output = {
+      ...result,
+      events: relevantEvents,
+      cursorState: { path: watch.statePath, usedSinceSeq: watch.sinceSeq, nextSince },
+    };
+    console.log(JSON.stringify(output));
+    return;
+  }
+  if (!hadEvents) return;
+  console.log(
+    `WATCH ${sanitizeTerminal(watch.project)}: ${relevantEvents.length} event(s) cursor=${sanitizeTerminal(nextSince)}`,
+  );
+  for (const event of relevantEvents) {
+    console.log(
+      `#${sanitizeTerminal(event.seq)} type=${sanitizeTerminal(event.type ?? 'unknown')} nodeId=${sanitizeTerminal(event.nodeId ?? 'unknown')} ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
+    );
+  }
+}
+
+// Detached watcher mode: long-poll until a relevant event arrives, then print and exit.
+// --interval-ms > 0 keeps watching (streaming). Default is one-shot wake.
+async function watchLoop(ctx, watch) {
+  const { statePath, intervalMs, agentName, config } = watch;
+  while (true) {
+    const result = await pollWatchOnce(ctx, watch);
+    if (result === null) continue;
+    const nextSince = nextSinceOf(result);
+    const relevantEvents = (result.events ?? []).filter((event) =>
+      isAddressedToUs(event, agentName, config.nodeId),
+    );
+    // Persist cursor only after delivery.
+    await deliverAndAdvanceCursor({
+      statePath,
+      state: watch.state,
+      nextSinceSeq: nextSince,
+      deliver: async () => printWatchRound(ctx, watch, { result, relevantEvents, nextSince }),
+    });
+    watch.state = readCursorState(statePath) ?? watch.state;
+    watch.sinceSeq = nextSince;
+    if (relevantEvents.length > 0 && intervalMs <= 0) return; // one-shot wake
+    if (intervalMs > 0) {
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    // if one-shot and no events, loop (long poll already waited server-side)
+  }
+}
+
+async function runWatch(ctx) {
+  const { values, asJson } = ctx;
+  const project = requireValue(values, 'project');
+  // The loop updates sinceSeq and state.
+  const watch = {
+    project,
+    ...openEventCursor('watch', project, ctx),
+    ...parseListenFlags(values),
+    intervalMs: parseOptionalNonNegative(values, 'interval-ms') ?? 0,
+  };
+  const lockPath = `${watch.statePath}.lock`;
+  if (!acquireWatchLock(lockPath)) {
+    const locked = {
+      projectId: project,
+      locked: true,
+      lockPath,
+      message: 'watch already running for this scope',
+    };
+    if (asJson) console.log(JSON.stringify(locked));
+    else console.log('watch: already running (' + lockPath + ')');
+    return;
+  }
+  releaseLockOnExit(lockPath);
+  await seedWatchCursor(ctx, watch);
+  await watchLoop(ctx, watch);
+}
+
+async function runProposeIntent({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const title = requireValue(values, 'title');
+  const rationale = requireValue(values, 'rationale');
+  const proposal = await client.proposeIntent(project, {
+    title,
+    rationale,
+    content: rationale,
+    ...(values.agent !== undefined ? { agentId: values.agent } : {}),
+    ...(values['proposal-kind'] !== undefined ? { proposalKind: values['proposal-kind'] } : {}),
+    ...(values['target-decision'] !== undefined
+      ? { targetDecisionId: values['target-decision'] }
+      : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...proposal, proposal }, null, 2));
+  } else {
+    console.log(
+      `Proposal ${sanitizeTerminal(proposal.id)} on ${sanitizeTerminal(project)} is ${sanitizeTerminal(proposal.status)}: ${sanitizeTerminal(proposal.title ?? title)}`,
+    );
+  }
+}
+
+function parseTaskListOptions(values, booleans) {
+  return {
+    ...(values.status !== undefined ? { status: values.status } : {}),
+    ...(values.intent !== undefined && String(values.intent).trim() !== ''
+      ? { intentId: String(values.intent).trim() }
+      : {}),
+    ...(values.minPriority !== undefined
+      ? { minPriority: parseInteger('min-priority', values.minPriority) }
+      : {}),
+    ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
+    ...(values.agent !== undefined ? { agentId: values.agent } : {}),
+    ...(booleans.has('stale') ? { stale: true } : {}),
+    ...(booleans.has('unlinked') ? { unlinked: true } : {}),
+    ...(booleans.has('stalled') ? { stalled: true } : {}),
+    ...(booleans.has('unacked') ? { unacked: true } : {}),
+    ...(values['no-progress-ms'] !== undefined
+      ? { noProgressMs: parsePositiveInteger('no-progress-ms', values['no-progress-ms']) }
+      : {}),
+    ...(values['unacked-ms'] !== undefined
+      ? { unackedMs: parsePositiveInteger('unacked-ms', values['unacked-ms']) }
+      : {}),
+  };
+}
+
+// Build query manually to support cacheToken passthrough.
+function buildTaskListParams(options, { values, booleans }) {
+  const params = new URLSearchParams();
+  const setIfDefined = (name, value) => {
+    if (value !== undefined) params.set(name, String(value));
+  };
+  setIfDefined('status', options.status);
+  setIfDefined('intentId', options.intentId);
+  setIfDefined('minPriority', options.minPriority);
+  if (booleans.has('ranked') || booleans.has('suitable')) params.set('ranked', '1');
+  if (booleans.has('suitable')) params.set('suitable', '1');
+  for (const name of ['stale', 'unlinked', 'stalled', 'unacked']) {
+    if (options[name] === true) params.set(name, 'true');
+  }
+  setIfDefined('noProgressMs', options.noProgressMs);
+  setIfDefined('unackedMs', options.unackedMs);
+  if (options.capabilities) params.set('capabilities', parseCommaList('cap', values.cap).join(','));
+  if (options.agentId) params.set('agents', String(options.agentId));
+  return params;
+}
+
+function cacheTokenOf(result) {
+  if (typeof result?.cacheToken === 'string') return result.cacheToken;
+  return typeof result?.revision === 'string' ? result.revision : null;
+}
+
+function taskListOrderLabel(booleans) {
+  if (booleans.has('suitable')) return 'suitable';
+  return booleans.has('ranked') ? 'ranked' : '';
+}
+
+function rejectIntentWithUnlinked(values, booleans) {
+  if (
+    booleans.has('unlinked') &&
+    values.intent !== undefined &&
+    String(values.intent).trim() !== ''
+  ) {
+    throw new UsageError(
+      'tasks --intent <id> and --unlinked cannot be combined: --intent selects tasks linked to one intent, while --unlinked selects tasks with no intent',
+    );
+  }
+}
+
+async function runTasks(ctx) {
+  const { client, values, booleans, asJson } = ctx;
+  const project = requireValue(values, 'project');
+  rejectIntentWithUnlinked(values, booleans);
+  const config = loadConfig(values);
+  const agentName = values.agent ?? config.nodeId ?? 'agent';
+  const options = parseTaskListOptions(values, booleans);
+  const scope = cursorScopeKey(project, {
+    command: 'tasks',
+    taskIds: undefined,
+    kinds: values.status ?? taskListOrderLabel(booleans),
+    excludeSelf: false,
+    excludeNodeId: undefined,
+    excludeAgent: undefined,
+  });
+  const statePath = resolveCursorStatePath(values, config, agentName, `${scope}__tasks`);
+  const state = readCursorState(statePath) ?? {};
+  const cacheKey = `tasks:${project}:${JSON.stringify(options)}:${booleans.has('suitable') ? 's' : ''}:${booleans.has('ranked') ? 'r' : ''}`;
+  const savedToken = getSavedCacheToken(state, cacheKey);
+  const params = buildTaskListParams(options, ctx);
+  // Backward compatible by default: existing callers always get the full list.
+  // Opt in to the unchanged short-circuit with --cached.
+  const useCached = booleans.has('cached') && !booleans.has('full');
+  if (useCached && savedToken) params.set('cacheToken', savedToken);
+  const result = await client.request(
+    `/api/lan/projects/${encodeURIComponent(project)}/tasks${params.toString() ? `?${params.toString()}` : ''}`,
+  );
+  const nextToken = cacheTokenOf(result);
+  const nextState = nextToken ? withSavedCacheToken(state, cacheKey, nextToken) : state;
+  const tasks = Array.isArray(result?.tasks) ? result.tasks : [];
+  const printTaskList = async () => {
+    if (asJson) {
+      const cursorState = {
+        path: statePath,
+        cacheKey,
+        usedCacheToken: useCached ? savedToken : null,
+      };
+      console.log(JSON.stringify({ ...result, tasks, projectId: project, cursorState }, null, 2));
+    } else if (result?.unchanged === true) {
+      console.log(
+        `Tasks ${sanitizeTerminal(project)}: unchanged (cacheToken ${sanitizeTerminal(String(result.cacheToken ?? ''))}). Use --full for a full read.`,
+      );
+    } else {
+      printTasksHuman(tasks, project);
+    }
+  };
+  await deliverAndSaveState({ statePath, state: nextState, deliver: printTaskList });
+}
+
+// --status wins, then --hold, then --deferred.
+function resolveNewTaskStatus(values, booleans) {
+  if (values.status !== undefined && values.status.trim() !== '') return values.status.trim();
+  if (booleans.has('hold')) return 'hold';
+  return booleans.has('deferred') ? 'deferred' : undefined;
+}
+
+async function runTaskCreate({ client, values, booleans, asJson }) {
+  const project = requireValue(values, 'project');
+  const title = requireValue(values, 'title');
+  const description = resolveDescriptionOption(values);
+  if (values.intent === undefined || values.intent.trim() === '') {
+    console.error(
+      'Warning: task-create omitted --intent, so this task will have intentId null. Pass --intent <intentId> to link it to a parent intent, or link it later with task-update --project <project> --task <taskId> --intent <intentId>.',
+    );
+  }
+  const status = resolveNewTaskStatus(values, booleans);
+  const task = await client.createTask(project, {
+    title,
+    ...(values.intent !== undefined ? { intentId: values.intent } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(values.priority !== undefined
+      ? { priority: parseInteger('priority', values.priority) }
+      : {}),
+    ...(values['require-cap'] !== undefined
+      ? { requiredCapabilities: parseCommaList('require-cap', values['require-cap']) }
+      : {}),
+    ...(values['require-agent'] !== undefined ? { requiredAgent: values['require-agent'] } : {}),
+    ...(values['prefer-agent'] !== undefined ? { preferredAgent: values['prefer-agent'] } : {}),
+    ...(values.files !== undefined ? { filesHint: parseCommaList('files', values.files) } : {}),
+    ...(description !== undefined ? { description } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...task, task }, null, 2));
+  } else {
+    printTaskHuman(task, 'Created task');
+  }
+}
+
+async function runTaskClaimNext({ kernel, client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const agentId = resolveAgentId(kernel, values);
+  const leaseMs = parseLeaseMsFlag(values);
+  const result = await client.claimNextTask(project, {
+    ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
+    ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
+    ...(values.intent !== undefined ? { intentId: values.intent } : {}),
+    ...(values.minPriority !== undefined
+      ? { minPriority: parseInteger('min-priority', values.minPriority) }
+      : {}),
+    ...(leaseMs !== undefined ? { leaseMs } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else if (result.claimed && result.task) {
+    printTaskHuman(result.task, 'Claimed task');
+  } else {
+    console.log(`No suitable task available on ${sanitizeTerminal(project)}`);
+  }
+}
+
+async function runTaskClaim({ kernel, client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  const agentId = resolveAgentId(kernel, values);
+  const leaseMs = parseLeaseMsFlag(values);
+  const task = await client.claimTask(project, taskId, {
+    ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
+    ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
+    ...(leaseMs !== undefined ? { leaseMs } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...task, task }, null, 2));
+  } else {
+    printTaskHuman(task, 'Claimed task');
+  }
+}
+
+// The version given with --expected-version, else the task's current one.
+async function resolveExpectedTaskVersion(client, values, project, taskId) {
+  if (values.version !== undefined) {
+    return parsePositiveInteger('expected-version', values.version);
+  }
+  const context = await client.getTaskContext(project, taskId, { full: true });
+  const taskRecord =
+    context.task !== null && typeof context.task === 'object' ? context.task : context;
+  const expectedVersion = taskRecord.version;
+  if (typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion)) {
+    throw new Error('Could not read the current task version; pass --expected-version <n>');
+  }
+  return expectedVersion;
+}
+
+function printUpdatedTaskHuman(task, { intent, status, description }) {
+  printTaskHuman(task, 'Updated task');
+  if (intent !== undefined) {
+    console.log(`  intentId: ${sanitizeTerminal(task.intentId ?? '')}`);
+  }
+  if (status !== undefined) {
+    console.log(`  status: ${sanitizeTerminal(task.status ?? status)}`);
+  }
+  if (description !== undefined) {
+    console.log(`  description: ${sanitizeTerminal(task.description ?? description)}`);
+  }
+}
+
+function nonBlank(value) {
+  return value !== undefined && value.trim() !== '' ? value : undefined;
+}
+
+async function runTaskUpdate({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  const description = resolveDescriptionOption(values);
+  const intent = nonBlank(values.intent);
+  const status = nonBlank(values.status)?.trim();
+  if (intent === undefined && description === undefined && status === undefined) {
+    throw new UsageError(
+      'Missing required option: --intent <intentId>, --status <status>, or --description <d> / --description-file <path>',
+    );
+  }
+  const expectedVersion = await resolveExpectedTaskVersion(client, values, project, taskId);
+  const task = await client.updateTask(project, taskId, {
+    ...(intent !== undefined ? { intentId: intent } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(description !== undefined ? { description } : {}),
+    expectedVersion,
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...task, task }, null, 2));
+  } else {
+    printUpdatedTaskHuman(task, { intent, status, description });
+  }
+}
+
+// Handles both task-defer and task-hold.
+async function runTaskDefer({ command, client, values, booleans, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  const targetStatus = command === 'task-hold' || booleans.has('hold') ? 'hold' : 'deferred';
+  const reason = resolveTextFileOption(values, {
+    inlineKey: 'reason',
+    inlineFlag: 'reason',
+    fileFlag: 'reason-file',
+    label: 'reason',
+    maxLength: MAX_TASK_SUMMARY_LENGTH,
+  });
+  const expectedVersion = await resolveExpectedTaskVersion(client, values, project, taskId);
+  const task = await client.updateTask(project, taskId, {
+    status: targetStatus,
+    ...(reason !== undefined ? { resultSummary: reason } : {}),
+    expectedVersion,
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...task, task }, null, 2));
+  } else {
+    printTaskHuman(task, targetStatus === 'hold' ? 'Held task' : 'Deferred task');
+  }
+}
+
+async function runTaskComplete({ client, values, booleans, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  const summary = resolveTextFileOption(values, {
+    inlineKey: 'summary',
+    inlineFlag: 'summary',
+    fileFlag: 'summary-file',
+    label: 'summary',
+    maxLength: MAX_TASK_SUMMARY_LENGTH,
+  });
+  const task = await client.completeTask(project, taskId, {
+    ...(summary !== undefined ? { summary, resultSummary: summary } : {}),
+    ...(booleans.has('failed') ? { status: 'failed' } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...task, task }, null, 2));
+  } else {
+    printTaskHuman(task, booleans.has('failed') ? 'Failed task' : 'Completed task');
+  }
+}
+
+async function runTaskRelease({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  const reason = resolveTextFileOption(values, {
+    inlineKey: 'reason',
+    inlineFlag: 'reason',
+    fileFlag: 'reason-file',
+    label: 'reason',
+    maxLength: MAX_TASK_SUMMARY_LENGTH,
+  });
+  const task = await client.releaseTask(project, taskId, {
+    ...(reason !== undefined ? { reason } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...task, task }, null, 2));
+  } else {
+    printTaskHuman(task, 'Released task');
+  }
+}
+
+async function runTaskRenew({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  const leaseMs = parseLeaseMsFlag(values);
+  const task = await client.renewTask(project, taskId, {
+    ...(leaseMs !== undefined ? { leaseMs } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...task, task }, null, 2));
+  } else {
+    printTaskHuman(task, 'Renewed task');
+  }
+}
+
+async function runTaskReclaim({ kernel, client, values, booleans, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  const release = booleans.has('release');
+  const agentId = release ? values.agent : resolveAgentId(kernel, values);
+  const leaseMs = parseLeaseMsFlag(values);
+  const task = await client.reclaimTask(project, taskId, {
+    ...(release ? { release: true } : {}),
+    ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
+    ...(leaseMs !== undefined ? { leaseMs } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify({ ...task, task }, null, 2));
+  } else {
+    printTaskHuman(task, release ? 'Released stale task' : 'Reclaimed task');
+  }
+}
+
+async function runModel({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const result = await client.getModel(project);
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    printModelHuman(result);
+  }
+}
+
+async function runOutcome({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const outcomeId = requireValue(values, 'outcome');
+  const result = await client.getModelOutcome(project, outcomeId);
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    printOutcomeHuman(result);
+  }
+}
+
+async function runMeans({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const result = await client.getModelMeans(project);
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    printMeansHuman(result);
+  }
+}
+
+async function runEvidence({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const result = await client.getModelEvidence(project, {
+    ...(values['target-type'] !== undefined ? { targetType: values['target-type'] } : {}),
+    ...(values['target-id'] !== undefined ? { targetId: values['target-id'] } : {}),
+  });
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    const rows = Array.isArray(result.evidence) ? result.evidence : [];
+    console.log(`Evidence on ${sanitizeTerminal(project)} (${rows.length}):`);
+    for (const row of rows) {
+      console.log(
+        `  ${sanitizeTerminal(row.id)} [${sanitizeTerminal(row.result ?? '')}] ${sanitizeTerminal(row.targetType ?? '')}:${sanitizeTerminal(row.targetId ?? '')} ${sanitizeTerminal(row.uri ?? '')}`,
+      );
+    }
+  }
+}
+
+async function runTaskContext({ client, values, booleans, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  const config = loadConfig(values);
+  const agentName = values.agent ?? config.nodeId ?? 'agent';
+  const statePath = resolveCursorStatePath(
+    values,
+    config,
+    agentName,
+    `${project}__taskctx__${taskId}`,
+  );
+  const state = readCursorState(statePath) ?? {};
+  const cacheKey = `task-context:${taskId}`;
+  const savedToken = getSavedCacheToken(state, cacheKey);
+  const full = booleans.has('full');
+  const result = await client.getTaskContext(
+    project,
+    taskId,
+    full ? { full: true } : { cacheToken: savedToken ?? undefined },
+  );
+  const nextToken = cacheTokenOf(result);
+  const nextState = nextToken ? withSavedCacheToken(state, cacheKey, nextToken) : state;
+  const printContext = async () => {
+    if (asJson) {
+      const cursorState = {
+        path: statePath,
+        cacheKey,
+        usedCacheToken: full ? null : savedToken,
+        full,
+      };
+      console.log(JSON.stringify({ ...result, cursorState }, null, 2));
+    } else if (result.unchanged === true) {
+      console.log(
+        `Task ${sanitizeTerminal(taskId)} context unchanged (cacheToken ${sanitizeTerminal(String(result.cacheToken ?? ''))}). Use --full for a full read.`,
+      );
+    } else {
+      printTaskContextHuman(result);
+    }
+  };
+  await deliverAndSaveState({ statePath, state: nextState, deliver: printContext });
+}
+
+// Handles both decision-create and means-create.
+async function runDecisionCreate({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const outcome = requireValue(values, 'outcome');
+  const question = requireValue(values, 'question');
+  const body = {
+    outcomeId: outcome,
+    question,
+    ...(values['decision-id'] !== undefined ? { id: values['decision-id'] } : {}),
+    ...(values.surface !== undefined ? { surface: values.surface } : {}),
+    ...(values.status !== undefined ? { status: values.status } : {}),
+    ...(values.contenders !== undefined
+      ? { contenders: parseJsonArrayFlag('contenders', values.contenders) }
+      : {}),
+    ...(values.provisional !== undefined ? { provisionalContenderId: values.provisional } : {}),
+    ...(values.constraints !== undefined
+      ? { constraintIds: parseCommaList('constraints', values.constraints) }
+      : {}),
+    ...(values.triggers !== undefined
+      ? { triggers: parseCommaList('triggers', values.triggers) }
+      : {}),
+    ...(values['external-ref'] !== undefined ? { externalRef: values['external-ref'] } : {}),
+    ...(values['max-rounds'] !== undefined
+      ? { budget: { max_rounds: parsePositiveInteger('max-rounds', values['max-rounds']) } }
+      : {}),
+    ...(values.task !== undefined ? { taskId: values.task } : {}),
+  };
+  const decision =
+    typeof client.createDecision === 'function'
+      ? await client.createDecision(project, body)
+      : (
+          await client.request(`/api/lan/projects/${encodeURIComponent(project)}/decisions`, {
+            method: 'POST',
+            body,
+          })
+        ).decision;
+  if (asJson) {
+    console.log(JSON.stringify({ ...decision, decision }, null, 2));
+  } else {
+    printDecisionHuman(decision, 'Created decision');
+  }
+}
+
+// Handles both decision-update and means-update.
+async function runDecisionUpdate({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const decisionId = values['decision-id'] ?? values.decisions;
+  if (decisionId === undefined || decisionId === '') {
+    throw new UsageError('Missing required option: --decision');
+  }
+  const expectedVersion = parsePositiveInteger('expected-version', requireValue(values, 'version'));
+  const body = {
+    expectedVersion,
+    ...(values.question !== undefined ? { question: values.question } : {}),
+    ...(values.status !== undefined ? { status: values.status } : {}),
+    ...(values.surface !== undefined ? { surface: values.surface } : {}),
+    ...(values.contenders !== undefined
+      ? { contenders: parseJsonArrayFlag('contenders', values.contenders) }
+      : {}),
+    ...(values.provisional !== undefined ? { provisionalContenderId: values.provisional } : {}),
+    ...(values.constraints !== undefined
+      ? { constraintIds: parseCommaList('constraints', values.constraints) }
+      : {}),
+    ...(values.triggers !== undefined
+      ? { triggers: parseCommaList('triggers', values.triggers) }
+      : {}),
+    ...(values['external-ref'] !== undefined ? { externalRef: values['external-ref'] } : {}),
+    ...(values['max-rounds'] !== undefined
+      ? { budget: { max_rounds: parsePositiveInteger('max-rounds', values['max-rounds']) } }
+      : {}),
+    ...(values.task !== undefined ? { taskId: values.task } : {}),
+  };
+  const decision =
+    typeof client.updateDecision === 'function'
+      ? await client.updateDecision(project, decisionId, body)
+      : (
+          await client.request(
+            `/api/lan/projects/${encodeURIComponent(project)}/decisions/${encodeURIComponent(decisionId)}`,
+            { method: 'PATCH', body },
+          )
+        ).decision;
+  if (asJson) {
+    console.log(JSON.stringify({ ...decision, decision }, null, 2));
+  } else {
+    printDecisionHuman(decision, 'Updated decision');
+  }
+}
+
+async function runEvidenceRecord({ client, values, asJson }) {
+  const project = requireValue(values, 'project');
+  const targetType = requireValue(values, 'target-type');
+  const targetId = requireValue(values, 'target-id');
+  const kind = requireValue(values, 'kind');
+  const result = requireValue(values, 'result');
+  const uri = requireValue(values, 'uri');
+  const body = {
+    targetType,
+    targetId,
+    kind,
+    result,
+    uri,
+    ...(values.metrics !== undefined
+      ? { metrics: parseJsonObjectFlag('metrics', values.metrics) }
+      : {}),
+    ...(values['head-sha'] !== undefined ? { headSha: values['head-sha'] } : {}),
+    ...(values.repo !== undefined ? { repoFullName: values.repo } : {}),
+    ...(values['review-surface'] !== undefined ? { reviewSurface: values['review-surface'] } : {}),
+    ...(values['env-tier'] !== undefined ? { environmentTier: values['env-tier'] } : {}),
+    ...(values.task !== undefined ? { taskId: values.task } : {}),
+  };
+  const evidence =
+    typeof client.recordEvidence === 'function'
+      ? await client.recordEvidence(project, body)
+      : (
+          await client.request(`/api/lan/projects/${encodeURIComponent(project)}/evidence`, {
+            method: 'POST',
+            body,
+          })
+        ).evidence;
+  if (asJson) {
+    console.log(JSON.stringify({ ...evidence, evidence }, null, 2));
+  } else {
+    printEvidenceHuman(evidence, 'Recorded evidence');
+  }
+}
+
+function requireAnyLinkFlag(values) {
+  const hasAnyLinkFlag = [
+    values.outcomes,
+    values.decisions,
+    values.means,
+    values.evidence,
+    values.prs,
+    values.code,
+    values.intent,
+  ].some((value) => value !== undefined);
+  if (!hasAnyLinkFlag) {
+    throw new UsageError(
+      'task-link requires at least one of --outcomes, --decisions, --means, --evidence, --prs, --code, --intent',
+    );
+  }
+}
+
+function resolveLinkMode(values, booleans) {
+  if (booleans.has('merge') && booleans.has('replace')) {
+    throw new UsageError('task-link: pass only one of --merge or --replace');
+  }
+  const mode =
+    values.mode ??
+    (booleans.has('merge') ? 'merge' : booleans.has('replace') ? 'replace' : undefined);
+  if (mode !== undefined && mode !== 'merge' && mode !== 'replace') {
+    throw new UsageError('Invalid --mode: expected "merge" or "replace"');
+  }
+  return mode;
+}
+
+function buildLinkInput(values, mode) {
+  return {
+    ...(values.outcomes !== undefined
+      ? { outcomeIds: parseCommaList('outcomes', values.outcomes) }
+      : {}),
+    ...(values.decisions !== undefined
+      ? { decisionIds: parseCommaList('decisions', values.decisions) }
+      : {}),
+    ...(values.means !== undefined ? { meansKeys: parseCommaList('means', values.means) } : {}),
+    ...(values.evidence !== undefined
+      ? { evidenceIds: parseCommaList('evidence', values.evidence) }
+      : {}),
+    ...(values.prs !== undefined ? { pullRequests: parseCommaList('prs', values.prs) } : {}),
+    ...(values.code !== undefined ? { codePaths: parseCommaList('code', values.code) } : {}),
+    ...(values.intent !== undefined ? { intentLabel: values.intent } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+  };
+}
+
+function printLinksHuman(links, project, taskId) {
+  const list = (items) => (items ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-';
+  console.log(
+    `Linked task ${sanitizeTerminal(taskId)} on ${sanitizeTerminal(project)} (version ${sanitizeTerminal(links.version)})`,
+  );
+  console.log(
+    `  outcomes=${list(links.outcomeIds)} decisions=${list(links.decisionIds)} means=${list(links.meansKeys)} evidence=${list(links.evidenceIds)} prs=${list(links.pullRequests)} code=${list(links.codePaths)}`,
+  );
+}
+
+async function runTaskLink({ client, values, booleans, asJson }) {
+  const project = requireValue(values, 'project');
+  const taskId = requireValue(values, 'task');
+  requireAnyLinkFlag(values);
+  const mode = resolveLinkMode(values, booleans);
+  const linkInput = buildLinkInput(values, mode);
+  // Backward compatible default: PUT per-field replace. --merge uses
+  // PATCH so existing outcome/decision/evidence links are preserved.
+  const links =
+    mode === 'merge' && typeof client.patchTaskLinks === 'function'
+      ? await client.patchTaskLinks(project, taskId, linkInput)
+      : await client.putTaskLinks(project, taskId, linkInput);
+  if (asJson) {
+    console.log(JSON.stringify({ ...links, links }, null, 2));
+  } else {
+    printLinksHuman(links, project, taskId);
+  }
+}
+
+const COMMAND_HANDLERS = new Map([
+  ['heartbeat', runHeartbeat],
+  ['nodes', runNodes],
+  ['projects', runProjects],
+  ['overview', runOverview],
+  ['claim', runClaim],
+  ['release', runRelease],
+  ['publish', runPublish],
+  ['poll', runPoll],
+  ['inbox', runInbox],
+  ['watch', runWatch],
+  ['propose-intent', runProposeIntent],
+  ['tasks', runTasks],
+  ['task-create', runTaskCreate],
+  ['task-claim-next', runTaskClaimNext],
+  ['task-claim', runTaskClaim],
+  ['task-update', runTaskUpdate],
+  ['task-defer', runTaskDefer],
+  ['task-hold', runTaskDefer],
+  ['task-complete', runTaskComplete],
+  ['task-release', runTaskRelease],
+  ['task-renew', runTaskRenew],
+  ['task-reclaim', runTaskReclaim],
+  ['model', runModel],
+  ['outcome', runOutcome],
+  ['means', runMeans],
+  ['evidence', runEvidence],
+  ['task-context', runTaskContext],
+  ['decision-create', runDecisionCreate],
+  ['means-create', runDecisionCreate],
+  ['decision-update', runDecisionUpdate],
+  ['means-update', runDecisionUpdate],
+  ['evidence-record', runEvidenceRecord],
+  ['task-link', runTaskLink],
+]);
+
 async function main() {
   const { command, values, booleans } = parseArgs(process.argv.slice(2));
   if (command === '__help') {
@@ -1547,1335 +2857,18 @@ async function main() {
   const kernel = await loadKernel();
   const asJson = booleans.has('json');
 
+  // Works offline, so it runs before the node config is read.
   if (command === 'agents') {
-    const report = detectReport(kernel);
-    if (asJson) {
-      console.log(JSON.stringify(report, null, 2));
-    } else {
-      printAgentsHuman(report);
-    }
+    runAgents({ kernel, asJson });
     return;
   }
 
   const { client } = makeClient(kernel, values);
-
-  if (command === 'heartbeat') {
-    const renewTasks =
-      values['renew-tasks'] !== undefined ? parseRenewTasksFlag(values['renew-tasks']) : undefined;
-    const intervalMs = parseIntervalMsFlag(values);
-    if (renewTasks === undefined && intervalMs === undefined) {
-      // Default one-shot heartbeat, unchanged.
-      const report = detectReport(kernel);
-      const capacity = booleans.has('with-capacity')
-        ? kernel.readMachineCapacitySnapshot({
-            ...(typeof values['lock-root'] === 'string' && values['lock-root'].trim() !== ''
-              ? { lockRoot: path.resolve(expandHome(values['lock-root'].trim())) }
-              : {}),
-          })
-        : undefined;
-      const capabilities = values.cap !== undefined ? parseCommaList('cap', values.cap) : undefined;
-      const heartbeatOptions = {
-        ...(capacity !== undefined ? { capacity } : {}),
-        ...(capabilities !== undefined ? { capabilities } : {}),
-      };
-      const result =
-        capacity !== undefined || capabilities !== undefined
-          ? await client.heartbeat(report.agents, heartbeatOptions)
-          : await client.heartbeat(report.agents);
-      if (asJson) {
-        console.log(JSON.stringify(result, null, 2));
-      } else {
-        console.log(`Heartbeat ok at ${sanitizeTerminal(result.serverTime ?? '')}`.trimEnd());
-        if (result.node !== undefined) {
-          printAgentsHuman({ ...report, agents: result.node.agents ?? report.agents });
-        } else {
-          printAgentsHuman(report);
-        }
-      }
-      return;
-    }
-    if (
-      typeof kernel.runHeartbeatTick !== 'function' ||
-      typeof kernel.createHeartbeatLoop !== 'function'
-    ) {
-      throw new Error(
-        'The built kernel does not expose the LAN heartbeat loop helpers. ' +
-          'Build the kernel first: pnpm --filter @intentmeans/kernel build',
-      );
-    }
-    const capabilities = values.cap !== undefined ? parseCommaList('cap', values.cap) : undefined;
-    const readCapacity = () =>
-      kernel.readMachineCapacitySnapshot({
-        ...(typeof values['lock-root'] === 'string' && values['lock-root'].trim() !== ''
-          ? { lockRoot: path.resolve(expandHome(values['lock-root'].trim())) }
-          : {}),
-      });
-    // Extra deps spread last so callers can override the per-tick agent
-    // factory (the one-shot path reuses its already-detected report).
-    const makeHeartbeatDeps = (extra = {}) => ({
-      client,
-      agents: () => detectReport(kernel).agents,
-      ...(booleans.has('with-capacity') ? { getCapacity: readCapacity } : {}),
-      ...(capabilities !== undefined ? { capabilities } : {}),
-      ...(renewTasks !== undefined ? { activeTasks: renewTasks } : {}),
-      ...extra,
-    });
-    if (intervalMs === undefined) {
-      const report = detectReport(kernel);
-      const summary = await kernel.runHeartbeatTick(makeHeartbeatDeps({ agents: report.agents }));
-      if (asJson) {
-        console.log(JSON.stringify(summary, null, 2));
-      } else {
-        printHeartbeatTickHuman(summary, report);
-      }
-      if (!summary.heartbeatOk || summary.failedCount > 0) {
-        process.exitCode = 1;
-      }
-      return;
-    }
-    const controller = new AbortController();
-    const onInterrupt = () => controller.abort();
-    process.once('SIGINT', onInterrupt);
-    process.once('SIGTERM', onInterrupt);
-    try {
-      const loop = kernel.createHeartbeatLoop(
-        makeHeartbeatDeps({
-          intervalMs,
-          signal: controller.signal,
-          onTick: (summary) => {
-            if (asJson) {
-              console.log(JSON.stringify(summary));
-            } else {
-              printHeartbeatTickHuman(summary);
-            }
-          },
-        }),
-      );
-      const result = await loop;
-      if (result.stoppedByMaxConsecutiveFailures) {
-        process.exitCode = 1;
-        if (!asJson) {
-          console.error('Error: Heartbeat loop stopped after repeated heartbeat failures');
-        }
-      } else if (!asJson) {
-        console.log(`Heartbeat loop stopped after ${result.ticks} tick(s)`);
-      }
-    } finally {
-      process.removeListener('SIGINT', onInterrupt);
-      process.removeListener('SIGTERM', onInterrupt);
-    }
-    return;
+  const run = COMMAND_HANDLERS.get(command);
+  if (run === undefined) {
+    throw new UsageError(`Unknown command: ${command}`);
   }
-
-  if (command === 'nodes') {
-    const nodes = await client.listNodes();
-    if (asJson) {
-      console.log(JSON.stringify({ nodes }, null, 2));
-    } else {
-      printNodesHuman(nodes);
-    }
-    return;
-  }
-
-  if (command === 'projects') {
-    const projects = await client.listProjects();
-    if (asJson) {
-      console.log(JSON.stringify({ projects }, null, 2));
-    } else {
-      console.log(`Projects (${projects.length}):`);
-      if (projects.length === 0) {
-        console.log('  (none)');
-      } else {
-        for (const project of projects) {
-          console.log(
-            `  ${sanitizeTerminal(project.id)} (${sanitizeTerminal(project.name)}) latestSeq=${sanitizeTerminal(project.latestSeq ?? project.seq ?? 0)}`,
-          );
-        }
-      }
-    }
-    return;
-  }
-
-  if (command === 'overview') {
-    let overview;
-    if (typeof client.getTeamOverview === 'function') {
-      overview = await client.getTeamOverview();
-    } else {
-      const result = await client.request('/api/team/overview');
-      overview = result?.overview ?? result;
-    }
-    if (asJson) {
-      console.log(JSON.stringify({ ...overview, overview }, null, 2));
-    } else {
-      printOverviewHuman(overview);
-    }
-    return;
-  }
-
-  if (command === 'claim') {
-    const project = requireValue(values, 'project');
-    const branch = requireValue(values, 'branch');
-    const files = parseCommaList('files', requireValue(values, 'files'));
-    let agentId = values.agent;
-    if (agentId === undefined || agentId === '') {
-      try {
-        agentId = pickDefaultAgentId(detectReport(kernel));
-      } catch {
-        agentId = undefined;
-      }
-    }
-    const claim = await client.claim(project, {
-      branch,
-      files,
-      ...(typeof values.worktree === 'string' && values.worktree !== ''
-        ? { worktree: values.worktree }
-        : {}),
-      ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
-      ...(values.ttl !== undefined ? { ttlMs: parsePositiveInteger('ttl-ms', values.ttl) } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...claim, claim }, null, 2));
-    } else {
-      console.log(
-        `Claimed files on ${sanitizeTerminal(project)} branch ${sanitizeTerminal(branch)}:`,
-      );
-      console.log(`  claim: ${sanitizeTerminal(claim.id)}`);
-      console.log(`  agent: ${sanitizeTerminal(claim.agentId ?? agentId ?? '')}`.trimEnd());
-      console.log(`  files: ${claim.files.map((file) => sanitizeTerminal(file)).join(', ')}`);
-      console.log(`  version: ${sanitizeTerminal(claim.version)}`);
-      console.log(`  expires: ${sanitizeTerminal(claim.expiresAt)}`);
-    }
-    return;
-  }
-
-  if (command === 'release') {
-    const project = requireValue(values, 'project');
-    const claimId = requireValue(values, 'claim');
-    const version = parseNonNegativeInteger('version', requireValue(values, 'version'));
-    const claim = await client.releaseClaim(project, claimId, version);
-    if (asJson) {
-      console.log(JSON.stringify({ ...claim, claim }, null, 2));
-    } else {
-      console.log(
-        `Released claim ${sanitizeTerminal(claim.id)} on ${sanitizeTerminal(project)} (status ${sanitizeTerminal(claim.status)}, version ${sanitizeTerminal(claim.version)})`,
-      );
-    }
-    return;
-  }
-
-  if (command === 'publish') {
-    const project = requireValue(values, 'project');
-    const kind = requireValue(values, 'kind');
-    const summary = requireValue(values, 'summary');
-    const event = await client.publishUpdate(project, {
-      kind,
-      summary,
-      ...(values.files !== undefined ? { paths: parseCommaList('files', values.files) } : {}),
-      ...(values.symbols !== undefined
-        ? { symbols: parseCommaList('symbols', values.symbols) }
-        : {}),
-      ...(values.agent !== undefined ? { agentId: values.agent } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...event, event, update: event }, null, 2));
-    } else {
-      console.log(
-        `Published #${sanitizeTerminal(event.seq)} [${sanitizeTerminal(kind)}] on ${sanitizeTerminal(project)}: ${sanitizeTerminal(event.summary ?? summary)}`,
-      );
-    }
-    return;
-  }
-
-  if (command === 'poll') {
-    const project = requireValue(values, 'project');
-    const config = loadConfig(values);
-    const agentName = values.agent ?? config.nodeId ?? 'agent';
-    const scope = cursorScopeKey(project, {
-      command: 'poll',
-      taskIds: values.task,
-      kinds: values.kind,
-      excludeSelf: booleans.has('exclude-self'),
-      excludeNodeId: values['exclude-node'],
-      excludeAgent: values['exclude-agent'],
-    });
-    const statePath = values['cursor-state']
-      ? path.resolve(expandHome(String(values['cursor-state'])))
-      : cursorStatePath(
-          resolveConfigDir(config.configPath),
-          config.nodeId ?? 'node',
-          agentName,
-          scope,
-        );
-    const state = readCursorState(statePath) ?? {};
-    const explicitSince =
-      values.since !== undefined ? parseNonNegativeInteger('since', values.since) : undefined;
-    const savedSince = getSavedCursor(state);
-    const full = booleans.has('full');
-    const sinceSeq = explicitSince ?? (full ? 0 : (savedSince ?? 0));
-    const waitMs =
-      values['wait-ms'] !== undefined
-        ? parseNonNegativeInteger('wait-ms', values['wait-ms'])
-        : undefined;
-    const limit =
-      values.limit !== undefined ? parseNonNegativeInteger('limit', values.limit) : undefined;
-    const result = await client.pollEvents(project, {
-      sinceSeq,
-      ...(waitMs !== undefined ? { waitMs } : {}),
-      ...(limit !== undefined ? { limit } : {}),
-      ...(values.task !== undefined ? { taskId: parseCommaList('task', values.task) } : {}),
-      ...(values.kind !== undefined ? { kind: parseCommaList('kind', values.kind) } : {}),
-      ...(values['exclude-node'] !== undefined
-        ? { excludeNodeId: parseCommaList('exclude-node', values['exclude-node']) }
-        : {}),
-      ...(values['exclude-agent'] !== undefined
-        ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
-        : {}),
-      ...(booleans.has('exclude-self') ? { excludeSelf: true, selfAgent: agentName } : {}),
-    });
-    const nextSince =
-      typeof result.nextSince === 'number'
-        ? result.nextSince
-        : typeof result.cursor === 'number'
-          ? result.cursor
-          : result.latestSeq;
-    const output = {
-      ...result,
-      cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: sinceSeq, full },
-    };
-    await deliverAndAdvanceCursor({
-      statePath,
-      state,
-      nextSinceSeq: nextSince,
-      deliver: async () => {
-        if (asJson) {
-          console.log(JSON.stringify(output, null, 2));
-        } else {
-          console.log(
-            `Project ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(sinceSeq)}, cursor=${sanitizeTerminal(nextSince)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
-          );
-          if (result.events.length === 0) {
-            console.log('  (none)');
-          } else {
-            for (const event of result.events) {
-              const kindLabel = sanitizeTerminal(event.kind ?? event.type ?? 'update');
-              // Trusted server-stamped fields come FIRST (seq, type, role,
-              // nodeId) and every interpolated string is sanitized, so a
-              // worker-controlled kind/summary cannot forge a new terminal
-              // line or disguise the origin of an event in poll output.
-              const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
-              const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
-              const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
-              console.log(
-                `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} [kind=${kindLabel}] ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
-              );
-            }
-          }
-        }
-      },
-    });
-    return;
-  }
-
-  if (command === 'inbox') {
-    const project = requireValue(values, 'project');
-    const config = loadConfig(values);
-    const agentName = values.agent ?? config.nodeId ?? 'agent';
-    const scope = cursorScopeKey(project, {
-      command: 'inbox',
-      taskIds: values.task,
-      kinds: values.kind,
-      excludeSelf: booleans.has('exclude-self'),
-      excludeNodeId: values['exclude-node'],
-      excludeAgent: values['exclude-agent'],
-    });
-    const statePath = values['cursor-state']
-      ? path.resolve(expandHome(String(values['cursor-state'])))
-      : cursorStatePath(
-          resolveConfigDir(config.configPath),
-          config.nodeId ?? 'node',
-          agentName,
-          scope,
-        );
-    const state = readCursorState(statePath) ?? {};
-    const explicitSince =
-      values.since !== undefined ? parseNonNegativeInteger('since', values.since) : undefined;
-    const savedSince = getSavedCursor(state);
-    const full = booleans.has('full');
-    const sinceSeq = explicitSince ?? (full ? 0 : (savedSince ?? 0));
-    const waitMs =
-      values['wait-ms'] !== undefined
-        ? parseNonNegativeInteger('wait-ms', values['wait-ms'])
-        : 20000;
-    const limit = values.limit !== undefined ? parseNonNegativeInteger('limit', values.limit) : 200;
-    const taskIds =
-      values.task !== undefined ? parseCommaList('task', values.task).slice(0, 16) : undefined;
-    const kinds =
-      values.kind !== undefined
-        ? parseCommaList('kind', values.kind)
-        : ['directive', 'progress', 'handoff', 'task_lifecycle', 'update'];
-    const result = await client.pollEvents(project, {
-      sinceSeq,
-      waitMs,
-      limit,
-      ...(taskIds && taskIds.length > 0 ? { taskId: taskIds } : {}),
-      kind: kinds,
-      ...(values['exclude-node'] !== undefined
-        ? { excludeNodeId: parseCommaList('exclude-node', values['exclude-node']) }
-        : {}),
-      ...(values['exclude-agent'] !== undefined
-        ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
-        : {}),
-      ...(booleans.has('exclude-self') ? { excludeSelf: true, selfAgent: agentName } : {}),
-    });
-    const nextSince =
-      typeof result.nextSince === 'number'
-        ? result.nextSince
-        : typeof result.cursor === 'number'
-          ? result.cursor
-          : result.latestSeq;
-    const output = {
-      ...result,
-      cursorState: { path: statePath, savedSinceSeq: savedSince, usedSinceSeq: sinceSeq, full },
-      filter: { taskIds: taskIds ?? null, kinds },
-    };
-    await deliverAndAdvanceCursor({
-      statePath,
-      state,
-      nextSinceSeq: nextSince,
-      deliver: async () => {
-        if (asJson) {
-          console.log(JSON.stringify(output, null, 2));
-        } else {
-          console.log(
-            `Inbox ${sanitizeTerminal(project)}: ${result.events.length} event(s) since ${sanitizeTerminal(sinceSeq)}, cursor=${sanitizeTerminal(nextSince)}, latestSeq=${sanitizeTerminal(result.latestSeq)}`,
-          );
-          for (const event of result.events) {
-            const typeLabel = sanitizeTerminal(event.type ?? 'unknown');
-            const roleLabel = sanitizeTerminal(event.role ?? 'unknown');
-            const nodeLabel = sanitizeTerminal(event.nodeId ?? 'unknown');
-            console.log(
-              `#${sanitizeTerminal(event.seq)} type=${typeLabel} role=${roleLabel} nodeId=${nodeLabel} ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
-            );
-          }
-        }
-      },
-    });
-    return;
-  }
-
-  if (command === 'watch') {
-    const project = requireValue(values, 'project');
-    const config = loadConfig(values);
-    const agentName = values.agent ?? config.nodeId ?? 'agent';
-    const scope = cursorScopeKey(project, {
-      command: 'watch',
-      taskIds: values.task,
-      kinds: values.kind,
-      excludeSelf: booleans.has('exclude-self'),
-      excludeNodeId: values['exclude-node'],
-      excludeAgent: values['exclude-agent'],
-    });
-    const statePath = values['cursor-state']
-      ? path.resolve(expandHome(String(values['cursor-state'])))
-      : cursorStatePath(
-          resolveConfigDir(config.configPath),
-          config.nodeId ?? 'node',
-          agentName,
-          scope,
-        );
-    let state = readCursorState(statePath) ?? {};
-    const saved = getSavedCursor(state);
-    const explicitSince =
-      values.since !== undefined ? parseNonNegativeInteger('since', values.since) : undefined;
-    const full = booleans.has('full');
-    let sinceSeq = explicitSince ?? (full ? 0 : (saved ?? 0));
-    const waitMs =
-      values['wait-ms'] !== undefined
-        ? parseNonNegativeInteger('wait-ms', values['wait-ms'])
-        : 20000;
-    const limit = values.limit !== undefined ? parseNonNegativeInteger('limit', values.limit) : 200;
-    const taskIds =
-      values.task !== undefined ? parseCommaList('task', values.task).slice(0, 16) : undefined;
-    const kinds =
-      values.kind !== undefined
-        ? parseCommaList('kind', values.kind)
-        : ['directive', 'progress', 'handoff', 'task_lifecycle', 'update'];
-    const intervalMs =
-      values['interval-ms'] !== undefined
-        ? parseNonNegativeInteger('interval-ms', values['interval-ms'])
-        : 0;
-    // Single-flight lock per node+agent+project+scope so detached watchers do not duplicate.
-    const lockPath = `${statePath}.lock`;
-    mkdirSync(path.dirname(lockPath), { recursive: true });
-    try {
-      if (existsSync(lockPath)) {
-        let alive = false;
-        try {
-          const holder = Number(readFileSync(lockPath, 'utf8').trim());
-          if (Number.isInteger(holder) && holder > 0) {
-            try {
-              process.kill(holder, 0);
-              alive = true;
-            } catch {
-              alive = false;
-            }
-          }
-        } catch {}
-        if (!alive) rmSync(lockPath, { force: true });
-      }
-      const fd = openSync(lockPath, 'wx');
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
-    } catch {
-      const locked = {
-        projectId: project,
-        locked: true,
-        lockPath,
-        message: 'watch already running for this scope',
-      };
-      if (asJson) console.log(JSON.stringify(locked));
-      else console.log('watch: already running (' + lockPath + ')');
-      return;
-    }
-    const releaseLock = () => {
-      try {
-        rmSync(lockPath, { force: true });
-      } catch {}
-    };
-    process.once('exit', releaseLock);
-    process.once('SIGINT', () => {
-      releaseLock();
-      process.exit(130);
-    });
-    process.once('SIGTERM', () => {
-      releaseLock();
-      process.exit(143);
-    });
-    const addressedToUs = (event) => {
-      const p = event?.payload && typeof event.payload === 'object' ? event.payload : {};
-      if (String(event?.type ?? '').startsWith('task_handoff')) {
-        const targetAgent = p.toAgent ?? p.targetAgent ?? null;
-        const targetNode = p.toNodeId ?? p.targetNodeId ?? p.targetNode ?? null;
-        if (targetAgent && String(targetAgent) !== String(agentName)) return false;
-        if (targetNode && config.nodeId && String(targetNode) !== String(config.nodeId))
-          return false;
-      }
-      return true;
-    };
-    // Silent seed/baseline on first run for broad watches: do not replay old history.
-    // Targeted task watches start from 0 so directives issued before the watch are visible.
-    if (
-      explicitSince === undefined &&
-      saved === null &&
-      !full &&
-      !(taskIds && taskIds.length > 0)
-    ) {
-      const seed = await client.pollEvents(project, { sinceSeq: 0, waitMs: 0, limit: 1 });
-      sinceSeq = typeof seed.latestSeq === 'number' ? seed.latestSeq : 0;
-      state = { ...(state || {}), sinceSeq, seededAt: new Date().toISOString() };
-      writeCursorState(statePath, state);
-      if (!booleans.has('quiet')) {
-        console.error(`watch seeded cursor for ${project} at ${sinceSeq} (silent baseline)`);
-      }
-    }
-    // Detached watcher mode: long-poll until a relevant event arrives, then print and exit.
-    // --interval-ms > 0 keeps watching (streaming). Default is one-shot wake.
-    while (true) {
-      let result;
-      try {
-        result = await client.pollEvents(project, {
-          sinceSeq,
-          waitMs,
-          limit,
-          ...(taskIds && taskIds.length > 0 ? { taskId: taskIds } : {}),
-          kind: kinds,
-          ...(values['exclude-node'] !== undefined
-            ? { excludeNodeId: parseCommaList('exclude-node', values['exclude-node']) }
-            : {}),
-          ...(values['exclude-agent'] !== undefined
-            ? { excludeAgent: parseCommaList('exclude-agent', values['exclude-agent']) }
-            : {}),
-          ...(booleans.has('exclude-self') ? { excludeSelf: true, selfAgent: agentName } : {}),
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        // stop on auth errors; back off on transient
-        if (/\b(401|403)\b/.test(msg) || /UNAUTHORIZED|FORBIDDEN/i.test(msg)) {
-          throw err;
-        }
-        if (!booleans.has('quiet')) console.error(`watch transient error, backing off: ${msg}`);
-        await new Promise((r) => setTimeout(r, 5000));
-        continue;
-      }
-      const nextSince =
-        typeof result.nextSince === 'number'
-          ? result.nextSince
-          : typeof result.cursor === 'number'
-            ? result.cursor
-            : result.latestSeq;
-      const relevantEvents = (result.events ?? []).filter(addressedToUs);
-      const hadEvents = relevantEvents.length > 0;
-      // Persist cursor only after delivery.
-      await deliverAndAdvanceCursor({
-        statePath,
-        state,
-        nextSinceSeq: nextSince,
-        deliver: async () => {
-          if (hadEvents || !booleans.has('quiet')) {
-            const output = {
-              ...result,
-              events: relevantEvents,
-              cursorState: { path: statePath, usedSinceSeq: sinceSeq, nextSince },
-            };
-            if (asJson) console.log(JSON.stringify(output));
-            else {
-              if (hadEvents) {
-                console.log(
-                  `WATCH ${sanitizeTerminal(project)}: ${relevantEvents.length} event(s) cursor=${sanitizeTerminal(nextSince)}`,
-                );
-                for (const event of relevantEvents) {
-                  console.log(
-                    `#${sanitizeTerminal(event.seq)} type=${sanitizeTerminal(event.type ?? 'unknown')} nodeId=${sanitizeTerminal(event.nodeId ?? 'unknown')} ${sanitizeTerminal(event.summary ?? '')}`.trimEnd(),
-                  );
-                }
-              }
-            }
-          }
-        },
-      });
-      state = readCursorState(statePath) ?? state;
-      sinceSeq = nextSince;
-      if (hadEvents) {
-        if (intervalMs <= 0) return; // one-shot wake
-        // continue streaming
-      }
-      if (intervalMs > 0) {
-        await new Promise((r) => setTimeout(r, intervalMs));
-      }
-      // if one-shot and no events, loop (long poll already waited server-side)
-    }
-  }
-
-  if (command === 'propose-intent') {
-    const project = requireValue(values, 'project');
-    const title = requireValue(values, 'title');
-    const rationale = requireValue(values, 'rationale');
-    const proposal = await client.proposeIntent(project, {
-      title,
-      rationale,
-      content: rationale,
-      ...(values.agent !== undefined ? { agentId: values.agent } : {}),
-      ...(values['proposal-kind'] !== undefined ? { proposalKind: values['proposal-kind'] } : {}),
-      ...(values['target-decision'] !== undefined
-        ? { targetDecisionId: values['target-decision'] }
-        : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...proposal, proposal }, null, 2));
-    } else {
-      console.log(
-        `Proposal ${sanitizeTerminal(proposal.id)} on ${sanitizeTerminal(project)} is ${sanitizeTerminal(proposal.status)}: ${sanitizeTerminal(proposal.title ?? title)}`,
-      );
-    }
-    return;
-  }
-
-  if (command === 'tasks') {
-    const project = requireValue(values, 'project');
-    if (
-      booleans.has('unlinked') &&
-      values.intent !== undefined &&
-      String(values.intent).trim() !== ''
-    ) {
-      throw new UsageError(
-        'tasks --intent <id> and --unlinked cannot be combined: --intent selects tasks linked to one intent, while --unlinked selects tasks with no intent',
-      );
-    }
-    const config = loadConfig(values);
-    const agentName = values.agent ?? config.nodeId ?? 'agent';
-    const options = {
-      ...(values.status !== undefined ? { status: values.status } : {}),
-      ...(values.intent !== undefined && String(values.intent).trim() !== ''
-        ? { intentId: String(values.intent).trim() }
-        : {}),
-      ...(values.minPriority !== undefined
-        ? { minPriority: parseInteger('min-priority', values.minPriority) }
-        : {}),
-      ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
-      ...(values.agent !== undefined ? { agentId: values.agent } : {}),
-      ...(booleans.has('stale') ? { stale: true } : {}),
-      ...(booleans.has('unlinked') ? { unlinked: true } : {}),
-      ...(booleans.has('stalled') ? { stalled: true } : {}),
-      ...(booleans.has('unacked') ? { unacked: true } : {}),
-      ...(values['no-progress-ms'] !== undefined
-        ? { noProgressMs: parsePositiveInteger('no-progress-ms', values['no-progress-ms']) }
-        : {}),
-      ...(values['unacked-ms'] !== undefined
-        ? { unackedMs: parsePositiveInteger('unacked-ms', values['unacked-ms']) }
-        : {}),
-    };
-    const scope = cursorScopeKey(project, {
-      command: 'tasks',
-      taskIds: undefined,
-      kinds:
-        values.status ??
-        (booleans.has('suitable') ? 'suitable' : booleans.has('ranked') ? 'ranked' : ''),
-      excludeSelf: false,
-      excludeNodeId: undefined,
-      excludeAgent: undefined,
-    });
-    const statePath = values['cursor-state']
-      ? path.resolve(expandHome(String(values['cursor-state'])))
-      : cursorStatePath(
-          resolveConfigDir(config.configPath),
-          config.nodeId ?? 'node',
-          agentName,
-          `${scope}__tasks`,
-        );
-    const state = readCursorState(statePath) ?? {};
-    const cacheKey = `tasks:${project}:${JSON.stringify(options)}:${booleans.has('suitable') ? 's' : ''}:${booleans.has('ranked') ? 'r' : ''}`;
-    const savedToken = getSavedCacheToken(state, cacheKey);
-    const full = booleans.has('full');
-    // Build query manually to support cacheToken passthrough.
-    const params = new URLSearchParams();
-    if (options.status !== undefined) params.set('status', String(options.status));
-    if (options.intentId !== undefined)
-      params.set('intentId', options.intentId == null ? 'null' : String(options.intentId));
-    if (options.minPriority !== undefined) params.set('minPriority', String(options.minPriority));
-    if (booleans.has('ranked') || booleans.has('suitable')) params.set('ranked', '1');
-    if (booleans.has('suitable')) params.set('suitable', '1');
-    if (options.stale === true) params.set('stale', 'true');
-    if (options.unlinked === true) params.set('unlinked', 'true');
-    if (options.stalled === true) params.set('stalled', 'true');
-    if (options.unacked === true) params.set('unacked', 'true');
-    if (options.noProgressMs !== undefined)
-      params.set('noProgressMs', String(options.noProgressMs));
-    if (options.unackedMs !== undefined) params.set('unackedMs', String(options.unackedMs));
-    if (options.capabilities)
-      params.set('capabilities', parseCommaList('cap', values.cap).join(','));
-    if (options.agentId) params.set('agents', String(options.agentId));
-    // Backward compatible by default: existing callers always get the full list.
-    // Opt in to the unchanged short-circuit with --cached.
-    const useCached = booleans.has('cached') && !full;
-    if (useCached && savedToken) params.set('cacheToken', savedToken);
-    const result = await client.request(
-      `/api/lan/projects/${encodeURIComponent(project)}/tasks${params.toString() ? `?${params.toString()}` : ''}`,
-    );
-    const nextToken =
-      typeof result?.cacheToken === 'string'
-        ? result.cacheToken
-        : typeof result?.revision === 'string'
-          ? result.revision
-          : null;
-    const nextState = nextToken ? withSavedCacheToken(state, cacheKey, nextToken) : state;
-    const tasks = Array.isArray(result?.tasks) ? result.tasks : [];
-    await deliverAndSaveState({
-      statePath,
-      state: nextState,
-      deliver: async () => {
-        if (asJson) {
-          console.log(
-            JSON.stringify(
-              {
-                ...result,
-                tasks,
-                projectId: project,
-                cursorState: {
-                  path: statePath,
-                  cacheKey,
-                  usedCacheToken: useCached ? savedToken : null,
-                },
-              },
-              null,
-              2,
-            ),
-          );
-        } else if (result?.unchanged === true) {
-          console.log(
-            `Tasks ${sanitizeTerminal(project)}: unchanged (cacheToken ${sanitizeTerminal(String(result.cacheToken ?? ''))}). Use --full for a full read.`,
-          );
-        } else {
-          printTasksHuman(tasks, project);
-        }
-      },
-    });
-    return;
-  }
-
-  if (command === 'task-create') {
-    const project = requireValue(values, 'project');
-    const title = requireValue(values, 'title');
-    const description = resolveDescriptionOption(values);
-    if (values.intent === undefined || values.intent.trim() === '') {
-      console.error(
-        'Warning: task-create omitted --intent, so this task will have intentId null. Pass --intent <intentId> to link it to a parent intent, or link it later with task-update --project <project> --task <taskId> --intent <intentId>.',
-      );
-    }
-    const status =
-      values.status !== undefined && values.status.trim() !== ''
-        ? values.status.trim()
-        : booleans.has('hold')
-          ? 'hold'
-          : booleans.has('deferred')
-            ? 'deferred'
-            : undefined;
-    const task = await client.createTask(project, {
-      title,
-      ...(values.intent !== undefined ? { intentId: values.intent } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(values.priority !== undefined
-        ? { priority: parseInteger('priority', values.priority) }
-        : {}),
-      ...(values['require-cap'] !== undefined
-        ? { requiredCapabilities: parseCommaList('require-cap', values['require-cap']) }
-        : {}),
-      ...(values['require-agent'] !== undefined ? { requiredAgent: values['require-agent'] } : {}),
-      ...(values['prefer-agent'] !== undefined ? { preferredAgent: values['prefer-agent'] } : {}),
-      ...(values.files !== undefined ? { filesHint: parseCommaList('files', values.files) } : {}),
-      ...(description !== undefined ? { description } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...task, task }, null, 2));
-    } else {
-      printTaskHuman(task, 'Created task');
-    }
-    return;
-  }
-
-  if (command === 'task-claim-next') {
-    const project = requireValue(values, 'project');
-    let agentId = values.agent;
-    if (agentId === undefined || agentId === '') {
-      try {
-        agentId = pickDefaultAgentId(detectReport(kernel));
-      } catch {
-        agentId = undefined;
-      }
-    }
-    const leaseMs = parseLeaseMsFlag(values);
-    const result = await client.claimNextTask(project, {
-      ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
-      ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
-      ...(values.intent !== undefined ? { intentId: values.intent } : {}),
-      ...(values.minPriority !== undefined
-        ? { minPriority: parseInteger('min-priority', values.minPriority) }
-        : {}),
-      ...(leaseMs !== undefined ? { leaseMs } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify(result, null, 2));
-    } else if (result.claimed && result.task) {
-      printTaskHuman(result.task, 'Claimed task');
-    } else {
-      console.log(`No suitable task available on ${sanitizeTerminal(project)}`);
-    }
-    return;
-  }
-
-  if (command === 'task-claim') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    let agentId = values.agent;
-    if (agentId === undefined || agentId === '') {
-      try {
-        agentId = pickDefaultAgentId(detectReport(kernel));
-      } catch {
-        agentId = undefined;
-      }
-    }
-    const leaseMs = parseLeaseMsFlag(values);
-    const task = await client.claimTask(project, taskId, {
-      ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
-      ...(values.cap !== undefined ? { capabilities: parseCommaList('cap', values.cap) } : {}),
-      ...(leaseMs !== undefined ? { leaseMs } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...task, task }, null, 2));
-    } else {
-      printTaskHuman(task, 'Claimed task');
-    }
-    return;
-  }
-
-  if (command === 'task-update') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    const description = resolveDescriptionOption(values);
-    const intent =
-      values.intent !== undefined && values.intent.trim() !== '' ? values.intent : undefined;
-    const status =
-      values.status !== undefined && values.status.trim() !== '' ? values.status.trim() : undefined;
-    if (intent === undefined && description === undefined && status === undefined) {
-      throw new UsageError(
-        'Missing required option: --intent <intentId>, --status <status>, or --description <d> / --description-file <path>',
-      );
-    }
-    let expectedVersion;
-    if (values.version !== undefined) {
-      expectedVersion = parsePositiveInteger('expected-version', values.version);
-    } else {
-      const context = await client.getTaskContext(project, taskId, { full: true });
-      const taskRecord =
-        context.task !== null && typeof context.task === 'object' ? context.task : context;
-      expectedVersion = taskRecord.version;
-      if (typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion)) {
-        throw new Error('Could not read the current task version; pass --expected-version <n>');
-      }
-    }
-    const task = await client.updateTask(project, taskId, {
-      ...(intent !== undefined ? { intentId: intent } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(description !== undefined ? { description } : {}),
-      expectedVersion,
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...task, task }, null, 2));
-    } else {
-      printTaskHuman(task, 'Updated task');
-      if (intent !== undefined) {
-        console.log(`  intentId: ${sanitizeTerminal(task.intentId ?? '')}`);
-      }
-      if (status !== undefined) {
-        console.log(`  status: ${sanitizeTerminal(task.status ?? status)}`);
-      }
-      if (description !== undefined) {
-        console.log(`  description: ${sanitizeTerminal(task.description ?? description)}`);
-      }
-    }
-    return;
-  }
-
-  if (command === 'task-defer' || command === 'task-hold') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    const targetStatus = command === 'task-hold' || booleans.has('hold') ? 'hold' : 'deferred';
-    const reason = resolveTextFileOption(values, {
-      inlineKey: 'reason',
-      inlineFlag: 'reason',
-      fileFlag: 'reason-file',
-      label: 'reason',
-      maxLength: MAX_TASK_SUMMARY_LENGTH,
-    });
-    let expectedVersion;
-    if (values.version !== undefined) {
-      expectedVersion = parsePositiveInteger('expected-version', values.version);
-    } else {
-      const context = await client.getTaskContext(project, taskId, { full: true });
-      const taskRecord =
-        context.task !== null && typeof context.task === 'object' ? context.task : context;
-      expectedVersion = taskRecord.version;
-      if (typeof expectedVersion !== 'number' || !Number.isInteger(expectedVersion)) {
-        throw new Error('Could not read the current task version; pass --expected-version <n>');
-      }
-    }
-    const task = await client.updateTask(project, taskId, {
-      status: targetStatus,
-      ...(reason !== undefined ? { resultSummary: reason } : {}),
-      expectedVersion,
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...task, task }, null, 2));
-    } else {
-      printTaskHuman(task, targetStatus === 'hold' ? 'Held task' : 'Deferred task');
-    }
-    return;
-  }
-
-  if (command === 'task-complete') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    const summary = resolveTextFileOption(values, {
-      inlineKey: 'summary',
-      inlineFlag: 'summary',
-      fileFlag: 'summary-file',
-      label: 'summary',
-      maxLength: MAX_TASK_SUMMARY_LENGTH,
-    });
-    const task = await client.completeTask(project, taskId, {
-      ...(summary !== undefined ? { summary, resultSummary: summary } : {}),
-      ...(booleans.has('failed') ? { status: 'failed' } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...task, task }, null, 2));
-    } else {
-      printTaskHuman(task, booleans.has('failed') ? 'Failed task' : 'Completed task');
-    }
-    return;
-  }
-
-  if (command === 'task-release') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    const reason = resolveTextFileOption(values, {
-      inlineKey: 'reason',
-      inlineFlag: 'reason',
-      fileFlag: 'reason-file',
-      label: 'reason',
-      maxLength: MAX_TASK_SUMMARY_LENGTH,
-    });
-    const task = await client.releaseTask(project, taskId, {
-      ...(reason !== undefined ? { reason } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...task, task }, null, 2));
-    } else {
-      printTaskHuman(task, 'Released task');
-    }
-    return;
-  }
-
-  if (command === 'task-renew') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    const leaseMs = parseLeaseMsFlag(values);
-    const task = await client.renewTask(project, taskId, {
-      ...(leaseMs !== undefined ? { leaseMs } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...task, task }, null, 2));
-    } else {
-      printTaskHuman(task, 'Renewed task');
-    }
-    return;
-  }
-
-  if (command === 'task-reclaim') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    const release = booleans.has('release');
-    let agentId = values.agent;
-    if (!release && (agentId === undefined || agentId === '')) {
-      try {
-        agentId = pickDefaultAgentId(detectReport(kernel));
-      } catch {
-        agentId = undefined;
-      }
-    }
-    const leaseMs = parseLeaseMsFlag(values);
-    const task = await client.reclaimTask(project, taskId, {
-      ...(release ? { release: true } : {}),
-      ...(typeof agentId === 'string' && agentId !== '' ? { agentId } : {}),
-      ...(leaseMs !== undefined ? { leaseMs } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify({ ...task, task }, null, 2));
-    } else {
-      printTaskHuman(task, release ? 'Released stale task' : 'Reclaimed task');
-    }
-    return;
-  }
-
-  if (command === 'model') {
-    const project = requireValue(values, 'project');
-    const result = await client.getModel(project);
-    if (asJson) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      printModelHuman(result);
-    }
-    return;
-  }
-
-  if (command === 'outcome') {
-    const project = requireValue(values, 'project');
-    const outcomeId = requireValue(values, 'outcome');
-    const result = await client.getModelOutcome(project, outcomeId);
-    if (asJson) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      printOutcomeHuman(result);
-    }
-    return;
-  }
-
-  if (command === 'means') {
-    const project = requireValue(values, 'project');
-    const result = await client.getModelMeans(project);
-    if (asJson) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      printMeansHuman(result);
-    }
-    return;
-  }
-
-  if (command === 'evidence') {
-    const project = requireValue(values, 'project');
-    const result = await client.getModelEvidence(project, {
-      ...(values['target-type'] !== undefined ? { targetType: values['target-type'] } : {}),
-      ...(values['target-id'] !== undefined ? { targetId: values['target-id'] } : {}),
-    });
-    if (asJson) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      const rows = Array.isArray(result.evidence) ? result.evidence : [];
-      console.log(`Evidence on ${sanitizeTerminal(project)} (${rows.length}):`);
-      for (const row of rows) {
-        console.log(
-          `  ${sanitizeTerminal(row.id)} [${sanitizeTerminal(row.result ?? '')}] ${sanitizeTerminal(row.targetType ?? '')}:${sanitizeTerminal(row.targetId ?? '')} ${sanitizeTerminal(row.uri ?? '')}`,
-        );
-      }
-    }
-    return;
-  }
-
-  if (command === 'task-context') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    const config = loadConfig(values);
-    const agentName = values.agent ?? config.nodeId ?? 'agent';
-    const statePath = values['cursor-state']
-      ? path.resolve(expandHome(String(values['cursor-state'])))
-      : cursorStatePath(
-          resolveConfigDir(config.configPath),
-          config.nodeId ?? 'node',
-          agentName,
-          `${project}__taskctx__${taskId}`,
-        );
-    const state = readCursorState(statePath) ?? {};
-    const cacheKey = `task-context:${taskId}`;
-    const savedToken = getSavedCacheToken(state, cacheKey);
-    const full = booleans.has('full');
-    const result = await client.getTaskContext(
-      project,
-      taskId,
-      full ? { full: true } : { cacheToken: savedToken ?? undefined },
-    );
-    const nextToken =
-      typeof result.cacheToken === 'string'
-        ? result.cacheToken
-        : typeof result.revision === 'string'
-          ? result.revision
-          : null;
-    const nextState = nextToken ? withSavedCacheToken(state, cacheKey, nextToken) : state;
-    await deliverAndSaveState({
-      statePath,
-      state: nextState,
-      deliver: async () => {
-        if (asJson) {
-          console.log(
-            JSON.stringify(
-              {
-                ...result,
-                cursorState: {
-                  path: statePath,
-                  cacheKey,
-                  usedCacheToken: full ? null : savedToken,
-                  full,
-                },
-              },
-              null,
-              2,
-            ),
-          );
-        } else {
-          if (result.unchanged === true) {
-            console.log(
-              `Task ${sanitizeTerminal(taskId)} context unchanged (cacheToken ${sanitizeTerminal(String(result.cacheToken ?? ''))}). Use --full for a full read.`,
-            );
-          } else {
-            printTaskContextHuman(result);
-          }
-        }
-      },
-    });
-    return;
-  }
-
-  if (command === 'decision-create' || command === 'means-create') {
-    const project = requireValue(values, 'project');
-    const outcome = requireValue(values, 'outcome');
-    const question = requireValue(values, 'question');
-    const body = {
-      outcomeId: outcome,
-      question,
-      ...(values['decision-id'] !== undefined ? { id: values['decision-id'] } : {}),
-      ...(values.surface !== undefined ? { surface: values.surface } : {}),
-      ...(values.status !== undefined ? { status: values.status } : {}),
-      ...(values.contenders !== undefined
-        ? { contenders: parseJsonArrayFlag('contenders', values.contenders) }
-        : {}),
-      ...(values.provisional !== undefined ? { provisionalContenderId: values.provisional } : {}),
-      ...(values.constraints !== undefined
-        ? { constraintIds: parseCommaList('constraints', values.constraints) }
-        : {}),
-      ...(values.triggers !== undefined
-        ? { triggers: parseCommaList('triggers', values.triggers) }
-        : {}),
-      ...(values['external-ref'] !== undefined ? { externalRef: values['external-ref'] } : {}),
-      ...(values['max-rounds'] !== undefined
-        ? { budget: { max_rounds: parsePositiveInteger('max-rounds', values['max-rounds']) } }
-        : {}),
-      ...(values.task !== undefined ? { taskId: values.task } : {}),
-    };
-    const decision =
-      typeof client.createDecision === 'function'
-        ? await client.createDecision(project, body)
-        : (
-            await client.request(`/api/lan/projects/${encodeURIComponent(project)}/decisions`, {
-              method: 'POST',
-              body,
-            })
-          ).decision;
-    if (asJson) {
-      console.log(JSON.stringify({ ...decision, decision }, null, 2));
-    } else {
-      printDecisionHuman(decision, 'Created decision');
-    }
-    return;
-  }
-
-  if (command === 'decision-update' || command === 'means-update') {
-    const project = requireValue(values, 'project');
-    const decisionId = values['decision-id'] ?? values.decisions;
-    if (decisionId === undefined || decisionId === '') {
-      throw new UsageError('Missing required option: --decision');
-    }
-    const expectedVersion = parsePositiveInteger(
-      'expected-version',
-      requireValue(values, 'version'),
-    );
-    const body = {
-      expectedVersion,
-      ...(values.question !== undefined ? { question: values.question } : {}),
-      ...(values.status !== undefined ? { status: values.status } : {}),
-      ...(values.surface !== undefined ? { surface: values.surface } : {}),
-      ...(values.contenders !== undefined
-        ? { contenders: parseJsonArrayFlag('contenders', values.contenders) }
-        : {}),
-      ...(values.provisional !== undefined ? { provisionalContenderId: values.provisional } : {}),
-      ...(values.constraints !== undefined
-        ? { constraintIds: parseCommaList('constraints', values.constraints) }
-        : {}),
-      ...(values.triggers !== undefined
-        ? { triggers: parseCommaList('triggers', values.triggers) }
-        : {}),
-      ...(values['external-ref'] !== undefined ? { externalRef: values['external-ref'] } : {}),
-      ...(values['max-rounds'] !== undefined
-        ? { budget: { max_rounds: parsePositiveInteger('max-rounds', values['max-rounds']) } }
-        : {}),
-      ...(values.task !== undefined ? { taskId: values.task } : {}),
-    };
-    const decision =
-      typeof client.updateDecision === 'function'
-        ? await client.updateDecision(project, decisionId, body)
-        : (
-            await client.request(
-              `/api/lan/projects/${encodeURIComponent(project)}/decisions/${encodeURIComponent(decisionId)}`,
-              { method: 'PATCH', body },
-            )
-          ).decision;
-    if (asJson) {
-      console.log(JSON.stringify({ ...decision, decision }, null, 2));
-    } else {
-      printDecisionHuman(decision, 'Updated decision');
-    }
-    return;
-  }
-
-  if (command === 'evidence-record') {
-    const project = requireValue(values, 'project');
-    const targetType = requireValue(values, 'target-type');
-    const targetId = requireValue(values, 'target-id');
-    const kind = requireValue(values, 'kind');
-    const result = requireValue(values, 'result');
-    const uri = requireValue(values, 'uri');
-    const body = {
-      targetType,
-      targetId,
-      kind,
-      result,
-      uri,
-      ...(values.metrics !== undefined
-        ? { metrics: parseJsonObjectFlag('metrics', values.metrics) }
-        : {}),
-      ...(values['head-sha'] !== undefined ? { headSha: values['head-sha'] } : {}),
-      ...(values.repo !== undefined ? { repoFullName: values.repo } : {}),
-      ...(values['review-surface'] !== undefined
-        ? { reviewSurface: values['review-surface'] }
-        : {}),
-      ...(values['env-tier'] !== undefined ? { environmentTier: values['env-tier'] } : {}),
-      ...(values.task !== undefined ? { taskId: values.task } : {}),
-    };
-    const evidence =
-      typeof client.recordEvidence === 'function'
-        ? await client.recordEvidence(project, body)
-        : (
-            await client.request(`/api/lan/projects/${encodeURIComponent(project)}/evidence`, {
-              method: 'POST',
-              body,
-            })
-          ).evidence;
-    if (asJson) {
-      console.log(JSON.stringify({ ...evidence, evidence }, null, 2));
-    } else {
-      printEvidenceHuman(evidence, 'Recorded evidence');
-    }
-    return;
-  }
-
-  if (command === 'task-link') {
-    const project = requireValue(values, 'project');
-    const taskId = requireValue(values, 'task');
-    const hasAnyLinkFlag = [
-      values.outcomes,
-      values.decisions,
-      values.means,
-      values.evidence,
-      values.prs,
-      values.code,
-      values.intent,
-    ].some((value) => value !== undefined);
-    if (!hasAnyLinkFlag) {
-      throw new UsageError(
-        'task-link requires at least one of --outcomes, --decisions, --means, --evidence, --prs, --code, --intent',
-      );
-    }
-    if (booleans.has('merge') && booleans.has('replace')) {
-      throw new UsageError('task-link: pass only one of --merge or --replace');
-    }
-    const mode =
-      values.mode ??
-      (booleans.has('merge') ? 'merge' : booleans.has('replace') ? 'replace' : undefined);
-    if (mode !== undefined && mode !== 'merge' && mode !== 'replace') {
-      throw new UsageError('Invalid --mode: expected "merge" or "replace"');
-    }
-    const linkInput = {
-      ...(values.outcomes !== undefined
-        ? { outcomeIds: parseCommaList('outcomes', values.outcomes) }
-        : {}),
-      ...(values.decisions !== undefined
-        ? { decisionIds: parseCommaList('decisions', values.decisions) }
-        : {}),
-      ...(values.means !== undefined ? { meansKeys: parseCommaList('means', values.means) } : {}),
-      ...(values.evidence !== undefined
-        ? { evidenceIds: parseCommaList('evidence', values.evidence) }
-        : {}),
-      ...(values.prs !== undefined ? { pullRequests: parseCommaList('prs', values.prs) } : {}),
-      ...(values.code !== undefined ? { codePaths: parseCommaList('code', values.code) } : {}),
-      ...(values.intent !== undefined ? { intentLabel: values.intent } : {}),
-      ...(mode !== undefined ? { mode } : {}),
-    };
-    // Backward compatible default: PUT per-field replace. --merge uses
-    // PATCH so existing outcome/decision/evidence links are preserved.
-    const links =
-      mode === 'merge' && typeof client.patchTaskLinks === 'function'
-        ? await client.patchTaskLinks(project, taskId, linkInput)
-        : await client.putTaskLinks(project, taskId, linkInput);
-    if (asJson) {
-      console.log(JSON.stringify({ ...links, links }, null, 2));
-    } else {
-      console.log(
-        `Linked task ${sanitizeTerminal(taskId)} on ${sanitizeTerminal(project)} (version ${sanitizeTerminal(links.version)})`,
-      );
-      console.log(
-        `  outcomes=${(links.outcomeIds ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} decisions=${(links.decisionIds ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} means=${(links.meansKeys ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} evidence=${(links.evidenceIds ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} prs=${(links.pullRequests ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'} code=${(links.codePaths ?? []).map((v) => sanitizeTerminal(v)).join(',') || '-'}`,
-      );
-    }
-    return;
-  }
-
-  throw new UsageError(`Unknown command: ${command}`);
+  await run({ command, kernel, client, values, booleans, asJson });
 }
 
 try {
