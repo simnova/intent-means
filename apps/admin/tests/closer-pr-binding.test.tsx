@@ -175,6 +175,9 @@ describe('closer review binds to the selected PR', () => {
       ];
       const user = renderAt('/closer');
       await user.click(await screen.findByTestId('closer-pr-1-7'));
+      expect(screen.queryByTestId('closer-empty')).toBeNull();
+      await user.click(screen.getByTestId('cover-C-ONE'));
+      expect(screen.getByTestId('cover-C-ONE')).toBeChecked();
       const selected = screen.getByTestId('selected-pr');
       const pending = 'This PR is being re-evaluated. The touched constraints may change.';
       if (state === 'failed') {
@@ -423,6 +426,31 @@ describe('nothing to seal', () => {
   it.each(['/closer', '/closer/confirm'])('says so with no open PR on %s', async (path) => {
     pullRequests = [];
     await expectBlocked(path, 'No open pull request');
+  });
+
+  it.each(['/closer', '/closer/confirm'])('keeps queued scope provisional on %s', async (path) => {
+    pullRequests = [{ ...pullRequest(1, 7, SHA_A, []), evaluation_pending: true }];
+    await expectBlocked(
+      `${path}?repo=1&pr=7`,
+      'Review scope is provisional. Refresh after Scope Gate finishes',
+    );
+    expect(screen.getByTestId('closer-empty')).not.toHaveTextContent('touches no constraint');
+  });
+
+  it.each(['/closer', '/closer/confirm'])('keeps retry scope provisional on %s', async (path) => {
+    pullRequests = [
+      {
+        ...pullRequest(1, 7, SHA_A, [constraint('C-OTHER')]),
+        evaluation_pending: true,
+        evaluation_error: { message: 'github unavailable', attempts: 5 },
+      },
+    ];
+    await expectBlocked(
+      `${path}?repo=1&pr=7`,
+      'Review scope is provisional. Refresh after Scope Gate finishes',
+    );
+    expect(screen.getByTestId('closer-empty')).not.toHaveTextContent('touches no constraint');
+    expect(screen.getByTestId('selected-pr')).toHaveTextContent('attempt 5): github unavailable');
   });
 
   it('says so when no constraint is touched', async () => {
