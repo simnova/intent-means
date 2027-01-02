@@ -506,6 +506,48 @@ describe('tiered manager delegation, runner command building, and heartbeat agen
     expect(sp).toContain('--require-cap tier:engineering --prefer-agent codex');
   });
 
+  it('fills a free engineering lane before small tasks', () => {
+    const scoutPrompt = (engineeringLane: boolean, openTasks: object[] = []) =>
+      buildScoutPrompt({
+        project: 'intent-means',
+        missionText: '{}',
+        openTasks,
+        configPath: '/tmp/cfg.json',
+        clientScriptPath: '/tmp/lan-client.mjs',
+        engineeringLane,
+      });
+    const engineering = (status: string) => ({
+      id: `t_${status}`,
+      status,
+      assignedNodeId: status === 'claimed' ? 'node_a' : null,
+      requiredCapabilities: ['tier:engineering'],
+      title: 'Large job',
+    });
+    const small = {
+      ...engineering('open'),
+      id: 't_small',
+      requiredCapabilities: ['tier:small'],
+    };
+
+    const free = scoutPrompt(true);
+    expect(free).toContain('Look for one FIRST, and create exactly 1');
+    expect(free).toContain('Create a tier:small task only when it finishes or unblocks');
+    expect(free).not.toContain('Create at most 1 tier:engineering task');
+    expect(free).toContain('Creating no tasks is a good result');
+
+    // Small tasks and work in progress leave the lane's queue empty.
+    expect(scoutPrompt(true, [small, engineering('claimed')])).toContain('Look for one FIRST');
+
+    const waiting = scoutPrompt(true, [engineering('open')]);
+    expect(waiting).toContain('1 tier:engineering task(s) already wait');
+    expect(waiting).not.toContain('Look for one FIRST');
+
+    // Nobody would claim the task, so a supervisor without the lane keeps the old limit.
+    const noLane = scoutPrompt(false);
+    expect(noLane).toContain('Create at most 1 tier:engineering task');
+    expect(noLane).not.toContain('Look for one FIRST');
+  });
+
   it('populates heartbeat agents from detectLocalAgents and reports activeAgentCount in capacity + server overview', async () => {
     const mockKernel = {
       detectLocalAgents: () => ({

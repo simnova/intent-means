@@ -578,6 +578,29 @@ export function buildHeartbeatPayload({
 }
 
 /**
+ * Rules that decide which size of task the scout creates. A lane that only ever
+ * gets small tasks drifts into small fixes, so a free engineering lane is filled
+ * first. Without an engineering lane, such a task would wait for a worker that
+ * does not exist.
+ */
+function scoutSizeRules(engineeringLane, waitingEngineeringCount) {
+  if (!engineeringLane) {
+    return [
+      '- Create at most 1 tier:engineering task per pass, only for genuine core engineering work.',
+    ];
+  }
+  const fillLane =
+    waitingEngineeringCount > 0
+      ? `- ${waitingEngineeringCount} tier:engineering task(s) already wait for a worker. Create no more of them in this pass.`
+      : '- No tier:engineering task is waiting. Look for one FIRST, and create exactly 1 if the Intent asks for it, before you consider any small task.';
+  return [
+    fillLane,
+    '- A tier:engineering task delivers one working capability that an Intent asks for and a user can see, usually across several files or packages, in one reviewable PR. State what must work when it is done and a fault its tests must catch. Never bundle unrelated small fixes to reach that size.',
+    '- Create a tier:small task only when it finishes or unblocks the work an Intent is on now. Name that work in the description.',
+  ];
+}
+
+/**
  * Build the prompt for the read-only Engineering Manager / Intent-to-Task Scout agent.
  */
 export function buildScoutPrompt({
@@ -594,6 +617,7 @@ export function buildScoutPrompt({
   repoRoot = '',
   scoutAgent = 'claude',
   engineeringAgent = 'claude',
+  engineeringLane = false,
 }) {
   const openSummary =
     openTasks.length === 0
@@ -629,7 +653,7 @@ export function buildScoutPrompt({
     '- Every task must fix a problem that can happen in the running product or add something the Intent asks for. Name the file and line, and how a user or caller reaches it. If you cannot, do not create the task.',
     '- Never create a task that only adds tests, unless it covers a bug that has already happened; name that bug.',
     '- Never repeat work from an open PR or from a PR that was closed without merging. Those were rejected.',
-    '- Create at most 1 tier:engineering task per pass, only for genuine core engineering work.',
+    ...scoutSizeRules(engineeringLane, countClaimableTasks(openTasks, 'engineering')),
     '',
     '## How to Create Each Task',
     '### For a small task delegated to OpenCode Go:',
@@ -855,6 +879,7 @@ async function runOneScout({
   scoutAgent = 'opencode',
   scoutModel = DEFAULT_SUPERVISOR_OPTIONS.opencodeModel,
   engineeringAgent = '',
+  engineeringLane = Boolean(engineeringAgent),
   direnvDir = '',
   scoutTimeoutMs = DEFAULT_SUPERVISOR_OPTIONS.scoutTimeoutMs,
   log,
@@ -931,6 +956,7 @@ async function runOneScout({
     repoRoot,
     scoutAgent,
     engineeringAgent,
+    engineeringLane,
   });
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
@@ -1644,6 +1670,7 @@ async function runSupervisor(parsed) {
             scoutAgent,
             scoutModel,
             engineeringAgent,
+            engineeringLane: allowEngineeringPool,
             direnvDir,
             scoutTimeoutMs,
             log,
